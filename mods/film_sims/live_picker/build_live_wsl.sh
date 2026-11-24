@@ -37,7 +37,7 @@ for o in "$OUT/live.o" "$OUT/live_tramp.o"; do
 done
 arm-linux-gnueabi-ld --build-id=none -T tools/native_camera/mlv2/mod_v2.ld "$OUT/live.o" "$OUT/live_tramp.o" -o "$OUT/live.elf"
 python3 -m tools.research.pack_mod_v2 --elf "$OUT/live.elf" --name "Film Simulations" \
-  --on live_life --bss 48 --action \
+  --on live_life --off live_off --bss 48 --action \
   --hook "${HOOK_ADDR}:2de9f04184b0044602af0846:live_event_push" \
   --reloc-layout tools/native_camera/mlv2/reference_layout_ilce6400.txt \
   --data-symbol LIVE_NAMES --data-symbol LIVE_LUT_IDX \
