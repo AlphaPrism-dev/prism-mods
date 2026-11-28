@@ -7,6 +7,7 @@ Runtime mods for Sony **BIONZ X (`CXD90045`)** cameras load through a guarded RA
 
 > [!IMPORTANT]
 > **Target boundary:** Each camera/firmware build uses its own verified loader and `.mod` set—never mix builds across bodies:
+> - **`DSC-RX100M7` 1.00, build `29110_03.2021050601`** uses `--target rx100m7` with the model's released Phase B archive. The CLI outputs its menu core for use with the matching platform. [Offline build and qualification](../docs/evidence/mods/rx100m7-phase-b-core.md)
 > - **`ILCE-6400` (`2.00` captured layout):** default `mlv2` (`0x05662800` cave) and root mod directories (`mods/menu_touch_full/`, `mods/arri_isp/arrivederci/`, etc.). The official `2.00` updater package differs from captured `ILCE-6400` user-space libraries.
 > - **`ILCE-6400A` (`1.01`):** `--target ilce_6400a` `mlv2` (`0x05D76800` cave) and **[`mods/ilce_6400a/`](ilce_6400a/README.md)** (all 11 `SMOD v2` mods verified in Unicorn / live QEMU `ILCE-6400A` `1.01`, [E0679](../docs/evidence/0679-ilce-6400a-mod-loader-v2-and-mods-port.md), [E0680](../docs/evidence/0680-photonbin-6mp-and-mlv2-nested-submenus.md), [E0681](../docs/evidence/0681-ilce-6400a-standalone-sd-boot-and-exfat-reader.md), [E0740](../docs/evidence/0740-rear-lcd-60fps-high-quality-mod.md)). Captured `ILCE-6400A` `1.01` matches `Update_ILCE6400AV101.exe` bit-for-bit.
 
