@@ -39,6 +39,8 @@ See **[E0741](../../docs/evidence/0741-open-gate-32-mode10-smod-v2.md)** for ful
 | `ILCE-6400` (`2.00` captured) | `mods/open_gate/OpenGateSensor.mod` | `6,672` | `f6cfed5215cfa69b160b9a2ca9fafecb2f97edd4f60ff9210a7ced492170839f` |
 | `ILCE-6400A` (`1.01`) | `mods/ilce_6400a/OpenGate32.mod` | `9,788` | `bfc03026fec4f1cac951017d5f909721bdf81c8f0b31f788b244fc18ee7414dd` |
 | `ILCE-6400A` (`1.01`) | `mods/ilce_6400a/OpenGateSensor.mod` | `6,672` | `4237297ff3aa32463ef2c0d042ae66551755a92e45290625b29db4bb93807dd9` |
+| `ILCE-6400` (`2.00` retail, `8.2.5.7`) | `mods/ilce_6400_8257/OpenGate32.mod` | `9,780` | `dd06fa2671da5d7b1c4693f9d18e4b12a659aeee40b514f54a26f33b46af2de4` |
+| `ILCE-6400` (`2.00` retail, `8.2.5.7`) | `mods/ilce_6400_8257/OpenGateSensor.mod` | `6,672` | `ae4d498b4f628db50e9a1478136d8a1d97393ca4a2f25f8928391509fbd57ee6` |
 
 > **Relocation note:** `OpenGate32.mod` and `OpenGateSensor.mod` intentionally omit `SMOD_V2_FLAG_RELOC` (`RLC1`), because `LIRO` physical addresses (`PA 0x0420xxxx..0x0457xxxx`) numerically overlap user-space library ranges in `im.elf` `/proc/self/maps`. `OpenGate32.mod` resolves `libmpr.so`'s live user-space ASLR base directly from `/proc/self/maps` at runtime.
 
@@ -50,6 +52,7 @@ See **[E0741](../../docs/evidence/0741-open-gate-32-mode10-smod-v2.md)** for ful
 # Rebuild both targets in WSL (requires zero non-PIE relocations and zero libc helpers)
 wsl.exe --exec bash mods/open_gate/build_wsl.sh artifacts/tests/og32-v2-a6400 --target ilce_6400
 wsl.exe --exec bash mods/open_gate/build_wsl.sh artifacts/tests/og32-v2-a6400a --target ilce_6400a
+wsl.exe --exec bash mods/open_gate/build_wsl.sh artifacts/tests/og32-v2-a6400-8257 --target ilce_6400_8257
 
 # Run synthetic guard/matrix + real-firmware (av-cam.bin + libmpr.so) Unicorn test suite
 .\venv\Scripts\python.exe mods/open_gate/test_mod_v2_unicorn.py artifacts/tests/og32-v2-a6400 artifacts/tests/og32-v2-a6400a
