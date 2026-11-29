@@ -142,6 +142,12 @@ def main() -> int:
         check("smart_arw_only", "DSC00002.ARW" in names)
         check("smart_raw_plus_jpg_skips_jpg", "DSC00003.JPG" not in names)
 
+        # The stem right after the last discovered photo must be found: the
+        # discovery sweep's trailing misses must not push the watch window past it.
+        make_photo(card, 4, "JPG", 5500)
+        check("next_stem_after_discovery", bool(wait_until(
+            lambda: "DSC00004.JPG" in manifest_names(), timeout=15)))
+
         st = client.status()
         for key in ("camera_id", "fw", "queue_len", "power_state", "ap_chanspec", "uptime_ms"):
             check(f"status_has_{key}", key in st, repr(st))

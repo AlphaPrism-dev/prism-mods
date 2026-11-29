@@ -366,18 +366,22 @@ int ws_scan(ws_server *s) {
             if (s->window_added && s->cfg.discover_miss_limit &&
                 s->miss_run >= s->cfg.discover_miss_limit) break;
         }
-        if (s->next_index >= s->scan_end) {
+        if (s->next_index >= s->scan_end ||
+            (s->window_added && s->cfg.discover_miss_limit &&
+             s->miss_run >= s->cfg.discover_miss_limit)) {
+            /* Sweep finished, or the contiguous run ended: switch to the
+             * steady forward window. */
             s->discovering = 0;
             if (!s->window_added) {
                 /* Nothing in the sweep: watch from the start so the first new
                  * photo is still found. */
                 s->next_index = s->cfg.first_index ? s->cfg.first_index : 1u;
+            } else {
+                /* The high-water mark is the stem after the last photo found,
+                 * not the end of the sweep: the trailing misses must not hide
+                 * the next capture ahead of the steady forward window. */
+                s->next_index -= s->miss_run;
             }
-            if (s->plat.log) s->plat.log(s->plat.ctx, "discovery_done", s->next_index);
-        } else if (s->window_added && s->cfg.discover_miss_limit &&
-                   s->miss_run >= s->cfg.discover_miss_limit) {
-            /* Contiguous run ended: switch to the steady forward window. */
-            s->discovering = 0;
             if (s->plat.log) s->plat.log(s->plat.ctx, "discovery_done", s->next_index);
         }
     } else {
