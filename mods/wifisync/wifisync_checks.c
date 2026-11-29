@@ -467,6 +467,41 @@ static void run_protocol_checks(void) {
 #undef c
 }
 
+/* /status progress fields: a late .ARW leaves its superseded .JPG in the
+ * queue (queue_len 2, as seen on the camera for a RAW+JPG shot); queue_ready
+ * and bytes_pending count only what the phone still fetches. */
+static void run_status_progress_checks(void) {
+    ws_conn k;
+#define c g_conn
+    reset_all();
+    fake_put(40, WS_EXT_JPG, 8000);
+    ws_scan(&g_srv);
+    fake_put(40, WS_EXT_ARW, 300000);
+    g_srv.next_index = 40;
+    g_srv.scan_end = 41;
+    ws_scan(&g_srv);
+    conn_init(&c, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("status_raw_jpg_queue_len_2", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "\"queue_len\":2"));
+    chk("status_queue_ready_1", contains(c.resp, "\"queue_ready\":1,"));
+    chk("status_bytes_pending_arw_only", contains(c.resp, "\"bytes_pending\":300000,"));
+
+    /* Past 4 GiB the 64-bit decimal still reads right. */
+    g_srv.q.slot[0].ready = 1;
+    g_srv.q.slot[0].size = 0xFFFFFFFFu;
+    g_srv.q.slot[1].size = 0xFFFFFFFFu;
+    conn_init(&c, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("status_bytes_pending_64bit", ws_http_serve(&g_srv, &k) == 0 &&
+                                      contains(c.resp, "\"bytes_pending\":8589934590,"));
+    g_srv.q.ack = g_srv.q.head;
+    conn_init(&c, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("status_bytes_pending_zero", ws_http_serve(&g_srv, &k) == 0 &&
+                                     contains(c.resp, "\"queue_ready\":0,\"bytes_pending\":0,"));
+#undef c
+}
+
 typedef struct ws_buf_lite { char *p; uint32_t len, cap; } ws_buf_lite;
 
 static void blite_init(ws_buf_lite *b, char *p, uint32_t cap) { b->p = p; b->len = 0; b->cap = cap; p[0] = 0; }
@@ -1279,6 +1314,8 @@ int ws_run_checks(void) {
 
     reset_all();
     chk("scan_budget_bounds_work", g_srv.cfg.scan_budget == 128u);
+
+    run_status_progress_checks();
 
     run_backfill_checks();
     run_folder_plan_checks();

@@ -849,6 +849,28 @@ static void buf_putu(ws_buf *b, uint32_t v) {
     while (i) buf_putc(b, tmp[--i]);
 }
 
+static uint64_t pow10_u64(uint32_t k) {
+    uint64_t p = 1u;
+    while (k--) p *= 10u;
+    return p;
+}
+
+/* Decimal of a 64-bit value by repeated subtraction: the core links no
+ * division helper (__aeabi_uldivmod), and pending bytes can pass 4 GiB. */
+static void buf_putu64(ws_buf *b, uint64_t v) {
+    uint32_t k = 0, d;
+    uint64_t p;
+    while (k < 19u && pow10_u64(k + 1u) <= v) k++;
+    for (;;) {
+        p = pow10_u64(k);
+        d = 0;
+        while (v >= p) { v -= p; d++; }
+        buf_putc(b, (char)('0' + d));
+        if (k == 0u) break;
+        k--;
+    }
+}
+
 static void buf_puthex8(ws_buf *b, uint32_t v) {
     static const char hx[] = "0123456789abcdef";
     int i;
@@ -885,6 +907,17 @@ static const char *header_value(const char *head, const char *name, uint32_t nam
         if (*p == '\n') p++;
     }
     return 0;
+}
+
+/* Total size of the entries the phone still has to fetch. */
+static uint64_t ready_bytes(const ws_server *s) {
+    uint32_t seq;
+    uint64_t n = 0;
+    for (seq = s->q.ack + 1u; seq <= s->q.head; seq++) {
+        const ws_entry *e = &s->q.slot[ws_slot_of(s, seq)];
+        if (e->seq == seq && e->ready) n += e->size;
+    }
+    return n;
 }
 
 static int send_status(ws_server *s, ws_conn *c) {
@@ -928,6 +961,12 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->errors);
     buf_puts(w, ",\"uptime_ms\":");
     buf_putu(w, (uint32_t)(cb_now(s) - s->start_ms));
+    /* Additive fields for a progress bar: queue_len counts superseded .JPG
+     * records too (a RAW+JPG shot can read 2); queue_ready does not. */
+    buf_puts(w, ",\"queue_ready\":");
+    buf_putu(w, count_ready(s));
+    buf_puts(w, ",\"bytes_pending\":");
+    buf_putu64(w, ready_bytes(s));
     buf_puts(w, ",\"ap_up\":");             /* additive: AP state as the adapter sees it */
     buf_putu(w, s->ap_up);
     buf_puts(w, ",\"ap_rc\":");             /* last ap.sh exit code, 124 = timed out */
