@@ -819,6 +819,7 @@ static int sock_send(void *ctx, const void *buf, uint32_t len) {
             if (n == -4 /*EINTR*/) continue;
             return -1;
         }
+        if (n == 0) return -1;      /* no progress: never spin on this real-time thread */
         p += n;
         len -= (uint32_t)n;
     }
@@ -866,8 +867,11 @@ static void ws_worker(void) {
         p.fd = WS_STATE->listen_fd;
         p.events = POLLIN;
         p.revents = 0;
-        if (sc3(SYS_poll, (int)&p, 1, 200) > 0 && (p.revents & POLLIN)) {
+        int pr = sc3(SYS_poll, (int)&p, 1, 200);
+        if (pr < 0 && pr != -4 /*EINTR*/) delay_ms(100);   /* poll did not wait: do not spin */
+        if (pr > 0 && (p.revents & POLLIN)) {
             int fd = sc3(SYS_accept, WS_STATE->listen_fd, 0, 0);
+            if (fd < 0) delay_ms(100);     /* a pending connection accept refuses would spin */
             if (fd >= 0) {
                 ws_conn k;
                 struct timeval_ { int32_t sec; int32_t usec; } tv;
