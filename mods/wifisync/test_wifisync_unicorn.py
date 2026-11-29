@@ -5,9 +5,10 @@ Two independent receipts in one run:
 
 1. **Core behaviour on Cortex-A5 Thumb.** `wifisync_core.c` + `wifisync_checks.c`
    are cross-compiled with arm-linux-gnueabi-gcc, loaded into Unicorn and
-   `ws_run_checks()` executes 72 assertions (CRC-32 vectors, RLC-free queue,
+   `ws_run_checks()` executes 85 assertions (CRC-32 vectors, RLC-free queue,
    Smart Single-Best, discovery window, burst quiet window, HTTP/1.1 parsing,
-   Range bodies, ack watermark, long-poll wake, power machine).
+   Range bodies, ack watermark, long-poll wake, power machine, wifisync.cfg
+   parsing).
 
 2. **SMOD v2 packaging.** The produced `WiFiSync.mod` is parsed strictly and
    checked against the target's ILCE-6400 bytes: header/flags, bss size, one hook

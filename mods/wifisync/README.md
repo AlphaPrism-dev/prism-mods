@@ -19,11 +19,11 @@ separate workstream.
 
 | Item | State |
 | --- | --- |
-| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (72 checks), Cortex-A5 Unicorn-tested |
+| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (85 checks), Cortex-A5 Unicorn-tested |
 | `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, 1 hook) | builds reproducibly; packaging checked offline; `8.2.5.7` target built and packaging-checked offline, **not run on a camera** |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; **not yet run on a camera** |
-| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (67 checks) |
+| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (88 checks) |
 | Physical camera validation (Phase 1/2 gates) | **open** — needs one supervised session |
 
 ## Files
@@ -37,10 +37,10 @@ separate workstream.
 | `wifisync.cfg` | Example `E:\mods\wifisync.cfg`. |
 | `build_wsl.sh` | Cross-build + pack (`SMOD v2`, `--bss 311296`, RLC1 for `libmpr.so`); `--target ilce_6400` (default) or `ilce_6400_8257`. |
 | `build_checks_arm_wsl.sh` | Builds the Cortex-A5 check binary used by Unicorn. |
-| `wifisync_host.c` | x86-64 reference server (same core, real sockets/files). |
+| `wifisync_host.c` | x86-64 reference server (same core, real sockets/files); `--cfg` parses a `wifisync.cfg` like the mod, `--print-cfg` prints the result and exits. |
 | `test_wifisync_host.py` | Protocol matrix over TCP (discovery, Smart rule, resume, ack, events, burst). |
 | `test_wifisync_unicorn.py` | Runs the core on Cortex-A5 Thumb in Unicorn + strict `.mod` packaging checks. |
-| `test_checks_host.c`, `wifisync_checks.c` | 78 portable assertions shared by both runners (the Unicorn run was last recorded at 72). |
+| `test_checks_host.c`, `wifisync_checks.c` | 85 portable assertions shared by both runners. |
 
 ## Build
 
@@ -71,7 +71,12 @@ derived from `sizeof(struct ws_mod_state)`.
 
 1. Copy to the card root:
    - `WiFiSync.mod` → `E:\mods\WiFiSync.mod`
-   - `wifisync.cfg` → `E:\mods\wifisync.cfg` (edit SSID/PSK first)
+   - `wifisync.cfg` → `E:\mods\wifisync.cfg` (edit SSID/PSK first; `#` comments,
+     blank lines and CRLF line ends are fine; up to 2,047 bytes are read. Builds
+     before this fix froze the camera at ON as soon as the file had a comment, a
+     blank line or a line without `=` (the parser looped forever inside `ws_on()`
+     on the menu thread), and read only 767 bytes, so `folder=` in this example
+     was never reached)
    - optional `wifisync_ap.sh` → `E:\mods\wifisync_ap.sh` (overrides the embedded script)
 2. Install/load Mod Loader v2 as usual (`tools/research/install_mlv2.py` or the
    Mod Manager GUI). The `.mod` is RAM-only; a camera restart unloads it.
@@ -151,7 +156,7 @@ capture or a request forces `ACTIVE`.
 ## Tests and receipts
 
 ```bash
-# 78 core assertions on x86-64 (real files/sockets in the matrix below)
+# 85 core assertions on x86-64 (real files/sockets in the matrix below)
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   gcc -std=c11 -Wall -Wextra -Werror -O2 -Imods/wifisync \
   -o artifacts/tests/wifisync/host/wifisync_checks \
@@ -159,10 +164,10 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   mods/wifisync/test_checks_host.c && \
   ./artifacts/tests/wifisync/host/wifisync_checks"
 
-# end-to-end protocol matrix (67 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
+# end-to-end protocol matrix (88 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/test_wifisync_host.py"
 
-# Cortex-A5 Thumb + packaging (95 checks) -> artifacts/tests/wifisync-unicorn/receipt.json
+# Cortex-A5 Thumb + packaging (108 checks for 8.2.5.7; 106 + 2 skips without the live libmpr.so) -> artifacts/tests/wifisync-unicorn/receipt.json
 .\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build --no-build
 # same for the 8.2.5.7 target -> artifacts/tests/wifisync-unicorn/receipt-ilce_6400_8257.json
 .\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build-8257 --no-build --target ilce_6400_8257

@@ -1114,6 +1114,112 @@ int ws_http_serve(ws_server *s, ws_conn *c) {
 #undef WS_FAIL
 }
 
+/* ---------------------------------------------------------------- config */
+
+static void cfg_copy(char *dst, uint32_t cap, const char *v, uint32_t n) {
+    uint32_t i = 0;
+    while (i < n && v[i] && i + 1u < cap) { dst[i] = v[i]; i++; }
+    dst[i] = 0;
+}
+
+int ws_parse_cfg(ws_config *c, const char *text) {
+    const char *p = text;
+    int folder = 0;
+    uint32_t lines = 0;
+    /* The cursor strictly advances each pass (below); the line cap is a
+     * second bound, because this runs on the camera's real-time menu thread. */
+    while (*p && lines++ < WS_CFG_MAX) {
+        const char *line = p, *end;
+        uint32_t n = 0;
+        char key[24];
+        const char *eq;
+        while (*p && *p != '\n') p++;
+        end = p;
+        /* Step past the newline now: every `continue` below must still
+         * advance, or a comment, blank or '='-less line spins forever (it
+         * did, on the menu thread, at ON: a hard freeze on the camera). */
+        if (*p == '\n') p++;
+        while (n < (uint32_t)(end - line) && (line[n] == ' ' || line[n] == '\t')) n++;
+        if (n >= (uint32_t)(end - line) || line[n] == '#') continue;
+        eq = line + n;
+        while (eq < end && *eq != '=') eq++;
+        if (eq >= end) continue;
+        {
+            uint32_t kn = (uint32_t)(eq - (line + n));
+            if (kn >= sizeof(key)) kn = sizeof(key) - 1u;
+            for (uint32_t i = 0; i < kn; i++) key[i] = line[n + i];
+            key[kn] = 0;
+        }
+        {
+            const char *v = eq + 1;
+            uint32_t vn = (uint32_t)(end - v);
+            while (vn && (v[vn - 1] == '\r' || v[vn - 1] == ' ')) vn--;
+            if (ws_streq(key, "ssid")) cfg_copy(c->ssid, sizeof(c->ssid), v, vn);
+            else if (ws_streq(key, "psk")) cfg_copy(c->psk, sizeof(c->psk), v, vn);
+            else if (ws_streq(key, "folder")) {
+                char tmp[40];
+                uint32_t i = 0;
+                const char *pre = "A:/DCIM/";
+                while (*pre && i + 1u < sizeof(tmp)) tmp[i++] = *pre++;
+                cfg_copy(tmp + i, sizeof(tmp) - i, v, vn);
+                cfg_copy(c->dcim_dir, sizeof(c->dcim_dir), tmp, ws_strlen(tmp));
+                folder = 1;
+            }
+            else if (ws_streq(key, "channel")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0 && (x == 36 || x == 40 || x == 44 || x == 48))
+                    c->channel = (uint8_t)x;
+            }
+            else if (ws_streq(key, "width")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0 && (x == 20 || x == 40 || x == 80))
+                    c->width = (uint8_t)x;
+            }
+            else if (ws_streq(key, "idle_sec")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0 && x <= 3600) c->idle_sec = (uint16_t)x;
+            }
+            else if (ws_streq(key, "first_index")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0 && x >= 1 && x <= 9999) c->first_index = x;
+            }
+            else if (ws_streq(key, "min_jpg")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0) c->min_jpg = x;
+            }
+            else if (ws_streq(key, "min_arw")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0) c->min_arw = x;
+            }
+            else if (ws_streq(key, "standby")) {
+                c->standby_mode = (vn >= 4 && v[0] == 'd' && v[1] == 'e') ? 1 : 0;
+            }
+            else if (ws_streq(key, "camera_id")) {
+                uint32_t x = 0, i;
+                int ok = vn > 0;
+                for (i = 0; i < vn; i++) {
+                    char ch = v[i];
+                    int h;
+                    if (ch >= '0' && ch <= '9') h = ch - '0';
+                    else if (ch >= 'a' && ch <= 'f') h = ch - 'a' + 10;
+                    else if (ch >= 'A' && ch <= 'F') h = ch - 'A' + 10;
+                    else { ok = 0; break; }
+                    x = (x << 4) | (uint32_t)h;
+                }
+                if (ok) c->camera_id = x;
+            }
+        }
+    }
+    {
+        uint32_t l = ws_strlen(c->psk);
+        if (l < 8 || l > 63) cfg_copy(c->psk, sizeof(c->psk), "a6400-wifisync", 15);
+        l = ws_strlen(c->ssid);
+        if (l == 0 || l > 32) cfg_copy(c->ssid, sizeof(c->ssid), "A6400-5G-SYNC", 13);
+    }
+    return folder;
+}
+
+
 /* ------------------------------------------------------------- init */
 
 void ws_init(ws_server *s, const ws_config *cfg, const ws_fs_ops *fs,

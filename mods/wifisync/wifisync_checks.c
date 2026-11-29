@@ -461,6 +461,31 @@ static void run_protocol_checks(void) {
 #undef c
 }
 
+/* wifisync.cfg parsing: every kind of line must advance (comments, blank
+ * lines and lines without '=' once spun forever inside ws_on()). Returning
+ * from each call is itself the termination check. */
+static void run_cfg_checks(void) {
+    ws_config c;
+    ws_memset(&c, 0, sizeof(c));
+    chk("cfg_comments_blank_crlf",
+        ws_parse_cfg(&c, "# WiFiSync\n\n   \n# folder=999\r\nssid=Cam-5G\r\n\t\n"
+                         "folder=100MSDCF\r\nchannel=40\n") == 1 &&
+        ws_streq(c.dcim_dir, "A:/DCIM/100MSDCF") && ws_streq(c.ssid, "Cam-5G") && c.channel == 40u);
+    ws_memset(&c, 0, sizeof(c));
+    chk("cfg_line_without_equals", ws_parse_cfg(&c, "novalue\nwidth=40\n") == 0 && c.width == 40u);
+    ws_memset(&c, 0, sizeof(c));
+    chk("cfg_only_comments", ws_parse_cfg(&c, "# a\n# b\n") == 0 && c.dcim_dir[0] == 0);
+    ws_memset(&c, 0, sizeof(c));
+    chk("cfg_blank_lines_only", ws_parse_cfg(&c, "\n\n\r\n\n") == 0);
+    ws_memset(&c, 0, sizeof(c));
+    chk("cfg_empty", ws_parse_cfg(&c, "") == 0 && ws_streq(c.ssid, "A6400-5G-SYNC"));
+    ws_memset(&c, 0, sizeof(c));
+    chk("cfg_last_line_unterminated", ws_parse_cfg(&c, "# x\nidle_sec=90") == 0 && c.idle_sec == 90u);
+    ws_memset(&c, 0, sizeof(c));
+    chk("cfg_truncated_mid_key", ws_parse_cfg(&c, "camera_id=a6400abc\nfol") == 0 &&
+                                 c.camera_id == 0xa6400abcu);
+}
+
 int ws_run_checks(void);
 
 int ws_run_checks(void) {
@@ -638,6 +663,8 @@ int ws_run_checks(void) {
 
     reset_all();
     chk("scan_budget_bounds_work", g_srv.cfg.scan_budget == 128u);
+
+    run_cfg_checks();
 
     return (int)g_check_fail;
 }

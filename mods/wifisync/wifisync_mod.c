@@ -939,100 +939,11 @@ static void copy_val(char *dst, uint32_t cap, const char *v, uint32_t n) {
     dst[i] = 0;
 }
 
-static int parse_cfg(ws_config *c, const char *text) {
-    const char *p = text;
-    while (*p) {
-        const char *line = p;
-        uint32_t n = 0;
-        char key[24];
-        const char *eq;
-        while (*p && *p != '\n') p++;
-        while (n < (uint32_t)(p - line) && (line[n] == ' ' || line[n] == '\t')) n++;
-        if (n >= (uint32_t)(p - line) || line[n] == '#') continue;
-        eq = line + n;
-        while (eq < p && *eq != '=') eq++;
-        if (eq >= p) continue;
-        {
-            uint32_t kn = (uint32_t)(eq - (line + n));
-            if (kn >= sizeof(key)) kn = sizeof(key) - 1u;
-            for (uint32_t i = 0; i < kn; i++) key[i] = line[n + i];
-            key[kn] = 0;
-        }
-        {
-            const char *v = eq + 1;
-            uint32_t vn = (uint32_t)(p - v);
-            while (vn && (v[vn - 1] == '\r' || v[vn - 1] == ' ')) vn--;
-            if (ws_streq(key, "ssid")) copy_val(c->ssid, sizeof(c->ssid), v, vn);
-            else if (ws_streq(key, "psk")) copy_val(c->psk, sizeof(c->psk), v, vn);
-            else if (ws_streq(key, "folder")) {
-                char tmp[40];
-                uint32_t i = 0;
-                const char *pre = "A:/DCIM/";
-                while (*pre && i + 1u < sizeof(tmp)) tmp[i++] = *pre++;
-                copy_val(tmp + i, sizeof(tmp) - i, v, vn);
-                copy_val(c->dcim_dir, sizeof(c->dcim_dir), tmp, ws_strlen(tmp));
-                WS_STATE->custom_folder = 1;
-            }
-            else if (ws_streq(key, "channel")) {
-                uint32_t x;
-                if (ws_parse_u32(v, &x) == 0 && (x == 36 || x == 40 || x == 44 || x == 48))
-                    c->channel = (uint8_t)x;
-            }
-            else if (ws_streq(key, "width")) {
-                uint32_t x;
-                if (ws_parse_u32(v, &x) == 0 && (x == 20 || x == 40 || x == 80))
-                    c->width = (uint8_t)x;
-            }
-            else if (ws_streq(key, "idle_sec")) {
-                uint32_t x;
-                if (ws_parse_u32(v, &x) == 0 && x <= 3600) c->idle_sec = (uint16_t)x;
-            }
-            else if (ws_streq(key, "first_index")) {
-                uint32_t x;
-                if (ws_parse_u32(v, &x) == 0 && x >= 1 && x <= 9999) c->first_index = x;
-            }
-            else if (ws_streq(key, "min_jpg")) {
-                uint32_t x;
-                if (ws_parse_u32(v, &x) == 0) c->min_jpg = x;
-            }
-            else if (ws_streq(key, "min_arw")) {
-                uint32_t x;
-                if (ws_parse_u32(v, &x) == 0) c->min_arw = x;
-            }
-            else if (ws_streq(key, "standby")) {
-                c->standby_mode = (vn >= 4 && v[0] == 'd' && v[1] == 'e') ? 1 : 0;
-            }
-            else if (ws_streq(key, "camera_id")) {
-                uint32_t x = 0, i;
-                int ok = vn > 0;
-                for (i = 0; i < vn; i++) {
-                    char ch = v[i];
-                    int h;
-                    if (ch >= '0' && ch <= '9') h = ch - '0';
-                    else if (ch >= 'a' && ch <= 'f') h = ch - 'a' + 10;
-                    else if (ch >= 'A' && ch <= 'F') h = ch - 'A' + 10;
-                    else { ok = 0; break; }
-                    x = (x << 4) | (uint32_t)h;
-                }
-                if (ok) c->camera_id = x;
-            }
-        }
-        if (*p == '\n') p++;
-    }
-    {
-        uint32_t l = ws_strlen(c->psk);
-        if (l < 8 || l > 63) copy_val(c->psk, sizeof(c->psk), "a6400-wifisync", 15);
-        l = ws_strlen(c->ssid);
-        if (l == 0 || l > 32) copy_val(c->ssid, sizeof(c->ssid), "A6400-5G-SYNC", 13);
-    }
-    return 0;
-}
-
 /* Read A:/mods/wifisync.cfg through Fsys (read-only). */
 static int load_config(ws_config *c) {
     char path[WS_PATH_MAX];
     void *h = 0;
-    char buf[768];
+    char buf[WS_CFG_MAX];         /* the whole file: the shipped one is 1,342 bytes */
     const char *pre = "A:/mods/wifisync.cfg";
     uint32_t i = 0;
     WS_STATE->custom_folder = 0;
@@ -1044,7 +955,7 @@ static int load_config(ws_config *c) {
         WS_STATE->fsys.close((int)(uint32_t)h);
         if (n > 0) {
             buf[n] = 0;
-            parse_cfg(c, buf);
+            if (ws_parse_cfg(c, buf)) WS_STATE->custom_folder = 1;
             platform_log("config_sd", (uint32_t)n);
         }
     } else {

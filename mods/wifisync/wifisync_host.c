@@ -194,6 +194,31 @@ static void maintenance(void *ctx) {
 
 static void idle_cb(void *ctx) { maintenance(ctx); }
 
+/* Parse a wifisync.cfg the way the mod's load_config() does: at most
+ * WS_CFG_MAX - 1 bytes, NUL-terminated, through the core's ws_parse_cfg(). */
+static int g_cfg_folder;
+
+static int load_cfg_file(const char *path) {
+    char buf[WS_CFG_MAX];
+    size_t n;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    g_cfg_folder = ws_parse_cfg(&g_cfg, buf);
+    fprintf(stderr, "wifisync: cfg %s folder=%d\n", path, g_cfg_folder);
+    return 0;
+}
+
+static void print_cfg(void) {
+    printf("folder=%d dcim_dir=%s ssid=%s psk=%s channel=%u width=%u idle_sec=%u standby=%u "
+           "first_index=%u min_jpg=%u min_arw=%u camera_id=%08x\n",
+           g_cfg_folder, g_cfg.dcim_dir, g_cfg.ssid, g_cfg.psk, g_cfg.channel, g_cfg.width,
+           g_cfg.idle_sec, g_cfg.standby_mode, g_cfg.first_index, g_cfg.min_jpg, g_cfg.min_arw,
+           g_cfg.camera_id);
+}
+
 static void defaults(void) {
     memset(&g_cfg, 0, sizeof(g_cfg));
     snprintf(g_cfg.ssid, sizeof(g_cfg.ssid), "A6400-5G-SYNC");
@@ -227,8 +252,16 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--idle") && i + 1 < argc) g_cfg.idle_sec = (uint16_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--first") && i + 1 < argc) g_cfg.first_index = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--forward") && i + 1 < argc) g_cfg.probe_forward = (uint32_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--cfg") && i + 1 < argc) {
+            if (load_cfg_file(argv[++i]) != 0) { fprintf(stderr, "cannot read %s\n", argv[i]); return 2; }
+        }
+        else if (!strcmp(argv[i], "--print-cfg")) {   /* parse, print, exit: no server */
+            print_cfg();
+            return 0;
+        }
         else {
-            fprintf(stderr, "usage: %s --root DIR [--port N] [--duration S] [--idle S]\n", argv[0]);
+            fprintf(stderr, "usage: %s --root DIR [--port N] [--duration S] [--idle S] [--first N]"
+                            " [--forward N] [--cfg FILE [--print-cfg]]\n", argv[0]);
             return 2;
         }
     }

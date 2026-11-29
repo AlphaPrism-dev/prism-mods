@@ -23,6 +23,7 @@
 #define WS_EVENT_SLICE_MS   200u
 #define WS_BURST_QUIET_MS   300u
 #define WS_MAX_RANGE        4096u        /* probe steps for the first catch-up */
+#define WS_CFG_MAX          2048u        /* wifisync.cfg bytes read, NUL included */
 
 /* DCF extension of a queued file. */
 enum ws_ext {
@@ -201,6 +202,13 @@ uint32_t ws_power_state(const ws_server *s);
 /* ---- HTTP/1.1 subset --------------------------------------------------- */
 /* Serve exactly one request on `c` and return. The adapter closes the socket. */
 int ws_http_serve(ws_server *s, ws_conn *c);
+
+/* ---- configuration ----------------------------------------------------- */
+/* Parse wifisync.cfg text (key=value lines; '#' comments, blank lines, CRLF
+ * and lines without '=' are skipped) into `c`, which holds the defaults.
+ * Every line advances the cursor, so the loop ends at the text's NUL; it
+ * also stops after WS_CFG_MAX lines. Returns 1 when a folder= key was applied. */
+int ws_parse_cfg(ws_config *c, const char *text);
 
 /* ---- helpers shared with the adapters and tests ----------------------- */
 uint32_t ws_strlen(const char *s);
