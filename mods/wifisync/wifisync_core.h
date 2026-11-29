@@ -33,10 +33,10 @@
 
 /* Stems the phone acknowledged in this camera session: one bit per DCF index
  * 0..9999. Carried across OFF/ON by the adapter as a record of
- * WS_DELIVERED_REC bytes: magic, folder key, bitmap (see ws_delivered_*). */
+ * WS_DELIVERED_REC bytes: magic, folder key, bitmap, CRC-32 (ws_delivered_*). */
 #define WS_DELIVERED_BYTES  1250u
 #define WS_DELIVERED_MAGIC  0x31445357u  /* "WSD1" little-endian */
-#define WS_DELIVERED_REC    (8u + WS_DELIVERED_BYTES)
+#define WS_DELIVERED_REC    (8u + WS_DELIVERED_BYTES + 4u)
 
 /* DCF extension of a queued file. */
 enum ws_ext {
@@ -174,7 +174,8 @@ typedef struct ws_server {
     uint8_t     pad2[2];
     uint32_t    boot_id;
     char        fw[24];              /* firmware/kernel identity string */
-    uint32_t    refused_index;       /* first stem of the sweep refused for lack of queue room */
+    uint32_t    refused_index;       /* backfill cursor: next stem the full queue refused,
+                                      * walked behind next_index as room appears (0 = none) */
     uint8_t     delivered[WS_DELIVERED_BYTES];  /* stems acknowledged this camera session */
     uint32_t    ap_up;               /* set by the adapter: 1 while it believes the AP is up */
     uint32_t    ap_rc;               /* set by the adapter: last ap.sh exit code (124 = timed out) */
@@ -224,16 +225,31 @@ uint32_t ws_seq_floor(const ws_server *s);
 /* ---- delivered stems (survive OFF/ON through the adapter) -------------- */
 int      ws_delivered_test(const ws_server *s, uint32_t index);
 void     ws_delivered_clear(ws_server *s);
-/* FNV-1a of dcim_dir and prefix: a record from another folder does not apply. */
+/* FNV-1a of dcim_dir and the effective filename prefix ("DSC0" when the
+ * configured one is empty): a record from another folder does not apply. */
 uint32_t ws_delivered_key(const ws_server *s);
-/* The 8-byte record header (magic, key), little-endian; the bitmap follows. */
+/* The 8-byte record header (magic, key), little-endian; the bitmap follows,
+ * then the 4-byte trailer: CRC-32 of header + bitmap. */
 void     ws_delivered_header(const ws_server *s, uint8_t out[8]);
-/* Serialise header + bitmap into out (cap >= WS_DELIVERED_REC). Returns bytes or 0. */
+void     ws_delivered_trailer(const ws_server *s, uint8_t out[4]);
+/* Serialise the whole record into out (cap >= WS_DELIVERED_REC). Returns bytes or 0. */
 uint32_t ws_delivered_save(const ws_server *s, uint8_t *out, uint32_t cap);
-/* Apply a record. Returns 1 when it is well formed (exact length and magic):
- * the bitmap is then taken when the folder key matches, or cleared when it
- * does not. Returns 0 (state unchanged) for anything else. */
+/* Apply a record. Returns 1 when it is well formed (exact length, magic and
+ * CRC): the bitmap is then taken when the folder key matches, or cleared when
+ * it does not. Returns 0 (state unchanged) for anything else. */
 int      ws_delivered_load(ws_server *s, const uint8_t *rec, uint32_t len);
+/* Restore what survives an OFF/ON in one camera session (call after
+ * ws_init(); the mod's ws_on() and the host harness both use it):
+ *   saved_ack          the ack watermark from state.txt; seq continues after it
+ *   saved_acked_index  the legacy high-water mark from state.txt
+ *   rec, rec_len       the delivered record (rec may be NULL)
+ *   folder_mode        folder= is set: a well-formed record replaces the
+ *                      acked_index floor
+ *   disc_max_idx       without folder=: the card's highest stem at ON (0 =
+ *                      none); only newer photos are sent
+ * Returns 1 when the record was applied. */
+int      ws_restore(ws_server *s, uint32_t saved_ack, uint32_t saved_acked_index,
+                    const uint8_t *rec, uint32_t rec_len, int folder_mode, uint32_t disc_max_idx);
 
 /* ---- capture hook and scanning ---------------------------------------- */
 /* Called from the ConPutWriteStill interposition: O(1), no I/O, no locks. */

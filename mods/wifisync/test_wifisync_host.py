@@ -302,6 +302,7 @@ def main() -> int:
         log.flush()
         run_backfill(server_exe)
         run_all_delivered(server_exe)
+        run_legacy_state(server_exe)
         run_growing(server_exe)
         run_cfg(server_exe)
         run_cfg_values(server_exe)
@@ -384,8 +385,9 @@ def run_backfill(server_exe: Path) -> None:
     seq 4-7 are still pending: this is what the Android app does when its
     stored watermark is ahead of the camera's (camera_id is constant and seq
     restarts at 1 in every camera session), and what a newest-first client
-    would do. /ack moves the watermark past 4-7 (unchanged behaviour); the
-    OFF/ON must bring them back."""
+    would do. /ack moves the watermark past 4-7 (unchanged behaviour). The
+    phone then acknowledges seq 5 too (a duplicate answer). The OFF/ON must
+    bring back 4, 6 and 7, and not 1-3, 5 or 8."""
     tmp = Path(tempfile.mkdtemp(prefix="wifisync-b17-"))
     card, state = tmp / "card", tmp / "state"
     card.mkdir()
@@ -400,13 +402,17 @@ def run_backfill(server_exe: Path) -> None:
         for i in (1, 2, 3, 8):
             res = _ack_file(srv, run1[f"DSC0{i:04d}.JPG"], photos[i])
         check("b17_late_ack_moves_watermark", res["ack"] == run1["DSC00008.JPG"], repr(res))
+        # seq 5 was passed by the watermark without its own ack; the phone
+        # then acknowledges it (duplicate answer), so it counts as delivered.
+        res = _ack_file(srv, run1["DSC00005.JPG"], photos[5])
+        check("b17_passed_seq_ack_is_duplicate", res.get("duplicate") is True, repr(res))
         srv.stop()                                             # OFF
         photos[13] = make_photo(card, 13, "JPG", 3013)         # shot while OFF
         srv.start()                                            # ON
         run2 = srv.settled_manifest()
         names = {int(n[4:8]) for n in run2}
-        check("b17_unacked_requeued_after_off_on", {4, 5, 6, 7} <= names, repr(sorted(names)))
-        check("b17_acked_not_resent", not names & {1, 2, 3, 8}, repr(sorted(names)))
+        check("b17_unacked_requeued_after_off_on", {4, 6, 7} <= names, repr(sorted(names)))
+        check("b17_acked_not_resent", not names & {1, 2, 3, 5, 8}, repr(sorted(names)))
         check("b17_rest_requeued", {9, 10, 11, 12, 13} <= names, repr(sorted(names)))
         check("b17_seq_continues_after_watermark", min(run2.values()) > run1["DSC00008.JPG"],
               repr(sorted(run2.values())))
@@ -439,6 +445,39 @@ def run_all_delivered(server_exe: Path) -> None:
         make_photo(card, 13, "JPG", 3013)
         got = wait_until(lambda: srv.names() or None, timeout=15)
         check("all_delivered_new_shot_found", got == ["DSC00013.JPG"], repr(got))
+    finally:
+        srv.close()
+
+
+def run_legacy_state(server_exe: Path) -> None:
+    """ON with the state an older build leaves in /tmp_bt (state.txt, no
+    delivered.bin), then with a torn delivered.bin: the old acked_index floor
+    applies, nothing acknowledged is sent twice, and new shots are found."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-legacy-"))
+    card, state = tmp / "card", tmp / "state"
+    card.mkdir()
+    state.mkdir()
+    photos = {i: make_photo(card, i, "JPG", 3000 + i) for i in range(1, 13)}
+    srv = HostServer(server_exe, card, OUT / "server-backfill.log", "--camera-cfg", "--state-dir", str(state))
+    try:
+        srv.start()
+        run1 = srv.settled_manifest()
+        for i in (1, 2, 3, 8):
+            _ack_file(srv, run1[f"DSC0{i:04d}.JPG"], photos[i])
+        srv.stop()
+        record = (state / "delivered.bin").read_bytes()
+        (state / "delivered.bin").unlink()                     # as left by the upstream build
+        srv.start()
+        names = sorted(int(n[4:8]) for n in srv.settled_manifest())
+        check("legacy_state_old_floor", names == [9, 10, 11, 12], repr(names))
+        make_photo(card, 13, "JPG", 3013)
+        check("legacy_state_new_shot", bool(wait_until(lambda: "DSC00013.JPG" in srv.names(), timeout=15)))
+        srv.stop()
+        (state / "delivered.bin").write_bytes(record[:100])    # torn write
+        srv.start()
+        names = sorted(int(n[4:8]) for n in srv.settled_manifest())
+        check("torn_record_old_floor", names and min(names) > 8 and not set(names) & {1, 2, 3, 8},
+              repr(names))
     finally:
         srv.close()
 

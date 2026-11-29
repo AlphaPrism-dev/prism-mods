@@ -198,8 +198,8 @@ static void idle_cb(void *ctx) { maintenance(ctx); }
 /* OFF/ON stand-in. On the camera, OFF writes /tmp_bt/wifisync/state.txt and
  * delivered.bin (a tmpfs that lives until the camera powers off) and the next
  * ON re-creates the server, restores the watermark and the delivered stems
- * from them and runs discovery again (wifisync_mod.c save_state/load_state/
- * load_delivered/ws_on). Here a process exit is OFF and a restart with the
+ * from them and runs discovery again (wifisync_mod.c save_state/load_state,
+ * ws_restore/ws_on). Here a process exit is OFF and a restart with the
  * same --state-dir is ON; the file formats and the restore steps are the
  * folder-mode ones of the mod. */
 static void state_path(char *out, size_t cap, const char *name) {
@@ -243,22 +243,18 @@ static void load_state(void) {
         p = strstr(buf, "acked_index=");
         if (p) acked = (unsigned)strtoul(p + 12, 0, 10);
     }
-    g_srv.acked_index = acked;
-    if (ack > 0) {
-        g_srv.q.ack = ack;
-        g_srv.q.head = ack;
-    }
     {
         uint8_t rec[WS_DELIVERED_REC + 1u];
-        int applied = 0;
+        uint32_t rec_len = 0;
+        int applied;
         state_path(path, sizeof(path), "delivered.bin");
         f = fopen(path, "rb");
         if (f) {
-            n = fread(rec, 1, sizeof(rec), f);
+            rec_len = (uint32_t)fread(rec, 1, sizeof(rec), f);
             fclose(f);
-            applied = ws_delivered_load(&g_srv, rec, (uint32_t)n);
         }
-        if (applied) g_srv.acked_index = 0;   /* folder mode, as in ws_on() */
+        /* The host is always a fixed folder: folder mode, no disc_max_idx. */
+        applied = ws_restore(&g_srv, ack, acked, rec, rec_len, 1, 0);
         fprintf(stderr, "wifisync: restored ack=%u acked_index=%u delivered_record=%d\n",
                 ack, g_srv.acked_index, applied);
     }

@@ -129,9 +129,15 @@ static void put_4digits(char *out, uint32_t v) {
     out[3] = (char)('0' + (v % 10u));
 }
 
+/* The 4-char filename prefix actually used: the configured one when it has 4
+ * characters, else "DSC0" (folder= leaves cfg.prefix empty). */
+static const char *effective_prefix(const char *prefix) {
+    return (prefix && prefix[0] && prefix[1] && prefix[2] && prefix[3]) ? prefix : "DSC0";
+}
+
 static int build_name_with_prefix(const char *prefix, uint32_t index, uint8_t ext, char *out) {
     const char *suf = ws_ext_suffix(ext);
-    const char *pfx = (prefix && prefix[0] && prefix[1] && prefix[2] && prefix[3]) ? prefix : "DSC0";
+    const char *pfx = effective_prefix(prefix);
     if (!suf[0] || index > 9999u) return -1;
     out[0] = pfx[0]; out[1] = pfx[1]; out[2] = pfx[2]; out[3] = pfx[3];
     put_4digits(out + 4, index);
@@ -338,7 +344,9 @@ static uint32_t fnv_bounded(uint32_t h, const char *p, uint32_t cap) {
 uint32_t ws_delivered_key(const ws_server *s) {
     uint32_t h = fnv_bounded(2166136261u, s->cfg.dcim_dir, sizeof(s->cfg.dcim_dir));
     h = (h ^ (uint8_t)'/') * 16777619u;
-    return fnv_bounded(h, s->cfg.prefix, sizeof(s->cfg.prefix));
+    /* The prefix the files really carry: with and without folder= the same
+     * card gives the same key, so a mode switch keeps the record. */
+    return fnv_bounded(h, effective_prefix(s->cfg.prefix), 4u);
 }
 
 static void put_le32(uint8_t *p, uint32_t v) {
@@ -354,20 +362,56 @@ void ws_delivered_header(const ws_server *s, uint8_t out[8]) {
     put_le32(out + 4, ws_delivered_key(s));
 }
 
+/* CRC-32 of header + bitmap, so a torn or corrupted file is refused. */
+static uint32_t delivered_crc(const ws_server *s, const uint8_t hdr[8], const uint8_t *bitmap) {
+    uint32_t crc = ws_crc32_update(s, 0xFFFFFFFFu, hdr, 8u);
+    return ws_crc32_update(s, crc, bitmap, WS_DELIVERED_BYTES) ^ 0xFFFFFFFFu;
+}
+
+void ws_delivered_trailer(const ws_server *s, uint8_t out[4]) {
+    uint8_t hdr[8];
+    ws_delivered_header(s, hdr);
+    put_le32(out, delivered_crc(s, hdr, s->delivered));
+}
+
 uint32_t ws_delivered_save(const ws_server *s, uint8_t *out, uint32_t cap) {
     if (!out || cap < WS_DELIVERED_REC) return 0;
     ws_delivered_header(s, out);
     ws_memcpy(out + 8, s->delivered, WS_DELIVERED_BYTES);
+    ws_delivered_trailer(s, out + 8 + WS_DELIVERED_BYTES);
     return WS_DELIVERED_REC;
 }
 
 int ws_delivered_load(ws_server *s, const uint8_t *rec, uint32_t len) {
     if (!rec || len != WS_DELIVERED_REC || get_le32(rec) != WS_DELIVERED_MAGIC) return 0;
+    if (get_le32(rec + 8 + WS_DELIVERED_BYTES) != delivered_crc(s, rec, rec + 8)) return 0;
     if (get_le32(rec + 4) == ws_delivered_key(s))
         ws_memcpy(s->delivered, rec + 8, WS_DELIVERED_BYTES);
     else
         ws_delivered_clear(s);               /* another folder: nothing delivered here */
     return 1;
+}
+
+int ws_restore(ws_server *s, uint32_t saved_ack, uint32_t saved_acked_index,
+               const uint8_t *rec, uint32_t rec_len, int folder_mode, uint32_t disc_max_idx) {
+    int applied;
+    s->acked_index = saved_acked_index;
+    if (saved_ack > 0u) {
+        s->q.ack = saved_ack;               /* seq numbering continues after it */
+        s->q.head = saved_ack;
+    }
+    applied = ws_delivered_load(s, rec, rec_len);
+    /* folder=: the record names every stem the phone acknowledged, so the
+     * coarse acked_index floor is dropped and photos below an acknowledged
+     * one that were never fetched are queued again (B17). */
+    if (applied && folder_mode) s->acked_index = 0;
+    /* Without folder=: only photos newer than the card's highest at ON. */
+    if (disc_max_idx > s->acked_index && disc_max_idx < 9999u) {
+        s->acked_index = disc_max_idx;
+        s->next_index = disc_max_idx + 1u;
+        s->discovering = 0;
+    }
+    return applied;
 }
 
 void ws_queue_ack(ws_server *s, uint32_t seq) {
@@ -486,17 +530,18 @@ int ws_scan(ws_server *s) {
         /* Bounded first sweep over [first_index, first_index + discover_span).
          * A contiguous run is found in one or two calls; the miss limit stops
          * a nearly empty card early instead of walking all 9999 stems. A photo
-         * already delivered belongs to the run like one that is queued now. */
+         * already delivered, or refused for lack of queue room, belongs to the
+         * run like one that is queued now. */
         while (s->next_index < s->scan_end && budget--) {
             i = s->next_index;
             if (cb_stop(s)) break;
             r = smart_pick(s, i);
-            if (r == PICK_QUEUED || r == PICK_KNOWN) {
+            if (r == PICK_QUEUED || r == PICK_KNOWN || r == PICK_NO_ROOM) {
                 if (r == PICK_QUEUED) added++;
+                if (r == PICK_NO_ROOM && !s->refused_index) s->refused_index = i;
                 s->window_added = 1;
                 s->miss_run = 0;
             } else {
-                if (r == PICK_NO_ROOM && !s->refused_index) s->refused_index = i;
                 s->miss_run++;
             }
             s->next_index++;
@@ -518,10 +563,6 @@ int ws_scan(ws_server *s) {
                  * not the end of the sweep: the trailing misses must not hide
                  * the next capture ahead of the steady forward window. */
                 s->next_index -= s->miss_run;
-                /* A photo the full queue refused stays ahead of the cursor, so
-                 * the forward window picks it up once the phone acknowledges. */
-                if (s->refused_index && s->refused_index < s->next_index)
-                    s->next_index = s->refused_index;
             }
             cb_log(s, "discovery_done", s->next_index);
         }
@@ -534,7 +575,8 @@ int ws_scan(ws_server *s) {
         p = s->next_index;
         stop = p + fwd;
         if (stop > 10000u) stop = 10000u;
-        while (p < stop && budget--) {
+        while (p < stop && budget) {
+            budget--;
             if (cb_stop(s)) break;
             r = smart_pick(s, p);
             if (r == PICK_NO_ROOM) break;       /* the mark must not pass it */
@@ -555,6 +597,22 @@ int ws_scan(ws_server *s) {
             for (i = floor; i <= back; i++) {
                 if (smart_pick(s, i) == PICK_QUEUED) added++;
             }
+        }
+        /* Backfill: photos the full queue refused during the first sweep lie
+         * behind the forward window. Walk them from refused_index as room
+         * appears, after the window has offered any new capture the free
+         * slot; a missing stem (a deleted shot) only advances the walk, so no
+         * gap can stall it. */
+        while (s->refused_index && budget) {
+            if (s->refused_index >= s->next_index) {
+                s->refused_index = 0;
+                break;
+            }
+            budget--;
+            r = smart_pick(s, s->refused_index);
+            if (r == PICK_NO_ROOM) break;
+            if (r == PICK_QUEUED) added++;
+            s->refused_index++;
         }
     }
     s->last_scan_ms = now;
@@ -1085,6 +1143,14 @@ static int handle_ack(ws_server *s, ws_conn *c, uint32_t seq, const char *body, 
         /* An acknowledgement is idempotent: repeating it after the watermark
          * moved reports the same success without touching the queue. */
         if (seq != 0u && seq <= s->q.ack && seq <= s->q.head) {
+            /* The watermark may have passed this record without its own ack
+             * (a later seq was acked first). If the ring still holds it and
+             * the body matches, the phone does have this photo: record it,
+             * so an OFF/ON does not send it again. The answer is unchanged. */
+            const ws_entry *old = &s->q.slot[ws_slot_of(s, seq)];
+            if (old->seq == seq && old->ready && (!has_size || want_size == old->size) &&
+                (!has_crc || old->crc_state != WS_CRC_KNOWN || want_crc == old->crc32))
+                delivered_set(s, old->index);
             buf_init(&b, out, sizeof(out));
             buf_puts(&b, "{\"acked\":true,\"ack\":");
             buf_putu(&b, s->q.ack);

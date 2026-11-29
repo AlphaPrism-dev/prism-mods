@@ -82,15 +82,17 @@ static int fake_parse(const char *path, uint32_t *index, uint8_t *ext) {
 /* Optional dense range of JPG stems [lo, hi], for cases with more files than
  * FAKE_FILES (queue-full behaviour). Disabled when range_hi == 0. */
 static uint32_t g_range_lo, g_range_hi;
+static uint32_t g_range_arw;         /* 1: every range stem also has a .ARW (RAW+JPG) */
 static fake_file g_range_file;
 
 static fake_file *fake_lookup(uint32_t index, uint8_t ext) {
     uint32_t i;
-    if (g_range_hi && ext == WS_EXT_JPG && index >= g_range_lo && index <= g_range_hi) {
+    if (g_range_hi && index >= g_range_lo && index <= g_range_hi &&
+        (ext == WS_EXT_JPG || (ext == WS_EXT_ARW && g_range_arw))) {
         g_range_file.used = 1;
         g_range_file.index = index;
-        g_range_file.ext = WS_EXT_JPG;
-        g_range_file.size = 2000;
+        g_range_file.ext = ext;
+        g_range_file.size = (ext == WS_EXT_ARW) ? 200000u : 2000u;
         return &g_range_file;
     }
     for (i = 0; i < FAKE_FILES; i++)
@@ -463,6 +465,23 @@ static void run_protocol_checks(void) {
 #undef c
 }
 
+typedef struct ws_buf_lite { char *p; uint32_t len, cap; } ws_buf_lite;
+
+static void blite_init(ws_buf_lite *b, char *p, uint32_t cap) { b->p = p; b->len = 0; b->cap = cap; p[0] = 0; }
+
+static void blite_puts(ws_buf_lite *b, const char *s) {
+    while (*s && b->len + 1u < b->cap) b->p[b->len++] = *s++;
+    b->p[b->len] = 0;
+}
+
+static void blite_putu(ws_buf_lite *b, uint32_t v) {
+    char tmp[10];
+    uint32_t i = 0;
+    do { tmp[i++] = (char)('0' + (v % 10u)); v /= 10u; } while (v && i < 10u);
+    while (i && b->len + 1u < b->cap) b->p[b->len++] = tmp[--i];
+    b->p[b->len] = 0;
+}
+
 /* Run the bounded first sweep to its end. */
 static void sweep(void) {
     uint32_t k;
@@ -486,10 +505,26 @@ static uint32_t queued_stems_between(uint32_t lo, uint32_t hi) {
     return n;
 }
 
-/* B17: what an OFF/ON must and must not bring back, plus the cursor rules. */
+static void post_ack(uint32_t seq, uint32_t size) {
+    char req[96];
+    ws_buf_lite b;
+    ws_conn k;
+    blite_init(&b, req, sizeof(req));
+    blite_puts(&b, "POST /ack/");
+    blite_putu(&b, seq);
+    blite_puts(&b, " HTTP/1.1\r\nContent-Length: 13\r\n\r\n{\"size\":");
+    blite_putu(&b, size);
+    blite_puts(&b, "}");
+    conn_init(&g_conn, &g_srv, req);
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+}
+
+/* B17: what an OFF/ON must and must not bring back, plus the cursor rules.
+ * Every restore goes through ws_restore(), the function ws_on() calls. */
 static void run_backfill_checks(void) {
     uint8_t rec[WS_DELIVERED_REC];
-    uint32_t n;
+    uint32_t n, k;
 
     /* Run 1: ten photos, the phone acknowledges seq 8 while 1-7 are pending. */
     reset_all();
@@ -500,31 +535,76 @@ static void run_backfill_checks(void) {
     chk("b17_ack_watermark_jumps", g_srv.q.ack == 8u && g_srv.acked_index == 8u);
     chk("b17_delivered_only_acked_stem",
         ws_delivered_test(&g_srv, 8) && !ws_delivered_test(&g_srv, 7) && !ws_delivered_test(&g_srv, 1));
+
+    /* An ack the watermark already passed still records its own photo when
+     * the body matches; the answer stays a duplicate. */
+    post_ack(3, 2000);
+    chk("dup_ack_records_photo", contains(g_conn.resp, "\"duplicate\":true") && ws_delivered_test(&g_srv, 3));
+    post_ack(4, 1999);
+    chk("dup_ack_wrong_size_not_recorded", contains(g_conn.resp, "\"duplicate\":true") &&
+                                           !ws_delivered_test(&g_srv, 4));
     n = ws_delivered_save(&g_srv, rec, sizeof(rec));
     chk("b17_record_size", n == WS_DELIVERED_REC && ws_delivered_save(&g_srv, rec, 8) == 0u);
 
-    /* OFF/ON: fresh server, folder-mode restore as in ws_on(). */
+    /* OFF/ON with folder=: the record replaces the acked_index floor. */
     reset_all();
-    g_srv.q.ack = g_srv.q.head = 8;
-    g_srv.acked_index = 8;
-    chk("b17_record_applies", ws_delivered_load(&g_srv, rec, n) == 1 && ws_delivered_test(&g_srv, 8));
-    g_srv.acked_index = 0;
+    chk("restore_folder_applies", ws_restore(&g_srv, 8, 8, rec, n, 1, 0) == 1 &&
+                                  g_srv.acked_index == 0u && g_srv.q.ack == 8u && g_srv.q.head == 8u);
     sweep();
-    chk("b17_unacked_below_requeued", queued_stems_between(1, 7) == 7u);
+    chk("b17_unacked_below_requeued", queued_stems_between(1, 7) == 6u &&
+                                      queued_stems_between(3, 3) == 0u);
     chk("b17_acked_stem_not_resent", queued_stems_between(8, 8) == 0u);
-    chk("b17_rest_requeued", queued_stems_between(9, 10) == 2u && g_srv.q.head == 17u);
+    chk("b17_rest_requeued", queued_stems_between(9, 10) == 2u && g_srv.q.head == 16u);
     chk("b17_cursor_after_run", g_srv.next_index == 11u);
+
+    /* Without folder=: the record is applied but the floor stays, and the
+     * card's highest stem at ON raises it ("new photos only"). */
+    reset_all();
+    chk("restore_no_folder_keeps_floor", ws_restore(&g_srv, 8, 8, rec, n, 0, 0) == 1 &&
+                                         g_srv.acked_index == 8u);
+    reset_all();
+    chk("restore_disc_max_floor", ws_restore(&g_srv, 0, 0, 0, 0, 0, 20) == 0 && g_srv.acked_index == 20u &&
+                                  g_srv.next_index == 21u && g_srv.discovering == 0u);
+    /* No usable record: the legacy floor stays, so nothing is sent twice. */
+    reset_all();
+    chk("restore_no_record_legacy_floor", ws_restore(&g_srv, 8, 8, 0, 0, 1, 0) == 0 &&
+                                          g_srv.acked_index == 8u);
 
     /* Records that must not apply. */
     reset_all();
     chk("record_short_ignored", ws_delivered_load(&g_srv, rec, n - 1u) == 0);
+    chk("record_overlong_ignored", ws_delivered_load(&g_srv, rec, n + 1u) == 0);
     rec[0] ^= 0xFFu;
     chk("record_bad_magic_ignored", ws_delivered_load(&g_srv, rec, n) == 0);
     rec[0] ^= 0xFFu;
+    rec[8 + 1] ^= 0x01u;                                /* one bitmap bit */
+    chk("record_bad_crc_ignored", ws_restore(&g_srv, 8, 8, rec, n, 1, 0) == 0 && g_srv.acked_index == 8u &&
+                                  !ws_delivered_test(&g_srv, 8));
+    rec[8 + 1] ^= 0x01u;
+    reset_all();
     g_srv.cfg.dcim_dir[10] = '1';                       /* A:/DCIM/101MSDCF */
     mark_delivered(5, 5);
-    chk("record_other_folder_clears", ws_delivered_load(&g_srv, rec, n) == 1 &&
+    chk("record_other_folder_clears", ws_restore(&g_srv, 8, 8, rec, n, 1, 0) == 1 &&
                                       !ws_delivered_test(&g_srv, 8) && !ws_delivered_test(&g_srv, 5));
+
+    /* A session without folder= (prefix found on the card, "DSC0"), then one
+     * with folder= (prefix left empty): the same files, the same key, so the
+     * photo acknowledged first is not sent again. */
+    reset_all();
+    g_srv.cfg.prefix[0] = 'D'; g_srv.cfg.prefix[1] = 'S'; g_srv.cfg.prefix[2] = 'C'; g_srv.cfg.prefix[3] = '0';
+    g_range_lo = 1; g_range_hi = 4;
+    (void)ws_restore(&g_srv, 0, 0, 0, 0, 0, 4);         /* 1-4 on the card at ON */
+    g_range_hi = 5;                                     /* new shot */
+    ws_scan(&g_srv);
+    chk("mode_switch_new_shot_queued", g_srv.q.head == 1u && g_srv.q.slot[0].index == 5u);
+    ws_queue_ack(&g_srv, 1);
+    n = ws_delivered_save(&g_srv, rec, sizeof(rec));
+    reset_all();                                        /* folder=: cfg.prefix is empty */
+    chk("mode_switch_keeps_record", ws_restore(&g_srv, 1, 5, rec, n, 1, 0) == 1 &&
+                                    ws_delivered_test(&g_srv, 5));
+    g_range_lo = 1; g_range_hi = 5;
+    sweep();
+    chk("mode_switch_no_resend", queued_stems_between(5, 5) == 0u && queued_stems_between(1, 4) == 4u);
 
     /* Everything delivered: nothing is queued and the watch cursor lands
      * after the last photo, so the next capture is found. */
@@ -538,14 +618,80 @@ static void run_backfill_checks(void) {
     ws_scan(&g_srv);
     chk("all_delivered_next_capture_found", g_srv.q.head == 1u && g_srv.q.slot[0].index == 11u);
 
-    /* Full queue followed by delivered photos: the refused stem stays ahead
-     * of the cursor instead of being passed by the delivered run. */
+    /* Full queue followed by delivered photos: the cursor goes to the end of
+     * the card; the refused stems wait on the backfill cursor. */
     reset_all();
     g_range_lo = 1; g_range_hi = 1200;
     mark_delivered(1101, 1200);
     sweep();
     chk("full_then_delivered_stops_at_cap", g_srv.q.head == WS_QUEUE_CAP);
-    chk("full_then_delivered_cursor", g_srv.next_index == WS_QUEUE_CAP + 1u);
+    chk("full_then_delivered_cursor", g_srv.next_index == 1201u && g_srv.refused_index == WS_QUEUE_CAP + 1u);
+
+    /* Full queue, then a gap of 10 deleted shots, then 10 more photos: the
+     * steady window (8 stems) could not cross the gap; the backfill cursor
+     * walks across it. A new shot gets the first free slot. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 1100;
+    for (k = 1111; k <= 1120u; k++) fake_put(k, WS_EXT_JPG, 3000);
+    sweep();
+    chk("gap_refused_on_backfill_cursor", g_srv.q.head == WS_QUEUE_CAP &&
+                                          g_srv.refused_index == WS_QUEUE_CAP + 1u && g_srv.next_index == 1121u);
+    fake_put(1121, WS_EXT_JPG, 3000);                   /* new shot while the queue is full */
+    ws_scan(&g_srv);
+    chk("gap_full_queue_waits", g_srv.q.head == WS_QUEUE_CAP);
+    ws_queue_ack(&g_srv, g_srv.q.head);
+    ws_scan(&g_srv);
+    chk("gap_new_shot_first", g_srv.q.slot[0].seq == WS_QUEUE_CAP + 1u &&   /* seq 1025 reuses slot 0 */
+                              g_srv.q.slot[0].index == 1121u);
+    for (k = 0; k < 8u; k++) ws_scan(&g_srv);
+    chk("gap_backfill_crosses_gap", queued_stems_between(1025, 1100) == 76u &&
+                                    queued_stems_between(1111, 1120) == 10u && g_srv.refused_index == 0u);
+    g_range_lo = g_range_hi = 0;
+
+    /* ---- folder-mode ON paths (camera crash review) ---- */
+    /* First ON of a camera session: no state.txt, no delivered.bin. */
+    reset_all();
+    chk("on_no_state", ws_restore(&g_srv, 0, 0, 0, 0, 1, 0) == 0 && g_srv.acked_index == 0u &&
+                       g_srv.q.ack == 0u && g_srv.q.head == 0u && g_srv.next_index == 0u);
+    /* A partial (torn) record and one of random bytes are refused. */
+    chk("on_partial_record", ws_restore(&g_srv, 0, 0, rec, 100, 1, 0) == 0 && g_srv.acked_index == 0u);
+    for (k = 0; k < WS_DELIVERED_REC; k++) rec[k] = (uint8_t)(k * 37u + 11u);
+    chk("on_garbage_record", ws_restore(&g_srv, 0, 0, rec, WS_DELIVERED_REC, 1, 0) == 0);
+    /* Bitmap edges: stem 0 and 9999 inside, 10000 and up ignored. */
+    reset_all();
+    mark_delivered(0, 0);
+    mark_delivered(9999, 9999);
+    chk("bitmap_edges", ws_delivered_test(&g_srv, 0) && ws_delivered_test(&g_srv, 9999) &&
+                        !ws_delivered_test(&g_srv, 10000) && !ws_delivered_test(&g_srv, 0xFFFFFFFFu) &&
+                        !ws_delivered_test(&g_srv, 9998));
+    /* disc_max_idx 9999 (card full) is not applied as a cursor of 10000. */
+    reset_all();
+    (void)ws_restore(&g_srv, 0, 0, 0, 0, 0, 9999);
+    chk("disc_max_9999_ignored", g_srv.acked_index == 0u && g_srv.next_index == 0u);
+    /* first_index at the top: the sweep covers stem 9999 only and ends. */
+    reset_all();
+    g_srv.cfg.first_index = 9999;
+    g_range_lo = 9999; g_range_hi = 9999; g_range_arw = 1;
+    sweep();
+    chk("first_index_9999", g_srv.q.head == 1u && g_srv.q.slot[0].index == 9999u &&
+                            g_srv.q.slot[0].ext == WS_EXT_ARW && g_srv.discovering == 0u);
+    /* 100 RAW+JPG pairs, fresh session: 100 .ARW queued, cursor after them. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 100; g_range_arw = 1;
+    sweep();
+    chk("on_100_pairs_fresh", g_srv.q.head == 100u && g_srv.q.slot[0].ext == WS_EXT_ARW &&
+                              g_srv.q.slot[99].ext == WS_EXT_ARW && g_srv.next_index == 101u);
+    /* State written by the upstream build (state.txt, no delivered.bin):
+     * the old floor applies, nothing is sent twice, the next shot is found. */
+    reset_all();
+    chk("on_upstream_state", ws_restore(&g_srv, 100, 100, 0, 0, 1, 0) == 0 && g_srv.acked_index == 100u);
+    sweep();
+    chk("on_upstream_state_nothing_resent", g_srv.q.head == 100u && g_srv.next_index == 101u);
+    g_range_hi = 101;
+    ws_scan(&g_srv);
+    chk("on_upstream_state_new_shot", g_srv.q.head == 101u && g_srv.q.slot[100].index == 101u);
+    g_range_lo = g_range_hi = 0;
+    g_range_arw = 0;
 
     /* A capture's quiet window probes nothing and keeps the sweep position. */
     reset_all();
@@ -1013,7 +1159,8 @@ int ws_run_checks(void) {
     g_srv.next_index = 0;
     { uint32_t k; for (k = 0; k < 64u; k++) ws_scan(&g_srv); }
     chk("full_queue_stops_at_cap", g_srv.q.head == WS_QUEUE_CAP);
-    chk("full_queue_cursor", g_srv.next_index == WS_QUEUE_CAP + 1u);
+    /* The cursor marks the end of the card; refused stems wait on the backfill cursor. */
+    chk("full_queue_cursor", g_srv.next_index == 1501u && g_srv.refused_index == WS_QUEUE_CAP + 1u);
     ws_queue_ack(&g_srv, g_srv.q.head);
     { uint32_t k; for (k = 0; k < 64u; k++) ws_scan(&g_srv); }
     chk("full_queue_drains_rest", g_srv.q.head == 1500u);

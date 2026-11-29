@@ -1119,14 +1119,17 @@ static void save_state(uint32_t ack, uint32_t acked_index, int from_worker) {
         if (write_file(tmp, line, i, 0) == 0)
             (void)sc3(SYS_rename, (int)tmp, (int)"/tmp_bt/wifisync/state.txt", 0);
     }
-    /* Delivered-stem record: header, then the bitmap straight from the server. */
+    /* Delivered-stem record: header, the bitmap straight from the server, CRC. */
     {
         uint8_t hdr[8];
         int fd = ml_open("/tmp_bt/wifisync/delivered.bin", O_WR_TRUNC);
         if (fd >= 0) {
+            uint8_t crc[4];
             ws_delivered_header(&WS_STATE->srv, hdr);
-            if (ml_write_all(fd, hdr, sizeof(hdr)) == 0)
-                (void)ml_write_all(fd, WS_STATE->srv.delivered, WS_DELIVERED_BYTES);
+            ws_delivered_trailer(&WS_STATE->srv, crc);
+            if (ml_write_all(fd, hdr, sizeof(hdr)) == 0 &&
+                ml_write_all(fd, WS_STATE->srv.delivered, WS_DELIVERED_BYTES) == 0)
+                (void)ml_write_all(fd, crc, sizeof(crc));
             ml_close(fd);
         }
     }
@@ -1423,16 +1426,6 @@ static int load_state(uint32_t *acked_index) {
     return (int)ack;
 }
 
-/* Restore the delivered-stem record written by save_state(). Returns 1 when a
- * well-formed record was applied. Called after ws_init(), before the worker
- * starts, so the streaming buffer is free to hold the file. */
-static int load_delivered(void) {
-    uint32_t len = 0;
-    if (read_file("/tmp_bt/wifisync/delivered.bin", (char *)WS_STATE->io,
-                  WS_DELIVERED_REC + 1u, &len) != 0) return 0;
-    return ws_delivered_load(&WS_STATE->srv, WS_STATE->io, len);
-}
-
 __attribute__((used)) void ws_on(int on) {
     ws_config cfg;
     uint32_t standby_cfg;
@@ -1561,21 +1554,17 @@ __attribute__((used)) void ws_on(int on) {
             copy_val(WS_STATE->srv.fw, sizeof(WS_STATE->srv.fw), "ILCE-6400", 9);
         }
     }
-    saved_ack = load_state(&WS_STATE->srv.acked_index);
-    if (saved_ack > 0) {
-        WS_STATE->srv.q.ack = (uint32_t)saved_ack;
-        WS_STATE->srv.q.head = (uint32_t)saved_ack;
-    }
-    /* Folder mode: the record names every stem the phone acknowledged, so the
-     * coarse acked_index floor is dropped and photos below an acknowledged
-     * one that were never fetched are queued again (B17). Without folder=,
-     * the "new photos only" floor below still applies. */
-    if (load_delivered() && WS_STATE->custom_folder)
-        WS_STATE->srv.acked_index = 0;
-    if (WS_STATE->disc_max_idx > WS_STATE->srv.acked_index && WS_STATE->disc_max_idx < 9999u) {
-        WS_STATE->srv.acked_index = WS_STATE->disc_max_idx;
-        WS_STATE->srv.next_index = WS_STATE->disc_max_idx + 1u;
-        WS_STATE->srv.discovering = 0;
+    {
+        /* The worker is not running yet: the streaming buffer can hold the
+         * record. Cap REC + 2 so an overlong file reads REC + 1 bytes and
+         * fails the exact-length check. */
+        uint32_t saved_acked = 0, rec_len = 0;
+        saved_ack = load_state(&saved_acked);
+        if (read_file("/tmp_bt/wifisync/delivered.bin", (char *)WS_STATE->io,
+                      WS_DELIVERED_REC + 2u, &rec_len) != 0) rec_len = 0;
+        (void)ws_restore(&WS_STATE->srv, saved_ack > 0 ? (uint32_t)saved_ack : 0u, saved_acked,
+                         WS_STATE->io, rec_len, WS_STATE->custom_folder != 0u,
+                         WS_STATE->disc_max_idx);
     }
     WS_STATE->last_cap_seen = WS_STATE->srv.capture_count;
     WS_STATE->rediscover_pending = 0;
