@@ -89,7 +89,8 @@ B8 matrix. A `-DTARGET_A6400_8257` build only changes the physical addresses
 (`GAMMA_PA 0x03e3c9d8`, `CC_TUNING_PA 0x0442d8b8`, `REFADR0_PA 0x04490025`, no B8); it still
 embeds those 8.2.6.0 tables. The content compare in `swap()` keeps that fail-closed — on an
 8.2.5.7 body the stock words differ, so the layer reports `x` and writes nothing — but it is
-not an 8.2.5.7 look. An 8.2.5.7 build needs its own extracted record-31 table (and a B8
-candidate once BM-3.4 maps it); until `make_data.py` grows an 8.2.5.7 source, use the default
-build on the captured image only (E0792).
+not an 8.2.5.7 look. The 8.2.5.7 B8 entry is mapped at PA `0x0442e8f8` (E0792), but the build
+still leaves `COLOR_PA` unset so no table from one build is written at the other build's
+addresses; an 8.2.5.7 look needs its own extracted record-31 table (and a `make_data.py`
+8.2.5.7 source). Until then, use the default build on the captured image only (E0792).
 
