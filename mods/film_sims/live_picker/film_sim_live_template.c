@@ -7,7 +7,7 @@
  *
  * Activated from MENU -> Mods -> FilmSimulations:
  * - hooks `event_push`, closes MENU and stays armed in Live View;
- * - Left/Up and Right/Down cycle Stock + up to 15 looks live in ISP RAM
+ * - Left/Up and Right/Down cycle Stock + up to 20 looks live in ISP RAM
  *   (EC, FC, A0, A1, B2, RefAdr[0] 3D LUT and CC_TUNING_PA);
  * - draws a compact translucent pill banner on OSD_A and OSD_B;
  * - Center (ENTER) locks the chosen look and disarms key capture.
@@ -38,6 +38,21 @@
 #define BANNER_Y 42u
 #define BANNER_W 400u
 #define BANNER_H 26u
+
+/* Every /dev/mem write goes through one 4 KiB mapping. The addresses the payload carries are the
+ * LIRO/ISP RAM image the bundled `av-cam.bin` maps at PA 0x035C6000, so a write outside
+ * [0x035C6000, 0x05000000) can only be an unset or mis-packed address: physical page 0 and
+ * device/SRAM pages abort, and Sony's exception monitor turns that abort into a warm reboot
+ * (E0647). Refuse instead. */
+#define PA_MIN 0x035C6000u
+#define PA_MAX 0x05000000u
+#define ORIL_BASE 0x035C6000u
+#define ORIL_OFF_B8 0xB8u
+#define ORIL_OFF_BC 0xBCu
+
+static int pa_in_range(uint32_t pa) {
+    return pa >= PA_MIN && pa < PA_MAX;
+}
 
 struct live_state {
     uint32_t magic;
@@ -117,13 +132,35 @@ static uint32_t parse_hex(const char *p, int *len) {
     return v;
 }
 
+static int hex8_matches(const char *p, const char *want) {
+    for (int i = 0; i < 8; i++) {
+        if (p[i] != want[i]) return 0;
+    }
+    return 1;
+}
+
+static void hex8(char *out, uint32_t v) {
+    for (int i = 0; i < 8; i++) {
+        unsigned d = (v >> (28 - i * 4)) & 0xfu;
+        out[i] = (char)(d < 10u ? '0' + d : 'a' + d - 10u);
+    }
+    out[8] = '\0';
+}
+
+/* The OSD framebuffers are found by their mapping base (for example 0x23a80000), which the
+ * target profile carries. A payload without them disables the banner instead of guessing. */
 static void find_osd_maps(volatile struct live_state *s) {
+    s->osd_a = 0u;
+    s->osd_b = 0u;
+    if (LP->osd_a_pa == 0u && LP->osd_b_pa == 0u) return;
+    char want_a[9];
+    char want_b[9];
+    hex8(want_a, LP->osd_a_pa);
+    hex8(want_b, LP->osd_b_pa);
     int fd = (int)sc3(5, (long)"/proc/self/maps", 0, 0);
     if (fd < 0) return;
     char buf[2048];
     int fill = 0;
-    s->osd_a = 0u;
-    s->osd_b = 0u;
     for (;;) {
         int r = (int)sc3(3, fd, (long)(buf + fill), (long)(sizeof(buf) - 1u - (unsigned)fill));
         if (r <= 0) break;
@@ -138,12 +175,8 @@ static void find_osd_maps(volatile struct live_state *s) {
             uint32_t lo = parse_hex(line, &n1);
             if (n1 > 0 && line[n1] == '-') {
                 for (int k = n1; line[k]; k++) {
-                    if (line[k] == '2' && line[k+1] == '3' && line[k+2] == 'a' &&
-                        line[k+3] == '8' && line[k+4] == '0' && line[k+5] == '0' &&
-                        line[k+6] == '0' && line[k+7] == '0') s->osd_a = lo;
-                    if (line[k] == '2' && line[k+1] == '3' && line[k+2] == 'b' &&
-                        line[k+3] == '1' && line[k+4] == '6' && line[k+5] == '0' &&
-                        line[k+6] == '0' && line[k+7] == '0') s->osd_b = lo;
+                    if (LP->osd_a_pa != 0u && hex8_matches(line + k, want_a)) s->osd_a = lo;
+                    if (LP->osd_b_pa != 0u && hex8_matches(line + k, want_b)) s->osd_b = lo;
                 }
             }
             pos = i + 1;
@@ -160,23 +193,33 @@ static void find_osd_maps(volatile struct live_state *s) {
 
 /* ---------------- Single-page /dev/mem ISP writers ---------------- */
 
+/* Write `n` elements of `sz` bytes at `pa`, splitting at every 4 KiB page boundary because the
+ * mapping is one page wide. Out-of-range addresses are refused before any mmap2, so an unset
+ * payload field can never map physical page 0 (E0647). */
 static void write_table(int fd, uint32_t pa, int n, int sz, const volatile void *src) {
-    uint32_t base = pa & ~0xfffu, off = pa & 0xfffu;
-    if (off + (uint32_t)(n * sz) > 4096u) return;
-    long m = sc6(192, 0, 4096, 3, 1, fd, (long)(base >> 12));
-    if (m < 0 && m > -4096) return;
-    volatile uint8_t *dst = (volatile uint8_t *)(m + off);
-    if (sz == 4) {
-        for (int i = 0; i < n; i++) ((volatile uint32_t *)dst)[i] = ((const volatile uint32_t *)src)[i];
-    } else {
-        for (int i = 0; i < n; i++) ((volatile uint16_t *)dst)[i] = ((const volatile uint16_t *)src)[i];
+    if (!pa_in_range(pa) || n <= 0 || sz <= 0) return;
+    uint32_t total = (uint32_t)n * (uint32_t)sz;
+    const volatile uint8_t *from = (const volatile uint8_t *)src;
+    uint32_t done = 0;
+    while (done < total) {
+        uint32_t here = pa + done;
+        uint32_t base = here & ~0xfffu;
+        uint32_t off = here & 0xfffu;
+        uint32_t chunk = 4096u - off;
+        if (chunk > total - done) chunk = total - done;
+        long m = sc6(192, 0, 4096, 3, 1, fd, (long)(base >> 12));
+        if (m < 0 && m > -4096) return;
+        volatile uint8_t *dst = (volatile uint8_t *)(m + off);
+        for (uint32_t i = 0; i < chunk; i++) dst[i] = from[done + i];
+        __asm__ volatile("dsb" ::: "memory");
+        sc3(91, m, 4096, 0);
+        done += chunk;
     }
-    __asm__ volatile("dsb" ::: "memory");
-    sc3(91, m, 4096, 0);
 }
 
 static void write_refadr_bytes(int fd, const volatile uint8_t *lut) {
     uint32_t pa = LP->refadr0_pa;
+    if (!pa_in_range(pa)) return;
     uint32_t base = pa & ~0xfffu;
     uint32_t off = pa & 0xfffu;
     uint32_t first = 4096u - off;
@@ -193,6 +236,28 @@ static void write_refadr_bytes(int fd, const volatile uint8_t *lut) {
         __asm__ volatile("dsb" ::: "memory");
         sc3(91, m1, 4096, 0);
     }
+}
+
+/* Mandatory ORIL header preflight: the payload carries the two header words of the target
+ * `av-cam.bin` (PA 0x035C6000 + 0xB8/0xBC). A mismatch means the running LIRO image is not the
+ * one the packer compiled the addresses for, so no table write is safe. A payload that carries
+ * neither word predates the preflight fields; it is accepted so older skeletons keep working. */
+static int oril_header_ok(void) {
+    uint32_t want_b8 = LP->oril_b8;
+    uint32_t want_bc = LP->oril_bc;
+    if (want_b8 == 0u && want_bc == 0u) return 1;
+    int fd = (int)sc3(5, (long)"/dev/mem", 0x101002, 0);
+    if (fd < 0) return 0;
+    long m = sc6(192, 0, 4096, 3, 1, fd, (long)(ORIL_BASE >> 12));
+    int ok = 0;
+    if (!(m < 0 && m > -4096)) {
+        uint32_t b8 = *(volatile uint32_t *)(m + ORIL_OFF_B8);
+        uint32_t bc = *(volatile uint32_t *)(m + ORIL_OFF_BC);
+        ok = (b8 == want_b8) && (bc == want_bc);
+        sc3(91, m, 4096, 0);
+    }
+    sc3(6, fd, 0, 0);
+    return ok;
 }
 
 static void write_refadr(int fd, int on, const volatile uint8_t *lut) {
@@ -215,6 +280,9 @@ static void update_status(volatile struct live_state *s, uint32_t idx) {
 }
 
 static void apply_preset(uint32_t idx) {
+    /* Slot 0 is "Stock (Off)": fewer than two entries means there is nothing to cycle, and more
+     * than the arrays hold would read past the payload. */
+    if (LP->n_presets < 2u || LP->n_presets > (uint32_t)LIVE_MAX_SLOTS) return;
     if (idx >= LP->n_presets) return;
     update_status(LIVE_STATE, idx);
     int fd = (int)sc3(5, (long)"/dev/mem", 0x101002, 0);
@@ -342,6 +410,8 @@ static int append_uint(char *buf, int n, uint32_t v) {
 }
 
 static void draw_banner(volatile struct live_state *s) {
+    if (LP->n_presets < 2u || LP->n_presets > (uint32_t)LIVE_MAX_SLOTS) return;
+    if (s->idx >= LP->n_presets) return;
     char msg[36];
     int n = 0;
     msg[n++] = '<'; msg[n++] = ' ';
@@ -420,6 +490,16 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
 __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
     (void)on;
     volatile struct live_state *s = LIVE_STATE;
+    if (LP->n_presets < 2u || LP->n_presets > (uint32_t)LIVE_MAX_SLOTS) {
+        s->magic = 0u;
+        log_line("n_presets", LP->n_presets);
+        return;
+    }
+    if (!oril_header_ok()) {
+        s->magic = 0u;
+        log_line("oril_mismatch", 0u);
+        return;
+    }
     uint32_t init_idx = (s->magic == LIVE_MAGIC && s->idx < LP->n_presets) ? s->idx : 1u;
     s->magic = 0u;
     __sync_synchronize();

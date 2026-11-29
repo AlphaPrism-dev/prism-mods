@@ -14,8 +14,10 @@
 #include <stdint.h>
 
 #define LIVE_PAYLOAD_MAGIC 0x4C564C31u /* "LVL1" */
-/* Looks the payload can carry; slot 0 is "Stock (Off)", so the picker shows up to 16 entries. */
-#define LIVE_MAX_LOOKS 15
+/* Looks the payload can carry; slot 0 is "Stock (Off)", so the picker shows up to 21 entries.
+ * Twenty looks are 40,999 payload bytes, far inside the Mod Loader v2 1 MiB mod cap
+ * (`tools/native_camera/mlv2/core.c`, `MLV2_MAX_MOD`). */
+#define LIVE_MAX_LOOKS 20
 #define LIVE_MAX_SLOTS (LIVE_MAX_LOOKS + 1)
 
 struct live_payload {
@@ -44,6 +46,14 @@ struct live_payload {
     int16_t  a1[LIVE_MAX_LOOKS][9];
     int16_t  b2[LIVE_MAX_LOOKS][9];
     uint8_t  refadr[LIVE_MAX_LOOKS][1215];
+    /* Target identity and OSD mapping bases (BM-1.6/7.1). The packer writes these from the
+     * target profile; a payload that leaves `oril_b8`/`oril_bc` zero predates the preflight and
+     * the template skips it. `osd_a_pa`/`osd_b_pa` are the framebuffer mapping bases the banner
+     * searches for in /proc/self/maps (0 disables that banner). */
+    uint32_t oril_b8;
+    uint32_t oril_bc;
+    uint32_t osd_a_pa;
+    uint32_t osd_b_pa;
 };
 
 #endif /* FILM_SIM_LIVE_PAYLOAD_H */

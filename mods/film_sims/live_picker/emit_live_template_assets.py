@@ -33,6 +33,9 @@ SMOD_HOOK_SIZE = 40
 FLAG_RELOC = 4
 FLAG_ACTION = 16
 RELOC_MAGIC = 0x31434C52
+# Must match film_sim_live_payload.h.
+LIVE_MAX_LOOKS = 20
+LIVE_MAX_SLOTS = LIVE_MAX_LOOKS + 1
 
 # Must match the order of the `offsetof` probe in build_live_template_wsl.sh.
 OFFSET_FIELDS = (
@@ -40,6 +43,7 @@ OFFSET_FIELDS = (
     "cc_tuning_pa", "refadr0_pa", "n_presets", "n_looks", "log_path", "names", "lut_idx",
     "ec_stock", "fc_stock", "a0_stock", "a1_stock", "b2_stock",
     "ec", "fc", "a0", "a1", "b2", "refadr",
+    "oril_b8", "oril_bc", "osd_a_pa", "osd_b_pa",
 )
 # (name, element size, elements per look or 1 for the shared stock tables)
 ARRAYS = {
@@ -114,9 +118,9 @@ def main() -> None:
             elem, count = ARRAYS[name]
             need = elem * count
         elif name == "names":
-            need = 16 * 16
+            need = 16 * LIVE_MAX_SLOTS
         elif name == "lut_idx":
-            need = 16
+            need = LIVE_MAX_SLOTS
         elif name == "log_path":
             need = 64
         else:

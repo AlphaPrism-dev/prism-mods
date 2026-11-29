@@ -20,4 +20,15 @@ live_original_event_push:
     .word 0x0655a535
 #endif
 
+/* Ends the literal's "$d" mapping-symbol region. Without it some linkers place the payload
+ * straight after the word, so the packer's relocation scan swallows the payload into one data
+ * region and the resume address is never relocated (clang/lld, macOS build). Never called. */
+.balign 4
+.global live_trampoline_end
+.hidden live_trampoline_end
+.thumb_func
+live_trampoline_end:
+    bx lr
+    .balign 4
+
 .section .note.GNU-stack,"",%progbits
