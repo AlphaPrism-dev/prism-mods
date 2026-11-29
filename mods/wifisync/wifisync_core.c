@@ -309,6 +309,67 @@ uint32_t ws_queue_push(ws_server *s, uint32_t index, uint8_t ext,
     return seq;
 }
 
+/* ------------------------------------------------------- delivered stems */
+/* One bit per DCF stem the phone acknowledged in this camera session. Unlike
+ * acked_index (a high-water mark), it says nothing about stems below an
+ * acknowledged one, so photos the phone never fetched stay eligible after an
+ * OFF/ON (B17). */
+
+static void delivered_set(ws_server *s, uint32_t index) {
+    if (index < WS_DELIVERED_BYTES * 8u)
+        s->delivered[index >> 3] = (uint8_t)(s->delivered[index >> 3] | (1u << (index & 7u)));
+}
+
+int ws_delivered_test(const ws_server *s, uint32_t index) {
+    if (index >= WS_DELIVERED_BYTES * 8u) return 0;
+    return (int)((s->delivered[index >> 3] >> (index & 7u)) & 1u);
+}
+
+void ws_delivered_clear(ws_server *s) {
+    ws_memset(s->delivered, 0, WS_DELIVERED_BYTES);
+}
+
+static uint32_t fnv_bounded(uint32_t h, const char *p, uint32_t cap) {
+    uint32_t i;
+    for (i = 0; i < cap && p[i]; i++) h = (h ^ (uint8_t)p[i]) * 16777619u;
+    return h;
+}
+
+uint32_t ws_delivered_key(const ws_server *s) {
+    uint32_t h = fnv_bounded(2166136261u, s->cfg.dcim_dir, sizeof(s->cfg.dcim_dir));
+    h = (h ^ (uint8_t)'/') * 16777619u;
+    return fnv_bounded(h, s->cfg.prefix, sizeof(s->cfg.prefix));
+}
+
+static void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t get_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+void ws_delivered_header(const ws_server *s, uint8_t out[8]) {
+    put_le32(out, WS_DELIVERED_MAGIC);
+    put_le32(out + 4, ws_delivered_key(s));
+}
+
+uint32_t ws_delivered_save(const ws_server *s, uint8_t *out, uint32_t cap) {
+    if (!out || cap < WS_DELIVERED_REC) return 0;
+    ws_delivered_header(s, out);
+    ws_memcpy(out + 8, s->delivered, WS_DELIVERED_BYTES);
+    return WS_DELIVERED_REC;
+}
+
+int ws_delivered_load(ws_server *s, const uint8_t *rec, uint32_t len) {
+    if (!rec || len != WS_DELIVERED_REC || get_le32(rec) != WS_DELIVERED_MAGIC) return 0;
+    if (get_le32(rec + 4) == ws_delivered_key(s))
+        ws_memcpy(s->delivered, rec + 8, WS_DELIVERED_BYTES);
+    else
+        ws_delivered_clear(s);               /* another folder: nothing delivered here */
+    return 1;
+}
+
 void ws_queue_ack(ws_server *s, uint32_t seq) {
     if (seq > s->q.head) return;
     if (seq > s->q.ack) {
@@ -318,6 +379,7 @@ void ws_queue_ack(ws_server *s, uint32_t seq) {
             if (s->q.slot[slot].seq == seq) {
                 if (s->q.slot[slot].index > s->acked_index)
                     s->acked_index = s->q.slot[slot].index;
+                delivered_set(s, s->q.slot[slot].index);
             }
         }
         /* Skip superseded (dropped) records so the watermark can pass them. */
@@ -359,38 +421,46 @@ static int probe_file(ws_server *s, uint32_t index, uint8_t ext,
     return 1;
 }
 
+/* Outcome of probing one stem. Only PICK_MISSING is a miss for the cursor: a
+ * photo that exists but needs nothing still marks where the card's run is. */
+#define PICK_MISSING 0   /* no complete .ARW/.JPG at this stem */
+#define PICK_QUEUED  1   /* enqueued now */
+#define PICK_KNOWN   2   /* exists, nothing to send: delivered, below acked_index, or queued */
+#define PICK_NO_ROOM 3   /* exists, must be sent, but the queue is full */
+
 /* Smart Single-Best: for one stem, .ARW wins whenever both exist; a lone .JPG
- * is sent as .JPG; a lone .ARW is sent as .ARW. */
-static int smart_pick(ws_server *s, uint32_t index, uint32_t now_ms) {
+ * is sent as .JPG; a lone .ARW is sent as .ARW. Returns PICK_* or -1. */
+static int smart_pick(ws_server *s, uint32_t index) {
     uint32_t arw_size = 0, arw_mtime = 0, jpg_size = 0, jpg_mtime = 0;
     int has_arw, has_jpg;
     char name[WS_NAME_MAX];
     uint32_t size, mtime;
     uint8_t ext;
-    /* Burst quiet window: while the camera is writing, the SD card keeps its
-     * full bandwidth and a half-written file is never enqueued. */
-    if (s->last_capture_ms && (uint32_t)(now_ms - s->last_capture_ms) < WS_BURST_QUIET_MS)
-        return 0;
     has_arw = probe_file(s, index, WS_EXT_ARW, &arw_size, &arw_mtime);
     has_jpg = probe_file(s, index, WS_EXT_JPG, &jpg_size, &jpg_mtime);
     if (has_arw < 0 || has_jpg < 0) return -1;
-    if (!has_arw && !has_jpg) return 0;
+    if (!has_arw && !has_jpg) return PICK_MISSING;
     if (has_arw) {
         ext = WS_EXT_ARW; size = arw_size; mtime = arw_mtime;
     } else {
         ext = WS_EXT_JPG; size = jpg_size; mtime = jpg_mtime;
     }
-    if (s->acked_index && index <= s->acked_index) return 0;
+    if ((s->acked_index && index <= s->acked_index) || ws_delivered_test(s, index))
+        return PICK_KNOWN;
     if (build_name_with_prefix(s->cfg.prefix, index, ext, name) != 0) return -1;
-    if (ws_queue_push(s, index, ext, name, size, mtime) == 0u) return 0;
-    cb_log(s, "queued", index);
-    return 1;
+    if (ws_queue_push(s, index, ext, name, size, mtime) != 0u) {
+        cb_log(s, "queued", index);
+        return PICK_QUEUED;
+    }
+    /* Refused: already queued (the push recorded any growth) or no room. */
+    return ws_find_unacked(s, index, ext) ? PICK_KNOWN : PICK_NO_ROOM;
 }
 
 int ws_scan(ws_server *s) {
     uint32_t now = cb_now(s);
     uint32_t budget, added = 0;
     uint32_t i, p, stop;
+    int r;
 
     if (s->next_index == 0u) {
         s->next_index = s->cfg.first_index ? s->cfg.first_index : 1u;
@@ -399,22 +469,34 @@ int ws_scan(ws_server *s) {
         s->discovering = 1;
         s->window_added = 0;
         s->miss_run = 0;
+        s->refused_index = 0;
         s->last_scan_ms = 0;
+    }
+    /* Burst quiet window: while the camera is writing, the SD card keeps its
+     * full bandwidth and a half-written file is never enqueued. Nothing is
+     * probed, so the sweep resumes on the same stem instead of counting the
+     * stems it could not look at as misses. */
+    if (s->last_capture_ms && (uint32_t)(now - s->last_capture_ms) < WS_BURST_QUIET_MS) {
+        s->last_scan_ms = now;
+        return 0;
     }
     budget = s->cfg.scan_budget ? s->cfg.scan_budget : 128u;
 
     if (s->discovering) {
         /* Bounded first sweep over [first_index, first_index + discover_span).
          * A contiguous run is found in one or two calls; the miss limit stops
-         * a nearly empty card early instead of walking all 9999 stems. */
+         * a nearly empty card early instead of walking all 9999 stems. A photo
+         * already delivered belongs to the run like one that is queued now. */
         while (s->next_index < s->scan_end && budget--) {
             i = s->next_index;
             if (cb_stop(s)) break;
-            if (smart_pick(s, i, now) > 0) {
-                added++;
+            r = smart_pick(s, i);
+            if (r == PICK_QUEUED || r == PICK_KNOWN) {
+                if (r == PICK_QUEUED) added++;
                 s->window_added = 1;
                 s->miss_run = 0;
             } else {
+                if (r == PICK_NO_ROOM && !s->refused_index) s->refused_index = i;
                 s->miss_run++;
             }
             s->next_index++;
@@ -436,21 +518,28 @@ int ws_scan(ws_server *s) {
                  * not the end of the sweep: the trailing misses must not hide
                  * the next capture ahead of the steady forward window. */
                 s->next_index -= s->miss_run;
+                /* A photo the full queue refused stays ahead of the cursor, so
+                 * the forward window picks it up once the phone acknowledges. */
+                if (s->refused_index && s->refused_index < s->next_index)
+                    s->next_index = s->refused_index;
             }
             cb_log(s, "discovery_done", s->next_index);
         }
     } else {
         /* Steady state: probe one bounded window ahead of the last known stem.
          * Misses do not move the high-water mark, so the window does not run
-         * away while the camera is idle. */
+         * away while the camera is idle; a delivered photo moves it like a
+         * queued one, so the window never stalls on photos already sent. */
         uint32_t fwd = s->cfg.probe_forward ? s->cfg.probe_forward : 64u;
         p = s->next_index;
         stop = p + fwd;
         if (stop > 10000u) stop = 10000u;
         while (p < stop && budget--) {
             if (cb_stop(s)) break;
-            if (smart_pick(s, p, now) > 0) {
-                added++;
+            r = smart_pick(s, p);
+            if (r == PICK_NO_ROOM) break;       /* the mark must not pass it */
+            if (r == PICK_QUEUED || r == PICK_KNOWN) {
+                if (r == PICK_QUEUED) added++;
                 s->next_index = p + 1u;
                 stop = s->next_index + fwd;
                 if (stop > 10000u) stop = 10000u;
@@ -464,7 +553,7 @@ int ws_scan(ws_server *s) {
             uint32_t back = s->next_index - 1u;
             uint32_t floor = (back > s->cfg.probe_back) ? back - s->cfg.probe_back : 1u;
             for (i = floor; i <= back; i++) {
-                if (smart_pick(s, i, now) > 0) added++;
+                if (smart_pick(s, i) == PICK_QUEUED) added++;
             }
         }
     }

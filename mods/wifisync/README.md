@@ -137,7 +137,30 @@ directories in v1. Instead it probes `DSC0<index>.ARW`/`.JPG` with `Fsys_Stat`:
 * a capture event adds one backward resync window (`probe_back`) to catch a
   numbering reset;
 * files under `min_arw`/`min_jpg` are ignored, and probing pauses while a burst
-  is being written (`last_capture < 300 ms`).
+  is being written (`last_capture < 300 ms`); the sweep resumes on the same
+  stem afterwards;
+* a photo that exists but needs nothing (already acknowledged or already
+  queued) counts as part of the run, not as a miss, so the watch window lands
+  after the last photo on the card even when every photo was already sent.
+
+### OFF/ON in one camera session
+
+OFF writes `/tmp_bt/wifisync/state.txt` (the `ack` watermark, so seq numbers
+continue) and `delivered.bin` (one bit per DCF stem whose seq the phone
+acknowledged with `POST /ack`). `/tmp_bt` is a tmpfs, so both live until the
+camera powers off.
+
+* With `folder=`, the next ON queues every photo of that folder the phone has
+  not acknowledged, including photos numbered below an acknowledged one (B17:
+  before, everything below the highest acknowledged number was skipped, so a
+  phone that acknowledged a later seq first lost the earlier ones). Photos
+  already acknowledged are not sent again. The record is ignored for another
+  `folder=`.
+* Without `folder=`, ON still sends only photos newer than the card's highest
+  number at ON.
+
+`POST /ack/<seq>` itself is unchanged: it moves the watermark to `seq` and
+passes the records below it in the current session.
 
 Directory enumeration through `Fsys_FindFirst/Next` is the next contract to
 verify; the DTA layout and the third argument are not qualified yet, so v1 does

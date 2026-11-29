@@ -1018,6 +1018,7 @@ static void maintenance(void) {
                 int folder_changed = !ws_streq(tmp.dcim_dir, WS_STATE->srv.cfg.dcim_dir);
                 ws_memcpy(WS_STATE->srv.cfg.dcim_dir, tmp.dcim_dir, sizeof(WS_STATE->srv.cfg.dcim_dir));
                 ws_memcpy(WS_STATE->srv.cfg.prefix, tmp.prefix, sizeof(WS_STATE->srv.cfg.prefix));
+                ws_delivered_clear(&WS_STATE->srv);   /* stems now name other files */
                 if (folder_changed) {
                     WS_STATE->srv.acked_index = (new_max > 16u) ? (new_max - 1u) : 0u;
                     WS_STATE->srv.next_index = (new_max > 16u) ? new_max : 1u;
@@ -1117,6 +1118,17 @@ static void save_state(uint32_t ack, uint32_t acked_index, int from_worker) {
         const char *tmp = from_worker ? "/tmp_bt/wifisync/state.txt.w" : "/tmp_bt/wifisync/state.txt.m";
         if (write_file(tmp, line, i, 0) == 0)
             (void)sc3(SYS_rename, (int)tmp, (int)"/tmp_bt/wifisync/state.txt", 0);
+    }
+    /* Delivered-stem record: header, then the bitmap straight from the server. */
+    {
+        uint8_t hdr[8];
+        int fd = ml_open("/tmp_bt/wifisync/delivered.bin", O_WR_TRUNC);
+        if (fd >= 0) {
+            ws_delivered_header(&WS_STATE->srv, hdr);
+            if (ml_write_all(fd, hdr, sizeof(hdr)) == 0)
+                (void)ml_write_all(fd, WS_STATE->srv.delivered, WS_DELIVERED_BYTES);
+            ml_close(fd);
+        }
     }
 }
 
@@ -1411,6 +1423,16 @@ static int load_state(uint32_t *acked_index) {
     return (int)ack;
 }
 
+/* Restore the delivered-stem record written by save_state(). Returns 1 when a
+ * well-formed record was applied. Called after ws_init(), before the worker
+ * starts, so the streaming buffer is free to hold the file. */
+static int load_delivered(void) {
+    uint32_t len = 0;
+    if (read_file("/tmp_bt/wifisync/delivered.bin", (char *)WS_STATE->io,
+                  WS_DELIVERED_REC + 1u, &len) != 0) return 0;
+    return ws_delivered_load(&WS_STATE->srv, WS_STATE->io, len);
+}
+
 __attribute__((used)) void ws_on(int on) {
     ws_config cfg;
     uint32_t standby_cfg;
@@ -1544,6 +1566,12 @@ __attribute__((used)) void ws_on(int on) {
         WS_STATE->srv.q.ack = (uint32_t)saved_ack;
         WS_STATE->srv.q.head = (uint32_t)saved_ack;
     }
+    /* Folder mode: the record names every stem the phone acknowledged, so the
+     * coarse acked_index floor is dropped and photos below an acknowledged
+     * one that were never fetched are queued again (B17). Without folder=,
+     * the "new photos only" floor below still applies. */
+    if (load_delivered() && WS_STATE->custom_folder)
+        WS_STATE->srv.acked_index = 0;
     if (WS_STATE->disc_max_idx > WS_STATE->srv.acked_index && WS_STATE->disc_max_idx < 9999u) {
         WS_STATE->srv.acked_index = WS_STATE->disc_max_idx;
         WS_STATE->srv.next_index = WS_STATE->disc_max_idx + 1u;

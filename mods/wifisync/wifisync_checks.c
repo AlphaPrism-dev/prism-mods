@@ -463,6 +463,104 @@ static void run_protocol_checks(void) {
 #undef c
 }
 
+/* Run the bounded first sweep to its end. */
+static void sweep(void) {
+    uint32_t k;
+    g_srv.next_index = 0;
+    for (k = 0; k < 400u && (k == 0u || g_srv.discovering); k++) ws_scan(&g_srv);
+}
+
+/* Mark stems [lo, hi] as acknowledged in an earlier run, as a restored record would. */
+static void mark_delivered(uint32_t lo, uint32_t hi) {
+    uint32_t i;
+    for (i = lo; i <= hi; i++)
+        g_srv.delivered[i >> 3] = (uint8_t)(g_srv.delivered[i >> 3] | (1u << (i & 7u)));
+}
+
+static uint32_t queued_stems_between(uint32_t lo, uint32_t hi) {
+    uint32_t seq, n = 0;
+    for (seq = g_srv.q.ack + 1u; seq <= g_srv.q.head; seq++) {
+        const ws_entry *e = &g_srv.q.slot[(seq - 1u) % WS_QUEUE_CAP];
+        if (e->seq == seq && e->ready && e->index >= lo && e->index <= hi) n++;
+    }
+    return n;
+}
+
+/* B17: what an OFF/ON must and must not bring back, plus the cursor rules. */
+static void run_backfill_checks(void) {
+    uint8_t rec[WS_DELIVERED_REC];
+    uint32_t n;
+
+    /* Run 1: ten photos, the phone acknowledges seq 8 while 1-7 are pending. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 10;
+    sweep();
+    chk("b17_run1_queued_10", g_srv.q.head == 10u);
+    ws_queue_ack(&g_srv, 8);
+    chk("b17_ack_watermark_jumps", g_srv.q.ack == 8u && g_srv.acked_index == 8u);
+    chk("b17_delivered_only_acked_stem",
+        ws_delivered_test(&g_srv, 8) && !ws_delivered_test(&g_srv, 7) && !ws_delivered_test(&g_srv, 1));
+    n = ws_delivered_save(&g_srv, rec, sizeof(rec));
+    chk("b17_record_size", n == WS_DELIVERED_REC && ws_delivered_save(&g_srv, rec, 8) == 0u);
+
+    /* OFF/ON: fresh server, folder-mode restore as in ws_on(). */
+    reset_all();
+    g_srv.q.ack = g_srv.q.head = 8;
+    g_srv.acked_index = 8;
+    chk("b17_record_applies", ws_delivered_load(&g_srv, rec, n) == 1 && ws_delivered_test(&g_srv, 8));
+    g_srv.acked_index = 0;
+    sweep();
+    chk("b17_unacked_below_requeued", queued_stems_between(1, 7) == 7u);
+    chk("b17_acked_stem_not_resent", queued_stems_between(8, 8) == 0u);
+    chk("b17_rest_requeued", queued_stems_between(9, 10) == 2u && g_srv.q.head == 17u);
+    chk("b17_cursor_after_run", g_srv.next_index == 11u);
+
+    /* Records that must not apply. */
+    reset_all();
+    chk("record_short_ignored", ws_delivered_load(&g_srv, rec, n - 1u) == 0);
+    rec[0] ^= 0xFFu;
+    chk("record_bad_magic_ignored", ws_delivered_load(&g_srv, rec, n) == 0);
+    rec[0] ^= 0xFFu;
+    g_srv.cfg.dcim_dir[10] = '1';                       /* A:/DCIM/101MSDCF */
+    mark_delivered(5, 5);
+    chk("record_other_folder_clears", ws_delivered_load(&g_srv, rec, n) == 1 &&
+                                      !ws_delivered_test(&g_srv, 8) && !ws_delivered_test(&g_srv, 5));
+
+    /* Everything delivered: nothing is queued and the watch cursor lands
+     * after the last photo, so the next capture is found. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 10;
+    mark_delivered(1, 10);
+    sweep();
+    chk("all_delivered_none_queued", g_srv.q.head == 0u && g_srv.discovering == 0u);
+    chk("all_delivered_cursor_after_last", g_srv.next_index == 11u);
+    g_range_hi = 11;
+    ws_scan(&g_srv);
+    chk("all_delivered_next_capture_found", g_srv.q.head == 1u && g_srv.q.slot[0].index == 11u);
+
+    /* Full queue followed by delivered photos: the refused stem stays ahead
+     * of the cursor instead of being passed by the delivered run. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 1200;
+    mark_delivered(1101, 1200);
+    sweep();
+    chk("full_then_delivered_stops_at_cap", g_srv.q.head == WS_QUEUE_CAP);
+    chk("full_then_delivered_cursor", g_srv.next_index == WS_QUEUE_CAP + 1u);
+
+    /* A capture's quiet window probes nothing and keeps the sweep position. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 3;
+    ws_note_capture(&g_srv);
+    g_fs.now += 100u;
+    g_srv.next_index = 0;
+    ws_scan(&g_srv);
+    chk("quiet_window_keeps_sweep_position", g_srv.next_index == 1u && g_srv.q.head == 0u);
+    g_fs.now += 400u;
+    ws_scan(&g_srv);
+    chk("quiet_window_then_all_found", g_srv.q.head == 3u);
+    g_range_lo = g_range_hi = 0;
+}
+
 /* wifisync.cfg parsing: every kind of line must advance (comments, blank
  * lines and lines without '=' once spun forever inside ws_on()). Returning
  * from each call is itself the termination check. */
@@ -923,6 +1021,8 @@ int ws_run_checks(void) {
 
     reset_all();
     chk("scan_budget_bounds_work", g_srv.cfg.scan_budget == 128u);
+
+    run_backfill_checks();
 
     run_cfg_checks();
     run_wait_checks();

@@ -195,12 +195,13 @@ static void maintenance(void *ctx) {
 
 static void idle_cb(void *ctx) { maintenance(ctx); }
 
-/* OFF/ON stand-in. On the camera, OFF writes /tmp_bt/wifisync/state.txt (a
- * tmpfs that lives until the camera powers off) and the next ON re-creates the
- * server, restores the watermark from it and runs discovery again
- * (wifisync_mod.c save_state/load_state/ws_on). Here a process exit is OFF and
- * a restart with the same --state-dir is ON; the file format and the restore
- * steps are the folder-mode ones of the mod. */
+/* OFF/ON stand-in. On the camera, OFF writes /tmp_bt/wifisync/state.txt and
+ * delivered.bin (a tmpfs that lives until the camera powers off) and the next
+ * ON re-creates the server, restores the watermark and the delivered stems
+ * from them and runs discovery again (wifisync_mod.c save_state/load_state/
+ * load_delivered/ws_on). Here a process exit is OFF and a restart with the
+ * same --state-dir is ON; the file formats and the restore steps are the
+ * folder-mode ones of the mod. */
 static void state_path(char *out, size_t cap, const char *name) {
     snprintf(out, cap, "%s/%s", g_state_dir, name);
 }
@@ -214,6 +215,15 @@ static void save_state(void) {
     if (!f) return;
     fprintf(f, "ack=%u\nacked_index=%u\n", g_srv.q.ack, g_srv.acked_index);
     fclose(f);
+    {
+        uint8_t rec[WS_DELIVERED_REC];
+        uint32_t n = ws_delivered_save(&g_srv, rec, sizeof(rec));
+        state_path(path, sizeof(path), "delivered.bin");
+        f = fopen(path, "wb");
+        if (!f) return;
+        fwrite(rec, 1, n, f);
+        fclose(f);
+    }
 }
 
 static void load_state(void) {
@@ -225,19 +235,33 @@ static void load_state(void) {
     if (!g_state_dir[0]) return;
     state_path(path, sizeof(path), "state.txt");
     f = fopen(path, "r");
-    if (!f) return;
-    n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = 0;
-    if (!strncmp(buf, "ack=", 4)) ack = (unsigned)strtoul(buf + 4, 0, 10);
-    p = strstr(buf, "acked_index=");
-    if (p) acked = (unsigned)strtoul(p + 12, 0, 10);
+    if (f) {
+        n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        if (!strncmp(buf, "ack=", 4)) ack = (unsigned)strtoul(buf + 4, 0, 10);
+        p = strstr(buf, "acked_index=");
+        if (p) acked = (unsigned)strtoul(p + 12, 0, 10);
+    }
     g_srv.acked_index = acked;
     if (ack > 0) {
         g_srv.q.ack = ack;
         g_srv.q.head = ack;
     }
-    fprintf(stderr, "wifisync: restored ack=%u acked_index=%u\n", ack, acked);
+    {
+        uint8_t rec[WS_DELIVERED_REC + 1u];
+        int applied = 0;
+        state_path(path, sizeof(path), "delivered.bin");
+        f = fopen(path, "rb");
+        if (f) {
+            n = fread(rec, 1, sizeof(rec), f);
+            fclose(f);
+            applied = ws_delivered_load(&g_srv, rec, (uint32_t)n);
+        }
+        if (applied) g_srv.acked_index = 0;   /* folder mode, as in ws_on() */
+        fprintf(stderr, "wifisync: restored ack=%u acked_index=%u delivered_record=%d\n",
+                ack, g_srv.acked_index, applied);
+    }
 }
 
 /* The folder-mode values the mod applies on the camera (wifisync_mod.c
