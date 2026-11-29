@@ -49,13 +49,18 @@ See **[E0741](../../docs/evidence/0741-open-gate-32-mode10-smod-v2.md)** for ful
 ## Build & Verify
 
 ```powershell
-# Rebuild both targets in WSL (requires zero non-PIE relocations and zero libc helpers)
+# Rebuild the targets in WSL (requires zero non-PIE relocations and zero libc helpers)
 wsl.exe --exec bash mods/open_gate/build_wsl.sh artifacts/tests/og32-v2-a6400 --target ilce_6400
 wsl.exe --exec bash mods/open_gate/build_wsl.sh artifacts/tests/og32-v2-a6400a --target ilce_6400a
 wsl.exe --exec bash mods/open_gate/build_wsl.sh artifacts/tests/og32-v2-a6400-8257 --target ilce_6400_8257
 
 # Run synthetic guard/matrix + real-firmware (av-cam.bin + libmpr.so) Unicorn test suite
-.\venv\Scripts\python.exe mods/open_gate/test_mod_v2_unicorn.py artifacts/tests/og32-v2-a6400 artifacts/tests/og32-v2-a6400a
+.\venv\Scripts\python.exe mods/open_gate/test_mod_v2_unicorn.py artifacts/tests/og32-v2-a6400 artifacts/tests/og32-v2-a6400a artifacts/tests/og32-v2-a6400-8257
+
+# Real-firmware Unicorn test for the public-updater build 8.2.5.7. It skips unless the retail images are
+# unpacked at firmware/extracted_a6400/firmware.tar_unpacked/0700_part_image/dev/nflasha3_unpacked/av-cam.bin
+# and .../dev/nflasha15_unpacked/lib/libmpr.so; expected result: 1 test, OK
+.\venv\Scripts\python.exe -m unittest -v tests.test_open_gate_32_mod.TestOpenGateRealFirmwareUnicorn.test_real_ilce_6400_retail_200_firmware_e2e
 
 # Verify an on-camera recorded MP4 clip after supervised physical testing
 .\venv\Scripts\python.exe -m tools.research.verify_open_gate --before before_card.json --after C0001.MP4 --size 3240 2160
