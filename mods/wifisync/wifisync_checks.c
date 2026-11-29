@@ -18,7 +18,7 @@ typedef struct ws_check_result {
     uint32_t pass;
 } ws_check_result;
 
-#define WS_MAX_CHECKS 192u
+#define WS_MAX_CHECKS 256u
 
 ws_check_result g_checks[WS_MAX_CHECKS];
 uint32_t g_check_count;
@@ -56,6 +56,10 @@ typedef struct fake_fs {
 } fake_fs;
 
 static fake_fs g_fs;
+/* Read faults for the I/O error branches: at most g_read_chunk bytes per read
+ * (0 = no limit); -1 once the position reaches g_read_fail_at, 0 (EOF) once
+ * it reaches g_read_eof_at (0 = never). */
+static uint32_t g_read_chunk, g_read_fail_at, g_read_eof_at;
 static uint8_t g_io[4096];
 static ws_server g_srv;
 
@@ -162,9 +166,13 @@ static int fs_read(void *ctx, void *handle, void *buf, uint32_t len) {
     uint32_t i;
     (void)ctx;
     if (!f) return -1;
+    if (g_read_fail_at && f->pos >= g_read_fail_at) return -1;
+    if (g_read_eof_at && f->pos >= g_read_eof_at) return 0;
+    if (g_read_eof_at && len > g_read_eof_at - f->pos) len = g_read_eof_at - f->pos;
     if (++g_reads == g_zero_at_read) ws_memset(&g_srv, 0, sizeof(g_srv));   /* the loader at an ON */
     if (f->pos >= f->size) return 0;
     if (len > f->size - f->pos) len = f->size - f->pos;
+    if (g_read_chunk && len > g_read_chunk) len = g_read_chunk;
     for (i = 0; i < len; i++) {
         uint32_t at = f->pos + i;
         if (f->data) out[i] = (at < f->data_len) ? f->data[at] : 0u;
@@ -477,41 +485,6 @@ static void run_protocol_checks(void) {
         int rc = ws_http_serve(&g_srv, &k);
         chk("bad_request_400", rc == 0 && contains(c.resp, "400"));
     }
-#undef c
-}
-
-/* /status progress fields: a late .ARW leaves its superseded .JPG in the
- * queue (queue_len 2, as seen on the camera for a RAW+JPG shot); queue_ready
- * and bytes_pending count only what the phone still fetches. */
-static void run_status_progress_checks(void) {
-    ws_conn k;
-#define c g_conn
-    reset_all();
-    fake_put(40, WS_EXT_JPG, 8000);
-    ws_scan(&g_srv);
-    fake_put(40, WS_EXT_ARW, 300000);
-    g_srv.next_index = 40;
-    g_srv.scan_end = 41;
-    ws_scan(&g_srv);
-    conn_init(&c, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
-    k = conn_ops(&c);
-    chk("status_raw_jpg_queue_len_2", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "\"queue_len\":2"));
-    chk("status_queue_ready_1", contains(c.resp, "\"queue_ready\":1,"));
-    chk("status_bytes_pending_arw_only", contains(c.resp, "\"bytes_pending\":300000,"));
-
-    /* Past 4 GiB the 64-bit decimal still reads right. */
-    g_srv.q.slot[0].ready = 1;
-    g_srv.q.slot[0].size = 0xFFFFFFFFu;
-    g_srv.q.slot[1].size = 0xFFFFFFFFu;
-    conn_init(&c, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
-    k = conn_ops(&c);
-    chk("status_bytes_pending_64bit", ws_http_serve(&g_srv, &k) == 0 &&
-                                      contains(c.resp, "\"bytes_pending\":8589934590,"));
-    g_srv.q.ack = g_srv.q.head;
-    conn_init(&c, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
-    k = conn_ops(&c);
-    chk("status_bytes_pending_zero", ws_http_serve(&g_srv, &k) == 0 &&
-                                     contains(c.resp, "\"queue_ready\":0,\"bytes_pending\":0,"));
 #undef c
 }
 
@@ -958,6 +931,10 @@ static void run_preview_http_checks(void) {
                                   (uint32_t)(c.resp + c.resp_len - body) == 3000u);
         chk("preview_counted", g_srv.previews_served == 1u);
     }
+    conn_init(&c, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("preview_counted_in_status", ws_http_serve(&g_srv, &k) == 0 &&
+                                     contains(c.resp, "\"previews_served\":1,"));
     conn_init(&c, &g_srv, "GET /preview/4 HTTP/1.1\r\n\r\n");
     k = conn_ops(&c);
     {
@@ -986,6 +963,55 @@ static void run_preview_http_checks(void) {
     chk("preview_no_soi_422", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "preview_not_jpeg"));
     chk("preview_leaves_queue", g_srv.q.ack == 0u && ws_queue_pending(&g_srv) == 4u);
 #undef c
+}
+
+/* /preview when Fsys reads come back short, fail or end early. */
+static uint32_t errors_before;
+
+static int preview_get(uint32_t seq) {
+    ws_conn k;
+    char req[48] = "GET /preview/0 HTTP/1.1\r\n\r\n";
+    req[13] = (char)('0' + seq);
+    conn_init(&g_conn, &g_srv, req);
+    k = conn_ops(&g_conn);
+    errors_before = g_srv.errors;
+    return ws_http_serve(&g_srv, &k);
+}
+
+static void run_preview_io_checks(void) {
+    const char *body;
+    reset_all();
+    t_begin(g_tiff, 0, 8);
+    t_jpeg_ifd(g_tiff, 8, 5000, 3000, 0);
+    t_jpeg(g_tiff, 5000, 3000);
+    t_begin(g_tiff2, 0, 8);
+    t_jpeg_ifd(g_tiff2, 8, 3000, 3000, 0);
+    t_jpeg(g_tiff2, 3000, 3000);
+    fake_put_data(70, WS_EXT_ARW, 120000, g_tiff, TIFF_BUF);
+    fake_put_data(71, WS_EXT_ARW, 120000, g_tiff2, TIFF_BUF);
+    sweep();
+    g_read_chunk = 7;                        /* every read returns 7 bytes or fewer */
+    body = (preview_get(1) == 0) ? resp_body(g_conn.resp) : 0;
+    chk("preview_short_reads_exact", body && resp_content_length(g_conn.resp) == 3000u &&
+                                     ws_memcmp(body, g_tiff + 5000, 3000) == 0);
+    body = (preview_get(2) == 0) ? resp_body(g_conn.resp) : 0;
+    chk("preview_short_reads_straddling", body && ws_memcmp(body, g_tiff2 + 3000, 3000) == 0);
+    g_read_chunk = 0;
+    g_read_fail_at = 100;                    /* while reading the header */
+    chk("preview_read_fail_header_503", preview_get(1) == 0 && contains(g_conn.resp, "503") &&
+                                        contains(g_conn.resp, "read_failed") && g_srv.errors == errors_before + 1u);
+    g_read_fail_at = 4500;                   /* while skipping to the JPEG */
+    chk("preview_read_fail_skip_503", preview_get(1) == 0 && contains(g_conn.resp, "read_failed"));
+    g_read_chunk = 512;
+    g_read_fail_at = 6000;                   /* after the 200 head: only the close can tell */
+    chk("preview_read_fail_stream_aborts", preview_get(1) < 0 && contains(g_conn.resp, "HTTP/1.1 200 OK") &&
+                                           g_srv.errors == errors_before + 1u);
+    g_read_chunk = 0;
+    g_read_fail_at = 0;
+    g_read_eof_at = 3000;                    /* file shorter than Fsys_Stat said */
+    chk("preview_early_eof_out_of_range", preview_get(1) == 0 && contains(g_conn.resp, "preview_out_of_range"));
+    g_read_eof_at = 0;
+    chk("preview_io_queue_untouched", g_srv.q.ack == 0u && ws_queue_pending(&g_srv) == 2u);
 }
 
 /* wifisync.cfg parsing: every kind of line must advance (comments, blank
@@ -1023,109 +1049,39 @@ static void run_cfg_checks(void) {
 
 }
 
-/* Folder listing: fake DCIM with named folders holding DSC0<lo..hi>.JPG. */
-typedef struct fake_dcim {
-    const char *folder;              /* "A:/DCIM/102MSDCF" holds photos lo..hi */
-    uint32_t lo, hi, gap_lo, gap_hi; /* stems gap_lo..gap_hi are absent */
-    int configured_missing;          /* the configured folder cannot be listed */
-} fake_dcim;
-static fake_dcim g_dcim;
-
-static int fd_list(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg) {
-    uint32_t i;
-    char name[WS_NAME_MAX];
-    (void)ctx;
-    if (!g_dcim.folder) return -1;                       /* no DCIM at all */
-    if (!ws_streq(dir, g_dcim.folder)) return g_dcim.configured_missing ? -1 : 0;   /* empty */
-    for (i = g_dcim.lo; i <= g_dcim.hi; i++) {
-        if (g_dcim.gap_hi && i >= g_dcim.gap_lo && i <= g_dcim.gap_hi) continue;
-        if (ws_build_name(i, WS_EXT_JPG, name) == 0) each(arg, name);
-    }
-    each(arg, "NOTADCF.TXT");
-    return 0;
-}
-
-static int fd_newest(void *ctx, char *out, uint32_t cap) {
-    uint32_t i = 0;
-    (void)ctx;
-    if (!g_dcim.folder) return -1;
-    while (g_dcim.folder[i] && i + 1u < cap) { out[i] = g_dcim.folder[i]; i++; }
-    out[i] = 0;
-    return 0;
-}
-
-static void run_folder_plan_checks(void) {
-    ws_dir_ops ops;
-    uint32_t files, k, stats0;
-    ops.ctx = 0; ops.list = fd_list; ops.newest_folder = fd_newest;
-
-    /* cfg folder=100MSDCF, the camera writes 102MSDCF/DSC00001..00613. */
+/* /status progress fields: a late .ARW leaves its superseded .JPG in the
+ * queue (queue_len 2, as seen on the camera for a RAW+JPG shot); queue_ready
+ * and bytes_pending count only what the phone still fetches. */
+static void run_status_progress_checks(void) {
+    ws_conn k;
+#define c g_conn
     reset_all();
-    g_srv.cfg.scan_budget = 32;              /* the camera's folder-mode values */
-    g_srv.cfg.probe_forward = 8;
-    g_srv.cfg.discover_miss_limit = 512;
-    ws_memset(&g_dcim, 0, sizeof(g_dcim));
-    g_dcim.folder = "A:/DCIM/102MSDCF"; g_dcim.lo = 1; g_dcim.hi = 613;
-    g_range_lo = 1; g_range_hi = 613;
-    chk("plan_wrong_folder_falls_back", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_FALLBACK &&
-                                        ws_streq(g_srv.cfg.dcim_dir, "A:/DCIM/102MSDCF") && files == 613u &&
-                                        g_srv.cfg.first_index == 1u && g_srv.present_hi == 613u);
-    stats0 = g_fs.stats;
-    sweep();
-    chk("plan_fallback_sweep_queues_folder", g_srv.q.head == 613u && g_srv.discovering == 0u &&
-                                             g_srv.next_index == 614u);
-    /* 2 stats per listed photo, plus the 8-stem watch window each tick:
-     * 24 photos a tick, 26 ticks, 1,226 + 416 stats. */
-    chk("plan_sweep_fsys_bounded", g_fs.stats - stats0 <= 2u * 613u + 2u * 8u * 26u);
-
-    /* The configured folder is missing: same fallback. */
-    reset_all();
-    g_dcim.configured_missing = 1;
-    chk("plan_missing_folder_falls_back", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_FALLBACK &&
-                                          ws_streq(g_srv.cfg.dcim_dir, "A:/DCIM/102MSDCF"));
-    /* No DCIM at all: nothing listed, the caller caps the blind sweep. */
-    reset_all();
-    g_dcim.folder = 0;
-    chk("plan_no_dcim_no_listing", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_NO_LISTING && files == 0u);
-    g_dcim.configured_missing = 0;
-
-    /* Photos numbered 5000-5100 in the configured folder: the sweep starts
-     * there, and a capture during the sweep is queued before it ends. */
-    reset_all();
-    g_srv.cfg.scan_budget = 32;
-    ws_memset(&g_dcim, 0, sizeof(g_dcim));
-    g_dcim.folder = "A:/DCIM/100MSDCF"; g_dcim.lo = 5000; g_dcim.hi = 5100;
-    g_range_lo = 5000; g_range_hi = 5100;
-    chk("plan_high_numbers_range", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_FOLDER &&
-                                   g_srv.cfg.first_index == 5000u && g_srv.watch_index == 5101u);
-    stats0 = g_fs.stats;
-    g_srv.next_index = 0;
+    fake_put(40, WS_EXT_JPG, 8000);
     ws_scan(&g_srv);
-    chk("plan_first_tick_queues_at_5000", g_srv.q.head > 0u && g_srv.q.slot[0].index == 5000u &&
-                                          g_srv.discovering == 1u && g_fs.stats - stats0 <= 2u * 32u);
-    g_range_hi = 5101;                      /* a capture while the sweep runs */
+    fake_put(40, WS_EXT_ARW, 300000);
+    g_srv.next_index = 40;
+    g_srv.scan_end = 41;
     ws_scan(&g_srv);
-    {
-        uint32_t seq, found = 0;
-        for (seq = 1; seq <= g_srv.q.head; seq++)
-            if (g_srv.q.slot[seq - 1u].index == 5101u) found = 1;
-        chk("plan_capture_queued_during_sweep", found && g_srv.discovering == 1u);
-    }
-    for (k = 0; k < 10u && g_srv.discovering; k++) ws_scan(&g_srv);
-    chk("plan_high_numbers_all_queued", g_srv.q.head == 102u && g_srv.next_index == 5102u);
+    conn_init(&c, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("status_raw_jpg_queue_len_2", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "\"queue_len\":2"));
+    chk("status_queue_ready_1", contains(c.resp, "\"queue_ready\":1,"));
+    chk("status_bytes_pending_arw_only", contains(c.resp, "\"bytes_pending\":300000,"));
 
-    /* A gap of 889 deleted shots costs no Fsys call. */
-    reset_all();
-    ws_memset(&g_dcim, 0, sizeof(g_dcim));
-    g_dcim.folder = "A:/DCIM/100MSDCF"; g_dcim.lo = 1; g_dcim.hi = 910; g_dcim.gap_lo = 11; g_dcim.gap_hi = 899;
-    g_range_lo = 1; g_range_hi = 10;
-    (void)ws_folder_plan(&g_srv, &ops, &files);
-    for (k = 900; k <= 910u; k++) fake_put(k, WS_EXT_JPG, 3000);
-    stats0 = g_fs.stats;
-    sweep();
-    chk("plan_gap_skipped_without_fsys", files == 21u && g_srv.q.head == 21u &&
-                                         g_fs.stats - stats0 <= 2u * 21u + 2u * 8u * 4u);
-    g_range_lo = g_range_hi = 0;
+    /* Past 4 GiB the 64-bit decimal still reads right. */
+    g_srv.q.slot[0].ready = 1;
+    g_srv.q.slot[0].size = 0xFFFFFFFFu;
+    g_srv.q.slot[1].size = 0xFFFFFFFFu;
+    conn_init(&c, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("status_bytes_pending_64bit", ws_http_serve(&g_srv, &k) == 0 &&
+                                      contains(c.resp, "\"bytes_pending\":8589934590,"));
+    g_srv.q.ack = g_srv.q.head;
+    conn_init(&c, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("status_bytes_pending_zero", ws_http_serve(&g_srv, &k) == 0 &&
+                                     contains(c.resp, "\"queue_ready\":0,\"bytes_pending\":0,"));
+#undef c
 }
 
 /* ws_wait_bounded with a fake child: exits after N polls, or never. */
@@ -1361,6 +1317,111 @@ static void run_log_checks(void) {
     chk("log_text_plain", contains(g_conn.resp, "Content-Type: text/plain"));
 }
 
+/* Folder listing: fake DCIM with named folders holding DSC0<lo..hi>.JPG. */
+typedef struct fake_dcim {
+    const char *folder;              /* "A:/DCIM/102MSDCF" holds photos lo..hi */
+    uint32_t lo, hi, gap_lo, gap_hi; /* stems gap_lo..gap_hi are absent */
+    int configured_missing;          /* the configured folder cannot be listed */
+} fake_dcim;
+static fake_dcim g_dcim;
+
+static int fd_list(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg) {
+    uint32_t i;
+    char name[WS_NAME_MAX];
+    (void)ctx;
+    if (!g_dcim.folder) return -1;                       /* no DCIM at all */
+    if (!ws_streq(dir, g_dcim.folder)) return g_dcim.configured_missing ? -1 : 0;   /* empty */
+    for (i = g_dcim.lo; i <= g_dcim.hi; i++) {
+        if (g_dcim.gap_hi && i >= g_dcim.gap_lo && i <= g_dcim.gap_hi) continue;
+        if (ws_build_name(i, WS_EXT_JPG, name) == 0) each(arg, name);
+    }
+    each(arg, "NOTADCF.TXT");
+    return 0;
+}
+
+static int fd_newest(void *ctx, char *out, uint32_t cap) {
+    uint32_t i = 0;
+    (void)ctx;
+    if (!g_dcim.folder) return -1;
+    while (g_dcim.folder[i] && i + 1u < cap) { out[i] = g_dcim.folder[i]; i++; }
+    out[i] = 0;
+    return 0;
+}
+
+static void run_folder_plan_checks(void) {
+    ws_dir_ops ops;
+    uint32_t files, k, stats0;
+    ops.ctx = 0; ops.list = fd_list; ops.newest_folder = fd_newest;
+
+    /* cfg folder=100MSDCF, the camera writes 102MSDCF/DSC00001..00613. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;              /* the camera's folder-mode values */
+    g_srv.cfg.probe_forward = 8;
+    g_srv.cfg.discover_miss_limit = 512;
+    ws_memset(&g_dcim, 0, sizeof(g_dcim));
+    g_dcim.folder = "A:/DCIM/102MSDCF"; g_dcim.lo = 1; g_dcim.hi = 613;
+    g_range_lo = 1; g_range_hi = 613;
+    chk("plan_wrong_folder_falls_back", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_FALLBACK &&
+                                        ws_streq(g_srv.cfg.dcim_dir, "A:/DCIM/102MSDCF") && files == 613u &&
+                                        g_srv.cfg.first_index == 1u && g_srv.present_hi == 613u);
+    stats0 = g_fs.stats;
+    sweep();
+    chk("plan_fallback_sweep_queues_folder", g_srv.q.head == 613u && g_srv.discovering == 0u &&
+                                             g_srv.next_index == 614u);
+    /* 2 stats per listed photo, plus the 8-stem watch window each tick:
+     * 24 photos a tick, 26 ticks, 1,226 + 416 stats. */
+    chk("plan_sweep_fsys_bounded", g_fs.stats - stats0 <= 2u * 613u + 2u * 8u * 26u);
+
+    /* The configured folder is missing: same fallback. */
+    reset_all();
+    g_dcim.configured_missing = 1;
+    chk("plan_missing_folder_falls_back", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_FALLBACK &&
+                                          ws_streq(g_srv.cfg.dcim_dir, "A:/DCIM/102MSDCF"));
+    /* No DCIM at all: nothing listed, the caller caps the blind sweep. */
+    reset_all();
+    g_dcim.folder = 0;
+    chk("plan_no_dcim_no_listing", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_NO_LISTING && files == 0u);
+    g_dcim.configured_missing = 0;
+
+    /* Photos numbered 5000-5100 in the configured folder: the sweep starts
+     * there, and a capture during the sweep is queued before it ends. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    ws_memset(&g_dcim, 0, sizeof(g_dcim));
+    g_dcim.folder = "A:/DCIM/100MSDCF"; g_dcim.lo = 5000; g_dcim.hi = 5100;
+    g_range_lo = 5000; g_range_hi = 5100;
+    chk("plan_high_numbers_range", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_FOLDER &&
+                                   g_srv.cfg.first_index == 5000u && g_srv.watch_index == 5101u);
+    stats0 = g_fs.stats;
+    g_srv.next_index = 0;
+    ws_scan(&g_srv);
+    chk("plan_first_tick_queues_at_5000", g_srv.q.head > 0u && g_srv.q.slot[0].index == 5000u &&
+                                          g_srv.discovering == 1u && g_fs.stats - stats0 <= 2u * 32u);
+    g_range_hi = 5101;                      /* a capture while the sweep runs */
+    ws_scan(&g_srv);
+    {
+        uint32_t seq, found = 0;
+        for (seq = 1; seq <= g_srv.q.head; seq++)
+            if (g_srv.q.slot[seq - 1u].index == 5101u) found = 1;
+        chk("plan_capture_queued_during_sweep", found && g_srv.discovering == 1u);
+    }
+    for (k = 0; k < 10u && g_srv.discovering; k++) ws_scan(&g_srv);
+    chk("plan_high_numbers_all_queued", g_srv.q.head == 102u && g_srv.next_index == 5102u);
+
+    /* A gap of 889 deleted shots costs no Fsys call. */
+    reset_all();
+    ws_memset(&g_dcim, 0, sizeof(g_dcim));
+    g_dcim.folder = "A:/DCIM/100MSDCF"; g_dcim.lo = 1; g_dcim.hi = 910; g_dcim.gap_lo = 11; g_dcim.gap_hi = 899;
+    g_range_lo = 1; g_range_hi = 10;
+    (void)ws_folder_plan(&g_srv, &ops, &files);
+    for (k = 900; k <= 910u; k++) fake_put(k, WS_EXT_JPG, 3000);
+    stats0 = g_fs.stats;
+    sweep();
+    chk("plan_gap_skipped_without_fsys", files == 21u && g_srv.q.head == 21u &&
+                                         g_fs.stats - stats0 <= 2u * 21u + 2u * 8u * 4u);
+    g_range_lo = g_range_hi = 0;
+}
+
 int ws_run_checks(void);
 
 int ws_run_checks(void) {
@@ -1570,14 +1631,13 @@ int ws_run_checks(void) {
     reset_all();
     chk("scan_budget_bounds_work", g_srv.cfg.scan_budget == 128u);
 
-    run_status_progress_checks();
-
     run_backfill_checks();
     run_preview_parser_checks();
     run_preview_http_checks();
+    run_preview_io_checks();
     run_folder_plan_checks();
-
     run_cfg_checks();
+    run_status_progress_checks();
     run_wait_checks();
     run_log_checks();
     run_status_widest_checks();

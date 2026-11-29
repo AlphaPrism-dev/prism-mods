@@ -521,80 +521,6 @@ def make_arw(card: Path, index: int, size: int, ifds: list[tuple[int, tuple[int,
     path = card / f"DSC0{index:04d}.ARW"
     path.write_bytes(bytes(data[:truncate] if truncate else data))
     return path
-
-
-def _get(port: int, path: str, method: str = "GET") -> tuple[int, dict, bytes]:
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    c.request(method, path)
-    r = c.getresponse()
-    body = r.read()
-    headers = {k.lower(): v for k, v in r.getheaders()}
-    c.close()
-    return r.status, headers, body
-
-
-def run_preview(server_exe: Path) -> None:
-    """GET /preview/<seq> on synthetic ARW-like files (no camera image is committed)."""
-    tmp = Path(tempfile.mkdtemp(prefix="wifisync-preview-"))
-    card = tmp / "card"
-    card.mkdir()
-    # 1: IFD0 preview (as on the A6400) and an IFD1 thumbnail.
-    valid = make_arw(card, 1, 200000, [(8, (70000, 30000), 400), (400, (2000, 1500), 0)],
-                     [(70000, 30000), (2000, 1500)])
-    make_photo(card, 2, "JPG", 6000)
-    # 3: the file ends inside the preview (cut short).
-    make_arw(card, 3, 240000, [(8, (150000, 80000), 0)], [(150000, 80000)], truncate=180000)
-    # 4: the preview offset is past the end of the file.
-    make_arw(card, 4, 150000, [(8, (5_000_000, 30000), 0)], [])
-    # 5: IFD0 -> IFD1 -> IFD0, no preview anywhere.
-    make_arw(card, 5, 150000, [(8, None, 400), (400, None, 8)], [])
-    # 6: well-formed TIFF without a preview pair.
-    make_arw(card, 6, 150000, [(8, None, 0)], [])
-    # 7: not a TIFF at all.
-    make_arw(card, 7, 150000, [(8, None, 0)], [], header=b"XX*\x00")
-    # 8: no IFD0 pair; IFD1 thumbnail, IFD2 larger preview, IFD3 over the 2 MiB cap.
-    make_arw(card, 8, 3_000_000, [(8, None, 400), (400, (2000, 1500), 600), (600, (90000, 40000), 800),
-                                  (800, (200000, 2_200_000), 0)],
-             [(2000, 1500), (90000, 40000), (200000, 2_200_000)])
-
-    srv = HostServer(server_exe, card, OUT / "server-preview.log")
-    try:
-        srv.start()
-        seqs = srv.settled_manifest()
-        check("preview_fixtures_queued", len(seqs) == 8, repr(sorted(seqs)))
-
-        def seq(i: int, ext: str = "ARW") -> int:
-            return seqs[f"DSC0{i:04d}.{ext}"]
-
-        status, hdr, body = _get(srv.port, f"/preview/{seq(1)}")
-        expected = valid.read_bytes()[70000:100000]
-        check("preview_valid_200", status == 200 and hdr.get("content-type") == "image/jpeg", str(status))
-        check("preview_valid_length", int(hdr.get("content-length", -1)) == 30000 and len(body) == 30000)
-        check("preview_valid_bytes", body == expected)
-        check("preview_valid_offset_header", hdr.get("x-preview-offset") == "70000")
-        status, _, body = _get(srv.port, f"/preview/{seq(2, 'JPG')}")
-        check("preview_jpg_404", status == 404 and b"not_arw" in body, f"{status} {body!r}")
-        for i, code, err in ((3, 422, b"preview_out_of_range"), (4, 422, b"preview_out_of_range"),
-                             (5, 422, b"ifd_loop"), (6, 404, b"no_preview"), (7, 422, b"not_tiff")):
-            status, _, body = _get(srv.port, f"/preview/{seq(i)}")
-            check(f"preview_{i}_{err.decode()}", status == code and err in body, f"{status} {body!r}")
-        status, hdr, body = _get(srv.port, f"/preview/{seq(8)}")
-        check("preview_fallback_largest_under_cap",
-              status == 200 and hdr.get("x-preview-offset") == "90000" and len(body) == 40000,
-              f"{status} {hdr.get('x-preview-offset')} {len(body)}")
-        status, _, _ = _get(srv.port, f"/preview/{seq(1)}", method="POST")
-        check("preview_post_405", status == 405, str(status))
-        status, _, body = _get(srv.port, "/preview/9999")
-        check("preview_unknown_seq_404", status == 404 and b"unknown_seq" in body, f"{status} {body!r}")
-        # The new route reads only: the queue and the full file are unchanged.
-        st = srv.json("/status")
-        check("preview_queue_untouched", st["ack"] == 0 and st["queue_len"] == 8, repr(st))
-        status, hdr, body = _get(srv.port, f"/file/{seq(1)}")
-        check("preview_file_route_intact", status == 200 and body == valid.read_bytes())
-    finally:
-        srv.close()
-
-
 def _start_with_cfg(server_exe: Path, card: Path, cfg: Path, log) -> subprocess.Popen:
     port = free_port()
     proc = subprocess.Popen([str(server_exe), "--root", str(card), "--port", str(port),
@@ -723,6 +649,80 @@ def _get(port: int, path: str, method: str = "GET") -> tuple[int, dict, bytes]:
     headers = {k.lower(): v for k, v in r.getheaders()}
     c.close()
     return r.status, headers, body
+
+
+def run_preview(server_exe: Path) -> None:
+    """GET /preview/<seq> on synthetic ARW-like files (no camera image is committed)."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-preview-"))
+    card = tmp / "card"
+    card.mkdir()
+    # 1: IFD0 preview (as on the A6400) and an IFD1 thumbnail.
+    valid = make_arw(card, 1, 200000, [(8, (70000, 30000), 400), (400, (2000, 1500), 0)],
+                     [(70000, 30000), (2000, 1500)])
+    make_photo(card, 2, "JPG", 6000)
+    # 3: the file ends inside the preview (cut short).
+    make_arw(card, 3, 240000, [(8, (150000, 80000), 0)], [(150000, 80000)], truncate=180000)
+    # 4: the preview offset is past the end of the file.
+    make_arw(card, 4, 150000, [(8, (5_000_000, 30000), 0)], [])
+    # 5: IFD0 -> IFD1 -> IFD0, no preview anywhere.
+    make_arw(card, 5, 150000, [(8, None, 400), (400, None, 8)], [])
+    # 6: well-formed TIFF without a preview pair.
+    make_arw(card, 6, 150000, [(8, None, 0)], [])
+    # 7: not a TIFF at all.
+    make_arw(card, 7, 150000, [(8, None, 0)], [], header=b"XX*\x00")
+    # 8: no IFD0 pair; IFD1 thumbnail, IFD2 larger preview, IFD3 over the 2 MiB cap.
+    make_arw(card, 8, 3_000_000, [(8, None, 400), (400, (2000, 1500), 600), (600, (90000, 40000), 800),
+                                  (800, (200000, 2_200_000), 0)],
+             [(2000, 1500), (90000, 40000), (200000, 2_200_000)])
+    # 9: IFD0 without a pair whose next-IFD pointer is past the end of the file.
+    make_arw(card, 9, 150000, [(8, None, 10_000_000)], [])
+    # 10: IFD0 claims 300 entries (cap 256).
+    p10 = make_arw(card, 10, 150000, [(8, None, 0)], [])
+    raw = bytearray(p10.read_bytes())
+    struct.pack_into("<H", raw, 8, 300)
+    p10.write_bytes(bytes(raw))
+    # 11: the only pair is over the 2 MiB cap.
+    make_arw(card, 11, 2_400_000, [(8, (100000, 2_200_000), 0)], [(100000, 2_200_000)])
+
+    srv = HostServer(server_exe, card, OUT / "server-preview.log")
+    try:
+        srv.start()
+        seqs = srv.settled_manifest()
+        check("preview_fixtures_queued", len(seqs) == 11, repr(sorted(seqs)))
+
+        def seq(i: int, ext: str = "ARW") -> int:
+            return seqs[f"DSC0{i:04d}.{ext}"]
+
+        status, hdr, body = _get(srv.port, f"/preview/{seq(1)}")
+        expected = valid.read_bytes()[70000:100000]
+        check("preview_valid_200", status == 200 and hdr.get("content-type") == "image/jpeg", str(status))
+        check("preview_valid_length", int(hdr.get("content-length", -1)) == 30000 and len(body) == 30000)
+        check("preview_valid_bytes", body == expected)
+        check("preview_valid_offset_header", hdr.get("x-preview-offset") == "70000")
+        status, _, body = _get(srv.port, f"/preview/{seq(2, 'JPG')}")
+        check("preview_jpg_404", status == 404 and b"not_arw" in body, f"{status} {body!r}")
+        for i, code, err in ((3, 422, b"preview_out_of_range"), (4, 422, b"preview_out_of_range"),
+                             (5, 422, b"ifd_loop"), (6, 404, b"no_preview"), (7, 422, b"not_tiff"),
+                             (9, 422, b"bad_ifd"), (10, 422, b"ifd_too_many_entries"),
+                             (11, 422, b"preview_too_large")):
+            status, _, body = _get(srv.port, f"/preview/{seq(i)}")
+            check(f"preview_{i}_{err.decode()}", status == code and err in body, f"{status} {body!r}")
+        status, hdr, body = _get(srv.port, f"/preview/{seq(8)}")
+        check("preview_fallback_largest_under_cap",
+              status == 200 and hdr.get("x-preview-offset") == "90000" and len(body) == 40000,
+              f"{status} {hdr.get('x-preview-offset')} {len(body)}")
+        status, _, _ = _get(srv.port, f"/preview/{seq(1)}", method="POST")
+        check("preview_post_405", status == 405, str(status))
+        status, _, body = _get(srv.port, "/preview/9999")
+        check("preview_unknown_seq_404", status == 404 and b"unknown_seq" in body, f"{status} {body!r}")
+        # The new route reads only: the queue and the full file are unchanged.
+        st = srv.json("/status")
+        check("preview_queue_untouched", st["ack"] == 0 and st["queue_len"] == 11, repr(st))
+        check("preview_counted_in_status", st.get("previews_served") == 2, repr(st))
+        status, hdr, body = _get(srv.port, f"/file/{seq(1)}")
+        check("preview_file_route_intact", status == 200 and body == valid.read_bytes())
+    finally:
+        srv.close()
 
 
 def _probe(port: int) -> bool:

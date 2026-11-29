@@ -23,7 +23,7 @@ separate workstream.
 | `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, 1 hook) | builds reproducibly; packaging checked offline; `8.2.5.7` target built and packaging-checked offline, **not run on a camera** |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; **not yet run on a camera** |
-| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (115 checks, including OFF/ON, progress fields) |
+| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (115 checks, including OFF/ON, progress fields, `/preview`) |
 | Physical camera validation (Phase 1/2 gates) | **open** — needs one supervised session |
 
 ## Files
@@ -41,6 +41,7 @@ separate workstream.
 | `test_wifisync_host.py` | Protocol matrix over TCP (discovery, Smart rule, resume, ack, events, burst). |
 | `test_wifisync_unicorn.py` | Runs the core on Cortex-A5 Thumb in Unicorn + strict `.mod` packaging checks. |
 | `test_checks_host.c`, `wifisync_checks.c` | 181 portable assertions shared by both runners; `test_checks_host.c` adds 5 host-only checks with real processes. |
+| `fuzz_preview.c` | Fuzz harness for the `/preview` TIFF walker under AddressSanitizer; a tool, not run by the suite (build line in its header). |
 
 ## Build
 
@@ -118,7 +119,8 @@ in a single forward pass (Fsys has no qualified seek).
 
 Which JPEG: the `JPEGInterchangeFormat` pair (`0x0201`/`0x0202`) of **IFD0**,
 the ARW preview slot (1616x1080 on the A6400 per E0789; also 1616x1080, 218 to
-559 KB, in five ILCE-7M5 files checked locally). Only if IFD0 has no usable
+559 KB, in five ILCE-7M5 files checked locally; a real A6400 `.ARW` is still to be
+checked). Only if IFD0 has no usable
 pair: the largest pair of the IFD0 chain and IFD0's SubIFDs. A pair over
 2 MiB is never chosen, so a near full-size JPEG (the ILCE-7M5 keeps a 2.5 to
 5 MB one in IFD2) is not sent as a preview.

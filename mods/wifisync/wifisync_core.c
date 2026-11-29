@@ -967,6 +967,8 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, count_ready(s));
     buf_puts(w, ",\"bytes_pending\":");
     buf_putu64(w, ready_bytes(s));
+    buf_puts(w, ",\"previews_served\":");      /* additive: 200 answers on /preview */
+    buf_putu(w, s->previews_served);
     buf_puts(w, ",\"ap_up\":");             /* additive: AP state as the adapter sees it */
     buf_putu(w, s->ap_up);
     buf_puts(w, ",\"ap_rc\":");             /* last ap.sh exit code, 124 = timed out */
@@ -1293,6 +1295,7 @@ int ws_preview_find(const uint8_t *head, uint32_t head_len, uint32_t file_size,
 
     if (!head || !out) return WS_PV_NOT_TIFF;
     if (head_len > file_size) head_len = file_size;
+    if (head_len > WS_PREVIEW_HEAD) head_len = WS_PREVIEW_HEAD;   /* keeps every offset below 64 KiB */
     if (head_len < 8u) return WS_PV_NOT_TIFF;
     if (head[0] == 'I' && head[1] == 'I') be = 0;
     else if (head[0] == 'M' && head[1] == 'M') be = 1;
