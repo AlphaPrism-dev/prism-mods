@@ -2,7 +2,7 @@
 
 | | |
 | :--- | :--- |
-| **Status** | **Not run on a camera yet:** camera half verified offline (72 core assertions, 93 Unicorn checks, 63 end-to-end TCP checks; [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md)); the public-updater `8.2.5.7` target is built offline only ([receipt](../../docs/evidence/external-wifisync-retail-200/README.md)) |
+| **Status** | **Not run on a camera yet:** camera half verified offline (72 core assertions, 93 Unicorn checks, 67 end-to-end TCP checks; [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md)); the public-updater `8.2.5.7` target is built offline only ([receipt](../../docs/evidence/external-wifisync-retail-200/README.md)) |
 | **Tested on** | Nothing yet on hardware |
 | **Known issues** | None reported; the physical 5 GHz AP gate is open |
 | **Not tested yet** | The 5 GHz access point on a camera, transfer speed, battery drain |
@@ -23,7 +23,7 @@ separate workstream.
 | `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, 1 hook) | builds reproducibly; packaging checked offline; `8.2.5.7` target built and packaging-checked offline, **not run on a camera** |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; **not yet run on a camera** |
-| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (63 checks) |
+| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (67 checks) |
 | Physical camera validation (Phase 1/2 gates) | **open** — needs one supervised session |
 
 ## Files
@@ -87,7 +87,7 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/status` | GET | JSON: `camera_id`, `fw`, `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering` |
-| `/events?since=N` | GET | Long poll (20 s): returns immediately when a scan enqueues a photo (`"woke":true`) |
+| `/events?since=N` | GET | Long poll (20 s): returns immediately when a scan enqueues a photo or the capture hook fires (`"woke":true`; after a bare capture notice `head` may not have advanced yet) |
 | `/manifest?since=N` | GET | Bounded page of unacknowledged files (`seq_id`, `name`, `ext`, `size`, `mtime`, `crc32` or `null`) |
 | `/file/<seq>` | GET | Stream with `X-File-Size`, whole-file `X-CRC32`, `Accept-Ranges: bytes`; `Range: bytes=<start>[-<end>]` returns `206` |
 | `/ack/<seq>` | POST | Body `{"size":N,"crc32":"hex"}`; verifies, advances the watermark, idempotent |
@@ -152,7 +152,7 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   mods/wifisync/test_checks_host.c && \
   ./artifacts/tests/wifisync/host/wifisync_checks"
 
-# end-to-end protocol matrix (63 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
+# end-to-end protocol matrix (67 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/test_wifisync_host.py"
 
 # Cortex-A5 Thumb + packaging (95 checks) -> artifacts/tests/wifisync-unicorn/receipt.json

@@ -149,12 +149,38 @@ static int sc_wait(void *ctx, uint32_t timeout_ms) {
 
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
 
+/* Stand-in for the camera's capture hook. On the camera ws_note_capture() runs
+ * from the ConPutWriteStill hook when a still write completes
+ * (docs/WIFISYNC_MOD.md section 3); it arms the burst quiet window and the
+ * resync behind the high-water mark. A plain directory has no such hook, so a
+ * change of the directory mtime stands in for it. This is an approximation: it
+ * fires when a file is created or renamed in (not when its write completes),
+ * and it cannot see changes on filesystems with coarse mtime such as FAT.
+ * Without it, a .ARW that lands after its sibling .JPG was already queued is
+ * never found. */
+static void note_dir_change(void) {
+    static long last_sec = -1, last_nsec = -1;
+    struct stat st;
+    long sec, nsec;
+    if (stat(g_root, &st) != 0) return;
+    sec = (long)st.st_mtime;
+#ifdef __APPLE__
+    nsec = (long)st.st_mtimespec.tv_nsec;
+#else
+    nsec = (long)st.st_mtim.tv_nsec;
+#endif
+    if (last_sec >= 0 && (sec != last_sec || nsec != last_nsec)) ws_note_capture(&g_srv);
+    last_sec = sec;
+    last_nsec = nsec;
+}
+
 /* One maintenance tick: discover new photos, compute CRCs while idle, apply
  * the power state machine. Called between connections and between long-poll
  * slices, so /events wakes as soon as a scan enqueues a new photo. */
 static void maintenance(void *ctx) {
     uint32_t now;
     (void)ctx;
+    note_dir_change();
     now = host_now(0);
     if ((uint32_t)(now - g_srv.last_scan_ms) >= 300u) {
         (void)ws_scan(&g_srv);
