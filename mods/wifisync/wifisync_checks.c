@@ -79,8 +79,20 @@ static int fake_parse(const char *path, uint32_t *index, uint8_t *ext) {
     return 0;
 }
 
+/* Optional dense range of JPG stems [lo, hi], for cases with more files than
+ * FAKE_FILES (queue-full behaviour). Disabled when range_hi == 0. */
+static uint32_t g_range_lo, g_range_hi;
+static fake_file g_range_file;
+
 static fake_file *fake_lookup(uint32_t index, uint8_t ext) {
     uint32_t i;
+    if (g_range_hi && ext == WS_EXT_JPG && index >= g_range_lo && index <= g_range_hi) {
+        g_range_file.used = 1;
+        g_range_file.index = index;
+        g_range_file.ext = WS_EXT_JPG;
+        g_range_file.size = 2000;
+        return &g_range_file;
+    }
     for (i = 0; i < FAKE_FILES; i++)
         if (g_fs.f[i].used && g_fs.f[i].index == index && g_fs.f[i].ext == ext)
             return &g_fs.f[i];
@@ -594,7 +606,35 @@ int ws_run_checks(void) {
     ws_scan(&g_srv);
     chk("discovery_window_finds_5000",
         g_srv.q.head == 1u && g_srv.q.slot[0].index == 5000u);
-    chk("discovery_cursor_advances", g_srv.next_index > 5000u);
+    chk("discovery_cursor_is_stem_after_last", g_srv.next_index == 5001u);
+
+    /* Miss-limit exit (the camera path): the mark is the stem after the last
+     * photo, not past the trailing run of misses. */
+    reset_all();
+    fake_put(1, WS_EXT_JPG, 5000);
+    fake_put(2, WS_EXT_JPG, 5000);
+    fake_put(3, WS_EXT_JPG, 5000);
+    g_srv.next_index = 0;
+    { uint32_t k; for (k = 0; k < 8u && (k == 0u || g_srv.discovering); k++) ws_scan(&g_srv); }
+    chk("discovery_miss_limit_done", g_srv.discovering == 0u && g_srv.q.head == 3u);
+    chk("discovery_miss_limit_cursor", g_srv.next_index == 4u);
+    fake_put(4, WS_EXT_JPG, 5000);
+    ws_scan(&g_srv);
+    chk("discovery_next_stem_found", g_srv.q.head == 4u && g_srv.q.slot[3].index == 4u);
+
+    /* Full queue: probes refused for lack of room count as misses, so the
+     * sweep ends at the 1024-photo cap; the mark must stay at the first
+     * un-queued stem so the rest is drained after an ack. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 1500;
+    g_srv.next_index = 0;
+    { uint32_t k; for (k = 0; k < 64u; k++) ws_scan(&g_srv); }
+    chk("full_queue_stops_at_cap", g_srv.q.head == WS_QUEUE_CAP);
+    chk("full_queue_cursor", g_srv.next_index == WS_QUEUE_CAP + 1u);
+    ws_queue_ack(&g_srv, g_srv.q.head);
+    { uint32_t k; for (k = 0; k < 64u; k++) ws_scan(&g_srv); }
+    chk("full_queue_drains_rest", g_srv.q.head == 1500u);
+    g_range_lo = g_range_hi = 0;
 
     reset_all();
     chk("scan_budget_bounds_work", g_srv.cfg.scan_budget == 128u);

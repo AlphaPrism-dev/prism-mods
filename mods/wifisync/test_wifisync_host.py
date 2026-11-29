@@ -8,7 +8,8 @@ embeds, then runs the real protocol matrix over TCP:
   * full download with size/CRC-32/SHA-256 agreement
   * interrupted transfer resumed with `Range: bytes=<offset>-`
   * POST /ack watermark, duplicate ack, 409 on a wrong size
-  * /events long-poll wake on a new photo
+  * /events long-poll wake on a new photo (and the head advancing)
+  * a .ARW written after its sibling .JPG was queued supersedes the JPG
   * 15-photo mixed burst, no duplicates, every file bit-identical
   * repeated manifest pass adds nothing
 
@@ -142,6 +143,12 @@ def main() -> int:
         check("smart_arw_only", "DSC00002.ARW" in names)
         check("smart_raw_plus_jpg_skips_jpg", "DSC00003.JPG" not in names)
 
+        # The stem right after the last discovered photo must be found: the
+        # discovery sweep's trailing misses must not push the watch window past it.
+        make_photo(card, 4, "JPG", 5500)
+        check("next_stem_after_discovery", bool(wait_until(
+            lambda: "DSC00004.JPG" in manifest_names(), timeout=15)))
+
         st = client.status()
         for key in ("camera_id", "fw", "queue_len", "power_state", "ap_chanspec", "uptime_ms"):
             check(f"status_has_{key}", key in st, repr(st))
@@ -201,6 +208,35 @@ def main() -> int:
         make_photo(card, base, "ARW", 160000)
         t.join(timeout=25)
         check("events_woke", bool(woke.get("r", {}).get("woke")), repr(woke))
+        # The wake can come from the capture notice (events++ in
+        # ws_note_capture) before the scan has queued the photo, so a wake alone
+        # does not prove a new entry: require the head to advance, and let the
+        # scan catch up so the next stems do not collide with this one.
+        check("events_photo_queued", bool(wait_until(
+            lambda: int(client.status()["next_index"]) > base and
+            int(client.status()["queue_head"]) > int(st["queue_head"]), timeout=15)))
+
+        # --- late ARW sibling of an already queued JPG --------------------
+        # The JPG is seen by a scan first; the ARW of the same stem lands later
+        # and must still supersede it. The camera gets the resync from its
+        # capture hook; the host harness approximates it with the directory mtime.
+        st = client.status()
+        late = int(st["next_index"]) + 1
+        make_photo(card, late, "JPG", 6500)
+        late_jpg = f"DSC0{late:04d}.JPG"
+        late_arw = f"DSC0{late:04d}.ARW"
+        check("late_jpg_queued_first", bool(wait_until(
+            lambda: late_jpg in {f["name"] for f in client.manifest_all(0)["files"]}, timeout=15)))
+        # Margin beyond one 300 ms scan tick plus the 300 ms burst quiet window, so
+        # the ARW below is a distinct later write and not part of the same scan.
+        time.sleep(1.0)
+        make_photo(card, late, "ARW", 180000)
+        check("late_arw_queued", bool(wait_until(
+            lambda: late_arw in {f["name"] for f in client.manifest_all(0)["files"]}, timeout=15)))
+        # Re-read: manifest_all() spans several requests, so the snapshot that
+        # first showed the ARW can still carry the JPG fetched one page earlier.
+        names_now = {f["name"] for f in client.manifest_all(0)["files"]}
+        check("late_arw_supersedes_jpg", late_jpg not in names_now, repr(sorted(names_now)))
 
         # --- 15-photo mixed burst ---------------------------------------
         st = client.status()
