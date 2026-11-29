@@ -1,9 +1,29 @@
 #!/bin/bash
 # Build WiFiSync.mod (SMOD v2, ILCE-6400 2.00) on WSL.
-# Usage: build_wsl.sh OUTPUT_DIR
+# Usage: build_wsl.sh OUTPUT_DIR [--target ilce_6400|ilce_6400_8257]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-OUT=${1:?usage: build_wsl.sh OUTPUT_DIR}
+OUT=${1:?usage: build_wsl.sh OUTPUT_DIR [--target ilce_6400|ilce_6400_8257]}
+shift
+TARGET="${MOD_TARGET:-ilce_6400}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --target) TARGET="$2"; shift 2 ;;
+    --target=*) TARGET="${1#*=}"; shift ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+target_defs=()
+if [[ "$TARGET" == "ilce_6400_8257" ]]; then
+  target_defs=(-DTARGET_ILCE6400_8257=1)
+  HOOK_TARGET=0x079bd1a4
+elif [[ "$TARGET" == "ilce_6400" ]]; then
+  HOOK_TARGET=0x079add24
+else
+  echo "Unsupported target: $TARGET (expected ilce_6400 or ilce_6400_8257)" >&2
+  exit 2
+fi
 mkdir -p "$OUT"
 
 MD=mods/wifisync
@@ -14,9 +34,9 @@ common=(-mthumb -mcpu=cortex-a5 -mno-unaligned-access -mfpu=vfpv3-d16 -mfloat-ab
 
 python3 -m tools.research.wifisync_embed --out "$OUT/wifisync_ap_script.h"
 
-arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_core.c" -o "$OUT/wifisync_core.o"
-arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_mod.c"  -o "$OUT/wifisync_mod.o"
-arm-linux-gnueabi-gcc "${common[@]}" -c "$MD/wifisync_hook.S" -o "$OUT/wifisync_hook.o"
+arm-linux-gnueabi-gcc "${common[@]}" "${target_defs[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_core.c" -o "$OUT/wifisync_core.o"
+arm-linux-gnueabi-gcc "${common[@]}" "${target_defs[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_mod.c"  -o "$OUT/wifisync_mod.o"
+arm-linux-gnueabi-gcc "${common[@]}" "${target_defs[@]}" -c "$MD/wifisync_hook.S" -o "$OUT/wifisync_hook.o"
 
 for o in "$OUT/wifisync_core.o" "$OUT/wifisync_mod.o" "$OUT/wifisync_hook.o"; do
   if arm-linux-gnueabi-readelf -rW "$o" | grep -E "R_ARM_(ABS32|GOT|TARGET1|PLT32|JUMP_SLOT|GLOB_DAT|MOV32|PREL31)"; then
@@ -64,7 +84,7 @@ python3 -m tools.research.pack_mod_v2 \
   --bss "$BSS_ALIGNED" \
   --submenu-bss-off 4 \
   --submenu-cfg ws_cfg \
-  --hook "0x079add24:2de9f0410d4600af04464049:ws_capture_hook" \
+  --hook "$HOOK_TARGET:2de9f0410d4600af04464049:ws_capture_hook" \
   --reloc-layout tools/native_camera/mlv2/reference_layout_ilce6400.txt \
   --data-symbol ws_ap_script \
   --submenu-item "Standby Mode:0:Low-Power Wi-Fi|Deep Sleep (BLE)" \

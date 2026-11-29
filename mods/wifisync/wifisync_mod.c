@@ -27,7 +27,11 @@
 /* ---------------------------------------------------------------- addresses */
 
 #define MPR_REF_BASE        0x07144000u
+#ifdef TARGET_ILCE6400_8257
+#define MPR_CON_PUT_WS_OFF  0x008791A4u   /* MprMonCtrl::ConPutWriteStill (public updater, 8.2.5.7) */
+#else
 #define MPR_CON_PUT_WS_OFF  0x00869D24u   /* MprMonCtrl::ConPutWriteStill (live camera) */
+#endif
 #define MPR_REF_CON_PUT_WS  (MPR_REF_BASE + MPR_CON_PUT_WS_OFF + 1u)
 
 #define FSY_REF_BASE        0x04CDE000u
@@ -38,11 +42,19 @@
 #define FSY_FINDFIRST_OFF   0x00019478u
 #define FSY_FINDNEXT_OFF    0x00019634u
 
+#ifdef TARGET_ILCE6400_8257
+/* Pinned identities of the public-updater ILCE-6400 2.00 libraries (Sony CE Linux 8.2.5.7). */
+#define LIBMPR_LEN          12740352u
+#define LIBMPR_FNV4096      0x7A4ED0D1u
+#define LIBFSYS_LEN         411548u
+#define LIBFSYS_FNV4096     0x61E41F02u
+#else
 /* Pinned identities of the live ILCE-6400 2.00 libraries. */
 #define LIBMPR_LEN          12665872u
 #define LIBMPR_FNV4096      0x409F7B77u
 #define LIBFSYS_LEN         411504u
 #define LIBFSYS_FNV4096     0xE1C5B626u
+#endif
 
 /* ------------------------------------------------------------ raw syscalls */
 
