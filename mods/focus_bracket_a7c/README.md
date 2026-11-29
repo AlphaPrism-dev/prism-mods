@@ -36,6 +36,6 @@ SHA-256: `fb6990ad4fb65b8db85ea28b897e0463de45ab9ce009ea466d1c5e342126cd48`
 ## Run in QEMU
 
 ```sh
-cd qemu-a7c
+cd emulators/qemu-a7c
 python3 tools/a7c_panel.py --card none --mod ../mods/focus_bracket_a7c/FocusBracket.mod --env A7C_FRESH=1
 ```
