@@ -193,45 +193,88 @@ static void find_osd_maps(volatile struct live_state *s) {
 
 /* ---------------- Single-page /dev/mem ISP writers ---------------- */
 
-/* Write `n` elements of `sz` bytes at `pa`, splitting at every 4 KiB page boundary because the
- * mapping is one page wide. Out-of-range addresses are refused before any mmap2, so an unset
- * payload field can never map physical page 0 (E0647). */
+/* Write `n` elements of `sz` bytes at `pa`. Start and end must both lie inside the ISP image, and
+ * every page the range touches is mapped before the first byte is stored, so a failed second
+ * mmap2 leaves the table untouched instead of torn. A table is far smaller than one page, so a
+ * range spans at most two pages; anything wider is a mis-packed address and is refused. */
+/* A refused write logs one `write_fail <pa>` line and stores nothing (the callers keep running so
+ * the other tables still apply). */
+static void write_fail(uint32_t pa) {
+    log_line("write_fail", pa);
+}
+
 static void write_table(int fd, uint32_t pa, int n, int sz, const volatile void *src) {
-    if (!pa_in_range(pa) || n <= 0 || sz <= 0) return;
-    uint32_t total = (uint32_t)n * (uint32_t)sz;
-    const volatile uint8_t *from = (const volatile uint8_t *)src;
-    uint32_t done = 0;
-    while (done < total) {
-        uint32_t here = pa + done;
-        uint32_t base = here & ~0xfffu;
-        uint32_t off = here & 0xfffu;
-        uint32_t chunk = 4096u - off;
-        if (chunk > total - done) chunk = total - done;
-        long m = sc6(192, 0, 4096, 3, 1, fd, (long)(base >> 12));
-        if (m < 0 && m > -4096) return;
-        volatile uint8_t *dst = (volatile uint8_t *)(m + off);
-        for (uint32_t i = 0; i < chunk; i++) dst[i] = from[done + i];
-        __asm__ volatile("dsb" ::: "memory");
-        sc3(91, m, 4096, 0);
-        done += chunk;
+    if (!pa_in_range(pa) || n <= 0 || sz <= 0) {
+        write_fail(pa);
+        return;
     }
+    uint32_t total = (uint32_t)n * (uint32_t)sz;
+    if (total > PA_MAX - pa) {
+        write_fail(pa);
+        return;
+    }
+    uint32_t page0 = pa >> 12;
+    if (((pa + total - 1u) >> 12) - page0 > 1u) {
+        write_fail(pa);
+        return;
+    }
+    const volatile uint8_t *from = (const volatile uint8_t *)src;
+    uint32_t first = 4096u - (pa & 0xfffu);
+    if (first > total) first = total;
+    long m0 = sc6(192, 0, 4096, 3, 1, fd, (long)page0);
+    if (m0 < 0 && m0 > -4096) {
+        write_fail(pa);
+        return;
+    }
+    long m1 = 0;
+    if (first < total) {
+        m1 = sc6(192, 0, 4096, 3, 1, fd, (long)(page0 + 1u));
+        if (m1 < 0 && m1 > -4096) {
+            sc3(91, m0, 4096, 0);
+            write_fail(pa);
+            return;
+        }
+    }
+    volatile uint8_t *dst0 = (volatile uint8_t *)(m0 + (pa & 0xfffu));
+    for (uint32_t i = 0; i < first; i++) dst0[i] = from[i];
+    if (first < total) {
+        volatile uint8_t *dst1 = (volatile uint8_t *)m1;
+        for (uint32_t i = first; i < total; i++) dst1[i - first] = from[i];
+        __asm__ volatile("dsb" ::: "memory");
+        sc3(91, m1, 4096, 0);
+    }
+    __asm__ volatile("dsb" ::: "memory");
+    sc3(91, m0, 4096, 0);
 }
 
 static void write_refadr_bytes(int fd, const volatile uint8_t *lut) {
     uint32_t pa = LP->refadr0_pa;
-    if (!pa_in_range(pa)) return;
+    if (!pa_in_range(pa) || 1215u > PA_MAX - pa) {
+        write_fail(pa);
+        return;
+    }
     uint32_t base = pa & ~0xfffu;
     uint32_t off = pa & 0xfffu;
     uint32_t first = 4096u - off;
     if (first > 1215u) first = 1215u;
     long m0 = sc6(192, 0, 4096, 3, 1, fd, (long)(base >> 12));
-    if (m0 < 0 && m0 > -4096) return;
+    if (m0 < 0 && m0 > -4096) {
+        write_fail(pa);
+        return;
+    }
+    long m1 = 0;
+    if (first < 1215u) {
+        m1 = sc6(192, 0, 4096, 3, 1, fd, (long)((base + 4096u) >> 12));
+        if (m1 < 0 && m1 > -4096) {
+            sc3(91, m0, 4096, 0);
+            write_fail(pa);
+            return;
+        }
+    }
     for (uint32_t i = 0; i < first; i++) ((volatile uint8_t *)(m0 + off))[i] = lut ? lut[i] : 0u;
     __asm__ volatile("dsb" ::: "memory");
     sc3(91, m0, 4096, 0);
     if (first < 1215u) {
-        long m1 = sc6(192, 0, 4096, 3, 1, fd, (long)((base + 4096u) >> 12));
-        if (m1 < 0 && m1 > -4096) return;
         for (uint32_t i = first; i < 1215u; i++) ((volatile uint8_t *)m1)[i - first] = lut ? lut[i] : 0u;
         __asm__ volatile("dsb" ::: "memory");
         sc3(91, m1, 4096, 0);
@@ -245,7 +288,11 @@ static void write_refadr_bytes(int fd, const volatile uint8_t *lut) {
 static int oril_header_ok(void) {
     uint32_t want_b8 = LP->oril_b8;
     uint32_t want_bc = LP->oril_bc;
-    if (want_b8 == 0u && want_bc == 0u) return 1;
+    if (want_b8 == 0u && want_bc == 0u) {
+        /* A skeleton packed before the ORIL fields existed: say so instead of passing silently. */
+        log_line("oril_skip", 0u);
+        return 1;
+    }
     int fd = (int)sc3(5, (long)"/dev/mem", 0x101002, 0);
     if (fd < 0) return 0;
     long m = sc6(192, 0, 4096, 3, 1, fd, (long)(ORIL_BASE >> 12));

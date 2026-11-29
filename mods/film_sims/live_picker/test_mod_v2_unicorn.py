@@ -85,6 +85,7 @@ class Harness:
         self.maps_text = MAPS
         self.maps_pos = 0
         self.pages = {}
+        self.refuse_pages = set()  # mmap2 answers -ENOMEM for these physical pages
         code_len = len(code)
         self.code_len = code_len
         self.state = code_len  # __smod_bss starts right after the code
@@ -157,6 +158,10 @@ class Harness:
             page_no = r[5]
             if page_no == 0:
                 raise AssertionError("mmap2 of physical page 0 (E0647)")
+            if page_no in self.refuse_pages:
+                ret = -12  # ENOMEM: the template must leave the table untouched
+                mu.reg_write(A.UC_ARM_REG_R0, ret)
+                return
             if page_no not in self.pages:
                 raise AssertionError(f"mmap2 of unmapped PA page {page_no:#x}")
             addr = PA_PAGE + len(self.mmaps) * 0x1000
@@ -240,6 +245,8 @@ class TestLivePicker(unittest.TestCase):
         h.live_life(1)
         log = "".join(h.log)
         self.assertIn("live_on", log, log)
+        self.assertIn("oril_skip", log, "a payload without ORIL words says so instead of passing silently")
+        self.assertNotIn("write_fail", log, log)
         ec = h.page_bytes(PA["ec"])[PA["ec"] & 0xFFF:][:384]
         self.assertEqual(ec, struct.pack("<96I", *range(96)), "the first look's EC table was written")
 
@@ -308,6 +315,30 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual(second[:376], data[8:], "the remaining 376 bytes go to the next page")
         self.assertEqual(first[:0xFF8], b"\x5a" * 0xFF8)
         self.assertEqual(second[376:], b"\x5a" * (0x1000 - 376))
+
+    def test_end_out_of_range_fails_closed(self):
+        # The start is inside the image but the 384-byte table would end past 0x05000000.
+        h = self.harness()
+        h.set_field("ec_gamma_pa", 0x04FFFFF0)
+        h.live_life(1)
+        log = "".join(h.log)
+        self.assertIn("write_fail 04fffff0", log, log)
+        self.assertNotIn(0x04FFFFF0 >> 12, [page for page, _ in h.mmaps],
+                         "the end-bound check runs before any mmap2")
+
+    def test_second_page_map_failure_leaves_the_table_untouched(self):
+        # A 0x...ff8 start straddles; the second mmap2 fails, so neither page may change.
+        h = self.harness()
+        start = 0x04400FF8
+        h.set_field("ec_gamma_pa", start)
+        low, high = start & ~0xFFF, (start & ~0xFFF) + 0x1000
+        h.page(low)
+        h.page(high)
+        h.refuse_pages.add(high >> 12)
+        h.live_life(1)
+        self.assertIn("write_fail 04400ff8", "".join(h.log))
+        self.assertEqual(h.page_bytes(low), b"\x5a" * 0x1000, "the first page is not touched")
+        self.assertEqual(h.page_bytes(high), b"\x5a" * 0x1000, "and neither is the second")
 
     def test_osd_base_comes_from_the_payload(self):
         h = self.harness()

@@ -80,3 +80,16 @@ python mods/arri_isp/arrivederci/test_mod_unicorn.py artifacts/tests/arrivederci
 Not included yet: the 5×9×9 YCbCr 3D LUT layer (no Movie target located). Encoder range and
 scale are unmeasured. A fully restart-reversible color layer would need a non-backed matrix
 source at recompute time; see E0505, "GOT-redirect feasibility".
+
+### Firmware data is pinned to the captured 8.2.6.0 image
+
+`make_data.py` reads the 8.2.6.0 gamma blocks (`record31-stock.bin` and
+`record31-arri-classic-rec709.bin`, SHA-256 pinned at the top of the script) and the 8.2.6.0
+B8 matrix. A `-DTARGET_A6400_8257` build only changes the physical addresses
+(`GAMMA_PA 0x03e3c9d8`, `CC_TUNING_PA 0x0442d8b8`, `REFADR0_PA 0x04490025`, no B8); it still
+embeds those 8.2.6.0 tables. The content compare in `swap()` keeps that fail-closed — on an
+8.2.5.7 body the stock words differ, so the layer reports `x` and writes nothing — but it is
+not an 8.2.5.7 look. An 8.2.5.7 build needs its own extracted record-31 table (and a B8
+candidate once BM-3.4 maps it); until `make_data.py` grows an 8.2.5.7 source, use the default
+build on the captured image only (E0792).
+

@@ -4,6 +4,10 @@
 # Target split (BM-1.4): the default build is the captured 8.2.6.0 image. Pass
 # EXTRA_DEFS=-DTARGET_A6400_8257 for Sony's retail updater 8.2.5.7 and
 # EXTRA_DEFS=-DTARGET_ILCE6400A for the ILCE-6400A 1.01 reference.
+#
+# The 8.2.5.7 build only moves the physical addresses: make_data.py stays pinned to the 8.2.6.0
+# record-31/B8 tables, so swap()'s content compare refuses it on an 8.2.5.7 body ('x', no write).
+# An 8.2.5.7 look needs its own extracted gamma table first (see README.md and E0792).
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 OUT=$1
