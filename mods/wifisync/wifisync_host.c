@@ -5,6 +5,9 @@
  * Offline only: binds 127.0.0.1, reads one directory, writes nothing.
  */
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1 /* macOS hides INADDR_LOOPBACK under strict POSIX mode */
+#endif
 #include "wifisync_core.h"
 
 #include <errno.h>
