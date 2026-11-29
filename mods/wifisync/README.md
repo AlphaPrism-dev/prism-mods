@@ -95,6 +95,13 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 The PC client resumes with `Range: bytes=<.part size>-`, verifies size + CRC-32,
 renames atomically and only then POSTs the ack.
 
+`X-CRC32` on `/file/<seq>` is the literal `pending` when the server does not
+hold the file's CRC yet and streams the whole file (no `Range`): it computes
+the CRC during that same stream and has it once the last byte is sent. A client
+must not compare the header with `pending`; the reference client then reads the
+CRC from `/manifest?since=<seq-1>` before renaming the `.part` file. Ranged
+requests compute the CRC first and always carry the hex value.
+
 ## Smart Single-Best
 
 One DCF stem (`DSC0xxxx`) produces at most one transfer:
