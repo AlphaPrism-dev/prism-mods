@@ -40,6 +40,8 @@ typedef struct fake_file {
     uint32_t pos;
     uint8_t  ext;
     uint8_t  used;
+    const uint8_t *data;             /* optional real bytes; zeros past data_len */
+    uint32_t data_len;
 } fake_file;
 
 #define FAKE_FILES 16u
@@ -102,7 +104,8 @@ static fake_file *fake_lookup(uint32_t index, uint8_t ext) {
     return 0;
 }
 
-static void fake_put(uint32_t index, uint8_t ext, uint32_t size) {
+static void fake_put_data(uint32_t index, uint8_t ext, uint32_t size,
+                          const uint8_t *data, uint32_t data_len) {
     uint32_t i;
     for (i = 0; i < FAKE_FILES; i++) {
         if (!g_fs.f[i].used) {
@@ -110,9 +113,15 @@ static void fake_put(uint32_t index, uint8_t ext, uint32_t size) {
             g_fs.f[i].index = index;
             g_fs.f[i].ext = ext;
             g_fs.f[i].size = size;
+            g_fs.f[i].data = data;
+            g_fs.f[i].data_len = data_len;
             return;
         }
     }
+}
+
+static void fake_put(uint32_t index, uint8_t ext, uint32_t size) {
+    fake_put_data(index, ext, size, 0, 0);
 }
 
 static int fs_stat(void *ctx, const char *path, uint32_t *size, uint32_t *mtime) {
@@ -156,7 +165,11 @@ static int fs_read(void *ctx, void *handle, void *buf, uint32_t len) {
     if (++g_reads == g_zero_at_read) ws_memset(&g_srv, 0, sizeof(g_srv));   /* the loader at an ON */
     if (f->pos >= f->size) return 0;
     if (len > f->size - f->pos) len = f->size - f->pos;
-    for (i = 0; i < len; i++) out[i] = pattern_byte(f->index, f->pos + i);
+    for (i = 0; i < len; i++) {
+        uint32_t at = f->pos + i;
+        if (f->data) out[i] = (at < f->data_len) ? f->data[at] : 0u;
+        else out[i] = pattern_byte(f->index, at);
+    }
     f->pos += len;
     return (int)len;
 }
@@ -744,6 +757,237 @@ static void run_backfill_checks(void) {
     g_range_lo = g_range_hi = 0;
 }
 
+/* ---------------------------------------------------------- TIFF fixtures */
+/* Synthetic ARW-like files: a TIFF header, IFDs and a fake JPEG, built with
+ * explicit stores (no initialised arrays, so nothing pulls in memcpy). */
+
+#define TIFF_BUF 8192u
+static uint8_t g_tiff[TIFF_BUF];
+static uint8_t g_tiff2[TIFF_BUF];
+static int g_tiff_be;
+
+static void t_put16(uint8_t *p, uint32_t v) {
+    if (g_tiff_be) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+    else { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+}
+
+static void t_put32(uint8_t *p, uint32_t v) {
+    if (g_tiff_be) {
+        p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+    } else {
+        p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+    }
+}
+
+static void t_begin(uint8_t *t, int be, uint32_t ifd0) {
+    ws_memset(t, 0, TIFF_BUF);
+    g_tiff_be = be;
+    t[0] = t[1] = (uint8_t)(be ? 'M' : 'I');
+    t_put16(t + 2, 42);
+    t_put32(t + 4, ifd0);
+}
+
+/* IFD at `off` with `n` entries; entries are written by t_entry(). */
+static void t_ifd(uint8_t *t, uint32_t off, uint32_t n, uint32_t next) {
+    t_put16(t + off, n);
+    t_put32(t + off + 2u + n * 12u, next);
+}
+
+static void t_entry(uint8_t *t, uint32_t off, uint32_t i, uint32_t tag, uint32_t type,
+                    uint32_t count, uint32_t value) {
+    uint8_t *e = t + off + 2u + i * 12u;
+    t_put16(e, tag);
+    t_put16(e + 2, type);
+    t_put32(e + 4, count);
+    if (type == 3u && count == 1u) t_put16(e + 8, value);
+    else t_put32(e + 8, value);
+}
+
+/* IFD with one JPEG pair (and an ImageWidth entry in front of it). */
+static void t_jpeg_ifd(uint8_t *t, uint32_t off, uint32_t jpeg_off, uint32_t jpeg_len, uint32_t next) {
+    t_ifd(t, off, 3, next);
+    t_entry(t, off, 0, 0x0100, 3, 1, 160);
+    t_entry(t, off, 1, 0x0201, 4, 1, jpeg_off);
+    t_entry(t, off, 2, 0x0202, 4, 1, jpeg_len);
+}
+
+/* A fake JPEG body: SOI, a byte pattern, EOI. */
+static void t_jpeg(uint8_t *t, uint32_t off, uint32_t len) {
+    uint32_t i;
+    for (i = 0; i < len; i++) t[off + i] = (uint8_t)(i * 7u + 1u);
+    t[off] = 0xFF; t[off + 1u] = 0xD8;
+    t[off + len - 2u] = 0xFF; t[off + len - 1u] = 0xD9;
+}
+
+static int pv(const uint8_t *t, uint32_t head_len, uint32_t file_size, ws_preview_loc *loc) {
+    loc->offset = loc->length = loc->ifd = 0;
+    return ws_preview_find(t, head_len, file_size, loc);
+}
+
+static void run_preview_parser_checks(void) {
+    ws_preview_loc loc;
+    uint32_t i;
+    const uint32_t big = 40000000u;          /* a 40 MB ARW */
+
+    /* IFD0 holds the preview, as on the A6400 (E0789) and the A7 V samples. */
+    t_begin(g_tiff, 0, 8);
+    t_jpeg_ifd(g_tiff, 8, 5000, 3000, 0);
+    chk("pv_ifd0_preview", pv(g_tiff, 4096, big, &loc) == WS_PV_OK &&
+                           loc.offset == 5000u && loc.length == 3000u && loc.ifd == 8u);
+    chk("pv_head_shorter_than_8", pv(g_tiff, 7, big, &loc) == WS_PV_NOT_TIFF);
+
+    /* IFD0 wins over a larger JPEG in IFD1 (the A7 V keeps a near full-size one in IFD2). */
+    t_jpeg_ifd(g_tiff, 8, 5000, 3000, 200);
+    t_jpeg_ifd(g_tiff, 200, 9000, 900000, 0);
+    chk("pv_ifd0_wins_over_larger", pv(g_tiff, 4096, big, &loc) == WS_PV_OK && loc.offset == 5000u);
+
+    /* Without an IFD0 pair: the largest valid pair under WS_PREVIEW_MAX. */
+    t_begin(g_tiff, 0, 8);
+    t_ifd(g_tiff, 8, 1, 200);
+    t_entry(g_tiff, 8, 0, 0x0100, 3, 1, 6000);
+    t_jpeg_ifd(g_tiff, 200, 9000, 6000, 400);
+    t_jpeg_ifd(g_tiff, 400, 20000, 9000, 600);
+    t_jpeg_ifd(g_tiff, 600, 40000, WS_PREVIEW_MAX + 1u, 0);
+    chk("pv_fallback_largest_under_cap", pv(g_tiff, 4096, big, &loc) == WS_PV_OK &&
+                                         loc.offset == 20000u && loc.ifd == 400u);
+    t_ifd(g_tiff, 8, 1, 600);
+    chk("pv_only_oversized_refused", pv(g_tiff, 4096, big, &loc) == WS_PV_TOO_LARGE);
+
+    /* A SubIFD of IFD0 is searched too. */
+    t_begin(g_tiff, 0, 8);
+    t_ifd(g_tiff, 8, 1, 0);
+    t_entry(g_tiff, 8, 0, 0x014A, 4, 1, 300);
+    t_jpeg_ifd(g_tiff, 300, 7000, 4000, 0);
+    chk("pv_subifd", pv(g_tiff, 4096, big, &loc) == WS_PV_OK && loc.ifd == 300u);
+
+    /* Big-endian TIFF, and a SHORT-typed pair. */
+    t_begin(g_tiff, 1, 8);
+    t_jpeg_ifd(g_tiff, 8, 5000, 3000, 0);
+    chk("pv_big_endian", pv(g_tiff, 4096, big, &loc) == WS_PV_OK && loc.offset == 5000u);
+    t_begin(g_tiff, 0, 8);
+    t_ifd(g_tiff, 8, 2, 0);
+    t_entry(g_tiff, 8, 0, 0x0201, 3, 1, 5000);
+    t_entry(g_tiff, 8, 1, 0x0202, 3, 1, 3000);
+    chk("pv_short_pair", pv(g_tiff, 4096, big, &loc) == WS_PV_OK && loc.length == 3000u);
+
+    /* No pair, an empty pair, a pair with count 2: no preview. */
+    t_begin(g_tiff, 0, 8);
+    t_ifd(g_tiff, 8, 1, 0);
+    t_entry(g_tiff, 8, 0, 0x0100, 3, 1, 6000);
+    chk("pv_no_pair_404", pv(g_tiff, 4096, big, &loc) == WS_PV_NONE);
+    t_jpeg_ifd(g_tiff, 8, 5000, 0, 0);
+    chk("pv_zero_length_404", pv(g_tiff, 4096, big, &loc) == WS_PV_NONE);
+    t_jpeg_ifd(g_tiff, 8, 5000, 3000, 0);
+    t_entry(g_tiff, 8, 1, 0x0201, 4, 2, 5000);
+    chk("pv_count2_ignored", pv(g_tiff, 4096, big, &loc) == WS_PV_NONE);
+
+    /* Not a TIFF. */
+    t_begin(g_tiff, 0, 8);
+    g_tiff[0] = 'X';
+    chk("pv_not_tiff_order", pv(g_tiff, 4096, big, &loc) == WS_PV_NOT_TIFF);
+    t_begin(g_tiff, 0, 8);
+    g_tiff[2] = 43;
+    chk("pv_not_tiff_magic", pv(g_tiff, 4096, big, &loc) == WS_PV_NOT_TIFF);
+
+    /* Offsets past the end of the file (a truncated file). */
+    t_begin(g_tiff, 0, 8);
+    t_jpeg_ifd(g_tiff, 8, 5000, 3000, 0);
+    chk("pv_truncated_file", pv(g_tiff, 4096, 6000, &loc) == WS_PV_OUT_OF_RANGE);
+    t_jpeg_ifd(g_tiff, 8, 0xFFFFF000u, 0x2000u, 0);
+    chk("pv_offset_wraps", pv(g_tiff, 4096, big, &loc) == WS_PV_OUT_OF_RANGE);
+    t_jpeg_ifd(g_tiff, 8, 4, 3000, 0);
+    chk("pv_offset_in_header", pv(g_tiff, 4096, big, &loc) == WS_PV_OUT_OF_RANGE);
+    t_begin(g_tiff, 0, 0x7FFFFFF0u);
+    chk("pv_ifd0_past_eof", pv(g_tiff, 4096, big, &loc) == WS_PV_BAD_IFD);
+    t_begin(g_tiff, 0, 8);
+    t_jpeg_ifd(g_tiff, 8, 5000, 3000, 0);
+    t_ifd(g_tiff, 8, 10, 0);                 /* 10 entries do not fit in 100 bytes */
+    chk("pv_ifd_extent_past_eof", pv(g_tiff, 100, 100, &loc) == WS_PV_BAD_IFD);
+    t_begin(g_tiff, 0, 8);
+    t_ifd(g_tiff, 8, 300, 0);
+    chk("pv_too_many_entries", pv(g_tiff, 4096, big, &loc) == WS_PV_TOO_MANY);
+
+    /* Pointer loops end the walk. */
+    t_begin(g_tiff, 0, 8);
+    t_ifd(g_tiff, 8, 0, 8);
+    chk("pv_self_loop", pv(g_tiff, 4096, big, &loc) == WS_PV_LOOP);
+    t_ifd(g_tiff, 8, 0, 200);
+    t_ifd(g_tiff, 200, 0, 8);
+    chk("pv_two_ifd_loop", pv(g_tiff, 4096, big, &loc) == WS_PV_LOOP);
+    t_jpeg_ifd(g_tiff, 200, 9000, 6000, 8);
+    chk("pv_loop_after_valid_pair_served", pv(g_tiff, 4096, big, &loc) == WS_PV_OK && loc.ifd == 200u);
+
+    /* An IFD past the buffer is skipped, not trusted; a long chain is cut at
+     * WS_PREVIEW_IFDS visits. */
+    t_begin(g_tiff, 0, 8);
+    t_ifd(g_tiff, 8, 0, 5000);
+    chk("pv_ifd_past_buffer_skipped", pv(g_tiff, 4096, big, &loc) == WS_PV_NONE);
+    t_begin(g_tiff, 0, 8);
+    for (i = 0; i < 20u; i++) t_ifd(g_tiff, 8u + i * 8u, 0, 16u + i * 8u);
+    t_jpeg_ifd(g_tiff, 8u + 20u * 8u, 5000, 3000, 0);
+    chk("pv_chain_bounded", pv(g_tiff, 4096, big, &loc) == WS_PV_NONE);
+}
+
+/* /preview over the protocol: valid, inside the header buffer, JPG, broken. */
+static void run_preview_http_checks(void) {
+    ws_conn k;
+#define c g_conn
+    reset_all();
+    t_begin(g_tiff, 0, 8);                   /* JPEG past the 4 KiB header buffer */
+    t_jpeg_ifd(g_tiff, 8, 5000, 3000, 0);
+    t_jpeg(g_tiff, 5000, 3000);
+    t_begin(g_tiff2, 0, 8);                  /* JPEG straddling the buffer end */
+    t_jpeg_ifd(g_tiff2, 8, 3000, 3000, 0);
+    t_jpeg(g_tiff2, 3000, 3000);
+    fake_put_data(70, WS_EXT_ARW, 120000, g_tiff, TIFF_BUF);
+    fake_put(71, WS_EXT_JPG, 5000);
+    fake_put(72, WS_EXT_ARW, 120000);        /* pattern bytes: not a TIFF */
+    fake_put_data(73, WS_EXT_ARW, 120000, g_tiff2, TIFF_BUF);
+    sweep();
+    chk("preview_setup_queued", g_srv.q.head == 4u);
+
+    conn_init(&c, &g_srv, "GET /preview/1 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    {
+        int rc = ws_http_serve(&g_srv, &k);
+        const char *body = resp_body(c.resp);
+        chk("preview_200", rc == 0 && contains(c.resp, "HTTP/1.1 200 OK") &&
+                           contains(c.resp, "Content-Type: image/jpeg"));
+        chk("preview_length", resp_content_length(c.resp) == 3000u);
+        chk("preview_body_exact", body && ws_memcmp(body, g_tiff + 5000, 3000) == 0 &&
+                                  (uint32_t)(c.resp + c.resp_len - body) == 3000u);
+        chk("preview_counted", g_srv.previews_served == 1u);
+    }
+    conn_init(&c, &g_srv, "GET /preview/4 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    {
+        int rc = ws_http_serve(&g_srv, &k);
+        const char *body = resp_body(c.resp);
+        chk("preview_straddling_buffer", rc == 0 && resp_content_length(c.resp) == 3000u && body &&
+                                         ws_memcmp(body, g_tiff2 + 3000, 3000) == 0);
+    }
+    conn_init(&c, &g_srv, "GET /preview/2 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("preview_jpg_404", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "404") &&
+                           contains(c.resp, "not_arw"));
+    conn_init(&c, &g_srv, "GET /preview/3 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("preview_not_tiff_422", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "422") &&
+                                contains(c.resp, "not_tiff"));
+    conn_init(&c, &g_srv, "GET /preview/99 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("preview_unknown_404", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "unknown_seq"));
+    conn_init(&c, &g_srv, "POST /preview/1 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("preview_post_405", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "405"));
+    g_tiff[5000] = 0;                        /* the pair points at something else */
+    conn_init(&c, &g_srv, "GET /preview/1 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("preview_no_soi_422", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "preview_not_jpeg"));
+    chk("preview_leaves_queue", g_srv.q.ack == 0u && ws_queue_pending(&g_srv) == 4u);
+#undef c
+}
+
 /* wifisync.cfg parsing: every kind of line must advance (comments, blank
  * lines and lines without '=' once spun forever inside ws_on()). Returning
  * from each call is itself the termination check. */
@@ -1329,6 +1573,8 @@ int ws_run_checks(void) {
     run_status_progress_checks();
 
     run_backfill_checks();
+    run_preview_parser_checks();
+    run_preview_http_checks();
     run_folder_plan_checks();
 
     run_cfg_checks();

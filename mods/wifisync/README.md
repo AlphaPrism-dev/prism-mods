@@ -98,6 +98,7 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 | `/manifest?since=N` | GET | Bounded page of unacknowledged files (`seq_id`, `name`, `ext`, `size`, `mtime`, `crc32` or `null`) |
 | `/file/<seq>` | GET | Stream with `X-File-Size`, whole-file `X-CRC32`, `Accept-Ranges: bytes`; `Range: bytes=<start>[-<end>]` returns `206` |
 | `/ack/<seq>` | POST | Body `{"size":N,"crc32":"hex"}`; verifies, advances the watermark, idempotent. The size on the card is read again first: a file that changed since it was served (still being written) answers `409` `file_changed`, and the next `/file` sends the whole photo |
+| `/preview/<seq>` | GET | Embedded JPEG of a queued `.ARW` (`image/jpeg`, exact `Content-Length`, `X-Preview-Offset`); `404` for a `.JPG`, an unknown seq or no preview; `422` with an error code for a malformed file; read-only, the queue is not touched |
 
 The PC client resumes with `Range: bytes=<.part size>-`, verifies size + CRC-32,
 renames atomically and only then POSTs the ack.
@@ -108,6 +109,31 @@ the CRC during that same stream and has it once the last byte is sent. A client
 must not compare the header with `pending`; the reference client then reads the
 CRC from `/manifest?since=<seq-1>` before renaming the `.part` file. Ranged
 requests compute the CRC first and always carry the hex value.
+
+## Embedded preview (`/preview/<seq>`)
+
+For the phone's instant preview of a RAW file. A Sony `.ARW` is a TIFF file;
+the mod reads its first 64 KiB, walks the IFDs and streams one embedded JPEG
+in a single forward pass (Fsys has no qualified seek).
+
+Which JPEG: the `JPEGInterchangeFormat` pair (`0x0201`/`0x0202`) of **IFD0**,
+the ARW preview slot (1616x1080 on the A6400 per E0789; also 1616x1080, 218 to
+559 KB, in five ILCE-7M5 files checked locally). Only if IFD0 has no usable
+pair: the largest pair of the IFD0 chain and IFD0's SubIFDs. A pair over
+2 MiB is never chosen, so a near full-size JPEG (the ILCE-7M5 keeps a 2.5 to
+5 MB one in IFD2) is not sent as a preview.
+
+| Answer | When |
+| --- | --- |
+| `200` | the JPEG, exactly `Content-Length` bytes, after its `FF D8` marker was checked |
+| `404` `not_arw` / `unknown_seq` / `no_preview` | a `.JPG` entry, a seq not in the queue, or a TIFF without a pair |
+| `422` `not_tiff` / `bad_ifd` / `ifd_too_many_entries` / `ifd_loop` / `preview_out_of_range` / `preview_too_large` / `preview_not_jpeg` | a malformed or truncated file |
+| `503` `open_failed` / `read_failed` | Fsys refused the read |
+
+Bounds: no heap; the 64 KiB header is read into the existing streaming
+buffer; at most 8 IFDs visited and 256 entries per IFD; every offset and
+length is checked against the header buffer and the file size before use; a
+JPEG must be 4 bytes to 2 MiB. IFDs past the first 64 KiB are skipped.
 
 ## Smart Single-Best
 
