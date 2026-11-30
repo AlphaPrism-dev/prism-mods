@@ -103,7 +103,7 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
         { 0x00008e6cu,   12u, 0x950du, 0x379au },   /* open_plt */
         { 0x00009024u,   12u, 0x2f4eu, 0xfcd3u },   /* close_plt */
       }, 0x00014c20u, 0x00014cacu } },
-    /* 1. ilce6400-fw200-8260: ILCE-6400 FW 2.00, Sony CE Linux 8.2.6.0 (live camera capture) */
+    /* 1. ilce6400-fw200-8260: ILCE-6400 FW 2.00, Sony CE Linux 8.2.6.0 (camera dump) */
     { "ilce6400-fw200-8260", "ilce_6400", "8.2.6.0", "ILCE-6400", "2.00",
       0xb626u, 0xa6c5u,
       { 12665872u, 0x7b77u, 0x409fu },   /* libmpr.so */
@@ -117,7 +117,12 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
         { 0x00019478u,  6u, 0x8eccu, 0xebefu },   /* Fsys_FindFirst */
         { 0x00019634u,  6u, 0xbc6au, 0x3713u },   /* Fsys_FindNext */
       },
-      0u, { 0u, 0u, { { 0u, 0u, 0u, 0u } }, 0u, 0u } },   /* no suspend-hook section */
+      1u, { 0xed01u, 0xab7eu, {   /* im.elf 21820 bytes, SHA-256 ab7eed01e7ac204f... */
+        { 0x000093d8u,   92u, 0x56dfu, 0x30bcu },   /* suspend_fn */
+        { 0x0000bf5eu,   17u, 0x4459u, 0xed5eu },   /* path */
+        { 0x00008e6cu,   12u, 0x950du, 0x379au },   /* open_plt */
+        { 0x00009024u,   12u, 0x2f4eu, 0xfcd3u },   /* close_plt */
+      }, 0x00014c20u, 0x00014cacu } },
     /* 2. ilce6400a-fw101-8276: ILCE-6400A FW 1.01, Sony CE Linux 8.2.7.6 */
     { "ilce6400a-fw101-8276", "ilce_6400a", "8.2.7.6", "ILCE-6400A", "1.01",
       0x59f6u, 0xa6fbu,

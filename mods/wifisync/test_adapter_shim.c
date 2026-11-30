@@ -1545,9 +1545,15 @@ static void t_camera_profiles(void) {
         !strcmp(ws_camera_profiles[0].id, "ilce6400-fw200-8257") &&
         !strcmp(ws_camera_profiles[1].id, "ilce6400-fw200-8260") &&
         !strcmp(ws_camera_profiles[2].id, "ilce6400a-fw101-8276") &&
-        ws_camera_profiles[0].has_suspend == 1u && ws_camera_profiles[1].has_suspend == 0u &&
+        ws_camera_profiles[0].has_suspend == 1u && ws_camera_profiles[1].has_suspend == 1u &&
         ws_camera_profiles[2].has_suspend == 1u);
     /* The camera_id each single-build package derived: 0xA64 | libInfraFsys FNV. */
+    chk("profile_8260_suspend_section_is_8257s_with_its_own_id",
+        !memcmp(ws_camera_profiles[0].suspend.range, ws_camera_profiles[1].suspend.range,
+                sizeof(ws_camera_profiles[0].suspend.range)) &&
+        ws_camera_profiles[0].suspend.open_got == ws_camera_profiles[1].suspend.open_got &&
+        ws_camera_profiles[0].suspend.close_got == ws_camera_profiles[1].suspend.close_got &&
+        (ws_camera_profiles[1].suspend.id_lo | ws_camera_profiles[1].suspend.id_hi << 16) == 0xAB7EED01u);
     chk("profile_camera_ids_as_before",
         (ws_camera_profiles[0].camera_id_lo | ws_camera_profiles[0].camera_id_hi << 16) == 0xA6E41F02u &&
         (ws_camera_profiles[1].camera_id_lo | ws_camera_profiles[1].camera_id_hi << 16) == 0xA6C5B626u &&

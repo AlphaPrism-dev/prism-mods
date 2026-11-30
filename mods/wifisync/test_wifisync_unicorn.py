@@ -33,12 +33,12 @@ Three receipts in one run:
    reports which section the mod would use.
 
 A profile whose files are not given is skipped, which fails the run unless
-`--allow-skip` is given; a profile that records no file hash (8.2.6.0, pinned
-from the live capture) is only noted.
+`--allow-skip` is given; a profile that records no file hash is only noted.
 
 Usage (from the repository root, Python with Unicorn installed):
     python mods/wifisync/test_wifisync_unicorn.py artifacts/tests/wifisync-build \
-        --firmware-dir PATH/fw-ilce6400-2.00-8.2.5.7 --firmware-dir PATH/fw-ilce6400a-1.01-extract
+        --firmware-dir PATH/fw-ilce6400-2.00-8.2.5.7 --firmware-dir PATH/ilce6400-fw200-8260/usr \
+        --firmware-dir PATH/fw-ilce6400a-1.01-extract
     python mods/wifisync/test_wifisync_unicorn.py artifacts/tests/wifisync-build --allow-skip
 """
 from __future__ import annotations

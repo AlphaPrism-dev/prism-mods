@@ -1,7 +1,7 @@
 {
   "schema": "wifisync-camera-profile/1",
   "id": "ilce6400-fw200-8260",
-  "label": "ILCE-6400 FW 2.00, Sony CE Linux 8.2.6.0 (live camera capture)",
+  "label": "ILCE-6400 FW 2.00, Sony CE Linux 8.2.6.0 (camera dump)",
   "identity": {
     "body": "ILCE-6400",
     "firmware": "2.00",
@@ -12,12 +12,12 @@
   "files": {
     "libmpr.so": {
       "size": 12665872,
-      "sha256": null,
+      "sha256": "bb31351cbd546d88e8ff9bef006db75bd1dabfe3d2f67f359f04155cff9ab8af",
       "fnv1a32_first_4096": "0x409f7b77"
     },
     "libInfraFsys.so": {
       "size": 411504,
-      "sha256": null,
+      "sha256": "0cc7cd1f4cce3cbcc4359b3be9781bfb361f8cf828ec53cb703bee4a943e77c9",
       "fnv1a32_first_4096": "0xe1c5b626"
     }
   },
@@ -26,7 +26,7 @@
       "lib": "libmpr.so",
       "value": "0x00869d24",
       "found_by": [
-        "pinned"
+        "name"
       ],
       "symbol": "_ZNK10MprMonCtrl16ConPutWriteStillEPN5MprIf13Cb_WriteStillE",
       "patch": {
@@ -39,7 +39,7 @@
       "lib": "libInfraFsys.so",
       "value": "0x0001bf84",
       "found_by": [
-        "pinned"
+        "name"
       ],
       "symbol": "Fsys_Open",
       "identity": {
@@ -51,7 +51,7 @@
       "lib": "libInfraFsys.so",
       "value": "0x00018588",
       "found_by": [
-        "pinned"
+        "name"
       ],
       "symbol": "Fsys_Read",
       "identity": {
@@ -63,7 +63,7 @@
       "lib": "libInfraFsys.so",
       "value": "0x00018388",
       "found_by": [
-        "pinned"
+        "name"
       ],
       "symbol": "Fsys_Close",
       "identity": {
@@ -75,7 +75,7 @@
       "lib": "libInfraFsys.so",
       "value": "0x0001a544",
       "found_by": [
-        "pinned"
+        "name"
       ],
       "symbol": "Fsys_Stat",
       "identity": {
@@ -87,7 +87,7 @@
       "lib": "libInfraFsys.so",
       "value": "0x00019478",
       "found_by": [
-        "pinned"
+        "name"
       ],
       "symbol": "Fsys_FindFirst",
       "identity": {
@@ -99,7 +99,7 @@
       "lib": "libInfraFsys.so",
       "value": "0x00019634",
       "found_by": [
-        "pinned"
+        "name"
       ],
       "symbol": "Fsys_FindNext",
       "identity": {
@@ -108,10 +108,71 @@
       }
     }
   },
-  "suspend_hook": null,
+  "suspend_hook": {
+    "im_elf": {
+      "size": 21820,
+      "sha256": "ab7eed01e7ac204f555298bdfd13c0ffa89b34d1f1cd399bd74ad734ede8d93e",
+      "type": "ET_EXEC",
+      "first_load": "0x00008000"
+    },
+    "log_id": 2877222145,
+    "ranges": [
+      {
+        "name": "suspend_fn",
+        "addr": "0x000093d8",
+        "len": 92,
+        "fnv1a32": "0x30bc56df"
+      },
+      {
+        "name": "path",
+        "addr": "0x0000bf5e",
+        "len": 17,
+        "fnv1a32": "0xed5e4459"
+      },
+      {
+        "name": "open_plt",
+        "addr": "0x00008e6c",
+        "len": 12,
+        "fnv1a32": "0x379a950d"
+      },
+      {
+        "name": "close_plt",
+        "addr": "0x00009024",
+        "len": 12,
+        "fnv1a32": "0xfcd32f4e"
+      }
+    ],
+    "got": {
+      "open": "0x00014c20",
+      "close": "0x00014cac"
+    },
+    "evidence": {
+      "suspend_fn_bounds": ".ARM.exidx",
+      "path_load": "0x000093e2",
+      "open_call": "0x000093e4",
+      "plt_calls": [
+        "close",
+        "open",
+        "write"
+      ],
+      "written": [
+        "warm",
+        "mem"
+      ],
+      "caller": {
+        "call_site": "0x00009c60",
+        "function": "0x00009a5c",
+        "case": "0x00009c48",
+        "message": "0x0092014f"
+      },
+      "direct_callers": 1,
+      "function_pointers": 0,
+      "superset_artefacts": 0
+    }
+  },
   "notes": [
-    "The 8.2.6.0 files are not in this repository: every value here is the one wifisync_mod.c and wifisync_hook.S pinned for TARGET ilce_6400 (live ILCE-6400 2.00 libraries, E0261 capture), unchanged ('found_by': pinned); the Fsys offsets and identity bytes were the same constants as 8.2.5.7. Run 'tools/wifisync_hook_profile.py verify' on an 8.2.6.0 firmware folder to check them.",
-    "No im.elf of 8.2.6.0 has been analysed: no suspend-hook section. The mod tries the other profiles' sections on this body and runs without the suspend hook when none matches."
+    "Recomputed from a read-only ILCE-6400 2.00 dump (system version 38111_06.2021081003). Every library value equals the one wifisync_mod.c and wifisync_hook.S pinned for TARGET ilce_6400 before camera profiles (live capture, E0261).",
+    "Its im.elf differs from the 8.2.5.7 one but has the same suspend writer, path, PLT stubs and GOT words (same addresses and hashes as ilce6400-fw200-8257's section)."
   ],
   "tool": {
     "name": "tools/wifisync_hook_profile.py",
@@ -121,6 +182,14 @@
     "files: libmpr.so and libInfraFsys.so, size, SHA-256 and 32-bit FNV-1a of the first 4096 bytes, the fingerprint the mod reads from /usr/lib at ON. The first profile with both fingerprints is used; with none, ON is refused.",
     "sites, WiFiSync.CON_PUT: MprMonCtrl::ConPutWriteStill, the exported .dynsym symbol, else the 12 replayed bytes as a pattern with byte 10 (the ldr offset) wild, unique match only. patch: its 12 bytes, which must be the ones the trampoline replays; literal_word: the raw file word its 'ldr r1, [pc, #imm]' reads, which the trampoline loads in its place.",
     "sites, WiFiSync.FSYS_*: Fsys_Open, Fsys_Read, Fsys_Close, Fsys_Stat, Fsys_FindFirst, Fsys_FindNext, exported .dynsym symbols, else their identity bytes as a pattern, unique match only. identity: the bytes the mod hashes at each entry before calling it.",
-    "Site values are offsets from the library's load base (first PT_LOAD at 0), without the Thumb bit. The profile holds sizes, offsets, one pointer-sized literal and hashes, never code bytes. Field names follow tools/fw_profiles where both describe the same thing."
+    "Site values are offsets from the library's load base (first PT_LOAD at 0), without the Thumb bit. The profile holds sizes, offsets, one pointer-sized literal and hashes, never code bytes. Field names follow tools/fw_profiles where both describe the same thing.",
+    "Every occurrence of the bytes 'power/state' in the file is listed; the candidates are the NUL-terminated '/sys/power/state' strings inside a loaded segment.",
+    "References to a candidate address S are searched exhaustively in all loaded bytes and all executable sections: (1) every 32-bit little-endian word equal to S at any byte offset of a loaded segment; (2) a Thumb decode at every 2-byte offset (superset disassembly): LDR/LDRD literal whose word is S, ADR (16- and 32-bit), MOVW (+MOVT), MOV.W/MVN immediates, and ADD Rd, PC; (3) an ARM decode at every 4-byte offset: LDR/LDRD literal, ADR (ADD/SUB Rd, PC, #imm), MOVW (+MOVT), MOV/MVN immediates, and ADD Rd, PC, Rm.",
+    "An ADD Rd, PC is resolved from the LDR literal or MOVW/MOVT that sets Rd in the 12 instructions before it; when none is found, the constant it would need (S - PC) is searched as a word at every byte offset and as a MOVW immediate: absent means the add cannot reach S.",
+    "Every hit must sit in one function, the suspend function, whose bounds come from .ARM.exidx (start of its entry to the start of the next). A hit elsewhere that is not on an instruction boundary of a linear sweep of its function is listed as a superset artefact; any other hit means the function is not the only one and no profile is written.",
+    "The suspend function is swept linearly (literal-pool words referenced by its own PC loads are skipped). S must be loaded into r0 and open@plt called next, with no branch, call or other write to r0 in between; write@plt and close@plt must follow.",
+    "PLT stubs are decoded (add ip, pc, #a; add ip, ip, #b; ldr pc, [ip, #c]!, optional Thumb veneer bx pc; nop): the GOT word they jump through must be the R_ARM_JUMP_SLOT of the same symbol in .rel.plt.",
+    "Callers of the suspend function: Thumb BL and ARM BLX at every offset, words equal to its address with the Thumb bit. The upm message of each direct call is the literal compared (LDR rA, =M; CMP rB, rA) closest before it.",
+    "Each range the mod checks is hashed with 32-bit FNV-1a, the hash the mod computes at ON. The profile holds addresses, lengths and hashes only, never firmware bytes."
   ]
 }
