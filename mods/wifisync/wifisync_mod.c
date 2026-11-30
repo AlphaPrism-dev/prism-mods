@@ -797,7 +797,7 @@ static int run_ap(const char *action) {
     }
     if (pid < 0) {
         WS_STATE->srv.ap_rc = 255u;
-        return -1;
+        return 255;
     }
     ops.ctx = rc_path;
     ops.poll_exit = child_poll_exit;
@@ -813,7 +813,7 @@ static int run_ap(const char *action) {
     if (rc == WS_WAIT_TIMED_OUT) platform_log("ap_timeout", ap_cap_ms(action));
     if (rc == WS_WAIT_LOST) platform_log("ap_rc_unknown", 0);
     platform_log("ap_rc", rc);
-    return rc == 0 ? 0 : -1;
+    return (int)rc;     /* ap.sh's code, 124 timed out, 125 unknown, 126 stopped, 255 no fork */
 }
 
 static int wlan_mods_loaded(void) {
