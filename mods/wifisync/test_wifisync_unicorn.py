@@ -328,7 +328,14 @@ def verify_mod() -> None:
     patch = bytes.fromhex(str(hook["tmpl_hex"]))
     check("hook_template_jump", patch[:4] == b"\xdf\xf8\x04\xf0"
           or patch[:6] == b"\x00\xbf\xdf\xf8\x00\xf0", patch.hex())
-    check("mod_size_under_64k", len(blob) < 65536, str(len(blob)))
+    # Mod Loader v2's only size bound on an SMOD v2 file is code + bss <= 1 MiB
+    # (tools/native_camera/mlv2/core.c, parse_mod; checked above), and the
+    # phone's installer applies the same bound. The 64 KiB of MLV2_CORE_MAX
+    # (mlv2.h) caps the loader's own core image, not a mod. This cap only keeps
+    # code growth visible: 128 KiB of file next to this line's bss (about
+    # 315 KiB) still leaves more than 550 KiB of the loader's 1 MiB.
+    check("mod_size_under_128k", len(blob) < 128 * 1024 and len(blob) + info.bss_size <= 1024 * 1024,
+          f"{len(blob)} (+ bss {info.bss_size})")
 
     # SMNU trailer follows header + hooks + code + RLC1.
     reloc_len = 8 + 1 * 32 + 1 * 4 + 4
