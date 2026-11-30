@@ -29,6 +29,7 @@ Run from the repository root:
 """
 from __future__ import annotations
 
+import calendar
 import hashlib
 import http.client
 import json
@@ -342,6 +343,7 @@ def main() -> int:
         run_big_folder(server_exe, ("--list-max", "1024", "--list-shuffle", "7"), "shuffled")
         run_cfg(server_exe)
         run_cfg_values(server_exe)
+        run_catalog(server_exe)
         run_adapter_shim()
         _write_receipt(tmp, port, proc, state)
         failures = [c for c in CHECKS if not c["pass"]]
@@ -957,6 +959,216 @@ def run_preview(server_exe: Path) -> None:
         check("preview_file_route_intact", status == 200 and body == valid.read_bytes())
     finally:
         srv.close()
+
+
+def exif_jpeg(thumb_len: int, body_len: int) -> tuple[bytes, int, bytes]:
+    """A JPEG with an EXIF APP1 segment whose IFD1 holds a thumbnail, like a
+    camera JPEG (DCF puts a 160x120 thumbnail there). Returns the file, the
+    thumbnail's file offset and the thumbnail."""
+    thumb = fake_jpeg(thumb_len)
+    tiff = bytearray(b"II*\x00" + struct.pack("<I", 8))
+    tiff += struct.pack("<H", 1) + struct.pack("<HHII", 0x0110, 2, 4, 0) + struct.pack("<I", 26)   # IFD0 -> IFD1
+    tiff += struct.pack("<H", 2) + struct.pack("<HHII", 0x0201, 4, 1, 64) + struct.pack("<HHII", 0x0202, 4, 1, thumb_len)
+    tiff += struct.pack("<I", 0)
+    tiff += bytes(64 - len(tiff)) + thumb
+    app1 = b"Exif\x00\x00" + bytes(tiff)
+    head = b"\xff\xd8" + b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    head += b"\xff\xe1" + struct.pack(">H", len(app1) + 2) + app1
+    thumb_off = len(head) - len(thumb)
+    data = head + b"\xff\xda\x00\x02" + bytes((i * 11 + 3) & 0xFF for i in range(body_len)) + b"\xff\xd9"
+    return data, thumb_off, thumb
+
+
+def _catalog_all(port: int, limit: int, after: str = "") -> tuple[list[tuple[str, str]], int, list[dict], str]:
+    """Every page from `after` to the end: the keys in order, the pages, the entries, the last next."""
+    keys: list[tuple[str, str]] = []
+    entries: list[dict] = []
+    pages = 0
+    for _ in range(400):
+        status, _, body = _get(port, f"/catalog?after={after}&limit={limit}")
+        if status != 200:
+            raise AssertionError(f"/catalog after={after} -> {status} {body[:120]!r}")
+        page = json.loads(body)
+        pages += 1
+        for f in page["files"]:
+            keys.append((f["folder"], f["name"]))
+            entries.append(f)
+        after = page["next"]
+        if page["done"]:
+            break
+    return keys, pages, entries, after
+
+
+def run_catalog(server_exe: Path) -> None:
+    """The card catalog over TCP on a directory tree: pages of a 3,000-photo
+    folder in a stable order, a folder appearing, names refused, /cfile with
+    Range and CRC, previews by name, the queue routes untouched."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-catalog-"))
+    card = tmp / "card"
+    big = card / "DCIM" / "100MSDCF"
+    big.mkdir(parents=True)
+    (card / "DCIM" / "101MSDCF").mkdir()
+    (card / "MODS").mkdir()
+    (card / "MODS" / "WIFISYNC.CFG").write_text("psk=secret-of-the-owner\n")
+    expected: set[tuple[str, str]] = set()
+    for i in range(1, 2001):                         # 2,000 .JPG
+        (big / f"DSC0{i:04d}.JPG").write_bytes(bytes((i * 7 + k) & 0xFF for k in range(1100)))
+        expected.add(("100MSDCF", f"DSC0{i:04d}.JPG"))
+    for i in range(2, 2002, 2):                      # 1,000 .ARW, sparse
+        with open(big / f"DSC0{i:04d}.ARW", "wb") as fh:
+            fh.write(b"II*\x00\x08\x00\x00\x00")
+            fh.truncate(100_001 + i)
+        expected.add(("100MSDCF", f"DSC0{i:04d}.ARW"))
+    # Entries no catalog lists: a short name, a long one, a .MP4, a folder, a
+    # file still being written, a non-DCF folder with a photo in it.
+    for name in ("DSC0001.JPG", "DSC000001.JPG", "DSC09990.MP4", "NOTES.TXT"):
+        (big / name).write_bytes(b"x" * 5000)
+    (big / "DSC09991.JPG").write_bytes(b"x" * 100)
+    (big / "SUB").mkdir()
+    (card / "DCIM" / "MISC").mkdir()
+    (card / "DCIM" / "MISC" / "DSC00001.JPG").write_bytes(b"x" * 5000)
+    small = card / "DCIM" / "101MSDCF"
+    jpg, thumb_off, thumb = exif_jpeg(600, 40_000)
+    (small / "DSC00001.JPG").write_bytes(jpg)
+    arw = make_arw(small, 2, 300_000, [(8, (5000, 3000), 0)], [(5000, 3000)])
+    (small / "DSC00003.JPG").write_bytes(fake_jpeg(5000))           # no EXIF
+    ro = small / "DSC00004.JPG"
+    ro.write_bytes(bytes(range(256)) * 20)
+    os.chmod(ro, 0o444)
+    stamp = calendar.timegm((2026, 11, 30, 10, 34, 56, 0, 0, 0))
+    os.utime(ro, (stamp, stamp))
+    expected |= {("101MSDCF", "DSC00001.JPG"), ("101MSDCF", "DSC00002.ARW"),
+                 ("101MSDCF", "DSC00003.JPG"), ("101MSDCF", "DSC00004.JPG")}
+    log = open(tmp / "server.log", "a", encoding="utf-8")
+    port = free_port()
+    proc = subprocess.Popen([str(server_exe), "--card", str(card), "--port", str(port), "--duration", "180"],
+                            stdout=log, stderr=subprocess.STDOUT)
+    try:
+        check("catalog_server_up", bool(wait_until(lambda: _probe(port), timeout=10)))
+        st0 = json.loads(_get(port, "/status")[2])
+        check("catalog_status_flag", st0.get("catalog") == 1, repr({k: st0.get(k) for k in ("catalog",)}))
+
+        keys, pages, entries, last = _catalog_all(port, 500)
+        check("catalog_every_photo_once", set(keys) == expected and len(keys) == len(expected),
+              f"{len(keys)} listed, {len(expected)} expected, extra {sorted(set(keys) - expected)[:3]}, "
+              f"missing {sorted(expected - set(keys))[:3]}")
+        check("catalog_folder_then_name_order", keys == sorted(keys))
+        check("catalog_pages_of_500", pages == (len(expected) + 499) // 500, str(pages))
+        again, _, _, _ = _catalog_all(port, 137)
+        check("catalog_stable_across_page_sizes", again == keys)
+        by_key = {(e["folder"], e["name"]): e for e in entries}
+        e_ro = by_key[("101MSDCF", "DSC00004.JPG")]
+        check("catalog_entry_fields", e_ro == {"folder": "101MSDCF", "name": "DSC00004.JPG", "ext": "JPG",
+                                               "size": 5120, "date": "2026-11-30T10:34:56", "protected": True},
+              repr(e_ro))
+        e_arw = by_key[("100MSDCF", "DSC02000.ARW")]
+        check("catalog_arw_entry", e_arw["ext"] == "ARW" and e_arw["size"] == 102_001 and
+              e_arw["protected"] is False and isinstance(e_arw["date"], str), repr(e_arw))
+        status, _, body = _get(port, "/catalog?limit=500")
+        page = json.loads(body)
+        check("catalog_page_time_3000_entries", status == 200 and page["ms"] < 6000 and page["seen"] >= 3000,
+              f"{page['ms']} ms, seen {page['seen']}")
+        status, _, body = _get(port, f"/catalog?after={last}")
+        page = json.loads(body)
+        check("catalog_after_past_end", status == 200 and page["files"] == [] and page["done"] is True and
+              page["next"] == last, repr(page))
+        status, _, body = _get(port, "/catalog?after=100MSDCF&limit=10")
+        check("catalog_after_whole_folder", json.loads(body)["files"][0]["folder"] == "101MSDCF")
+
+        # A folder appears behind the cursor's folder: the rest of the sweep lists it.
+        status, _, body = _get(port, "/catalog?limit=500")
+        cursor = json.loads(body)["next"]
+        newf = card / "DCIM" / "102MSDCF"
+        newf.mkdir()
+        for i in range(1, 6):
+            (newf / f"DSC0{i:04d}.JPG").write_bytes(b"\xff\xd8" + b"y" * 3000)
+        rest, _, _, _ = _catalog_all(port, 500, cursor)
+        check("catalog_new_folder_listed", rest[-5:] == [("102MSDCF", f"DSC0{i:04d}.JPG") for i in range(1, 6)] and
+              keys[:500] + rest == sorted(set(keys) | {("102MSDCF", f"DSC0{i:04d}.JPG") for i in range(1, 6)}),
+              repr(rest[-6:]))
+
+        # Names: only A:/DCIM/<DCF folder>/<DCF name>; nothing else is reached.
+        bad = ["/cfile/../MODS/WIFISYNC.CFG", "/cfile/100MSDCF/../../MODS/WIFISYNC.CFG",
+               "/cfile/..%2F..%2FMODS%2FWIFISYNC.CFG", "/cfile/%2e%2e/%2e%2e/MODS/WIFISYNC.CFG",
+               "/cfile/MODS/WIFISYNC.CFG", "/cfile/100MSDCF/DSC00001LONGNAME.JPG",
+               "/cfile/100MSDCF/DSC00001.JPG.", "/cfile/100MSDCF/DSC00001.JPG/../x",
+               "/cfile/A:/MODS/WIFISYNC.CFG", "/cfile//etc/passwd", "/cfile/100MSDCF/NOTES.TXT",
+               "/cfile/MISC0000/DSC00001.JPG", "/cpreview/../MODS/WIFISYNC.CFG",
+               "/cinfo/100MSDCF/DSC0001.JPG", "/cfile/100MSDCF/DSC%200001.JPG", "/cfile/100MSDCF\\DSC00001.JPG"]
+        answers = []
+        for path in bad:
+            st, _, b = _get(port, path)
+            answers.append((path, st, b))
+        refused = all(st == 400 and b"bad_path" in b for _, st, b in answers)
+        check("catalog_names_refused", refused, repr([(p, s) for p, s, _ in answers if s != 400]))
+        check("catalog_secret_never_served", all(b"secret-of-the-owner" not in b for _, _, b in answers))
+        st, _, b = _get(port, "/cfile/MISC0000/DSC00001.JPG")
+        check("catalog_non_dcf_folder_refused", st == 400)
+
+        # /cfile: whole file, CRC pending then /cinfo; Range resume and bounds.
+        src = (big / "DSC00010.JPG").read_bytes()
+        st, hdr, body = _get(port, "/cfile/100MSDCF/DSC00010.JPG")
+        check("cfile_whole", st == 200 and body == src and hdr.get("x-file-size") == str(len(src)) and
+              hdr.get("x-crc32") == "pending" and hdr.get("accept-ranges") == "bytes", repr(hdr))
+        info = json.loads(_get(port, "/cinfo/100MSDCF/DSC00010.JPG")[2])
+        crc = format(zlib.crc32(src) & 0xFFFFFFFF, "08x")
+        check("cinfo_crc_of_stream", info == {"folder": "100MSDCF", "name": "DSC00010.JPG", "ext": "JPG",
+                                              "size": len(src), "crc32": crc}, repr(info))
+        st, hdr, body = _get_range(port, "/cfile/100MSDCF/DSC00010.JPG", "bytes=600-")
+        check("cfile_range_resume", st == 206 and body == src[600:] and hdr.get("x-crc32") == crc and
+              hdr.get("content-range") == f"bytes 600-{len(src) - 1}/{len(src)}", repr(hdr))
+        st, hdr, body = _get_range(port, "/cfile/101MSDCF/DSC00002.ARW", "bytes=1000-")
+        whole = arw.read_bytes()
+        info = json.loads(_get(port, "/cinfo/101MSDCF/DSC00002.ARW")[2])
+        check("cfile_resume_one_pass_crc", st == 206 and body == whole[1000:] and hdr.get("x-crc32") == "pending" and
+              info["crc32"] == format(zlib.crc32(whole) & 0xFFFFFFFF, "08x"), repr(info))
+        st, hdr, body = _get_range(port, "/cfile/100MSDCF/DSC00011.JPG", "bytes=10-19")
+        check("cfile_bounded_range", st == 206 and body == (big / "DSC00011.JPG").read_bytes()[10:20])
+        info = json.loads(_get(port, "/cinfo/100MSDCF/DSC00011.JPG")[2])
+        check("cinfo_null_until_read", info["crc32"] is None, repr(info))
+        info = json.loads(_get(port, "/cinfo/100MSDCF/DSC00011.JPG?crc=1")[2])
+        check("cinfo_crc_on_demand", info["crc32"] == crc32_file(big / "DSC00011.JPG"), repr(info))
+        st, hdr, _ = _get_range(port, "/cfile/100MSDCF/DSC00011.JPG", "bytes=1100-")
+        check("cfile_range_416", st == 416 and hdr.get("content-range") == "bytes */1100", str(st))
+        st, _, b = _get(port, "/cfile/100MSDCF/DSC09999.JPG")
+        check("cfile_absent_404", st == 404 and b"not_found" in b)
+        st, _, body = _get(port, "/cfile/101msdcf/dsc00004.jpg")
+        check("cfile_case_folded", st == 200 and body == ro.read_bytes())
+
+        # Previews by name.
+        st, hdr, body = _get(port, "/cpreview/101MSDCF/DSC00002.ARW")
+        check("cpreview_arw", st == 200 and body == whole[5000:8000] and hdr.get("x-preview-offset") == "5000",
+              f"{st} {hdr.get('x-preview-offset')}")
+        st, hdr, body = _get(port, "/cpreview/101MSDCF/DSC00001.JPG")
+        check("cpreview_jpg_exif_thumbnail", st == 200 and body == thumb and
+              hdr.get("x-preview-offset") == str(thumb_off) and hdr.get("content-type") == "image/jpeg",
+              f"{st} {hdr.get('x-preview-offset')} {len(body)}")
+        st, _, body = _get(port, "/cpreview/101MSDCF/DSC00003.JPG")
+        check("cpreview_jpg_without_exif_404", st == 404 and b"no_preview" in body, f"{st} {body!r}")
+
+        # The queue routes are as they were.
+        st1 = json.loads(_get(port, "/status")[2])
+        m = json.loads(_get(port, "/manifest?since=0")[2])
+        check("catalog_leaves_queue", st1["ack"] == 0 and m["files"] and "seq_id" in m["files"][0] and
+              st1["catalog_pages"] > 0 and st1["cfiles_served"] >= 4 and st1["cpreviews_served"] == 2,
+              repr({k: st1[k] for k in ("ack", "catalog_pages", "cfiles_served", "cpreviews_served")}))
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        log.close()
+
+
+def _get_range(port: int, path: str, rng: str) -> tuple[int, dict, bytes]:
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request("GET", path, headers={"Range": rng})
+    r = c.getresponse()
+    body = r.read()
+    headers = {k.lower(): v for k, v in r.getheaders()}
+    c.close()
+    return r.status, headers, body
 
 
 def _probe(port: int) -> bool:
