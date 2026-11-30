@@ -298,7 +298,9 @@ static int host_list_dir(void *ctx, const char *dir, void (*each)(void *arg, con
     struct dirent *e;
     (void)ctx; (void)dir;
     if (!d) return -1;
-    while (n < 12000u && (e = readdir(d)) != 0) snprintf(names[n++], 64, "%s", e->d_name);
+    /* "%.63s": a longer name is cut as before; gcc refuses a bare "%s" here
+     * (-Werror=format-truncation, d_name can hold 255 bytes). */
+    while (n < 12000u && (e = readdir(d)) != 0) snprintf(names[n++], 64, "%.63s", e->d_name);
     closedir(d);
     qsort(names, n, 64, name_cmp);
     if (g_list_shuffle) {
