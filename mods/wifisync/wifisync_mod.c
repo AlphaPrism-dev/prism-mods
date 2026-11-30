@@ -782,7 +782,15 @@ static void child_kill_group(void *ctx, int pid) {
     (void)sc3(SYS_kill, pid, 9, 0);
 }
 
-static void child_sleep_ms(void *ctx, uint32_t ms) { (void)ctx; delay_ms(ms); }
+static void child_sleep_ms(void *ctx, uint32_t ms) {
+    (void)ctx;
+    /* An ap.sh call on the worker (a recovery: up to 40 s) is the worker
+     * looking too, without the hook (see off_sleep_why); not OFF's own waits
+     * on the menu thread. */
+    if (WS_STATE->hook_unavail && (uint32_t)sc3(224 /*SYS_gettid*/, 0, 0, 0) == WS_STATE->worker_tid &&
+        !clocks_jumped()) alive_stamp();
+    delay_ms(ms);
+}
 
 /* One result file per action (/tmp_bt/wifisync/ap.<action>.rc), so a call
  * from the menu thread and one from the worker never share it. */
@@ -1478,8 +1486,9 @@ static uint32_t off_sleep_why(void) {
     uint32_t k = kmsg_sdio_fail_ms();
     if (clocks_jumped()) return WS_DEAD_WAKE;
     if (k && k != WS_STATE->kmsg_seen) return WS_DEAD_KMSG;
-    if ((uint32_t)(platform_now() - WS_STATE->alive_mono) > WS_SLEEP_MIN_MS ||
-        (uint32_t)(clock_ms(0, 0) - WS_STATE->alive_real) > WS_SLEEP_MIN_MS) return WS_DEAD_UNSEEN;
+    /* The age of the last look on the monotonic clock only: the real-time
+     * clock moves when the date is set (a sleep it shows is clocks_jumped). */
+    if ((uint32_t)(platform_now() - WS_STATE->alive_mono) > WS_SLEEP_MIN_MS) return WS_DEAD_UNSEEN;
     return 0;
 }
 
@@ -2013,6 +2022,7 @@ static void ws_worker(void) {
      * closes this one, whatever WS_STATE->listen_fd holds later. */
     int lfd = WS_STATE->listen_fd;
     uint32_t last_health_ms = 0, last_mono = platform_now(), last_wall = platform_sleep_clock_ms();
+    uint32_t last_real = clock_ms(0 /*CLOCK_REALTIME*/, 0);
     uint32_t session = WS_STATE->session;
     WS_STATE->worker_tid = (uint32_t)sc3(224 /*SYS_gettid*/, 0, 0, 0);
     WS_STATE->worker_running = 1;
@@ -2040,12 +2050,20 @@ static void ws_worker(void) {
     }
     while (!WS_STATE->stop_flag && session && WS_STATE->session == session) {
         uint32_t beat = platform_now(), wall = platform_sleep_clock_ms(), wake_gen;
+        uint32_t real = clock_ms(0, 0);
+        int32_t gap = (int32_t)((wall - last_wall) - (beat - last_mono));
         int woke = 0;
         WS_STATE->srv.worker_beat_ms = beat - WS_STATE->srv.start_ms;
+        /* Without the hook the real-time clock counts too: on the one sleep
+         * logged with a mod the sleep clock showed no gap. A date set
+         * forward then reads as a sleep (Wi-Fi off until a restart). */
+        if (WS_STATE->hook_unavail && (int32_t)((real - last_real) - (beat - last_mono)) > gap)
+            gap = (int32_t)((real - last_real) - (beat - last_mono));
+        last_real = real;
         /* The sleep clock ran ahead of the monotonic one: the camera slept. */
-        if (last_wall && wall && (int32_t)((wall - last_wall) - (beat - last_mono)) > 5000) {
+        if (last_wall && wall && gap > 5000) {
             woke = 1;
-            platform_log("wake_detected", (wall - last_wall) - (beat - last_mono));
+            platform_log("wake_detected", (uint32_t)gap);
         }
         last_mono = beat;
         last_wall = wall;

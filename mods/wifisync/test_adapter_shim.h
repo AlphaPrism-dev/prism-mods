@@ -42,6 +42,7 @@ typedef struct shim_call { int nr, a, b, c; } shim_call;
 typedef struct shim_state {
     uint32_t   now_ms, slept_ms, sleeps, sleeps_100ms;
     uint32_t   boot_extra_ms;    /* CLOCK_BOOTTIME runs this far ahead: the camera slept */
+    uint32_t   real_extra_ms;    /* CLOCK_REALTIME this far ahead (mod 2^32: back with a wrap) */
     uint32_t   busy_from, max_busy_ms;   /* clock at the last sleep's end; longest stretch between sleeps */
     uint32_t   polled_ms;        /* time spent in poll timeouts (a wait, like a sleep) */
     int        tid;

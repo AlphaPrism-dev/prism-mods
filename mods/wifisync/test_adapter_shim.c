@@ -1155,6 +1155,30 @@ static void t_off_without_hook(void) {
     ws_on(0);
     chk("off_without_hook_after_long_send_runs_down", shim_log_has("ap_call_down") &&
                                                       !shim_log_has("off_no_chip_commands"));
+    /* The date set back an hour: not a sleep, not a stale look. */
+    degraded_on();
+    g_sh.real_extra_ms -= 3600000u;
+    ws_on(0);
+    chk("off_without_hook_date_set_back_runs_down", shim_log_has("ap_call_down") &&
+                                                    !shim_log_has("off_no_chip_commands"));
+    g_sh.real_extra_ms = 0;
+    /* 12 s of ap.sh waits on the worker (a recovery): the worker looked. */
+    degraded_on();
+    WS_STATE->worker_tid = (uint32_t)g_sh.tid;
+    {
+        uint32_t k;
+        for (k = 0; k < 12u; k++) child_sleep_ms(0, 1000u);
+    }
+    ws_on(0);
+    chk("off_without_hook_after_recovery_runs_down", shim_log_has("ap_call_down") &&
+                                                     !shim_log_has("off_no_chip_commands"));
+    /* A sleep only the real-time clock shows: OFF still kills only. */
+    degraded_on();
+    g_sh.real_extra_ms += 60000u;
+    ws_on(0);
+    chk("off_without_hook_realtime_sleep_kills_only", shim_log_has("off_no_chip_commands") &&
+                                                      !shim_log_has("ap_call_down"));
+    g_sh.real_extra_ms = 0;
     /* standby=deep (the submenu) is never used without the hook. */
     fresh();
     shim_im_fn[4] ^= 0xFFu;
@@ -1234,6 +1258,10 @@ static void camera_sleeps_at_first_poll(void) {
     if (g_sh.polls == 1u) g_sh.boot_extra_ms += 60000u;   /* a minute asleep */
     stop_after_polls();
 }
+static void realtime_jumps_at_first_poll(void) {
+    if (g_sh.polls == 1u) g_sh.real_extra_ms += 60000u;   /* only the real-time clock shows it */
+    stop_after_polls();
+}
 static void t_hook_unavailable(void) {
     uint32_t children;
     fresh();
@@ -1265,6 +1293,25 @@ static void t_hook_unavailable(void) {
         shim_log_has("wake_detected") && WS_STATE->srv.chip_dead == 1u &&
         WS_STATE->srv.chip_dead_why == WS_DEAD_WAKE && killed9(321) && WS_STATE->srv.restart_needed == 1u &&
         g_sh.nchildren == children && shim_called(54) == 0 && shim_called(2) == 0);
+    /* The same sleep seen only by the real-time clock (on the one sleep
+     * logged with a mod the sleep clock showed nothing). */
+    fresh();
+    shim_im_fn[4] ^= 0xFFu;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\nbcmdhd 1 0 - Live 0x0\n");
+    shim_file_put("/tmp_bt/wifisync/wpa.pid", "321\n");
+    shim_file_put("/proc/321/comm", "wpa_supplicant\n");
+    g_sh.ncalls = 0;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 3;
+    g_sh.on_poll = realtime_jumps_at_first_poll;
+    ws_worker();
+    chk("wake_without_hook_seen_by_realtime_clock", shim_log_has("wake_detected") &&
+                                                    WS_STATE->srv.chip_dead_why == WS_DEAD_WAKE && killed9(321));
 }
 
 /* ---- without the hook a sleep may go unseen: no `wl pm` on that chip ---- */
