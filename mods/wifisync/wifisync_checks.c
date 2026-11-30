@@ -1304,6 +1304,9 @@ static void run_status_widest_checks(void) {
         e->size = 0xFFFFFFFFu;
     }
     g_srv.previews_served = 0xFFFFFFFFu;            /* /preview */
+    /* per-file acks: 24 records acked above the watermark (acked_ahead 2
+     * digits; queue_ready stays at 4 digits with the 1000 still pending) */
+    for (i = 1; i <= 24u; i++) g_srv.q.slot[(g_srv.q.ack + i - 1u) % WS_QUEUE_CAP].done = 1;
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
     k = conn_ops(&g_conn);
     body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;
