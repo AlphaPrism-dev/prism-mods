@@ -939,6 +939,19 @@ static void wlan_ops(ws_wlan_ops *o) {
     o->group_alive = group_alive_cb;
 }
 
+/* Up to cap_ms for our cut or timed-out ap.sh groups to go (they got SIGKILL,
+ * but an insmod, rmmod or ifconfig finishes its kernel call first). While one
+ * is alive every ap.sh call is refused (123). Returns how many are left. */
+static uint32_t ap_groups_settle(uint32_t cap_ms) {
+    ws_clock_ops clk;
+    ws_wlan_ops wo;
+    clk.ctx = 0;
+    clk.now_ms = platform_now_cb;
+    clk.sleep_ms = child_sleep_ms;
+    wlan_ops(&wo);
+    return ws_child_wait_gone(&WS_STATE->srv, &wo, cap_ms, 20u, &clk);
+}
+
 /* Kernel ms of the newest "mmcio_... failed" line in the last 1 KiB of the
  * kernel log (syslog READ_ALL copies the newest records without consuming;
  * a storm line is about 55 bytes); 0 when none or when the log cannot be
@@ -1506,6 +1519,9 @@ static void ap_recover(void) {
 #define IM_OPEN_GOT      0x00014C20u
 #define IM_CLOSE_GOT     0x00014CACu
 
+#define PRESUSPEND_SETTLE_MS 3000u   /* for the worker's cut ap.sh call to be gone */
+#define OFF_SETTLE_MS        3000u   /* the same at OFF, on the menu thread */
+
 static void presuspend(void);
 
 __attribute__((used)) static int im_open_hook(const char *path, int flags, int mode) {
@@ -1583,6 +1599,7 @@ static void suspend_hook_remove(void) {
  * On a chip already dead: SIGKILL the daemons only, no ioctl. */
 static void presuspend(void) {
     ws_clock_ops clk;
+    uint32_t t0 = platform_now();
     int rc = 0;
     if (!WS_STATE->ready) return;
     WS_STATE->srv.suspending = 1;           /* the worker stops and starts nothing */
@@ -1595,7 +1612,17 @@ static void presuspend(void) {
     chip_check_kmsg();
     if (ap_owns_modules()) {
         kill_daemons_cb(0);
-        rc = WS_STATE->srv.chip_dead ? (int)WS_AP_REFUSED : run_ap("suspend");
+        if (WS_STATE->srv.chip_dead) {
+            rc = (int)WS_AP_REFUSED;
+        } else {
+            /* The worker's call was just cut: wait for its killed group, or
+             * "ap.sh suspend" is refused (123) and the driver stays loaded
+             * across the suspend. PRESUSPEND_SETTLE_MS in all with the wait above. */
+            uint32_t spent = platform_now() - t0;
+            uint32_t left = ap_groups_settle(spent < PRESUSPEND_SETTLE_MS ? PRESUSPEND_SETTLE_MS - spent : 0u);
+            if (left) platform_log("presuspend_busy", left);
+            rc = run_ap("suspend");
+        }
     }
     if (!wlan_mods_loaded()) {
         (void)gpio_power_off_safe();
@@ -1975,6 +2002,13 @@ __attribute__((used)) void ws_on(int on) {
         if (ws_wait_flag_clear(&WS_STATE->worker_running, 4000u, 10u, &clk) != 0)
             platform_log("worker_stop_timeout", 4000u);
         if (WS_STATE->ready) {
+            /* OFF cut the worker's ap.sh call: wait for its killed group, or
+             * the "down" below is refused (123) and the driver stays loaded
+             * with nobody left to unload it. Not on a dead chip: no "down" then. */
+            if (!WS_STATE->srv.chip_dead) {
+                uint32_t left = ap_groups_settle(OFF_SETTLE_MS);
+                if (left) platform_log("off_busy", left);
+            }
             ws_power_off(&WS_STATE->srv);      /* AP down + WL_REG_ON low */
             save_state(ws_seq_floor(&WS_STATE->srv), ws_saved_floor(&WS_STATE->srv), 0);
         }

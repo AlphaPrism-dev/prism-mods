@@ -527,6 +527,12 @@ void ws_child_track(ws_server *s, uint32_t pgid);
 /* Groups of ours still alive, after forgetting the finished ones. Nothing new
  * may be spawned while this is not 0. */
 uint32_t ws_child_busy(ws_server *s, const ws_wlan_ops *ops);
+/* Wait for those groups to go, at most timeout_ms of clk->now_ms() time: a
+ * group that was cut or timed out got SIGKILL, but an insmod, rmmod or
+ * ifconfig inside the kernel finishes its call first. Returns how many are
+ * still alive (0: all gone). */
+uint32_t ws_child_wait_gone(ws_server *s, const ws_wlan_ops *ops, uint32_t timeout_ms,
+                            uint32_t step_ms, const ws_clock_ops *clk);
 /* May "ap.sh <action>" run now? 0 yes; WS_AP_BUSY while a group of ours is
  * alive; WS_AP_REFUSED when the chip may be dead and the action would ioctl
  * it ("unload", rmmod only, is the one action allowed on a dead chip), or

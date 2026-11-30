@@ -1264,6 +1264,16 @@ static void fw_finish(uint32_t pgid) {     /* that group exits */
     if (g_fw.unload_unloads) g_fw.loaded = 0;
 }
 
+/* A clock whose sleeps let a killed group finish its kernel call and go. */
+typedef struct fake_settle { uint32_t now, sleeps, gone_after, pgid; } fake_settle;
+static uint32_t fst_now(void *ctx) { return ((fake_settle *)ctx)->now; }
+static void fst_sleep(void *ctx, uint32_t ms) {
+    fake_settle *k = (fake_settle *)ctx;
+    k->now += ms;
+    k->sleeps++;
+    if (k->gone_after && k->sleeps == k->gone_after) fw_finish(k->pgid);
+}
+
 /* Dead chip: SIGKILL first, one background unload at a time, the backoff,
  * a stuck group blocking every spawn, no ioctl action until the cold start. */
 static void run_dead_chip_checks(void) {
@@ -1339,6 +1349,35 @@ static void run_dead_chip_checks(void) {
     (void)ws_chip_mark_dead(&g_srv, WS_DEAD_KMSG);
     chk("dead_no_modules_cold_at_once", ws_dead_restart_step(&g_srv, t, &o) == (WS_DR_KILLED | WS_DR_COLD) &&
                                         g_fw.spawns == 0u);
+    /* A call that was cut (OFF, suspend) got SIGKILL, but its insmod finishes
+     * in the kernel first: the teardown before a suspend and OFF wait for the
+     * group by the clock instead of being refused at once. */
+    {
+        fake_settle k;
+        ws_clock_ops clk;
+        reset_all();
+        ws_memset(&g_fw, 0, sizeof(g_fw));
+        ws_memset(&k, 0, sizeof(k));
+        clk.ctx = &k; clk.now_ms = fst_now; clk.sleep_ms = fst_sleep;
+        chk("settle_nothing_tracked_no_wait", ws_child_wait_gone(&g_srv, &o, 3000u, 20u, &clk) == 0u &&
+                                              k.sleeps == 0u);
+        g_fw.alive[0] = 777u;
+        ws_child_track(&g_srv, 777u);
+        k.gone_after = 5; k.pgid = 777u;
+        chk("settle_waits_for_killed_group", ws_ap_gate(&g_srv, "down", &o) == WS_AP_BUSY &&
+                                             ws_child_wait_gone(&g_srv, &o, 3000u, 20u, &clk) == 0u &&
+                                             k.sleeps == 5u && k.now == 100u &&
+                                             ws_ap_gate(&g_srv, "down", &o) == 0u);
+        /* A group stuck in the kernel: bounded by the clock, still refused after. */
+        ws_memset(&k, 0, sizeof(k));
+        g_fw.alive[0] = 778u;
+        ws_child_track(&g_srv, 778u);
+        chk("settle_stuck_group_bounded", ws_child_wait_gone(&g_srv, &o, 3000u, 20u, &clk) == 1u &&
+                                          k.now == 3000u && k.sleeps == 150u &&
+                                          ws_ap_gate(&g_srv, "down", &o) == WS_AP_BUSY);
+        chk("settle_no_budget_no_sleep", ws_child_wait_gone(&g_srv, &o, 0u, 20u, &clk) == 1u &&
+                                         k.sleeps == 150u);
+    }
     /* Camera suspend. While suspending only "ap.sh suspend" may run. */
     reset_all();
     ws_memset(&g_fw, 0, sizeof(g_fw));

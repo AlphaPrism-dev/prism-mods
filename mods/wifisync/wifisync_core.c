@@ -2283,6 +2283,17 @@ uint32_t ws_child_busy(ws_server *s, const ws_wlan_ops *ops) {
     return n;
 }
 
+uint32_t ws_child_wait_gone(ws_server *s, const ws_wlan_ops *ops, uint32_t timeout_ms,
+                            uint32_t step_ms, const ws_clock_ops *clk) {
+    uint32_t t0 = clk->now_ms(clk->ctx), n;
+    if (!step_ms) step_ms = 20u;
+    while ((n = ws_child_busy(s, ops)) != 0u) {
+        if ((uint32_t)(clk->now_ms(clk->ctx) - t0) >= timeout_ms) break;
+        clk->sleep_ms(clk->ctx, step_ms);
+    }
+    return n;
+}
+
 uint32_t ws_ap_gate(ws_server *s, const char *action, const ws_wlan_ops *ops) {
     if (ws_child_busy(s, ops)) return WS_AP_BUSY;
     if (s->chip_dead && !ws_streq(action, "unload")) return WS_AP_REFUSED;

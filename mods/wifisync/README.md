@@ -338,6 +338,8 @@ and a reboot). So the mod never issues an ioctl to a chip that may be dead:
 * WL_REG_ON is not pulsed while the modules are loaded (the existing rule):
   the SDIO commands already fail within about 1.4 ms each in the kernel log;
   what blocks is the driver's own lock, which a pulse cannot release.
+* OFF first waits up to 3 s for the group of a call it just cut, so its
+  `ap.sh down` is not refused (`off_busy` when one is still alive).
 * OFF on a dead chip sends the SIGKILLs and leaves one background unload.
   ON is refused while `chip_dead` exists and the modules are still loaded.
 
@@ -362,7 +364,10 @@ it never keeps the camera awake.
 * Opening `/sys/power/state` first runs the pre-suspend teardown on im.elf's
   thread, bounded: the worker is told to stop and start nothing (its running
   `ap.sh` call is cut), up to 1.5 s to let it finish, SIGKILL to
-  wpa_supplicant and dhcpd, `ap.sh suspend` (`ifconfig wlan0 down` and rmmod
+  wpa_supplicant and dhcpd, up to 3 s in all for the group of that cut call
+  to be gone (an `insmod` or `ifconfig` finishes its kernel call before it
+  dies; while it lives `ap.sh suspend` would be refused with 123, logged
+  `presuspend_busy`), `ap.sh suspend` (`ifconfig wlan0 down` and rmmod
   while the chip still answers, capped at 4 s), then WL_REG_ON low. On a
   chip already dead only the SIGKILLs run. Logged as `presuspend` and
   `presuspend_rc`.
