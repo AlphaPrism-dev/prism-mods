@@ -288,8 +288,16 @@ and count each one as a second (8 pauses at most, not 30 + 25).
 `up` returns 5 (`wpa_not_running` in `ap.log`) when the `wpa_supplicant` it
 started is not running at the end: no AP, no success. Whether the AP reached
 `wpa_state=COMPLETED` within 5 s is only logged (`ap_not_completed`), because
-that state has not been seen on a camera yet. `standby` and `active` return
-`wl`'s exit code.
+that state has not been seen on a camera yet. A body without `wpa_cli` (the
+ILCE-6400A) gets the same 5 s wait with no request to the chip: the AP counts
+as completed when our `wpa_supplicant` runs and either logged
+`CTRL-EVENT-CONNECTED` to `wpa.log` or turned `wlan0`'s operstate to `up`
+(`no_wpa_cli: ap_completed (wpa_log)` or `(operstate)`), else
+`no_wpa_cli: ap_unconfirmed (operstate ...)`, which is not a failure; neither
+sign has been seen on a camera yet. `up` also writes the four socket buffer
+sizes to `/proc/sys/net` by plain redirection (neither camera's BusyBox has
+`tee`) and logs which were applied (`net_buffers ... =applied`).
+`standby` and `active` return `wl`'s exit code.
 The caps count 20 ms sleeps, so on a slow kernel tick the wall time can be
 longer; they still bound the wait. Past the cap the script's process group is
 killed, `ap_timeout` is logged and `ap_rc` reads 124; `wpa_supplicant -B` and
@@ -466,8 +474,8 @@ python3 -m unittest tests.test_wifisync_adapter_shim
   first card are skipped. Power-cycling the camera clears the record.
 * BLE wake-on-demand (Phase 2.5) is not implemented; `standby=deep` is therefore
   only usable with the phone retrying.
-* In the `8.2.5.7` package, the recovered BusyBox 1.13.4 applet table lists
-  neither `tee` nor `printf` (applet symlinks not checked), so the four
-  `printf … | tee` lines of `wifisync_ap.sh` (lines 85-88) would do nothing
-  there; `ws_on()` already writes the same `/proc/sys/net` values before
-  `ap.sh up` (read from the code).
+* `ws_on()` writes the same four `/proc/sys/net` buffer sizes as `ap.sh up`
+  before calling it (read from the code). Before, `ap.sh` wrote them through
+  `printf … | tee`, which did nothing on either body (no `tee` in the
+  `8.2.5.7` or the ILCE-6400A 1.01 BusyBox, no `printf` in the `8.2.5.7` one),
+  so only the mod's write applied; `ap.sh` now uses plain redirections.
