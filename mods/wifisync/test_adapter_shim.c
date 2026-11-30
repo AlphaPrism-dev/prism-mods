@@ -337,6 +337,34 @@ static void t_modules_left(void) {
                                             killed9(321) && shim_file_get(AP_CHIP_DEAD_MARK) != 0);
 }
 
+/* ---- an ON that cannot start its worker leaves no AP and no bound port -- */
+static int socks_open(void) {
+    uint32_t i;
+    int n = 0;
+    for (i = 0; i < SHIM_FDS; i++) if (g_sh.fds[i].used && g_sh.fds[i].kind == SHIM_FD_SOCK) n++;
+    return n;
+}
+static void on_with_ap_up(void) {
+    fresh();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;           /* ap.sh up succeeds, and the down after it */
+}
+static void t_on_no_worker(void) {
+    on_with_ap_up();
+    g_sh.clone_rc = -12;
+    ws_on(1);
+    chk("on_clone_failed_takes_ap_down", shim_log_has("clone_failed") && shim_log_has("ap_call_down") &&
+                                         socks_open() == 0 && WS_STATE->listen_fd == -1 &&
+                                         WS_STATE->ready == 0u && WS_STATE->worker_running == 0u &&
+                                         WS_STATE->srv.power == WS_POWER_OFF);
+    on_with_ap_up();
+    g_sh.mmap_area = 0;
+    ws_on(1);
+    chk("on_stack_failed_takes_ap_down", shim_log_has("stack_mmap_failed") && shim_log_has("ap_call_down") &&
+                                         socks_open() == 0 && WS_STATE->listen_fd == -1 &&
+                                         WS_STATE->ready == 0u && g_sh.clones == 0u);
+}
+
 /* ---- the suspend hook: GOT words read back after the install ---------- */
 static uint32_t g_linker_word;
 static void linker_resolves_open(void) {
@@ -557,6 +585,7 @@ int shim_run_all(void) {
     t_on_worker_alive();
     t_on_refused_sony();
     t_modules_left();
+    t_on_no_worker();
     t_got_readback();
     t_on_pending();
     t_on_worker_file();

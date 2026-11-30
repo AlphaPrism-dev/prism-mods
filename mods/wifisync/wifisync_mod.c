@@ -2112,6 +2112,17 @@ static int load_state(uint32_t *acked_index) {
     return (int)ack;
 }
 
+/* ON cannot go on after it bound the port: free it and leave no AP behind.
+ * Without a worker and the suspend hook nothing would watch an AP left up,
+ * and port 8765 left bound would refuse every later ON. */
+static void on_abort(void) {
+    ws_power_off(&WS_STATE->srv);          /* nothing to do when the AP never came up */
+    guard_modules_left();
+    WS_STATE->ready = 0;
+    ml_close(WS_STATE->listen_fd);
+    WS_STATE->listen_fd = -1;
+}
+
 __attribute__((used)) void ws_on(int on) {
     ws_config cfg;
     uint32_t standby_cfg;
@@ -2331,17 +2342,14 @@ __attribute__((used)) void ws_on(int on) {
          * Sony's Wi-Fi holds the chip: `down` would stop its daemons. */
         if (ws_on_refused_needs_down(WS_STATE->srv.ap_rc)) (void)run_ap("down");
         (void)gpio_power_off_safe();
-        guard_modules_left();
-        WS_STATE->ready = 0;
-        ml_close(WS_STATE->listen_fd);
-        WS_STATE->listen_fd = -1;
+        on_abort();
         return;
     }
     if (!WS_STATE->worker_stack) {
         WS_STATE->worker_stack = worker_stack_get();
         if (!WS_STATE->worker_stack) {
             platform_log("stack_mmap_failed", 0);
-            WS_STATE->ready = 0;
+            on_abort();
             return;
         }
     }
@@ -2351,7 +2359,7 @@ __attribute__((used)) void ws_on(int on) {
     if (ml_clone(ws_worker, WS_STATE->worker_stack + WS_STACK_SIZE - 8u) < 0) {
         platform_log("clone_failed", 0);
         WS_STATE->worker_running = 0;
-        WS_STATE->ready = 0;
+        on_abort();
         return;
     }
     suspend_hook_install();
