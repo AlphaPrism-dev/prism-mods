@@ -15,7 +15,13 @@ Covered (BM-7.5):
     4 KiB pages and leaves their neighbours alone;
   * the OSD banner bases come from the payload (`osd_a_pa` / `osd_b_pa`), not the old constants;
   * the power lever (`0x15010012`, E9224) disarms the picker, restores the stock tables and clears
-    the banner, and stays inert while already unarmed; Playback/Mode-Dial ids are still unmapped.
+    the banner, and stays inert while already unarmed;
+  * Playback (`0x150100E2`/`0x150100E1`, E9244) disarms and clears the banner WITHOUT restoring
+    stock (the look persists across playback), the release in the pair is forwarded without any
+    state change, and the shooting return `0x150702A2` re-arms and re-applies the look only when
+    the disarm came from Playback, not from MENU;
+  * the resume-address forward counter is calibrated on a swallowed id (ENTER lock, +0 calls) and
+    a forwarded id (+1 call), so the forwarding assertions rest on a checked mechanism.
 
 The suite needs `unicorn` (2.1.x) and the rebuilt skeleton; it skips, loudly, when either is
 missing instead of passing on a stale asset.
@@ -40,8 +46,14 @@ ORIL_BC = 0x000CEE64
 OSD_A_PA = 0x23A80000
 OSD_B_PA = 0x23B16000
 KEY_LEFT_PRESS = 0x15010092  # film_sim_live_template.c
+KEY_ENTER_PRESS = 0x15010052  # film_sim_live_template.c (ENTER lock: swallowed while armed)
 KEY_POWER_OFF = 0x15010012  # film_sim_live_template.c (E9224: lever-exclusive push id)
 KEY_MENU_EVENT = 0x15010102  # film_sim_live_template.c
+KEY_PLAYBACK = 0x150100E2  # film_sim_live_template.c (E9244: Playback press)
+KEY_PLAYBACK_REL = 0x150100E1  # film_sim_live_template.c (E9244: Playback release)
+KEY_PLAYBACK_RETURN = 0x150702A2  # film_sim_live_template.c (E9244: shooting-return id)
+ARMED = 1  # live_state.armed while key capture is on
+DISARMED_BY_PLAYBACK = 2  # live_state.armed bit 1: playback disarm, awaiting the return id
 OSD_SIZE = 0x96000  # one 640x480 RGBA4444 frame, E0044
 # The /dev/mem offset column carries the physical address; `lo` is the VA the banner writes at.
 OSD_VA_A, OSD_VA_B = 0x70000000, 0x72000000
@@ -103,10 +115,18 @@ class Harness:
         self.m.mem_map(OSD_VA_A, OSD_SIZE)
         self.m.mem_map(OSD_VA_B, OSD_SIZE)
         # The trampoline jumps to the stock libObj.so resume address; a `bx lr` stub stands in.
+        # A code hook there counts genuine tail-calls to the original hub, so a test can tell
+        # "forwarded" from "swallowed" (the stub itself cannot).
         resume = 0x0655A534
+        self.resume = resume
         self.m.mem_map(resume & ~0xFFF, 0x1000)
         self.m.mem_write(resume, b"\x70\x47")
+        self.orig_calls = 0
+        self.m.hook_add(uc.UC_HOOK_CODE, self._on_orig, begin=resume, end=resume)
         self.m.hook_add(uc.UC_HOOK_INTR, self._intr)
+
+    def _on_orig(self, _mu, _address, _size, _user):
+        self.orig_calls += 1
 
     # -- payload ---------------------------------------------------------------
     def set_field(self, name, value):
@@ -369,6 +389,30 @@ class TestLivePicker(unittest.TestCase):
     def ec_table(self, h):
         return h.page_bytes(PA["ec"])[PA["ec"] & 0xFFF:][:384]
 
+    def ec_table_live(self, h):
+        """The EC table as the guest sees it: the mapped page while one exists, else the emulated
+        physical page (mmap2/munmap move the contents between the two)."""
+        at = h.mapped.get(PA["ec"] >> 12)
+        if at is not None:
+            return bytes(h.m.mem_read(at + (PA["ec"] & 0xFFF), 384))
+        return self.ec_table(h)
+
+    def wipe_ec(self, h):
+        """Zero the look's EC bytes in the live page so a later apply_preset() is observable."""
+        at = h.mapped.get(PA["ec"] >> 12)
+        if at is not None:
+            h.m.mem_write(at + (PA["ec"] & 0xFFF), bytes(384))
+        else:
+            page = h.page(PA["ec"])
+            off = PA["ec"] & 0xFFF
+            page[off:off + 384] = bytes(384)
+
+    def assert_banner_cleared(self, h):
+        for base in (OSD_VA_A, OSD_VA_B):
+            for y in range(42, 42 + 26):
+                row = bytes(h.m.mem_read(base + (y * 640 + 120) * 2, 400 * 2))
+                self.assertEqual(row, bytes(800), f"banner row {y} at {base:#x} is cleared")
+
     def test_stock_restores_the_live_cc_word(self):
         # BM-7.3: Stock (Off) restores the CC_TUNING word captured on the first arm, not 0xFFFF.
         h = self.harness()
@@ -468,7 +512,111 @@ class TestLivePicker(unittest.TestCase):
         self.assertNotIn("power_off_disarm", "".join(h.log))
 
 
+    def test_playback_disarms_without_stock_restore(self):
+        # BM-7.4 Playback half (E9244): the Playback press id disarms and clears the banner but
+        # must NOT restore stock - the look stays in ISP RAM across playback. `armed` keeps its
+        # 48-byte budget by carrying the playback origin in bit 1 (value 2), so the capture flag
+        # (bit 0) reads off while the return marker still knows where the disarm came from.
+        h = self.harness()
+        struct.pack_into("<H", h.page(PA["cc"]), PA["cc"] & 0xFFF, 0x1234)
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        stock_ec = [0xAAAA0000 + i for i in range(96)]
+        h.set_array("ec_stock", stock_ec)
+        h.live_life(1)  # applies look 1: CC on, EC = the look's table, banner up
+        look_ec = struct.pack("<96I", *range(96))
+        self.assertEqual(self.ec_table(h), look_ec)
+        h.event(KEY_PLAYBACK)
+        armed = h.state_u32(20)
+        self.assertEqual(armed, DISARMED_BY_PLAYBACK,
+                         "the playback disarm sets bit 1 of `armed` and clears bit 0")
+        self.assertEqual(armed & 1, 0, "key capture is off after the playback disarm")
+        self.assertEqual(self.ec_table_live(h), look_ec, "the look's EC table is left in place")
+        self.assertNotEqual(self.ec_table_live(h), struct.pack("<96I", *stock_ec),
+                            "Playback must not restore the stock table")
+        self.assertEqual(self.cc_word(h), 0x0000, "CC stays enabled for the look (not the stock word)")
+        self.assert_banner_cleared(h)
+        log = "".join(h.log)
+        self.assertIn("playback_disarm", log)
+        self.assertNotIn("power_off_disarm", log, "Playback is not the lever path")
+        self.assertEqual(h.bss, 48, "the state stays inside the loader's 48-byte bss")
+
+    def test_playback_return_rearms(self):
+        # E9244: the shooting return (0x150702A2) re-arms and re-applies the current look.
+        h = self.harness()
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.live_life(1)
+        look_ec = struct.pack("<96I", *range(96))
+        h.event(KEY_PLAYBACK)
+        self.assertEqual(h.state_u32(20), DISARMED_BY_PLAYBACK)
+        self.wipe_ec(h)  # a re-apply must restore the look's bytes, not leave zeros
+        self.assertEqual(self.ec_table_live(h), bytes(384), "the wipe is in effect")
+        h.event(KEY_PLAYBACK_RETURN)
+        self.assertEqual(h.state_u32(20), ARMED, "the return marker re-arms the picker")
+        self.assertEqual(h.state_u32(24), 0, "a re-armed picker disarms on the next MENU")
+        self.assertEqual(self.ec_table_live(h), look_ec, "the look is re-applied on return")
+        at = OSD_VA_A + (42 * 640 + 120) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFC2F,
+                         "the banner is redrawn on return")
+        self.assertIn("playback_rearm", "".join(h.log))
+
+    def test_playback_release_is_forwarded_while_disarmed(self):
+        # E9244 pairs the press with a release (0x150100E1). Once the press has disarmed into
+        # LIVE_DISARMED_BY_PLAYBACK the release must pass straight through: no re-arm, no table
+        # write, no banner or log work - only the tail-call to the original hub, counted at the
+        # trampoline's resume address.
+        h = self.harness()
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.live_life(1)
+        look_ec = struct.pack("<96I", *range(96))
+        h.event(KEY_PLAYBACK)
+        self.assertEqual(h.state_u32(20), DISARMED_BY_PLAYBACK)
+        logs_before = len(h.log)
+        calls_before = h.orig_calls
+        h.event(KEY_PLAYBACK_REL)
+        self.assertEqual(h.orig_calls, calls_before + 1,
+                         "the release reaches the original hub instead of being swallowed")
+        self.assertEqual(h.state_u32(20), DISARMED_BY_PLAYBACK,
+                         "the release neither re-arms nor re-disarms")
+        self.assertEqual(self.ec_table_live(h), look_ec, "the look stays applied across the pair")
+        self.assertEqual(len(h.log), logs_before, "no handler ran and logged for the release")
+
+    def test_forward_counter_calibrates(self):
+        # The resume-address counter is the only way the harness can distinguish "forwarded" from
+        # "swallowed", so calibrate it on two ids whose paths are unambiguous: the ENTER lock
+        # (0x15010052) returns 0 without calling the original, while a generic UI id on the
+        # unarmed path tail-calls it.
+        h = self.harness()
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.live_life(1)
+        start = h.orig_calls
+        h.event(KEY_ENTER_PRESS)  # the lock path swallows the press
+        self.assertEqual(h.orig_calls, start, "a swallowed id adds no original-hub call")
+        self.assertEqual(h.state_u32(20), 0, "the lock disarms")
+        h.event(0x15070010)  # generic UI id: forwarded by the unarmed path
+        self.assertEqual(h.orig_calls, start + 1, "a forwarded id adds exactly one original-hub call")
+        self.assertEqual(h.state_u32(20), 0, "the forwarded UI id changes no state")
+
+    def test_menu_disarm_does_not_rearm_on_return(self):
+        # The re-arm is playback-specific: after a MENU disarm the state is 0 (no bit 1), so the
+        # return marker must pass through without arming or touching the tables.
+        h = self.harness()
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.live_life(1)
+        h.event(KEY_MENU_EVENT)  # the first MENU is skipped for disarm (still forwarded)
+        h.event(KEY_MENU_EVENT)
+        self.assertEqual(h.state_u32(20), 0, "MENU disarms without the playback marker")
+        self.wipe_ec(h)
+        h.event(KEY_PLAYBACK_RETURN)
+        self.assertEqual(h.state_u32(20), 0, "the return marker does not arm a MENU-disarmed picker")
+        self.assertEqual(self.ec_table_live(h), bytes(384), "and re-applies no table")
+        log = "".join(h.log)
+        self.assertNotIn("playback_rearm", log)
+        self.assertNotIn("playback_disarm", log)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         TestLivePicker.assets = Path(sys.argv[1])
     unittest.main(verbosity=2)
+
+
