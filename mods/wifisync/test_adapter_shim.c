@@ -1521,6 +1521,28 @@ static int site_is_jump_to(uint32_t tramp) {
     return !memcmp(b, ws_jump_head, 8) && b[8] == (uint8_t)tramp && b[9] == (uint8_t)(tramp >> 8) &&
            b[10] == (uint8_t)(tramp >> 16) && b[11] == (uint8_t)(tramp >> 24);
 }
+/* The 12 bytes of the capture site at each cache flush of it (one entry per
+ * step: a step flushes on every CPU), with the sleep before it. */
+static uint32_t g_steps[8][3], g_step_slept[8], g_nsteps, g_last_flush_slept;
+static void record_site_step(int nr, int a) {
+    const uint32_t *w = (const uint32_t *)(void *)(shim_mpr_lib + SHIM_CAPTURE_OFF);
+    if (nr != 0x0F0002 || (uint32_t)a != (uint32_t)(uintptr_t)(shim_mpr_lib + SHIM_CAPTURE_OFF)) return;
+    if (g_nsteps && !memcmp(g_steps[g_nsteps - 1u], w, 12) && g_sh.slept_ms == g_last_flush_slept) return;
+    if (g_nsteps < 8u) {
+        memcpy(g_steps[g_nsteps], w, 12);
+        g_step_slept[g_nsteps] = g_sh.slept_ms - g_last_flush_slept;
+        g_nsteps++;
+    }
+    g_last_flush_slept = g_sh.slept_ms;
+}
+static void steps_reset(void) {
+    g_nsteps = 0;
+    g_last_flush_slept = g_sh.slept_ms;
+    g_sh.on_call = record_site_step;
+}
+static int step_is(uint32_t k, uint32_t w0, uint32_t w1, uint32_t w2) {
+    return k < g_nsteps && g_steps[k][0] == w0 && g_steps[k][1] == w1 && g_steps[k][2] == w2;
+}
 static int site_is_orig(void) {
     return !memcmp(shim_mpr_lib + SHIM_CAPTURE_OFF, ws_con_put_orig, sizeof(ws_con_put_orig));
 }
@@ -1615,23 +1637,45 @@ static void t_camera_profiles(void) {
     chosen_then_fake_fsys();
     snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
     g_sh.next_child.polls_to_exit = 1;
+    steps_reset();
     ws_on(1);
+    g_sh.on_call = 0;
     {
         int mp = call_index(125, 0);
+        const uint8_t *o = ws_con_put_orig;
+        uint32_t tr = WS_CAPTURE_HOOK_ADDR(1u);
         chk("capture_hook_written_at_on",
             shim_log_has("mod_active") && WS_STATE->capture_hook == 1u && shim_log_has("capture_hook") &&
-            site_is_jump_to(WS_CAPTURE_HOOK_ADDR(1u)) && mp >= 0 &&
+            site_is_jump_to(tr) && mp >= 0 &&
             (uint32_t)g_sh.calls[mp].a == (((uint32_t)(uintptr_t)shim_mpr_lib + SHIM_CAPTURE_OFF) & ~0xFFFu) &&
-            g_sh.calls[mp].c == 7 && shim_called(0x0F0002) == 4 && shim_called(241) == 5);
+            g_sh.calls[mp].c == 7 && shim_called(0x0F0002) == 12 && shim_called(241) == 15);
+        /* Three steps, each flushed on the 4 CPUs: the return stub over the
+         * old first word (then a pause), the words at +4 and +8, the first word. */
+        chk("capture_hook_written_in_three_steps",
+            g_nsteps == 3u && step_is(0, WS_STUB_WORD, le32(o + 4), le32(o + 8)) &&
+            step_is(1, WS_STUB_WORD, le32(ws_jump_head + 4), tr) &&
+            step_is(2, le32(ws_jump_head), le32(ws_jump_head + 4), tr));
+        chk("capture_hook_pause_after_the_stub", g_step_slept[1] >= WS_PATCH_GRACE_MS && g_step_slept[2] == 0u);
     }
     chk("capture_hook_before_the_ap", call_index(125, 0) < call_index(2, 0));
     chk("status_profile_after_selection", !strcmp(WS_STATE->srv.profile, SHIM_8257_ID) &&
                                           !strcmp(WS_STATE->srv.target, "ilce_6400_8257"));
     g_sh.next_child.polls_to_exit = 1;
     snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+    steps_reset();
     ws_on(0);
+    g_sh.on_call = 0;
     chk("capture_hook_removed_at_off", site_is_orig() && WS_STATE->capture_hook == 0u &&
                                        shim_log_has("capture_hook_removed") && shim_log_has("mod_off"));
+    {
+        const uint8_t *o = ws_con_put_orig;
+        uint32_t tr = WS_CAPTURE_HOOK_ADDR(1u);
+        /* The reverse: no core keeps the jump cached once +8 holds code again. */
+        chk("capture_hook_removed_in_three_steps",
+            g_nsteps == 3u && step_is(0, WS_STUB_WORD, le32(ws_jump_head + 4), tr) &&
+            step_is(1, WS_STUB_WORD, le32(o + 4), le32(o + 8)) &&
+            step_is(2, le32(o), le32(o + 4), le32(o + 8)) && g_step_slept[1] >= WS_PATCH_GRACE_MS);
+    }
 
     /* Our jump still there from an ON whose OFF did not run (the loader zeroed
      * the state): taken back as ours, removed at OFF. */

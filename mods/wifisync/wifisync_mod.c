@@ -732,8 +732,13 @@ static int fsys_resolve(void) {
  * Single-build packages had Mod Loader v2 write it from their hook record
  * before ON. One package for several builds cannot name one address, so the
  * mod writes the same 12 bytes itself at ON, once fsys_resolve() has checked
- * the site, the way the loader does (pages RWX, left so as the loader leaves
- * them; every CPU's cache flushed), and OFF writes the original bytes back. */
+ * the site (page RWX, left so as the loader leaves it), and OFF writes the
+ * original bytes back.
+ *
+ * Other im.elf threads may enter ConPutWriteStill while the 12 bytes change
+ * (each still write calls it), and a core may still hold the old bytes in its
+ * instruction cache. So the bytes never change in one go (the loader writes
+ * its hooks byte by byte): see site_change(). */
 
 /* cacheflush maintains only the calling CPU on this kernel (4x Cortex-A5,
  * 3.0.27): flush on each, as tools/native_camera/mlv2/mlv2_sys.h does. */
@@ -748,11 +753,58 @@ static void flush_all_cpus(uint32_t beg, uint32_t end) {
     if (old) (void)sc3(SYS_sched_setaffinity, 0, 4, (int)&old);
 }
 
-static int code_write(uint32_t at, const uint8_t *bytes, uint32_t n) {
-    uint32_t beg = at & ~0xFFFu, end = (at + n + 0xFFFu) & ~0xFFFu, i;
+static void delay_ms(uint32_t ms);
+
+/* "bx lr; nop" as one word: a thread entering ConPutWriteStill returns to its
+ * caller at once. Harmless there, read in the three libmpr.so builds:
+ * ConPutWriteStill only prints a write-still callback to Sony's monitor
+ * console (it prints nothing while the console is off), it has one caller
+ * (one BL in libmpr.so, no other module imports it, no pointer to it), and
+ * that caller ignores r0 and uses only callee-saved registers after the call.
+ * A capture that falls in that moment is not noted by the hook; the worker's
+ * card scan still finds it. */
+#define WS_STUB_WORD       0xBF004770u
+#define WS_PATCH_GRACE_MS  30u   /* for a thread inside the old first 12 bytes to leave them */
+
+static uint32_t le32(const uint8_t *b) {
+    return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+}
+
+/* One step: the words of `w` that `mask` names (bit k = bytes 4k..4k+3), each
+ * as one aligned 32-bit store, a barrier, then every CPU's caches. */
+static void site_step(uint32_t site, const uint32_t *w, uint32_t mask) {
+    uint32_t k;
+    for (k = 0; k < 3u; k++)
+        if (mask & (1u << k)) ((volatile uint32_t *)site)[k] = w[k];
+    WS_DMB();
+    flush_all_cpus(site, site + WS_CAPTURE_LEN);
+}
+
+/* The 12 bytes at `site` (4-aligned) become `to`, in three steps, so that a
+ * thread entering at any moment runs either the old code, the new code, or
+ * the stub (a return), never a mix:
+ *   1. the first word becomes the stub; every core's caches are flushed, so
+ *      none still runs the old first word; then a pause (WS_PATCH_GRACE_MS)
+ *      for a thread already past the entry to leave the 12 bytes;
+ *   2. the words at +4 and +8 become the new ones: behind the stub nobody
+ *      runs them (the jump reads +8 as data, which is coherent); flushed;
+ *   3. the first word becomes the new one; flushed.
+ * ON goes original -> jump, OFF jump -> original, the same way. Left: a
+ * thread preempted inside the old 12 bytes for longer than the pause, at ON
+ * (the original prologue) or at OFF (none: the jump is one instruction that
+ * leaves the site), and the architecture's rule that changing code other
+ * threads run is only defined for a few instructions (ARMv7 ARM, concurrent
+ * modification and execution); each step changes whole aligned words. */
+static int site_change(uint32_t site, const uint8_t *to) {
+    uint32_t beg = site & ~0xFFFu, end = (site + WS_CAPTURE_LEN + 0xFFFu) & ~0xFFFu;
+    uint32_t w[3], stub[3];
     if (sc3(SYS_mprotect, (int)beg, (int)(end - beg), 7 /* RWX */) < 0) return -1;
-    for (i = 0; i < n; i++) ((volatile uint8_t *)at)[i] = bytes[i];
-    flush_all_cpus(at, at + n);
+    w[0] = le32(to); w[1] = le32(to + 4); w[2] = le32(to + 8);
+    stub[0] = WS_STUB_WORD; stub[1] = stub[2] = 0;
+    site_step(site, stub, 1u);
+    delay_ms(WS_PATCH_GRACE_MS);
+    site_step(site, w, 6u);
+    site_step(site, w, 1u);
     return 0;
 }
 
@@ -784,7 +836,7 @@ static int capture_hook_install(void) {
     }
     for (i = 0; i < 8u; i++) jump[i] = ws_jump_head[i];
     for (i = 0; i < 4u; i++) jump[8u + i] = (uint8_t)(tramp >> (i * 8u));
-    if (code_write(site, jump, WS_CAPTURE_LEN) != 0) {
+    if (site_change(site, jump) != 0) {
         platform_log("capture_hook_refused", 2);
         return -1;
     }
@@ -804,7 +856,7 @@ static void capture_hook_remove(void) {
     if (!site) return;
     st = capture_site_state(site, tramp);
     if (st == 1) {
-        if (code_write(site, ws_con_put_orig, WS_CAPTURE_LEN) != 0 || capture_site_state(site, tramp) != 0) {
+        if (site_change(site, ws_con_put_orig) != 0 || capture_site_state(site, tramp) != 0) {
             platform_log("capture_hook_restore_failed", 0);
             return;
         }

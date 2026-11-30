@@ -462,10 +462,12 @@ def relative_reloc_at(lib: bytes, va: int) -> bool:
                for r_off, r_info in struct.iter_unpack("<II", lib[table:table + (dyn[18] & ~7)]))
 
 
-def capture_entry_state(mpr: bytes, site: int, tramp: int | None, rel: list[int], ref_lo: int) -> dict:
+def capture_entry_state(mpr: bytes, site: int, tramp: int | None, rel: list[int], ref_lo: int,
+                        site_bytes: bytes | None = None) -> dict:
     """Registers and stack when ConPutWriteStill reaches +0x0E (the call after the 12 replaced
     bytes and "mov r8, r5"), through its own first bytes (tramp None) or through the mod's jump
-    and that trampoline. libmpr.so's two pages are mapped at MPR_BASE as the dynamic linker
+    and that trampoline; or, with site_bytes, entered with those 12 bytes in place (a step of
+    the mod's change of them), until +0x0E or the return to the caller (pc STOP). libmpr.so's two pages are mapped at MPR_BASE as the dynamic linker
     leaves them (the literal word plus the load base when it carries R_ARM_RELATIVE), the mod at
     MOD_BASE with its RLC1 words moved to MPR_BASE. The mod's state (the bss the loader puts
     after the code) is zero, so ws_hook_note() returns at once."""
@@ -493,12 +495,17 @@ def capture_entry_state(mpr: bytes, site: int, tramp: int | None, rel: list[int]
         struct.pack_into("<I", img, lit - page, (raw + MPR_BASE) & 0xFFFFFFFF)
     if tramp is not None:
         img[site - page:site - page + 12] = b"\xdf\xf8\x04\xf0\x00\xbf\x00\xbf" + struct.pack("<I", tramp)
+    if site_bytes is not None:
+        img[site - page:site - page + 12] = site_bytes
     uc.mem_write(MPR_BASE + page, bytes(img))
+    uc.mem_map(STOP, 0x1000)
     for i in range(13):                                 # r0..r12, each its own value
         uc.reg_write(UC_ARM_REG_R0 + i, 0x40A00100 + 0x10 * i)
     uc.reg_write(UC_ARM_REG_SP, 0x408FF000)
     uc.reg_write(UC_ARM_REG_LR, STOP | 1)
-    uc.emu_start((MPR_BASE + site) | 1, MPR_BASE + site + 0x0E, 0, 1000)
+    stops = {MPR_BASE + site + 0x0E, STOP}
+    uc.hook_add(UC_HOOK_CODE, lambda uc_, addr, size, _: uc_.emu_stop() if addr in stops else None)
+    uc.emu_start((MPR_BASE + site) | 1, 0xFFFFFFFF, 0, 1000)
     sp = uc.reg_read(UC_ARM_REG_SP)
     state = {f"r{i}": uc.reg_read(UC_ARM_REG_R0 + i) for i in range(13)}
     state.update(sp=sp, lr=uc.reg_read(UC_ARM_REG_LR), pc=uc.reg_read(UC_ARM_REG_PC),
@@ -616,6 +623,33 @@ def check_profiles_against_firmware(vals: list[dict], rel: list[int], ref_lo: in
             check(f"profile_{pid}:trampoline_arrives_as_the_original_code", hooked == native,
                   ", ".join(f"{k} {native[k]:#x} != {hooked[k]:#x}" if isinstance(native[k], int)
                             else f"{k} differs" for k in native if native[k] != hooked[k]))
+            # Every state of the 12 bytes a thread can enter while the mod changes them (whole
+            # aligned words: site_change() in wifisync_mod.c): the original and the jump arrive
+            # at +0x0E as the original code does; behind the return stub the call returns to
+            # its caller with every register and the stack as they were.
+            orig = mpr[site:site + 12]
+            jump = b"\xdf\xf8\x04\xf0\x00\xbf\x00\xbf" + struct.pack("<I", tramp)
+            stub = struct.pack("<I", 0xBF004770)
+            fresh = {f"r{i}": 0x40A00100 + 0x10 * i for i in range(13)}
+            results = []
+            for name, bytes12 in (("original", orig), ("stub_original_tail", stub + orig[4:]),
+                                  ("stub_jump_tail", stub + jump[4:]), ("jump", jump)):
+                st = capture_entry_state(mpr, site, None, rel, ref_lo, site_bytes=bytes12)
+                if name in ("original", "jump"):
+                    ok = st == native
+                else:
+                    ok = (st["pc"] == STOP and all(st[k] == v for k, v in fresh.items())
+                          and st["sp"] == 0x408FF000 and st["stack"] == "")
+                results.append((name, ok))
+            check(f"profile_{pid}:every_patch_step_is_entered_whole", all(ok for _, ok in results), str(results))
+            # And the order matters: the jump's first word over the original +8 (a one-store
+            # change, or a core with the jump cached after +8 was restored) does not arrive.
+            try:
+                mixed = capture_entry_state(mpr, site, None, rel, ref_lo, site_bytes=jump[:4] + orig[4:])
+                broken = mixed != native and mixed["pc"] != STOP
+            except UcError:
+                broken = True
+            check(f"profile_{pid}:jump_word_over_the_original_tail_breaks", broken)
         if not sec:
             note(f"profile_{pid}_suspend", "no suspend-hook section")
             continue
