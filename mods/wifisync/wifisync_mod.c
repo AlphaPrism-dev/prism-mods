@@ -244,12 +244,15 @@ static uint32_t platform_now(void) {
 
 static uint32_t platform_now_cb(void *ctx) { (void)ctx; return platform_now(); }
 
+static void log_ring_push(const char *msg, uint32_t value);   /* after WS_STATE below */
+
 static void platform_log_raw(const char *msg, uint32_t value) {
     char line[96];
     uint32_t i = 0, v = value;
     char digits[10];
     int d = 0;
     int fd;
+    log_ring_push(msg, value);                 /* RAM ring, GET /log */
     while (*msg && i + 12 < sizeof(line)) line[i++] = *msg++;
     line[i++] = ' ';
     if (!v) digits[d++] = '0';
@@ -313,6 +316,10 @@ struct ws_mod_state {
 
 #define WS_STATE ((struct ws_mod_state *)__smod_bss)
 #define WS_BSS_MAGIC 0x53595357u   /* "WSYS" */
+
+static void log_ring_push(const char *msg, uint32_t value) {
+    ws_log_push(&WS_STATE->srv, platform_now(), msg, value);
+}
 
 /* The build script reads this 4-byte rodata value to pass the exact --bss
  * budget (linked at 0, so the symbol value is also the file offset). */
@@ -601,6 +608,17 @@ static int run_ap(const char *action) {
     (void)sc3(SYS_unlink, (int)AP_RC_PATH, 0, 0);
     envp[0] = env0;
     envp[1] = 0;
+    {
+        char m[16];
+        const char *pre = "ap_call_";
+        uint32_t i = 0, j = 0;
+        while (pre[i]) { m[i] = pre[i]; i++; }
+        while (action[j] && i + 1u < sizeof(m)) m[i++] = action[j++];
+        m[i] = 0;
+        WS_STATE->srv.last_ap_action = action;
+        WS_STATE->srv.last_ap_ms = platform_now() - WS_STATE->srv.start_ms;
+        platform_log(m, platform_now());        /* before the fork: a hung call is visible */
+    }
     pid = sc3(SYS_fork, 0, 0, 0);
     if (pid == 0) {
         int prio0 = 0;                          /* struct sched_param { int sched_priority; } */
@@ -924,10 +942,59 @@ static void save_state(uint32_t ack, uint32_t acked_index) {
     (void)write_file("/tmp_bt/wifisync/state.txt", line, i, 0);
 }
 
+/* AP health without forking: wlan0 present and up, bcmdhd loaded,
+ * wpa_supplicant alive. Bits as in ws_server.ap_health. */
+static int module_listed(const char *name) {
+    int fd = ml_open("/proc/modules", O_RDONLY);
+    char buf[256];
+    char line[96];
+    uint32_t lp = 0, nl = ws_strlen(name);
+    int found = 0;
+    int n, i;
+    if (fd < 0) return 0;
+    while (!found && (n = ml_read(fd, buf, sizeof(buf))) > 0) {
+        for (i = 0; i < n && !found; i++) {
+            char ch = buf[i];
+            if (ch == '\n') {
+                line[lp] = 0;
+                if (ws_strneq(line, name, nl)) found = 1;
+                lp = 0;
+            } else if (lp + 1u < sizeof(line)) {
+                line[lp++] = ch;
+            }
+        }
+    }
+    ml_close(fd);
+    return found;
+}
+
+static uint32_t ap_health_bits(void) {
+    char buf[16];
+    uint32_t n = 0, bits = 0, pid = 0;
+    if (read_file("/sys/class/net/wlan0/operstate", buf, sizeof(buf), &n) == 0) {
+        bits |= 1u;
+        if (n >= 2u && buf[0] == 'u' && buf[1] == 'p') bits |= 2u;
+    }
+    if (module_listed("bcmdhd ")) bits |= 4u;
+    if (read_file("/tmp_bt/wifisync/wpa.pid", buf, sizeof(buf), &n) == 0 &&
+        ws_parse_u32(buf, &pid) == 0 && pid > 1u && sc3(SYS_kill, (int)pid, 0, 0) == 0)
+        bits |= 8u;
+    return bits;
+}
+
 static void ws_worker(void) {
+    uint32_t last_health_ms = 0;
     WS_STATE->worker_running = 1;
     platform_log("worker_start", 0);
     while (!WS_STATE->stop_flag) {
+        uint32_t beat = platform_now();
+        WS_STATE->srv.worker_beat_ms = beat - WS_STATE->srv.start_ms;
+        if ((uint32_t)(beat - last_health_ms) >= 5000u) {      /* every 5 s, no fork */
+            uint32_t h = ap_health_bits();
+            last_health_ms = beat;
+            if (h != WS_STATE->srv.ap_health) platform_log("ap_health", h);
+            WS_STATE->srv.ap_health = h;
+        }
         struct pollfd_ p;
         p.fd = WS_STATE->listen_fd;
         p.events = POLLIN;
@@ -1121,6 +1188,7 @@ static int load_state(uint32_t *acked_index) {
 
 __attribute__((used)) void ws_on(int on) {
     ws_config cfg;
+    uint32_t standby_cfg;
     ws_fs_ops fs;
     ws_platform plat;
     int saved_ack;
@@ -1162,7 +1230,8 @@ __attribute__((used)) void ws_on(int on) {
         return;
     }
     load_config(&cfg);
-    apply_submenu(&cfg);
+    standby_cfg = cfg.standby_mode;           /* standby= from wifisync.cfg */
+    apply_submenu(&cfg);                      /* the submenu value overrides it */
     if (!WS_STATE->custom_folder) {
         uint32_t max_idx = 0;
         discover_dcim_dir(&cfg, &max_idx);
@@ -1206,6 +1275,9 @@ __attribute__((used)) void ws_on(int on) {
     plat.ctx = 0; plat.now_ms = platform_now_cb; plat.log = platform_log_cb;
     plat.set_power = platform_set_power; plat.should_stop = platform_should_stop;
     ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
+    WS_STATE->srv.standby_deep = WS_STATE->standby_deep;
+    platform_log("standby_cfg", standby_cfg);
+    platform_log("standby_deep", WS_STATE->standby_deep);
     {
         char kv[64];
         uint32_t n = 0;

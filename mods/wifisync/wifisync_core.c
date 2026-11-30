@@ -578,7 +578,7 @@ static const char *header_value(const char *head, const char *name, uint32_t nam
 }
 
 static int send_status(ws_server *s, ws_conn *c) {
-    char b[512];
+    char b[640];
     ws_buf o;
     ws_buf *w = &o;
     buf_init(w, b, sizeof(b));
@@ -614,6 +614,16 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->ap_up);
     buf_puts(w, ",\"ap_rc\":");             /* last ap.sh exit code, 124 = timed out */
     buf_putu(w, s->ap_rc);
+    buf_puts(w, ",\"standby_deep\":");
+    buf_putu(w, s->standby_deep);
+    buf_puts(w, ",\"ap_health\":");
+    buf_putu(w, s->ap_health);
+    buf_puts(w, ",\"last_ap_action\":\"");
+    buf_puts(w, s->last_ap_action ? s->last_ap_action : "");
+    buf_puts(w, "\",\"last_ap_ms\":");
+    buf_putu(w, s->last_ap_ms);
+    buf_puts(w, ",\"worker_beat_ms\":");
+    buf_putu(w, s->worker_beat_ms);
     buf_puts(w, "}");
     if (w->over) return -1;
     if (send_str(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ") != 0)
@@ -679,6 +689,34 @@ static int send_manifest(ws_server *s, ws_conn *c, uint32_t since) {
     }
     if (send_str(c, "\r\nConnection: close\r\n\r\n") != 0) return -1;
     return c->send(c->ctx, b, w->len);
+}
+
+static int send_log(ws_server *s, ws_conn *c) {
+    char b[WS_LOG_LINES * (10u + 1u + WS_LOG_MSG + 10u + 1u) + 16u];
+    ws_buf o;
+    uint32_t n = (s->log_head < WS_LOG_LINES) ? s->log_head : WS_LOG_LINES;
+    uint32_t first = s->log_head - n, k;
+    buf_init(&o, b, sizeof(b));
+    for (k = 0; k < n; k++) {
+        uint32_t slot = (first + k) % WS_LOG_LINES;
+        buf_putu(&o, s->log_ring[slot].ms);
+        buf_putc(&o, ' ');
+        buf_puts(&o, s->log_ring[slot].msg);
+        buf_putc(&o, ' ');
+        buf_putu(&o, s->log_ring[slot].value);
+        buf_putc(&o, '\n');
+    }
+    if (o.over) return -1;
+    if (send_str(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ") != 0) return -1;
+    {
+        char lenbuf[12];
+        ws_buf lb;
+        buf_init(&lb, lenbuf, sizeof(lenbuf));
+        buf_putu(&lb, o.len);
+        if (lb.over || c->send(c->ctx, lenbuf, lb.len) != 0) return -1;
+    }
+    if (send_str(c, "\r\nConnection: close\r\n\r\n") != 0) return -1;
+    return c->send(c->ctx, b, o.len);
 }
 
 static int send_error(ws_conn *c, uint32_t code, const char *reason, const char *body) {
@@ -1059,6 +1097,9 @@ int ws_http_serve(ws_server *s, ws_conn *c) {
     if (ws_streq(method, "GET") && ws_streq(target, "/status")) {
         return send_status(s, c);
     }
+    if (ws_streq(method, "GET") && ws_streq(target, "/log")) {
+        return send_log(s, c);
+    }
     if (ws_streq(method, "GET") && ws_streq(target, "/")) {
         return send_error(c, 200, "OK", "{\"service\":\"wifisync\",\"protocol\":1}");
     }
@@ -1277,6 +1318,17 @@ int ws_poll_step(int poll_rc, uint32_t revents) {
     if (poll_rc == 0 || poll_rc == -4 /*EINTR*/) return WS_POLL_IDLE;
     if (poll_rc > 0 && (revents & 1u /*POLLIN*/)) return WS_POLL_ACCEPT;
     return WS_POLL_BACKOFF;
+}
+
+/* ---------------------------------------------------------------- log ring */
+
+void ws_log_push(ws_server *s, uint32_t ms, const char *msg, uint32_t value) {
+    uint32_t slot = s->log_head % WS_LOG_LINES, i = 0;
+    s->log_ring[slot].ms = ms;
+    s->log_ring[slot].value = value;
+    while (msg && msg[i] && i + 1u < WS_LOG_MSG) { s->log_ring[slot].msg[i] = msg[i]; i++; }
+    s->log_ring[slot].msg[i] = 0;
+    s->log_head++;
 }
 
 /* ------------------------------------------------------------- init */

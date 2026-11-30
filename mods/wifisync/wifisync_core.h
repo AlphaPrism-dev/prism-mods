@@ -23,6 +23,8 @@
 #define WS_EVENT_SLICE_MS   200u
 #define WS_BURST_QUIET_MS   300u
 #define WS_MAX_RANGE        4096u        /* probe steps for the first catch-up */
+#define WS_LOG_LINES        32u          /* RAM log ring served at /log */
+#define WS_LOG_MSG          24u          /* message bytes kept per line, NUL included */
 #define WS_CFG_MAX          2048u        /* wifisync.cfg bytes read, NUL included */
 #define WS_CFG_MAX_LINES    2048u        /* lines ws_parse_cfg() looks at, at most */
 
@@ -160,6 +162,19 @@ typedef struct ws_server {
     char        fw[24];              /* firmware/kernel identity string */
     uint32_t    ap_up;               /* set by the adapter: 1 while it believes the AP is up */
     uint32_t    ap_rc;               /* set by the adapter: last ap.sh exit code (124 = timed out) */
+    /* Observability, set by the adapter and reported by /status and /log. */
+    uint32_t    standby_deep;        /* effective standby mode (the submenu overrides standby=) */
+    uint32_t    ap_health;           /* bits: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded,
+                                      * 8 wpa_supplicant alive */
+    const char *last_ap_action;      /* "up", "down", "standby", "active" or 0 */
+    uint32_t    last_ap_ms;          /* uptime ms when that ap.sh call started */
+    uint32_t    worker_beat_ms;      /* uptime ms of the worker's last loop pass */
+    uint32_t    log_head;            /* lines ever pushed; the ring keeps the last WS_LOG_LINES */
+    struct {
+        uint32_t ms;
+        uint32_t value;
+        char     msg[WS_LOG_MSG];
+    } log_ring[WS_LOG_LINES];
 } ws_server;
 
 /* ---- initialisation ---------------------------------------------------- */
@@ -262,6 +277,11 @@ enum ws_poll_step {
                             * poll returns at once, so sleep before the next pass */
 };
 int ws_poll_step(int poll_rc, uint32_t revents);
+
+/* ---- RAM log ring ---------------------------------------------------- */
+/* Keep one log line (message truncated to WS_LOG_MSG - 1 bytes). GET /log
+ * returns the kept lines, oldest first, as "ms msg value". */
+void ws_log_push(ws_server *s, uint32_t ms, const char *msg, uint32_t value);
 
 /* ---- helpers shared with the adapters and tests ----------------------- */
 uint32_t ws_strlen(const char *s);

@@ -587,6 +587,27 @@ static void run_wait_checks(void) {
                                           ws_poll_step(-9, 0) == WS_POLL_BACKOFF);
 }
 
+/* RAM log ring and GET /log. */
+static void run_log_checks(void) {
+    ws_conn k;
+    uint32_t i;
+    const char *body;
+    reset_all();
+    conn_init(&g_conn, &g_srv, "GET /log HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("log_empty_200", ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "Content-Length: 0\r\n"));
+    for (i = 0; i < 40u; i++) ws_log_push(&g_srv, 1000u + i, "evt", i);
+    ws_log_push(&g_srv, 2000u, "a_message_longer_than_twenty_three_bytes", 7);
+    conn_init(&g_conn, &g_srv, "GET /log HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    body = (ws_http_serve(&g_srv, &k) == 0) ? resp_body(g_conn.resp) : 0;
+    chk("log_keeps_last_32", body && !contains(body, "1008 evt 8\n") && contains(body, "1009 evt 9\n") &&
+                             contains(body, "1039 evt 39\n"));
+    chk("log_oldest_first", body && ws_strneq(body, "1009 evt 9\n", 11));
+    chk("log_message_truncated", body && contains(body, "2000 a_message_longer_than_t 7\n"));
+    chk("log_text_plain", contains(g_conn.resp, "Content-Type: text/plain"));
+}
+
 int ws_run_checks(void);
 
 int ws_run_checks(void) {
@@ -767,6 +788,7 @@ int ws_run_checks(void) {
 
     run_cfg_checks();
     run_wait_checks();
+    run_log_checks();
 
     return (int)g_check_fail;
 }
