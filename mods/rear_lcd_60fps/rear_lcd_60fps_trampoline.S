@@ -2,7 +2,10 @@
 .thumb
 .section .text
 
-#ifdef TARGET_ILCE6400A
+#if defined(TARGET_ILCE7M3)
+/* libbackup.so at 0x040b4000 in the 4.04 im.elf reference layout (QEMU run13 maps capture) */
+#define BACKUP_READ_RESUME_VA   0x040b5213
+#elif defined(TARGET_ILCE6400A)
 #define BACKUP_READ_RESUME_VA   0x0405c213
 #define GET_MOUNT_ADAPTER_VA    0x131f3a0d
 #define GET_PANEL_OUT_DEV_VA    0x1334de61
@@ -36,6 +39,7 @@ rlcd_orig_backup_read:
     ldr.w pc, [pc, #0]
     .word BACKUP_READ_RESUME_VA
 
+#ifndef TARGET_ILCE7M3
 .balign 4
 .global rlcd_get_mount_adapter_type
 .hidden rlcd_get_mount_adapter_type
@@ -59,5 +63,6 @@ rlcd_get_panel_out_device:
 rlcd_set_ee_fps_no_adapter:
     ldr.w pc, [pc, #0]
     .word SET_EE_FPS_NO_ADP_VA
+#endif
 
 .section .note.GNU-stack,"",%progbits
