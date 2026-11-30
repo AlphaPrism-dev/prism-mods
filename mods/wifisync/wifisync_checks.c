@@ -1587,8 +1587,8 @@ static void run_range_checks(void) {
 
 
 /* Worker pacing: every long read, CRC, skip or sweep loop pauses at least
- * every WS_YIELD_MS of work (the worker runs in a real-time class). Each
- * fake read costs 30 ms here: 10 reads of 4 KiB for a 40,000-byte file. */
+ * every WS_YIELD_MS (50 ms) of work. Each fake read costs 30 ms here: 10
+ * reads of 4 KiB for a 40,000-byte file, so a pause after every 2nd read. */
 static void run_pace_checks(void) {
     uint32_t y0;
     reset_all();
@@ -1598,24 +1598,25 @@ static void run_pace_checks(void) {
     g_fs.pace_read_ms = 30;
     y0 = g_fs.yields;
     range_get("GET /file/1 HTTP/1.1\r\n\r\n");
-    chk("pace_stream", contains(g_conn.resp, "200 OK") && g_fs.yields - y0 >= 2u && g_fs.yields - y0 <= 3u);
+    chk("pace_stream", contains(g_conn.resp, "200 OK") && g_fs.yields - y0 == 5u);
     g_srv.q.slot[0].crc_state = WS_CRC_PENDING;
     y0 = g_fs.yields;
     range_get("GET /file/1 HTTP/1.1\r\nRange: bytes=20000-\r\n\r\n");
-    chk("pace_skip_and_stream", contains(g_conn.resp, "206") && g_fs.yields - y0 >= 2u);
+    chk("pace_skip_and_stream", contains(g_conn.resp, "206") && g_fs.yields - y0 == 5u);
     range_get("GET /file/2 HTTP/1.1\r\nRange: bytes=0-9\r\n\r\n");
     y0 = g_fs.yields;
     ack_with_crc(2, 40000, 0x12345678u);
-    chk("pace_ack_crc", contains(g_conn.resp, "409") && g_fs.yields - y0 >= 2u);
+    chk("pace_ack_crc", contains(g_conn.resp, "409") && g_fs.yields - y0 == 5u);
     g_fs.pace_read_ms = 0;
-    /* A sweep: 2 stats per stem at 1 ms each, 128 stems per call. */
+    /* A sweep: 2 stats per stem at 1 ms each, 128 stems per call: about
+     * 256 ms, so about 5 pauses. */
     reset_all();
     g_range_lo = 1; g_range_hi = 400;
     g_fs.pace_stat_ms = 1;
     y0 = g_fs.yields;
     g_srv.next_index = 0;
     ws_scan(&g_srv);
-    chk("pace_sweep", g_srv.q.head > 0u && g_fs.yields - y0 >= 2u);
+    chk("pace_sweep", g_srv.q.head > 0u && g_fs.yields - y0 >= 4u && g_fs.yields - y0 <= 6u);
     g_fs.pace_stat_ms = 0;
     g_range_lo = g_range_hi = 0;
     /* No clock movement, nothing long: no pause. */

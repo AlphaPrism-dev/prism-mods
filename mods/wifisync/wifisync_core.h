@@ -33,8 +33,8 @@
 /* Pacing of long file loops on the worker (read, CRC, skip, stream): the
  * worker inherits a real-time class from the camera's menu thread, so it
  * pauses (ws_platform.yield) at least this often while it keeps working. */
-#define WS_YIELD_MS         100u
-#define WS_YIELD_BYTES      (4u * 1024u * 1024u)
+#define WS_YIELD_MS         50u
+#define WS_YIELD_BYTES      (1024u * 1024u)
 
 /* GET /preview/<seq>: the embedded JPEG of a queued .ARW. Every bound below is
  * a hard limit; a file outside them gets a 4xx and is not parsed further. */
