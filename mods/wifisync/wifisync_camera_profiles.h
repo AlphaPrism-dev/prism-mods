@@ -2,8 +2,9 @@
  * mods/wifisync/camera_profiles/ (one per body and firmware build).
  * Do not edit: change or add a profile (docs/WIFISYNC_PORTING.md), then run
  *   python -m tools.research.wifisync_camera_header
- * At ON the mod uses the first profile whose libmpr.so and libInfraFsys.so have the running
- * files' size and FNV-1a of their first 4096 bytes; with none it refuses ON. Hashes and the
+ * At ON the mod uses the first profile of the running body (body_code, from /version.txt)
+ * whose libmpr.so and libInfraFsys.so have the running files' size and FNV-1a of their
+ * first 4096 bytes; with none it refuses ON. Hashes and the
  * camera_id are FNV-1a 32 / 32-bit values in two 16-bit halves, so that no word of this
  * table looks like a library address to tools/research/pack_mod_v2.py. */
 #ifndef WIFISYNC_CAMERA_PROFILES_H
@@ -73,6 +74,7 @@ typedef struct {
     char     model[12];
     char     firmware[8];
     uint32_t camera_id_lo, camera_id_hi;   /* /status camera_id */
+    uint32_t body_code;         /* /version.txt up to its "_" (38111 ILCE-6400, 38117 ILCE-6400A) */
     ws_lib_print mpr;           /* /usr/lib/libmpr.so */
     ws_lib_print fsys;          /* /usr/lib/libInfraFsys.so */
     ws_lib_code capture;        /* MprMonCtrl::ConPutWriteStill: the 12 bytes the capture hook replaces */
@@ -81,12 +83,12 @@ typedef struct {
     ws_hook_profile suspend;
 } ws_camera_profile;
 
-_Static_assert(sizeof(ws_camera_profile) == 296u, "tools/research/wifisync_camera_header.py PROFILE_BYTES");
+_Static_assert(sizeof(ws_camera_profile) == 300u, "tools/research/wifisync_camera_header.py PROFILE_BYTES");
 
 static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
     /* 0. ilce6400-fw200-8257: ILCE-6400 FW 2.00, Sony CE Linux 8.2.5.7 (Sony public updater) */
     { "ilce6400-fw200-8257", "ilce_6400_8257", "8.2.5.7", "ILCE-6400", "2.00",
-      0x1f02u, 0xa6e4u,
+      0x1f02u, 0xa6e4u, 38111u,
       { 12740352u, 0xd0d1u, 0x7a4eu },   /* libmpr.so */
       { 411548u, 0x1f02u, 0x61e4u },   /* libInfraFsys.so */
       { 0x008791a4u, 12u, 0xb16fu, 0x955cu },   /* ConPutWriteStill */
@@ -106,7 +108,7 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
       }, 0x00014c20u, 0x00014cacu } },
     /* 1. ilce6400-fw200-8260: ILCE-6400 FW 2.00, Sony CE Linux 8.2.6.0 (camera dump) */
     { "ilce6400-fw200-8260", "ilce_6400", "8.2.6.0", "ILCE-6400", "2.00",
-      0xb626u, 0xa6c5u,
+      0xb626u, 0xa6c5u, 38111u,
       { 12665872u, 0x7b77u, 0x409fu },   /* libmpr.so */
       { 411504u, 0xb626u, 0xe1c5u },   /* libInfraFsys.so */
       { 0x00869d24u, 12u, 0xb16fu, 0x955cu },   /* ConPutWriteStill */
@@ -126,7 +128,7 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
       }, 0x00014c20u, 0x00014cacu } },
     /* 2. ilce6400a-fw101-8276: ILCE-6400A FW 1.01, Sony CE Linux 8.2.7.6 */
     { "ilce6400a-fw101-8276", "ilce_6400a", "8.2.7.6", "ILCE-6400A", "1.01",
-      0x59f6u, 0xa6fbu,
+      0x59f6u, 0xa6fbu, 38117u,
       { 12666664u, 0x3b5eu, 0xb834u },   /* libmpr.so */
       { 411536u, 0x59f6u, 0x70bbu },   /* libInfraFsys.so */
       { 0x00869f18u, 12u, 0xb16fu, 0x955cu },   /* ConPutWriteStill */

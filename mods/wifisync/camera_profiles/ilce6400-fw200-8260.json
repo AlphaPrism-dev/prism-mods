@@ -6,7 +6,8 @@
     "body": "ILCE-6400",
     "firmware": "2.00",
     "build": "8.2.6.0",
-    "target": "ilce_6400"
+    "target": "ilce_6400",
+    "system_version": "38111_06.2021081003"
   },
   "camera_id": "0xa6c5b626",
   "files": {
@@ -179,6 +180,7 @@
     "version": 2
   },
   "method": [
+    "identity.system_version: the first line of the root file system's /version.txt. Its digits before '_' name the body (38111 ILCE-6400, 38115 ILCE-6100, 38117 ILCE-6400A); the mod reads /version.txt at ON and uses a profile only on that body, since two bodies can share library fingerprints.",
     "files: libmpr.so and libInfraFsys.so, size, SHA-256 and 32-bit FNV-1a of the first 4096 bytes, the fingerprint the mod reads from /usr/lib at ON. The first profile with both fingerprints is used; with none, ON is refused.",
     "sites, WiFiSync.CON_PUT: MprMonCtrl::ConPutWriteStill, the exported .dynsym symbol, else the 12 replayed bytes as a pattern with byte 10 (the ldr offset) wild, unique match only. patch: its 12 bytes, which must be the ones the trampoline replays; literal_word: the raw file word its 'ldr r1, [pc, #imm]' reads, for the offline checks; the trampoline reads that word from the running library, through its address.",
     "sites, WiFiSync.FSYS_*: Fsys_Open, Fsys_Read, Fsys_Close, Fsys_Stat, Fsys_FindFirst, Fsys_FindNext, exported .dynsym symbols, else their identity bytes as a pattern, unique match only. identity: the bytes the mod hashes at each entry before calling it.",

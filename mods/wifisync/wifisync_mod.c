@@ -13,9 +13,10 @@
  *   - no /dev/mem, no flash access, no SD mount;
  *   - every written path is under /tmp_bt/wifisync/;
  *   - config and the AP script are read from A:/mods/ read-only;
- *   - one package for several bodies and firmware builds: at ON the running
- *     libmpr.so and libInfraFsys.so are fingerprinted (size + FNV-1a of the
- *     first 4 KiB) and the first matching camera profile is used
+ *   - one package for several bodies and firmware builds: at ON the body is
+ *     read from /version.txt and the running libmpr.so and libInfraFsys.so
+ *     are fingerprinted (size + FNV-1a of the first 4 KiB); the first camera
+ *     profile of that body with those libraries is used
  *     (camera_profiles/<id>.json -> wifisync_camera_profiles.h); with none,
  *     ON is refused (camera_profile_none);
  *   - Fsys entry points and the ConPutWriteStill site are identity-checked
@@ -36,6 +37,11 @@
 
 #define LIBMPR_PATH  "/usr/lib/libmpr.so"
 #define LIBFSYS_PATH "/usr/lib/libInfraFsys.so"
+/* The root file system's version file, e.g. "38111_03.2019052701": the digits
+ * before "_" name the body (38111 ILCE-6400, 38115 ILCE-6100, 38117
+ * ILCE-6400A). Two bodies can share library fingerprints (the ILCE-6100 and
+ * ILCE-6400 8.2.6.0 do), so a profile is used only on its own body. */
+#define VERSION_PATH "/version.txt"
 
 /* The capture trampolines of wifisync_hook.S, one per profile, in table order:
  * ws_capture_hooks[i] is the offset of trampoline i from ws_capture_hooks
@@ -624,19 +630,32 @@ static const ws_camera_profile *camera_profile(void) {
     return (i && i <= WS_CAMERA_PROFILE_N) ? &WS_CAMERA_PROFILES[i - 1u] : 0;
 }
 
-/* 1 + index of the first profile whose libInfraFsys.so and libmpr.so have
- * these sizes and FNV-1a of their first 4096 bytes, 0 none. A real function
- * (noipa): the Unicorn check runs it on each firmware's own values. */
+/* 1 + index of the first profile of body `body_code` whose libInfraFsys.so
+ * and libmpr.so have these sizes and FNV-1a of their first 4096 bytes, 0
+ * none. A real function (noipa): the Unicorn check runs it on each
+ * firmware's own values. */
 static __attribute__((noipa, used)) uint32_t camera_profile_pick(uint32_t fsys_len, uint32_t fsys_fnv,
-                                                                  uint32_t mpr_len, uint32_t mpr_fnv) {
+                                                                  uint32_t mpr_len, uint32_t mpr_fnv,
+                                                                  uint32_t body_code) {
     uint32_t i;
     for (i = 0; i < WS_CAMERA_PROFILE_N; i++) {
         const ws_camera_profile *p = &WS_CAMERA_PROFILES[i];
-        if (p->fsys.len == fsys_len && hash_is(fsys_fnv, p->fsys.fnv_lo, p->fsys.fnv_hi) &&
+        if (p->body_code == body_code && body_code &&
+            p->fsys.len == fsys_len && hash_is(fsys_fnv, p->fsys.fnv_lo, p->fsys.fnv_hi) &&
             p->mpr.len == mpr_len && hash_is(mpr_fnv, p->mpr.fnv_lo, p->mpr.fnv_hi))
             return i + 1u;
     }
     return 0;
+}
+
+/* The body code of /version.txt (its 1 to 7 leading digits, followed by
+ * "_"), 0 when the file cannot be read or does not look so. Read-only. */
+static __attribute__((noinline)) uint32_t body_code_read(void) {
+    char b[32];
+    uint32_t n = 0, i, code = 0;
+    if (read_file(VERSION_PATH, b, sizeof(b), &n) != 0) return 0;
+    for (i = 0; i < n && i < 8u && b[i] >= '0' && b[i] <= '9'; i++) code = code * 10u + (uint32_t)(b[i] - '0');
+    return (i >= 1u && i <= 7u && i < n && b[i] == '_') ? code : 0u;
 }
 
 /* The 12 bytes at a capture site: 0 ConPutWriteStill's own (the ones the
@@ -690,8 +709,10 @@ static int fsys_resolve(void) {
     if (!camera_profile()) {
         uint32_t fl = file_len(LIBFSYS_PATH), ml = file_len(LIBMPR_PATH);
         uint32_t ff = fnv_file_prefix(LIBFSYS_PATH, 4096), mf = fnv_file_prefix(LIBMPR_PATH, 4096);
-        WS_STATE->cam_profile = camera_profile_pick(fl, ff, ml, mf);
+        uint32_t body = body_code_read();
+        WS_STATE->cam_profile = camera_profile_pick(fl, ff, ml, mf, body);
         if (!WS_STATE->cam_profile) {
+            platform_log("body_code", body);      /* 0: /version.txt unreadable or not as expected */
             platform_log("lib_fsys_len", fl);
             platform_log("lib_fsys_fnv", ff);
             platform_log("lib_mpr_len", ml);
@@ -699,6 +720,7 @@ static int fsys_resolve(void) {
             platform_log("camera_profile_none", (uint32_t)WS_CAMERA_PROFILE_N);
             return -2;
         }
+        platform_log("body_code", body);
     }
     p = camera_profile();
     platform_log("camera_profile", p->camera_id_lo | p->camera_id_hi << 16);
