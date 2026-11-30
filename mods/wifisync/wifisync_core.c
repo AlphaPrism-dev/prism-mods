@@ -1113,7 +1113,10 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->wakes);
     buf_puts(w, ",\"suspend_hook\":");
     buf_putu(w, s->suspend_hook);
-    buf_puts(w, ",\"presuspends\":");
+    buf_puts(w, ",\"suspend_protection\":\"");
+    buf_puts(w, s->suspend_hook ? "hook" :
+                s->suspend_unavail ? "unavailable for this firmware build" : "none");
+    buf_puts(w, "\",\"presuspends\":");
     buf_putu(w, s->presuspends);
     buf_puts(w, ",\"last_presuspend_rc\":");
     buf_putu(w, s->last_presuspend_rc);

@@ -305,8 +305,9 @@ int ws_shim_svc(int n, int a, int b, int c, int d, int e, int f) {
         return g_sh.tid;
     case 263: { /* clock_gettime */
         int32_t *ts = (int32_t *)P(b);
-        ts[0] = (int32_t)(g_sh.now_ms / 1000u);
-        ts[1] = (int32_t)((g_sh.now_ms % 1000u) * 1000000u);
+        uint32_t t = g_sh.now_ms + (a == 7 /*CLOCK_BOOTTIME*/ ? g_sh.boot_extra_ms : 0u);
+        ts[0] = (int32_t)(t / 1000u);
+        ts[1] = (int32_t)((t % 1000u) * 1000000u);
         return 0;
     }
     case 281: return fd_new(SHIM_FD_SOCK, 0);          /* socket */

@@ -407,7 +407,8 @@ static void run_protocol_checks(void) {
         chk("http_status_no_overflow", c.overflow == 0);
         chk("http_status_ap_recovery", contains(c.resp, "\"ap_recoveries\":0,\"last_recover_rc\":0,"));
         chk("http_status_dead_chip", contains(c.resp, "\"chip_dead\":0,\"restart_needed\":0,\"wakes\":0,"));
-        chk("http_status_suspend", contains(c.resp, "\"suspend_hook\":0,\"presuspends\":0,"
+        chk("http_status_suspend", contains(c.resp, "\"suspend_hook\":0,\"suspend_protection\":\"none\","
+                                                   "\"presuspends\":0,"
                                                    "\"last_presuspend_rc\":0}"));
     }
 
@@ -1582,6 +1583,8 @@ static void run_status_widest_checks(void) {
     g_srv.cfg.dcim_dir[i] = 0;
     for (i = 0; i + 1u < sizeof(g_srv.fw); i++) g_srv.fw[i] = 'F';
     g_srv.fw[i] = 0;
+    g_srv.suspend_hook = 0;                              /* the longest suspend_protection */
+    g_srv.suspend_unavail = 1;
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
     k = conn_ops(&g_conn);
     body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;

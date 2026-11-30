@@ -710,21 +710,49 @@ static void t_stack_reused(void) {
     chk("stack_not_reused_without_cookie", shim_called(192) == mmaps_first + 1);
 }
 
-/* ---- fail closed: no suspend hook, no ON ------------------------------- */
+/* ---- another im.elf: ON runs without the suspend hook ------------------ */
+static void camera_sleeps_at_first_poll(void) {
+    if (g_sh.polls == 1u) g_sh.boot_extra_ms += 60000u;   /* a minute asleep */
+    stop_after_polls();
+}
+static void t_hook_unavailable(void) {
+    uint32_t children;
+    fresh();
+    shim_im_fn[4] ^= 0xFFu;                      /* not the im.elf the hook was made for */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("on_without_hook_when_im_elf_differs",
+        shim_log_has("suspend_hook_unavailable") && shim_log_has("mod_active") && !shim_log_has("on_refused_hook") &&
+        WS_STATE->ready == 1u && WS_STATE->srv.suspend_hook == 0u && WS_STATE->srv.suspend_unavail == 1u &&
+        shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0);
+    /* The AP is up with our driver; the camera sleeps a minute: at wake the
+     * chip is dead, our daemon gets SIGKILL, nothing is spawned, no ioctl. */
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\nbcmdhd 1 0 - Live 0x0\n");
+    shim_file_put("/tmp_bt/wifisync/wpa.pid", "321\n");
+    shim_file_put("/proc/321/comm", "wpa_supplicant\n");
+    children = g_sh.nchildren;
+    g_sh.ncalls = 0;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 3;
+    g_sh.on_poll = camera_sleeps_at_first_poll;
+    ws_worker();
+    chk("wake_without_hook_kills_daemons_spawns_nothing",
+        shim_log_has("wake_detected") && WS_STATE->srv.chip_dead == 1u &&
+        WS_STATE->srv.chip_dead_why == WS_DEAD_WAKE && killed9(321) && WS_STATE->srv.restart_needed == 1u &&
+        g_sh.nchildren == children && shim_called(54) == 0 && shim_called(2) == 0);
+}
+
+/* ---- the suspend hook lost at install: ON undone ----------------------- */
 static void linker_takes_open_once(void) {
     if (shim_got[0] == (uint32_t)(uintptr_t)im_open_hook) {
         shim_got[0] = 0x40123457u;               /* im.elf's lazy binding, at that instant */
         g_sh.on_dmb = 0;
     }
 }
-static void t_hook_fail_closed(void) {
-    fresh();
-    shim_im_fn[4] ^= 0xFFu;                      /* another im.elf */
-    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
-    g_sh.next_child.polls_to_exit = 1;
-    ws_on(1);
-    chk("on_refused_without_hook_before_any_ap", shim_log_has("on_refused_hook") && g_sh.nchildren == 0u &&
-                                                 shim_called(281) == 0 && WS_STATE->ready == 0u);
+static void t_hook_lost(void) {
     fresh();
     snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
     g_sh.next_child.polls_to_exit = 1;
@@ -763,6 +791,17 @@ static void t_cfg_written_whole(void) {
                                      shim_file_get("/tmp_bt/wifisync/wifisync.cfg.m") == 0);
 }
 
+/* ---- the libraries are identified before im.elf's text is read -------- */
+static void t_hook_check_after_libraries(void) {
+    fresh();
+    WS_STATE->fsys.ready = 0;                    /* another build: fsys_resolve() refuses */
+    shim_im_fn[4] ^= 0xFFu;
+    ws_on(1);
+    chk("on_refused_fsys_before_reading_im_elf", shim_log_has("on_refused_fsys") &&
+                                                 !shim_log_has("on_refused_hook") &&
+                                                 !shim_log_has("suspend_hook_unavailable"));
+}
+
 int shim_run_all(void) {
     t_run_ap();
     t_sock_send();
@@ -788,9 +827,11 @@ int shim_run_all(void) {
     t_zeroed_without_restore();
     t_listings();
     t_stack_reused();
-    t_hook_fail_closed();
+    t_hook_unavailable();
+    t_hook_lost();
     t_ap_logs_capped();
     t_cfg_written_whole();
+    t_hook_check_after_libraries();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }

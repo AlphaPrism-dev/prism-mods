@@ -392,6 +392,7 @@ struct ws_mod_state {
     uint32_t   ap_up;
     uint32_t   standby_deep;
     uint32_t   custom_folder;
+    uint32_t   hook_unavail;        /* this ON runs without the suspend hook (another im.elf) */
     uint32_t   disc_max_idx;
     uint32_t   last_cap_seen;
     uint32_t   last_cap_event_ms;
@@ -2242,20 +2243,29 @@ __attribute__((used)) void ws_on(int on) {
     /* No older worker: this ON may run. Its session is a number of its own,
      * never 0: a worker of an earlier ON that the checks above could not see
      * (its file unwritten or unreadable) must not take this state for its own. */
-    {
-        /* Fail closed: without the suspend hook a camera sleep leaves our
-         * driver loaded on a chip that loses power, the crash already
-         * captured. Checked before anything is set up. */
-        uint32_t why = suspend_hook_check();
-        if (why) {
-            platform_log("on_refused_hook", why);
-            return;
-        }
-    }
     WS_STATE->session = platform_now() | 1u;
     if (fsys_resolve() != 0) {
         platform_log("on_refused_fsys", 0);
         return;
+    }
+    {
+        /* The suspend hook needs the im.elf it was made for (8.2.5.7's; the
+         * 8.2.6.0 one could not be read). With another im.elf this ON runs
+         * without it: a camera sleep is then seen at wake (the sleep clock
+         * ran ahead, or the kernel log shows SDIO failures) and handled as
+         * a dead chip: our daemons get SIGKILL by pidfile, no ioctl, no
+         * unload, restart_needed, Wi-Fi off until the camera restarts.
+         * Build ac57a84f, without hook, came through real sleeps; the crash
+         * came from wl and ifconfig on the dead chip, which that gate
+         * forbids. Read after fsys_resolve(): im.elf's text is read only on
+         * a build this package was made for. Refused: one GOT word ours and
+         * not the other, a state not ours to repair. */
+        uint32_t why = suspend_hook_check();
+        if (why > 1u) {
+            platform_log("on_refused_hook", why);
+            return;
+        }
+        WS_STATE->hook_unavail = why;
     }
     WS_STATE->custom_folder = (uint32_t)load_config(&cfg);
     standby_cfg = cfg.standby_mode;           /* standby= from wifisync.cfg */
@@ -2309,6 +2319,8 @@ __attribute__((used)) void ws_on(int on) {
     plat.yield = platform_yield;
     ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
     WS_STATE->srv.standby_deep = WS_STATE->standby_deep;
+    WS_STATE->srv.suspend_unavail = WS_STATE->hook_unavail;
+    if (WS_STATE->hook_unavail) platform_log("suspend_hook_unavailable", 0);
     platform_log("standby_cfg", standby_cfg);
     platform_log("standby_deep", WS_STATE->standby_deep);
     /* Not refused (the owner's setup may use it), but said: anyone nearby
@@ -2383,7 +2395,7 @@ __attribute__((used)) void ws_on(int on) {
         on_abort();
         return;
     }
-    if (!suspend_hook_install()) {
+    if (!WS_STATE->hook_unavail && !suspend_hook_install()) {
         /* Lost at the last step (a word not ours at the read-back): undo
          * this ON the way OFF does (worker, AP, WL_REG_ON). */
         platform_log("on_refused_hook", 3);

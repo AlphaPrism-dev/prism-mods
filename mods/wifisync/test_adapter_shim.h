@@ -41,6 +41,7 @@ typedef struct shim_call { int nr, a, b, c; } shim_call;
 
 typedef struct shim_state {
     uint32_t   now_ms, slept_ms, sleeps, sleeps_100ms;
+    uint32_t   boot_extra_ms;    /* CLOCK_BOOTTIME runs this far ahead: the camera slept */
     int        tid;
     shim_file  files[SHIM_FILES];
     shim_fd    fds[SHIM_FDS];

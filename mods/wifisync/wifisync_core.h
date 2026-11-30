@@ -233,6 +233,8 @@ typedef struct ws_server {
     uint32_t    wakes;               /* wakes from a camera suspend seen since ON */
     uint32_t    suspending;          /* the camera is suspending: only "ap.sh suspend" may run */
     uint32_t    suspend_hook;        /* 1: im.elf's /sys/power/state open is interposed */
+    uint32_t    suspend_unavail;     /* 1: this im.elf is not the one the hook was made for:
+                                      * running without it (a wake is a dead chip) */
     uint32_t    presuspend_done;     /* our modules were unloaded before the last suspend */
     uint32_t    presuspends;         /* pre-suspend teardowns since ON */
     uint32_t    last_presuspend_rc;  /* "ap.sh suspend" code, 122 dead chip, 0 nothing loaded */
