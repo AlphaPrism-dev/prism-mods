@@ -54,10 +54,14 @@ typedef struct fake_fs {
     uint32_t  last_power;
     uint32_t  log_lines;
     uint32_t  reads;                 /* fs_read calls, to count the passes over a file */
+    uint32_t  pace_read_ms;          /* clock advance per fs_read (worker pacing checks) */
+    uint32_t  pace_stat_ms;          /* clock advance per fs_stat */
+    uint32_t  yields;                /* ws_platform.yield calls */
     uint32_t  read_cost_ms;          /* clock advance per fs_read call (transfer timing) */
 } fake_fs;
 
 static fake_fs g_fs;
+static void fake_yield(void *ctx) { (void)ctx; g_fs.yields++; }
 /* Read faults for the I/O error branches: at most g_read_chunk bytes per read
  * (0 = no limit); -1 once the position reaches g_read_fail_at, 0 (EOF) once
  * it reaches g_read_eof_at (0 = never). */
@@ -136,6 +140,7 @@ static int fs_stat(void *ctx, const char *path, uint32_t *size, uint32_t *mtime)
     fake_file *f;
     (void)ctx;
     g_fs.stats++;
+    g_fs.now += g_fs.pace_stat_ms;
     if (fake_parse(path, &index, &ext) != 0) return -1;
     f = fake_lookup(index, ext);
     if (!f) return -1;
@@ -169,6 +174,7 @@ static int fs_read(void *ctx, void *handle, void *buf, uint32_t len) {
     (void)ctx;
     if (!f) return -1;
     g_fs.reads++;
+    g_fs.now += g_fs.pace_read_ms;
     g_fs.now += g_fs.read_cost_ms;
     if (g_read_fail_at && f->pos >= g_read_fail_at) return -1;
     if (g_read_eof_at && f->pos >= g_read_eof_at) return 0;
@@ -351,6 +357,7 @@ static void reset_all(void) {
     fs.ctx = &g_fs; fs.stat = fs_stat; fs.open = fs_open; fs.read = fs_read; fs.close = fs_close;
     ws_memset(&plat, 0, sizeof(plat));
     plat.ctx = &g_fs; plat.now_ms = now_ms; plat.log = plog; plat.set_power = set_power;
+    plat.yield = fake_yield;
     ws_init(&g_srv, &cfg, &fs, &plat, g_io, sizeof(g_io));
     ws_memcpy(g_srv.fw, "test-1", 7);
     g_fs.now = 100000u;
@@ -1579,6 +1586,48 @@ static void run_range_checks(void) {
 }
 
 
+/* Worker pacing: every long read, CRC, skip or sweep loop pauses at least
+ * every WS_YIELD_MS of work (the worker runs in a real-time class). Each
+ * fake read costs 30 ms here: 10 reads of 4 KiB for a 40,000-byte file. */
+static void run_pace_checks(void) {
+    uint32_t y0;
+    reset_all();
+    fake_put(1, WS_EXT_JPG, 40000);
+    fake_put(2, WS_EXT_JPG, 40000);
+    ws_scan(&g_srv);
+    g_fs.pace_read_ms = 30;
+    y0 = g_fs.yields;
+    range_get("GET /file/1 HTTP/1.1\r\n\r\n");
+    chk("pace_stream", contains(g_conn.resp, "200 OK") && g_fs.yields - y0 >= 2u && g_fs.yields - y0 <= 3u);
+    g_srv.q.slot[0].crc_state = WS_CRC_PENDING;
+    y0 = g_fs.yields;
+    range_get("GET /file/1 HTTP/1.1\r\nRange: bytes=20000-\r\n\r\n");
+    chk("pace_skip_and_stream", contains(g_conn.resp, "206") && g_fs.yields - y0 >= 2u);
+    range_get("GET /file/2 HTTP/1.1\r\nRange: bytes=0-9\r\n\r\n");
+    y0 = g_fs.yields;
+    ack_with_crc(2, 40000, 0x12345678u);
+    chk("pace_ack_crc", contains(g_conn.resp, "409") && g_fs.yields - y0 >= 2u);
+    g_fs.pace_read_ms = 0;
+    /* A sweep: 2 stats per stem at 1 ms each, 128 stems per call. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 400;
+    g_fs.pace_stat_ms = 1;
+    y0 = g_fs.yields;
+    g_srv.next_index = 0;
+    ws_scan(&g_srv);
+    chk("pace_sweep", g_srv.q.head > 0u && g_fs.yields - y0 >= 2u);
+    g_fs.pace_stat_ms = 0;
+    g_range_lo = g_range_hi = 0;
+    /* No clock movement, nothing long: no pause. */
+    reset_all();
+    fake_put(1, WS_EXT_JPG, 40000);
+    ws_scan(&g_srv);
+    y0 = g_fs.yields;
+    range_get("GET /file/1 HTTP/1.1\r\n\r\n");
+    chk("pace_short_no_pause", g_fs.yields == y0);
+}
+
+
 /* ---- per-file acknowledgements ---------------------------------------- */
 
 static void http(const char *req) {
@@ -2047,6 +2096,7 @@ int ws_run_checks(void) {
 
     run_backfill_checks();
     run_range_checks();
+    run_pace_checks();
     run_preview_parser_checks();
     run_preview_http_checks();
     run_preview_io_checks();

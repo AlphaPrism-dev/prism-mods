@@ -32,6 +32,11 @@ static int cb_power(const ws_server *s, uint32_t state) {
     return f ? f(s->plat.ctx, state) : 0;
 }
 
+static void cb_yield(const ws_server *s) {
+    void (*f)(void *) = WS_ONCE(s->plat.yield);
+    if (f) f(s->plat.ctx);
+}
+
 static int fs_stat_(const ws_server *s, const char *path, uint32_t *size, uint32_t *mtime) {
     int (*f)(void *, const char *, uint32_t *, uint32_t *) = WS_ONCE(s->fs.stat);
     return f ? f(s->fs.ctx, path, size, mtime) : -1;
@@ -171,6 +176,8 @@ int ws_build_path(const ws_config *cfg, uint32_t index, uint8_t ext, char *out) 
 
 /* Defined below; declared here because handle_ack() and the routes use it. */
 static const char *find_key(const char *from, const char *end, const char *key, uint32_t key_len);
+static void pace_start(ws_server *s);
+static void pace(ws_server *s, uint32_t n);
 
 void ws_crc_init(ws_server *s) {
     uint32_t i, j, c;
@@ -586,6 +593,7 @@ static int smart_pick(ws_server *s, uint32_t index) {
     char name[WS_NAME_MAX];
     uint32_t size, mtime;
     uint8_t ext;
+    pace(s, 0);                     /* a sweep is many Fsys calls: pause like a file loop */
     has_arw = probe_file(s, index, WS_EXT_ARW, &arw_size, &arw_mtime);
     has_jpg = probe_file(s, index, WS_EXT_JPG, &jpg_size, &jpg_mtime);
     if (has_arw < 0 || has_jpg < 0) return -1;
@@ -631,6 +639,7 @@ int ws_scan(ws_server *s) {
         return 0;
     }
     budget = s->cfg.scan_budget ? s->cfg.scan_budget : 128u;
+    pace_start(s);
 
     if (s->discovering) {
         /* Bounded first sweep over [first_index, first_index + discover_span).
@@ -752,6 +761,22 @@ int ws_scan(ws_server *s) {
 
 /* --------------------------------------------------------------- CRC step */
 
+/* Long file loops pause regularly (see WS_YIELD_MS): start a run, then
+ * count each chunk. A run is the work since the last pause. */
+static void pace_start(ws_server *s) {
+    s->pace_ms = cb_now(s);
+    s->pace_bytes = 0;
+}
+
+static void pace(ws_server *s, uint32_t n) {
+    uint32_t now = cb_now(s);
+    s->pace_bytes += n;
+    if ((uint32_t)(now - s->pace_ms) < WS_YIELD_MS && s->pace_bytes < WS_YIELD_BYTES) return;
+    cb_yield(s);
+    s->yields++;
+    pace_start(s);
+}
+
 static int compute_entry_crc(ws_server *s, ws_entry *e) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
     char path[WS_PATH_MAX];
@@ -761,12 +786,14 @@ static int compute_entry_crc(ws_server *s, ws_entry *e) {
     int n;
     if (ws_build_path(&s->cfg, e->index, e->ext, path) != 0) return -1;
     if (fs_open_(s, path, &h) != 0) return -2;
+    pace_start(s);
     while (left) {
         uint32_t want = (left > s->io_cap) ? s->io_cap : left;
         n = fs_read_(s, h, io, want);
         if (n <= 0) { fs_close_(s, h); return -3; }
         crc = ws_crc32_update(s, crc, io, (uint32_t)n);
         left -= (uint32_t)n;
+        pace(s, (uint32_t)n);
     }
     fs_close_(s, h);
     e->crc32 = crc ^ 0xFFFFFFFFu;
@@ -1164,6 +1191,7 @@ static int skip_bytes(ws_server *s, void *h, uint32_t count, uint32_t *crc) {
         if (n <= 0) return -1;
         if (crc) *crc = ws_crc32_update(s, *crc, io, (uint32_t)n);
         count -= (uint32_t)n;
+        pace(s, (uint32_t)n);
     }
     return 0;
 }
@@ -1215,6 +1243,7 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
          * range_end, so 4294967295 cannot wrap. */
         if (have_end && range_end < total - 1u) end = range_end + 1u;
     }
+    pace_start(s);
     if (fs_open_(s, path, &h) != 0) {
         s->errors++;
         log_http(s, "serve_open_fail", seq);
@@ -1304,6 +1333,7 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
                 s->bytes_sent += (uint32_t)n;
                 s->xfer_bytes += (uint32_t)n;
                 left -= (uint32_t)n;
+                pace(s, (uint32_t)n);
             }
         }
         fs_close_(s, h);

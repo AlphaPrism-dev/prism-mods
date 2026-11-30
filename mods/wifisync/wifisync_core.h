@@ -30,6 +30,11 @@
 #define WS_REQ_DEADLINE_MS  10000u       /* a request's head and /ack body, in all */
 #define WS_CFG_MAX          2048u        /* wifisync.cfg bytes read, NUL included */
 #define WS_CFG_MAX_LINES    2048u        /* lines ws_parse_cfg() looks at, at most */
+/* Pacing of long file loops on the worker (read, CRC, skip, stream): the
+ * worker inherits a real-time class from the camera's menu thread, so it
+ * pauses (ws_platform.yield) at least this often while it keeps working. */
+#define WS_YIELD_MS         100u
+#define WS_YIELD_BYTES      (4u * 1024u * 1024u)
 
 /* GET /preview/<seq>: the embedded JPEG of a queued .ARW. Every bound below is
  * a hard limit; a file outside them gets a 4xx and is not parsed further. */
@@ -128,6 +133,10 @@ typedef struct ws_platform {
     /* Non-zero when the adapter wants the long poll to return immediately
      * (MLV2 OFF / USB mode change). May be NULL. */
     int (*should_stop)(void *ctx);
+    /* A short real sleep, so threads of lower priority get the CPU. Called
+     * inside every long file loop at least every WS_YIELD_MS of work or
+     * WS_YIELD_BYTES read. May be NULL. */
+    void (*yield)(void *ctx);
 } ws_platform;
 
 typedef struct ws_config {
@@ -193,6 +202,9 @@ typedef struct ws_server {
                                       * walked behind next_index as room appears (0 = none) */
     uint32_t    previews_served;
     uint8_t     delivered[WS_DELIVERED_BYTES];  /* stems acknowledged this camera session */
+    uint32_t    pace_ms;             /* clock at the last pause of a long file loop */
+    uint32_t    pace_bytes;          /* bytes read since that pause */
+    uint32_t    yields;              /* pauses taken (ws_platform.yield calls) */
     uint32_t    ap_up;               /* set by the adapter: 1 while it believes the AP is up */
     uint32_t    ap_rc;               /* set by the adapter: last ap.sh exit code (124 = timed out) */
     /* Observability, set by the adapter and reported by /status and /log. */
