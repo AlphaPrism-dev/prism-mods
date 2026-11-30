@@ -1584,6 +1584,10 @@ static void run_status_widest_checks(void) {
     g_srv.xfer_read_max_ms = g_srv.xfer_skip_ms = g_srv.xfer_precrc_ms = g_srv.tcp_sndbuf = 0xFFFFFFFFu;
     /* worker scheduling and client_gone */
     g_srv.worker_policy = g_srv.worker_policy_was = g_srv.worker_prio_was = g_srv.client_gone = 0xFFFFFFFFu;
+    /* AP recovery, dead chip and suspend */
+    g_srv.ap_recoveries = g_srv.last_recover_rc = g_srv.chip_dead_why = g_srv.restart_needed = 0xFFFFFFFFu;
+    g_srv.chip_dead = 1;
+    g_srv.wakes = g_srv.suspend_hook = g_srv.presuspends = g_srv.last_presuspend_rc = 0xFFFFFFFFu;
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
     k = conn_ops(&g_conn);
     body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;
