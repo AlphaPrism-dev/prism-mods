@@ -477,10 +477,16 @@ static int fsys_resolve(void) {
     return 0;
 }
 
+/* Each Fsys entry point is read once: Mod Loader v2 zeroes this state at
+ * every ON, also under a worker that outlived OFF; a zeroed entry point then
+ * fails the call instead of being read again and called at address 0. */
+#define WS_ONCE(x) (*(__typeof__(x) volatile *)&(x))
+
 static int wfs_stat(void *ctx, const char *path, uint32_t *size, uint32_t *mtime) {
     uint8_t st[32];
+    fsys_stat_t f = WS_ONCE(WS_STATE->fsys.stat);
     (void)ctx;
-    if (!WS_STATE->fsys.ready || WS_STATE->fsys.stat(path, st) != 0) return -1;
+    if (!f || f(path, st) != 0) return -1;
     *size = (uint32_t)st[0] | ((uint32_t)st[1] << 8) | ((uint32_t)st[2] << 16) |
             ((uint32_t)st[3] << 24);
     *mtime = (uint32_t)st[0x18] | ((uint32_t)st[0x19] << 8) |
@@ -490,23 +496,24 @@ static int wfs_stat(void *ctx, const char *path, uint32_t *size, uint32_t *mtime
 
 static int wfs_open(void *ctx, const char *path, void **handle) {
     uint32_t h = 0;
+    fsys_open_t f = WS_ONCE(WS_STATE->fsys.open);
     (void)ctx;
-    if (!WS_STATE->fsys.ready) return -1;
-    if (WS_STATE->fsys.open(path, &h, 1 /* read-only: bit0 */) != 0) return -2;
+    if (!f) return -1;
+    if (f(path, &h, 1 /* read-only: bit0 */) != 0) return -2;
     *handle = (void *)h;
     return 0;
 }
 
 static int wfs_read(void *ctx, void *handle, void *buf, uint32_t len) {
+    fsys_read_t f = WS_ONCE(WS_STATE->fsys.read);
     (void)ctx;
-    if (!WS_STATE->fsys.ready) return -1;
-    return WS_STATE->fsys.read((int)(uint32_t)handle, buf, (int32_t)len);
+    return f ? f((int)(uint32_t)handle, buf, (int32_t)len) : -1;
 }
 
 static int wfs_close(void *ctx, void *handle) {
+    fsys_close_t f = WS_ONCE(WS_STATE->fsys.close);
     (void)ctx;
-    if (!WS_STATE->fsys.ready) return -1;
-    return WS_STATE->fsys.close((int)(uint32_t)handle);
+    return f ? f((int)(uint32_t)handle) : -1;
 }
 
 /* ---- GPIO (WL_REG_ON) --------------------------------------------------- */

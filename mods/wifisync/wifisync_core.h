@@ -130,7 +130,9 @@ typedef struct ws_config {
     uint32_t camera_id;              /* stable identity reported by /status */
 } ws_config;
 
+#define WS_LIVE 0x4556494Cu   /* "LIVE": set by ws_init(); 0 once the loader zeroed the state */
 typedef struct ws_server {
+    uint32_t    live;                /* WS_LIVE while this server is set up */
     ws_config   cfg;
     ws_queue    q;
     ws_fs_ops   fs;
