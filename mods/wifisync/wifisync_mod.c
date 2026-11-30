@@ -98,6 +98,8 @@
 #define SO_REUSEADDR    2
 #define POLLIN          1
 #define MSG_NOSIGNAL    0x4000
+#define MSG_DONTWAIT    0x40
+#define POLLOUT         4
 
 #define CLONE_VM        0x00000100
 #define CLONE_FS        0x00000200
@@ -972,20 +974,46 @@ static void maintenance(void) {
     }
 }
 
+/* The worker is never blocked in a socket call: it waits for the socket in
+ * 200 ms polls and then reads or writes without blocking. -1 when OFF (or a
+ * suspend) asks it to stop, after 5 s without the socket becoming ready (the
+ * old SO_RCVTIMEO/SO_SNDTIMEO), or on a poll error; 0 when ready. */
+static int sock_ready(int fd, short events) {
+    uint32_t t0 = platform_now();
+    for (;;) {
+        struct pollfd_ p;
+        int r;
+        if (platform_should_stop(0)) return -1;
+        p.fd = fd;
+        p.events = events;
+        p.revents = 0;
+        r = sc3(SYS_poll, (int)&p, 1, 200);
+        if (r > 0) return 0;                    /* ready, or an error the call reports */
+        if (r < 0 && r != -4 /*EINTR*/) return -1;
+        if ((uint32_t)(platform_now() - t0) >= 5000u) return -1;
+    }
+}
+
 static int sock_recv(void *ctx, void *buf, uint32_t len) {
-    return sc6(SYS_recvfrom, (int)(uint32_t)ctx, (int)buf, (int)len, 0, 0, 0);
+    int fd = (int)(uint32_t)ctx;
+    for (;;) {
+        int n;
+        if (sock_ready(fd, POLLIN) != 0) return -1;
+        n = sc6(SYS_recvfrom, fd, (int)buf, (int)len, MSG_DONTWAIT, 0, 0);
+        if (n != -11 /*EAGAIN*/ && n != -4 /*EINTR*/) return n;
+        delay_ms(10);                           /* ready said yes: rare, never spin */
+    }
 }
 
 static int sock_send(void *ctx, const void *buf, uint32_t len) {
     int fd = (int)(uint32_t)ctx;
     const uint8_t *p = (const uint8_t *)buf;
     while (len) {
-        int n = sc6(SYS_sendto, fd, (int)p, (int)len, MSG_NOSIGNAL, 0, 0);
-        if (n < 0) {
-            if (n == -4 /*EINTR*/) continue;
-            return -1;
-        }
-        if (n == 0) return -1;      /* no progress: never spin on this real-time thread */
+        int n;
+        if (sock_ready(fd, POLLOUT) != 0) return -1;
+        n = sc6(SYS_sendto, fd, (int)p, (int)len, MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0);
+        if (n == -11 /*EAGAIN*/ || n == -4 /*EINTR*/) { delay_ms(10); continue; }
+        if (n <= 0) return -1;      /* 0: no progress, never spin on this thread */
         p += n;
         len -= (uint32_t)n;
     }

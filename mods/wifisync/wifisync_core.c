@@ -1116,6 +1116,15 @@ static int wait_event(ws_server *s, ws_conn *c, uint32_t since) {
     }
 }
 
+static uint32_t req_now(const ws_server *s) {
+    return cb_now(s);                   /* read once: the state can be zeroed under us */
+}
+
+/* OFF asks the worker to stop. */
+static int req_stop(ws_server *s) {
+    return cb_stop(s);                  /* also true once the state was zeroed */
+}
+
 int ws_http_serve(ws_server *s, ws_conn *c) {
     char req[WS_REQ_MAX];
     uint32_t len = 0, head_len = 0;
@@ -1132,8 +1141,13 @@ int ws_http_serve(ws_server *s, ws_conn *c) {
     uint32_t seq = 0;
     const char *content_length;
 #define WS_FAIL(code) do { s->errors++; cb_log(s, "http_fail", (code)); return -1; } while (0)
+    /* One client must not hold the single worker: the head (and an /ack
+     * body) come within WS_REQ_DEADLINE_MS in all, and OFF ends the wait. */
+    uint32_t t0 = req_now(s);
 
     while (len + 1u < sizeof(req)) {
+        if (req_stop(s)) WS_FAIL(4);
+        if ((uint32_t)(req_now(s) - t0) >= WS_REQ_DEADLINE_MS) WS_FAIL(5);
         n = c->recv(c->ctx, req + len, (uint32_t)(sizeof(req) - 1u - len));
         if (n <= 0) WS_FAIL(1);
         len += (uint32_t)n;
@@ -1224,6 +1238,7 @@ int ws_http_serve(ws_server *s, ws_conn *c) {
                 take = (prebody_len < want) ? prebody_len : want;
                 if (take) { ws_memcpy(body, prebody, take); blen = take; }
                 while (blen < want) {
+                    if (req_stop(s) || (uint32_t)(req_now(s) - t0) >= WS_REQ_DEADLINE_MS) break;
                     n = c->recv(c->ctx, body + blen, want - blen);
                     if (n <= 0) break;
                     blen += (uint32_t)n;

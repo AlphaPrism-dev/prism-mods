@@ -25,6 +25,7 @@
 #define WS_MAX_RANGE        4096u        /* probe steps for the first catch-up */
 #define WS_LOG_LINES        32u          /* RAM log ring served at /log */
 #define WS_LOG_MSG          24u          /* message bytes kept per line, NUL included */
+#define WS_REQ_DEADLINE_MS  10000u       /* a request's head and /ack body, in all */
 #define WS_CFG_MAX          2048u        /* wifisync.cfg bytes read, NUL included */
 #define WS_CFG_MAX_LINES    2048u        /* lines ws_parse_cfg() looks at, at most */
 

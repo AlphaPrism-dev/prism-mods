@@ -622,6 +622,34 @@ static void run_zeroed_state_checks(void) {
     chk("zeroed_scan_does_nothing", ws_scan(&g_srv) == 0 && ws_crc_step(&g_srv) == 0);
 }
 
+/* A client that sends its request one byte a second must not hold the
+ * single worker for 2,047 receive timeouts: the head has WS_REQ_DEADLINE_MS
+ * in all, and OFF ends the wait at once. */
+static uint32_t g_trickle_recvs;
+static int trickle_recv(void *ctx, void *buf, uint32_t len) {
+    (void)ctx; (void)len;
+    g_trickle_recvs++;
+    g_fs.now += 1000u;
+    *(char *)buf = 'G';
+    return 1;
+}
+static int stop_now(void *ctx) { (void)ctx; return 1; }
+static void run_request_deadline_checks(void) {
+    ws_conn k;
+    reset_all();
+    ws_memset(&k, 0, sizeof(k));
+    k.ctx = &g_conn;
+    k.recv = trickle_recv;
+    k.send = fc_send;
+    g_trickle_recvs = 0;
+    chk("request_head_deadline", ws_http_serve(&g_srv, &k) == -1 &&
+                                 g_trickle_recvs == WS_REQ_DEADLINE_MS / 1000u);
+    g_trickle_recvs = 0;
+    g_srv.plat.should_stop = stop_now;      /* OFF */
+    chk("request_head_stops_at_off", ws_http_serve(&g_srv, &k) == -1 && g_trickle_recvs == 0u);
+    g_srv.plat.should_stop = 0;
+}
+
 /* RAM log ring and GET /log. */
 static void run_log_checks(void) {
     ws_conn k;
@@ -849,6 +877,7 @@ int ws_run_checks(void) {
     run_cfg_checks();
     run_wait_checks();
     run_log_checks();
+    run_request_deadline_checks();
     run_zeroed_state_checks();
 
     return (int)g_check_fail;
