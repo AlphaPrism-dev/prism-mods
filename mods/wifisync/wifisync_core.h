@@ -25,9 +25,9 @@
 #define WS_MAX_RANGE        4096u        /* probe steps for the first catch-up */
 #define WS_LOG_LINES        32u          /* RAM log ring served at /log */
 #define WS_LOG_MSG          24u          /* message bytes kept per line, NUL included */
+#define WS_REQ_DEADLINE_MS  10000u       /* a request's head and /ack body, in all */
 #define WS_STATUS_MAX       1792u        /* /status body buffer (on the worker's stack) */
 #define WS_STATUS_MARGIN    256u         /* room the widest /status must leave for new fields */
-#define WS_REQ_DEADLINE_MS  10000u       /* a request's head and /ack body, in all */
 #define WS_CFG_MAX          2048u        /* wifisync.cfg bytes read, NUL included */
 #define WS_CFG_MAX_LINES    2048u        /* lines ws_parse_cfg() looks at, at most */
 /* Pacing of long file loops on the worker (read, CRC, skip, stream): the
@@ -308,17 +308,14 @@ uint32_t ws_saved_floor(const ws_server *s);
  * seen in a manifest, acknowledged or not (a reused seq could name another
  * photo). Equal to the watermark once the queue is drained. */
 uint32_t ws_saved_ack(const ws_server *s);
-/* The value the adapters save for OFF/ON ("ack=" in state.txt), which the
- * next ON restores as both watermark and head: the highest seq ever assigned
- * (head), so the next ON never hands out again a seq a client saw in a
- * manifest, acknowledged or not (a reused seq could name another photo). */
-uint32_t ws_seq_floor(const ws_server *s);
 
 /* ---- folder mode: list the card once at ON ---------------------------- */
 typedef struct ws_dir_ops {
     void *ctx;
     /* Call each(arg, name) for every entry of `dir` ("A:/DCIM/<folder>").
-     * 0 when the directory could be read, < 0 when not (missing, no API). */
+     * 0 when the directory could be read, < 0 when not (missing, no API),
+     * 1 when the listing was abandoned part way (OFF, or its time bound):
+     * then nothing of it is used. */
     int (*list)(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg);
     /* "A:/DCIM/<highest-named DCF folder>" into out; 0, or < 0 when none. May be NULL. */
     int (*newest_folder)(void *ctx, char *out, uint32_t cap);
@@ -490,6 +487,25 @@ enum ws_poll_step {
 };
 int ws_poll_step(int poll_rc, uint32_t revents);
 
+/* What the adapter's ON may do, from its own flags. The worker can outlive
+ * the bounded OFF wait (a socket timeout is longer, a slow client keeps a
+ * send going), and it works on the same ws_server, listener and stack that
+ * ON sets up again: ON must refuse until that thread has really ended. */
+enum ws_on_gate {
+    WS_ON_START        = 0,   /* nothing running: set up and start */
+    WS_ON_ALREADY      = 1,   /* already ON */
+    WS_ON_WORKER_ALIVE = 2    /* OFF was pressed, the old worker has not ended yet */
+};
+int ws_on_gate(uint32_t ready, uint32_t worker_running);
+
+/* ap.sh `up` exit code when Sony's own Wi-Fi holds the chip (bcmdhd loaded,
+ * not by ap.sh): nothing of ours was started. */
+#define WS_AP_SONY_BUSY     3u
+/* After an ON that could not bring the AP up: 1 when the adapter must undo
+ * its own partial bring-up with `ap.sh down`, 0 when ap.sh refused because
+ * Sony's Wi-Fi holds the chip (a `down` would touch Sony's daemons). */
+int ws_on_refused_needs_down(uint32_t ap_rc);
+
 /* ---- AP watch: detect a lost AP, pace the recoveries ------------------ */
 #define WS_AP_RECOVER  1u      /* run one recovery now */
 #define WS_AP_LOST     2u      /* the AP was just found gone (log ap_lost) */
@@ -563,32 +579,14 @@ uint32_t ws_dead_restart_step(ws_server *s, uint32_t now_ms, const ws_wlan_ops *
 #define WS_WAKE_DEAD        2u       /* our driver stayed loaded: the chip lost power */
 /* The camera woke from a suspend; ours_loaded = our modules are loaded. */
 uint32_t ws_on_wake(ws_server *s, int ours_loaded);
+/* Is `comm` (what /proc/<pid>/comm holds, len bytes, a trailing newline or
+ * none) exactly the process name `name`? A pidfile left by a daemon that died
+ * names a pid the kernel may have given to another task since. */
+int ws_comm_is(const char *comm, uint32_t len, const char *name);
 /* The newest kernel-log line that reports an SDIO register access failure
  * ("mmcio_" ... "failed", as after Sony power-save), as kernel ms from its
  * "[ sss.uuuuuu]" stamp; 0 when none. buf is a syslog(2) READ_ALL copy. */
 uint32_t ws_kmsg_sdio_fail_ms(const char *buf, uint32_t len);
-
-/* ap.sh `up` exit code when Sony's own Wi-Fi holds the chip (bcmdhd loaded,
- * not by ap.sh): nothing of ours was started. */
-#define WS_AP_SONY_BUSY     3u
-/* After an ON that could not bring the AP up: 1 when the adapter must undo
- * its own partial bring-up with `ap.sh down`, 0 when ap.sh refused because
- * Sony's Wi-Fi holds the chip (a `down` would touch Sony's daemons). */
-int ws_on_refused_needs_down(uint32_t ap_rc);
-
-/* What the adapter's ON may do, from its own flags. The worker can outlive
- * the bounded OFF wait (a socket timeout is longer, a slow client keeps a
- * send going), and it works on the same ws_server, listener and stack that
- * ON sets up again: ON must refuse until that thread has really ended. */
-enum ws_on_gate {
-    WS_ON_START        = 0,   /* nothing running: set up and start */
-    WS_ON_ALREADY      = 1,   /* already ON */
-    WS_ON_WORKER_ALIVE = 2    /* OFF was pressed, the old worker has not ended yet */
-};
-int ws_on_gate(uint32_t ready, uint32_t worker_running);
-/* Is `comm` (what /proc/<pid>/comm holds, len bytes, a trailing newline or
- * none) exactly the name `name`? */
-int ws_comm_is(const char *comm, uint32_t len, const char *name);
 
 /* ---- RAM log ring ---------------------------------------------------- */
 /* Keep one log line (message truncated to WS_LOG_MSG - 1 bytes). GET /log

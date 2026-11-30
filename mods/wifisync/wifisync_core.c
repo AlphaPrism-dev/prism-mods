@@ -27,14 +27,14 @@ static int cb_stop(const ws_server *s) {
     return f ? f(s->plat.ctx) : 0;
 }
 
-static int cb_power(const ws_server *s, uint32_t state) {
-    int (*f)(void *, uint32_t) = WS_ONCE(s->plat.set_power);
-    return f ? f(s->plat.ctx, state) : 0;
-}
-
 static void cb_yield(const ws_server *s) {
     void (*f)(void *) = WS_ONCE(s->plat.yield);
     if (f) f(s->plat.ctx);
+}
+
+static int cb_power(const ws_server *s, uint32_t state) {
+    int (*f)(void *, uint32_t) = WS_ONCE(s->plat.set_power);
+    return f ? f(s->plat.ctx, state) : 0;
 }
 
 static int fs_stat_(const ws_server *s, const char *path, uint32_t *size, uint32_t *mtime) {
@@ -484,6 +484,7 @@ int ws_folder_plan(ws_server *s, const ws_dir_ops *ops, uint32_t *files) {
     char dir[WS_PATH_MAX];
     *files = 0;
     rc = plan_list(s, ops, &a);
+    if (rc > 0) goto abandoned;
     if (!a.n) {
         /* Empty or missing: the camera writes elsewhere (e.g. 102MSDCF after 100). */
         if (!ops->newest_folder || ops->newest_folder(ops->ctx, dir, sizeof(dir)) != 0)
@@ -492,6 +493,7 @@ int ws_folder_plan(ws_server *s, const ws_dir_ops *ops, uint32_t *files) {
         ws_memcpy(s->cfg.dcim_dir, dir, sizeof(s->cfg.dcim_dir));
         s->cfg.dcim_dir[sizeof(s->cfg.dcim_dir) - 1u] = 0;
         rc = plan_list(s, ops, &a);
+        if (rc > 0) goto abandoned;
         if (!a.n) return WS_PLAN_NO_PHOTO;
         plan = WS_PLAN_FALLBACK;
     }
@@ -503,6 +505,11 @@ int ws_folder_plan(ws_server *s, const ws_dir_ops *ops, uint32_t *files) {
     s->watch_index = (a.hi < 9999u) ? a.hi + 1u : 0u;
     *files = a.n;
     return plan;
+abandoned:
+    /* A listing cut part way says nothing about the stems it did not reach:
+     * keep none of it (the blind, capped sweep then applies). */
+    ws_memset(s->present, 0, WS_DELIVERED_BYTES);
+    return WS_PLAN_NO_LISTING;
 }
 
 /* Watermark: pass every record at the bottom that needs nothing more, i.e.
@@ -549,10 +556,6 @@ uint32_t ws_saved_floor(const ws_server *s) {
 uint32_t ws_saved_ack(const ws_server *s) {
     uint32_t v = (s->acked_seq_hi > s->q.ack) ? s->acked_seq_hi : s->q.ack;
     return (s->q.head > v) ? s->q.head : v;
-}
-
-uint32_t ws_seq_floor(const ws_server *s) {
-    return (s->q.head > s->q.ack) ? s->q.head : s->q.ack;
 }
 
 /* ------------------------------------------------------- capture + scan */
@@ -1062,22 +1065,6 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->last_ap_ms);
     buf_puts(w, ",\"worker_beat_ms\":");
     buf_putu(w, s->worker_beat_ms);
-    buf_puts(w, ",\"ap_recoveries\":");
-    buf_putu(w, s->ap_recoveries);
-    buf_puts(w, ",\"last_recover_rc\":");
-    buf_putu(w, s->last_recover_rc);
-    buf_puts(w, ",\"chip_dead\":");
-    buf_putu(w, s->chip_dead ? s->chip_dead_why : 0u);
-    buf_puts(w, ",\"restart_needed\":");
-    buf_putu(w, s->restart_needed);
-    buf_puts(w, ",\"wakes\":");
-    buf_putu(w, s->wakes);
-    buf_puts(w, ",\"suspend_hook\":");
-    buf_putu(w, s->suspend_hook);
-    buf_puts(w, ",\"presuspends\":");
-    buf_putu(w, s->presuspends);
-    buf_puts(w, ",\"last_presuspend_rc\":");
-    buf_putu(w, s->last_presuspend_rc);
     buf_puts(w, ",\"worker_policy\":");        /* additive: 0 = SCHED_OTHER */
     buf_putu(w, s->worker_policy);
     buf_puts(w, ",\"worker_policy_was\":");
@@ -1114,6 +1101,22 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->xfer_precrc_ms);
     buf_puts(w, ",\"tcp_sndbuf\":");
     buf_putu(w, s->tcp_sndbuf);
+    buf_puts(w, ",\"ap_recoveries\":");
+    buf_putu(w, s->ap_recoveries);
+    buf_puts(w, ",\"last_recover_rc\":");
+    buf_putu(w, s->last_recover_rc);
+    buf_puts(w, ",\"chip_dead\":");
+    buf_putu(w, s->chip_dead ? s->chip_dead_why : 0u);
+    buf_puts(w, ",\"restart_needed\":");
+    buf_putu(w, s->restart_needed);
+    buf_puts(w, ",\"wakes\":");
+    buf_putu(w, s->wakes);
+    buf_puts(w, ",\"suspend_hook\":");
+    buf_putu(w, s->suspend_hook);
+    buf_puts(w, ",\"presuspends\":");
+    buf_putu(w, s->presuspends);
+    buf_puts(w, ",\"last_presuspend_rc\":");
+    buf_putu(w, s->last_presuspend_rc);
     buf_puts(w, "}");
     if (w->over) return -1;
     if (send_str(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ") != 0)
@@ -1687,7 +1690,7 @@ static int entry_resync(ws_server *s, ws_entry *e) {
     char path[WS_PATH_MAX];
     uint32_t sz = 0, mt = 0;
     if (ws_build_path(&s->cfg, e->index, e->ext, path) != 0) return 0;
-    if (fs_stat_(s, path, &sz, &mt) != 0 || sz == e->size) return 0;   /* read once (state zeroed at ON) */
+    if (fs_stat_(s, path, &sz, &mt) != 0 || sz == e->size) return 0;
     e->size = sz;
     e->mtime = mt;
     e->crc_state = WS_CRC_PENDING;
@@ -1919,15 +1922,6 @@ static void log_req_end(ws_server *s, int rc, uint32_t ms) {
 
 static int http_serve_one(ws_server *s, ws_conn *c);
 
-static uint32_t req_now(const ws_server *s) {
-    return cb_now(s);                   /* read once: the state can be zeroed under us */
-}
-
-/* OFF asks the worker to stop. */
-static int req_stop(ws_server *s) {
-    return cb_stop(s);                  /* also true once the state was zeroed */
-}
-
 int ws_http_serve(ws_server *s, ws_conn *c) {
     uint32_t t0 = cb_now(s);
     int rc = http_serve_one(s, c);
@@ -1953,11 +1947,11 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
 #define WS_FAIL(code) do { s->errors++; cb_log(s, "http_fail", (code)); return -1; } while (0)
     /* One client must not hold the single worker: the head (and an /ack
      * body) come within WS_REQ_DEADLINE_MS in all, and OFF ends the wait. */
-    uint32_t t0 = req_now(s);
+    uint32_t t0 = now_ms(s);
 
     while (len + 1u < sizeof(req)) {
-        if (req_stop(s)) WS_FAIL(4);
-        if ((uint32_t)(req_now(s) - t0) >= WS_REQ_DEADLINE_MS) WS_FAIL(5);
+        if (must_stop(s, 0)) WS_FAIL(4);
+        if ((uint32_t)(now_ms(s) - t0) >= WS_REQ_DEADLINE_MS) WS_FAIL(5);
         n = c->recv(c->ctx, req + len, (uint32_t)(sizeof(req) - 1u - len));
         if (n <= 0) WS_FAIL(1);
         len += (uint32_t)n;
@@ -2056,7 +2050,7 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
                 take = (prebody_len < want) ? prebody_len : want;
                 if (take) { ws_memcpy(body, prebody, take); blen = take; }
                 while (blen < want) {
-                    if (req_stop(s) || (uint32_t)(req_now(s) - t0) >= WS_REQ_DEADLINE_MS) break;
+                    if (must_stop(s, 0) || (uint32_t)(now_ms(s) - t0) >= WS_REQ_DEADLINE_MS) break;
                     n = c->recv(c->ctx, body + blen, want - blen);
                     if (n <= 0) break;
                     blen += (uint32_t)n;
@@ -2239,6 +2233,16 @@ int ws_poll_step(int poll_rc, uint32_t revents) {
     return WS_POLL_BACKOFF;
 }
 
+int ws_on_gate(uint32_t ready, uint32_t worker_running) {
+    if (ready) return WS_ON_ALREADY;
+    if (worker_running) return WS_ON_WORKER_ALIVE;
+    return WS_ON_START;
+}
+
+int ws_on_refused_needs_down(uint32_t ap_rc) {
+    return ap_rc != WS_AP_SONY_BUSY;
+}
+
 /* ---------------------------------------------------------------- AP watch */
 
 uint32_t ws_ap_backoff_ms(uint32_t attempts_done) {
@@ -2381,6 +2385,15 @@ uint32_t ws_dead_restart_step(ws_server *s, uint32_t now_ms, const ws_wlan_ops *
     return out;
 }
 
+int ws_comm_is(const char *comm, uint32_t len, const char *name) {
+    uint32_t n = ws_strlen(name), i;
+    if (!n) return 0;
+    if (len == n + 1u && comm[n] == '\n') len = n;
+    if (len != n) return 0;
+    for (i = 0; i < n; i++) if (comm[i] != name[i]) return 0;
+    return 1;
+}
+
 static int has_at(const char *p, const char *end, const char *lit) {
     while (*lit) {
         if (p >= end || *p != *lit) return 0;
@@ -2440,32 +2453,13 @@ uint32_t ws_kmsg_sdio_fail_ms(const char *buf, uint32_t len) {
     return newest;
 }
 
-int ws_on_refused_needs_down(uint32_t ap_rc) {
-    return ap_rc != WS_AP_SONY_BUSY;
-}
-
-int ws_on_gate(uint32_t ready, uint32_t worker_running) {
-    if (ready) return WS_ON_ALREADY;
-    if (worker_running) return WS_ON_WORKER_ALIVE;
-    return WS_ON_START;
-}
-
-int ws_comm_is(const char *comm, uint32_t len, const char *name) {
-    uint32_t n = ws_strlen(name), i;
-    if (!n) return 0;
-    if (len == n + 1u && comm[n] == '\n') len = n;
-    if (len != n) return 0;
-    for (i = 0; i < n; i++) if (comm[i] != name[i]) return 0;
-    return 1;
-}
-
 /* ---------------------------------------------------------------- log ring */
 
 void ws_log_push(ws_server *s, uint32_t ms, const char *msg, uint32_t value) {
-    /* Two threads push (the menu thread at ON/OFF, the worker): each claims
-     * its own line with one atomic add, so they never write the same line.
-     * A reader may see a line being written: /log can show it half done,
-     * the ring stays consistent. */
+    /* Two threads push (the menu thread at ON/OFF and the suspend hook, the
+     * worker): each claims its own line with one atomic add, so they never
+     * write the same line. A reader may see a line being written: /log can
+     * show it half done, the ring stays consistent. */
     uint32_t slot = __atomic_fetch_add(&s->log_head, 1u, __ATOMIC_RELAXED) % WS_LOG_LINES, i = 0;
     s->log_ring[slot].ms = ms;
     s->log_ring[slot].value = value;

@@ -190,9 +190,11 @@ static int real_process_checks(void) {
     printf("%s host_off_stops_hung_recovery (rc=%u, %.2f s)\n",
            (rc == WS_WAIT_STOPPED && took < 1.0) ? "PASS" : "FAIL", rc, took);
     ok &= (rc == WS_WAIT_STOPPED && took < 1.0);
-    real_sleep(0, 100u);
-    printf("%s host_off_stopped_group_killed\n", kill(-pid, 0) != 0 ? "PASS" : "FAIL");
-    ok &= (kill(-pid, 0) != 0);
+    {
+        int gone = group_gone(pid);
+        printf("%s host_off_stopped_group_killed\n", gone ? "PASS" : "FAIL");
+        ok &= gone;
+    }
 
     /* 5. A real process group of ours outliving its wait: kill(-pgid, 0)
      * sees it, every new call is refused until it is gone. */
@@ -210,7 +212,7 @@ static int real_process_checks(void) {
         busy1 = ws_child_busy(&s, &w);
         gate1 = ws_ap_gate(&s, "up", &w);
         real_kill(0, (int)pid);
-        real_sleep(0, 300u);
+        (void)group_gone(pid);
         busy2 = ws_child_busy(&s, &w);
         good = busy1 == 1u && gate1 == WS_AP_BUSY && busy2 == 0u && ws_ap_gate(&s, "up", &w) == 0u;
         printf("%s host_live_group_blocks_spawn (busy %u then %u)\n", good ? "PASS" : "FAIL", busy1, busy2);
