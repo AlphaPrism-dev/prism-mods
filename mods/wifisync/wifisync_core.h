@@ -214,6 +214,17 @@ typedef struct ws_server {
     uint32_t    acks;                /* accepted acks (per file); the adapters save the
                                       * delivered record when it changes */
     uint32_t    acked_seq_hi;        /* highest seq acknowledged (ws_saved_ack) */
+    /* Transfer timing since ON, summed over every /file stream (aborted ones
+     * included), for /status: where the time of a transfer goes. */
+    uint64_t    xfer_bytes;          /* body bytes sent by /file */
+    uint32_t    xfer_read_ms;        /* in fs.read (Fsys_Read on the camera) */
+    uint32_t    xfer_crc_ms;         /* CRC-32 while streaming */
+    uint32_t    xfer_send_ms;        /* in conn.send (blocks while the socket buffer is full) */
+    uint32_t    xfer_reads;          /* fs.read calls while streaming */
+    uint32_t    xfer_read_max_ms;    /* slowest single fs.read */
+    uint32_t    xfer_skip_ms;        /* reading the prefix a Range skips (no seek) */
+    uint32_t    xfer_precrc_ms;      /* whole-file CRC pass a Range needs first */
+    uint32_t    tcp_sndbuf;          /* set by the adapter: SO_SNDBUF the kernel granted */
 } ws_server;
 
 /* ---- initialisation ---------------------------------------------------- */

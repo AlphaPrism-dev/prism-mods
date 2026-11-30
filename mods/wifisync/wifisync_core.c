@@ -1018,6 +1018,26 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, ws_queue_acked_ahead(s));
     buf_puts(w, ",\"ring_free\":");
     buf_putu(w, WS_QUEUE_CAP - ws_queue_pending(s));
+    /* Additive, transfer timing since ON (see ws_server): rates are
+     * xfer_kib / xfer_read_ms and so on; reads give the cost per Fsys call. */
+    buf_puts(w, ",\"xfer_kib\":");
+    buf_putu(w, (uint32_t)(s->xfer_bytes >> 10));
+    buf_puts(w, ",\"xfer_read_ms\":");
+    buf_putu(w, s->xfer_read_ms);
+    buf_puts(w, ",\"xfer_crc_ms\":");
+    buf_putu(w, s->xfer_crc_ms);
+    buf_puts(w, ",\"xfer_send_ms\":");
+    buf_putu(w, s->xfer_send_ms);
+    buf_puts(w, ",\"xfer_reads\":");
+    buf_putu(w, s->xfer_reads);
+    buf_puts(w, ",\"xfer_read_max_ms\":");
+    buf_putu(w, s->xfer_read_max_ms);
+    buf_puts(w, ",\"xfer_skip_ms\":");
+    buf_putu(w, s->xfer_skip_ms);
+    buf_puts(w, ",\"xfer_precrc_ms\":");
+    buf_putu(w, s->xfer_precrc_ms);
+    buf_puts(w, ",\"tcp_sndbuf\":");
+    buf_putu(w, s->tcp_sndbuf);
     buf_puts(w, "}");
     if (w->over) return -1;
     if (send_str(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ") != 0)
@@ -1129,6 +1149,10 @@ static int send_error(ws_conn *c, uint32_t code, const char *reason, const char 
     return c->send(c->ctx, body, ws_strlen(body));
 }
 
+static uint32_t now_ms(const ws_server *s) {
+    return cb_now(s);
+}
+
 static int skip_bytes(ws_server *s, void *h, uint32_t count) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
     while (count) {
@@ -1183,7 +1207,10 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
     }
     /* Partial/resumed transfers need an upfront full-file CRC; full transfers compute it in one streaming pass. */
     if (e->crc_state != WS_CRC_KNOWN && (have_range || start != 0u || end != total)) {
-        if (compute_entry_crc(s, e) != 0) {
+        uint32_t c0 = now_ms(s);
+        int rc = compute_entry_crc(s, e);
+        s->xfer_precrc_ms += now_ms(s) - c0;
+        if (rc != 0) {
             s->errors++;
             log_http(s, "serve_crc_fail", seq);
             return send_error(c, 503, "Service Unavailable", "{\"error\":\"read_failed\"}");
@@ -1228,10 +1255,15 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
             fs_close_(s, h);
             return -1;
         }
-        if (start && skip_bytes(s, h, start) != 0) {
-            fs_close_(s, h);
-            s->errors++;
-            return -1;
+        if (start) {
+            uint32_t k0 = now_ms(s);
+            int rc = skip_bytes(s, h, start);
+            s->xfer_skip_ms += now_ms(s) - k0;
+            if (rc != 0) {
+                fs_close_(s, h);
+                s->errors++;
+                return -1;
+            }
         }
         {
             uint32_t left = end - start;
@@ -1242,24 +1274,31 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
                 {
                     uint32_t p1 = cb_now(s);
                     read_ms += (uint32_t)(p1 - p0);
+                    s->xfer_read_ms += (uint32_t)(p1 - p0);
+                    if ((uint32_t)(p1 - p0) > s->xfer_read_max_ms) s->xfer_read_max_ms = (uint32_t)(p1 - p0);
                     p0 = p1;
                 }
+                s->xfer_reads++;
                 if (n <= 0) { fs_close_(s, h); s->errors++; return -1; }
                 if (stream_crc) crc_acc = ws_crc32_update(s, crc_acc, io, (uint32_t)n);
                 {
                     uint32_t p1 = cb_now(s);
                     crc_ms += (uint32_t)(p1 - p0);
+                    s->xfer_crc_ms += (uint32_t)(p1 - p0);
                     p0 = p1;
                 }
                 if (c->send(c->ctx, io, (uint32_t)n) != 0) {
+                    s->xfer_send_ms += now_ms(s) - p0;
                     fs_close_(s, h);
                     return -1;
                 }
                 {
                     uint32_t p1 = cb_now(s);
                     send_ms += (uint32_t)(p1 - p0);
+                    s->xfer_send_ms += (uint32_t)(p1 - p0);
                 }
                 s->bytes_sent += (uint32_t)n;
+                s->xfer_bytes += (uint32_t)n;
                 left -= (uint32_t)n;
             }
         }

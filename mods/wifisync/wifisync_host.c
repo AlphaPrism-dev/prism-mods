@@ -417,6 +417,11 @@ int main(int argc, char **argv) {
                 tv.tv_usec = 0;
                 setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
                 setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                {
+                    int got = 0;
+                    socklen_t glen = sizeof(got);
+                    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &got, &glen) == 0) g_srv.tcp_sndbuf = (uint32_t)got;
+                }
                 sc.fd = fd;
                 k.ctx = &sc;
                 k.recv = sc_recv;

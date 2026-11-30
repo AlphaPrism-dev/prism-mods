@@ -88,6 +88,7 @@
 #define SYS_sendto      290
 #define SYS_recvfrom    292
 #define SYS_setsockopt  294
+#define SYS_getsockopt  295
 
 #define O_RDONLY        0
 #define O_WR_APPEND     0x441
@@ -1314,6 +1315,12 @@ static void ws_worker(void) {
                 (void)sc6(SYS_setsockopt, fd, SOL_SOCKET, 20 /*SO_RCVTIMEO*/,  (int)&tv,      8, 0);
                 (void)sc6(SYS_setsockopt, fd, SOL_SOCKET, 21 /*SO_SNDTIMEO*/,  (int)&tv,      8, 0);
                 (void)sc6(SYS_setsockopt, fd, SOL_SOCKET, 7  /*SO_SNDBUF*/,    (int)&sb,      4, 0);
+                {
+                    /* What the kernel granted (capped by wmem_max), for /status. */
+                    int got = 0, glen = 4;
+                    if (sc6(SYS_getsockopt, fd, SOL_SOCKET, 7 /*SO_SNDBUF*/, (int)&got, (int)&glen, 0) == 0)
+                        WS_STATE->srv.tcp_sndbuf = (uint32_t)got;
+                }
                 (void)sc6(SYS_setsockopt, fd, 6 /*IPPROTO_TCP*/, 1 /*TCP_NODELAY*/, (int)&nodelay, 4, 0);
                 k.ctx = (void *)(uint32_t)fd;
                 k.recv = sock_recv;
