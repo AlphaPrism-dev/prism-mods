@@ -419,7 +419,8 @@ def map_pages(uc: Uc, regions: list[tuple[int, int]]) -> None:
 
 
 def run_mod_fn(name: str, args: list[int], data: list[tuple[int, bytes]]) -> int:
-    """r0 of one of the mod's functions, the given bytes mapped as data (never executed)."""
+    """r0 of one of the mod's functions, the given bytes mapped as data (never executed).
+    Arguments past the fourth go on the stack (AAPCS)."""
     from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
     segs = mod_segments()
@@ -433,7 +434,10 @@ def run_mod_fn(name: str, args: list[int], data: list[tuple[int, bytes]]) -> int
         uc.mem_write(a, b)
     for reg, val in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3), args):
         uc.reg_write(reg, val & 0xFFFFFFFF)
-    uc.reg_write(UC_ARM_REG_SP, 0x408FF000)
+    sp = 0x408FF000 - 4 * len(args[4:])
+    for k, val in enumerate(args[4:]):
+        uc.mem_write(sp + 4 * k, struct.pack("<I", val & 0xFFFFFFFF))
+    uc.reg_write(UC_ARM_REG_SP, sp)
     uc.reg_write(UC_ARM_REG_LR, STOP | 1)
     uc.emu_start((MOD_BASE + symbol(name)) | 1, STOP, 0, 20_000_000)
     return uc.reg_read(UC_ARM_REG_R0)
@@ -548,14 +552,21 @@ def check_profiles_against_firmware(vals: list[dict], rel: list[int], ref_lo: in
     mod's own code in Unicorn. `rel` is the package's RLC1 word list, `ref_lo` libmpr.so's
     reference base."""
     from tools.research.wifisync_camera_header import PROFILE_BYTES
-    from tools.wifisync_hook_profile import Image, firmware_files, verify, verify_camera
+    from tools.wifisync_hook_profile import Image, firmware_files, system_version, verify, verify_camera
 
     raw = [json.loads(f.read_text(encoding="utf-8")) for f in sorted(PROFILE_DIR.glob("*.json"))]
     by_sha: dict[str, Path] = {}
+    versions: dict[str, Path] = {}        # system version -> a version.txt that holds it
     for d in firmware_dirs():
         for name, path in firmware_files(d).items():
-            if path is not None:
-                by_sha.setdefault(hashlib.sha256(path.read_bytes()).hexdigest(), path)
+            if path is None:
+                continue
+            if name == "version.txt":
+                sv = system_version({"version.txt": path})
+                if sv:
+                    versions.setdefault(sv, path)
+                continue
+            by_sha.setdefault(hashlib.sha256(path.read_bytes()).hexdigest(), path)
     for p in [Path(x) for x in options("--im-elf")] + ([Path(os.environ["WIFISYNC_IM_ELF"])]
                                                      if os.environ.get("WIFISYNC_IM_ELF") else []):
         if not p.is_file():
@@ -575,6 +586,7 @@ def check_profiles_against_firmware(vals: list[dict], rel: list[int], ref_lo: in
                  "nothing to check them against here; tools/wifisync_hook_profile.py verify on its firmware")
             continue
         files = {lib: by_sha.get(sha) for lib, sha in shas.items()}
+        files["version.txt"] = versions.get(prof["identity"]["system_version"])
         used.update(sha for sha in shas.values() if sha in by_sha)
         if files["libmpr.so"] is None or files["libInfraFsys.so"] is None:
             skip(f"profile_{pid}", "its libmpr.so/libInfraFsys.so are not in any --firmware-dir "
@@ -583,13 +595,21 @@ def check_profiles_against_firmware(vals: list[dict], rel: list[int], ref_lo: in
             for name, ok, detail in verify_camera(prof, {**files, "im.elf": files.get("im.elf")}):
                 if name.startswith("suspend_") or name == "im.elf_present":
                     continue                      # checked below, with the mod's code
+                if name == "version.txt_present":
+                    skip(f"profile_{pid}:system_version", "no version.txt with " + prof["identity"]["system_version"]
+                         + " in any --firmware-dir (the root file system's /version.txt)")
+                    continue
                 check(f"profile_{pid}:{name}", ok, detail)
             fsys = files["libInfraFsys.so"].read_bytes()
             mpr = files["libmpr.so"].read_bytes()
-            pick = run_mod_fn("camera_profile_pick", [len(fsys), int(prof["files"]["libInfraFsys.so"]
-                              ["fnv1a32_first_4096"], 16), len(mpr), int(prof["files"]["libmpr.so"]
-                              ["fnv1a32_first_4096"], 16)], [])
-            check(f"profile_{pid}:mod_picks_it_from_its_libraries", pick == n + 1, str(pick))
+            body = int(prof["identity"]["system_version"].split("_", 1)[0])   # equal to the file's (above)
+            prints = [len(fsys), int(prof["files"]["libInfraFsys.so"]["fnv1a32_first_4096"], 16),
+                      len(mpr), int(prof["files"]["libmpr.so"]["fnv1a32_first_4096"], 16)]
+            pick = run_mod_fn("camera_profile_pick", prints + [body], [])
+            check(f"profile_{pid}:mod_picks_it_from_its_libraries_and_body", pick == n + 1 and body > 0,
+                  f"pick {pick}, body {body}")
+            other = [run_mod_fn("camera_profile_pick", prints + [b], []) for b in (0, body + 4, 38115)]
+            check(f"profile_{pid}:mod_refuses_its_libraries_on_another_body", other == [0, 0, 0], str(other))
             entry = table + n * PROFILE_BYTES
             tramp = (MOD_BASE + tr[n]["entry"]) | 1
 
@@ -671,6 +691,26 @@ def check_profiles_against_firmware(vals: list[dict], rel: list[int], ref_lo: in
             data[off] ^= 0xFF
             refused.append(mod_ranges_match(im_loads_of(bytes(data)), n) == 0)
         check(f"profile_{pid}_suspend:mod_refuses_a_changed_byte_in_each_range", all(refused), str(refused))
+    # A firmware folder of another body whose libraries have a profile's fingerprint (the
+    # ILCE-6100 8.2.6.0 has the ILCE-6400 8.2.6.0's): the mod picks no profile there.
+    from tools.wifisync_hook_profile import body_code_of, library_print
+    for d in firmware_dirs():
+        f = firmware_files(d)
+        sv = system_version(f)
+        if not sv or f["libmpr.so"] is None or f["libInfraFsys.so"] is None:
+            continue
+        lm, lf = library_print(f["libmpr.so"].read_bytes()), library_print(f["libInfraFsys.so"].read_bytes())
+        twins = [r["id"] for r in raw
+                 if (r["files"]["libmpr.so"]["size"], r["files"]["libmpr.so"]["fnv1a32_first_4096"],
+                     r["files"]["libInfraFsys.so"]["size"], r["files"]["libInfraFsys.so"]["fnv1a32_first_4096"])
+                 == (lm["size"], lm["fnv1a32_first_4096"], lf["size"], lf["fnv1a32_first_4096"])
+                 and r["identity"]["system_version"].split("_", 1)[0] != sv.split("_", 1)[0]]
+        if not twins:
+            continue
+        own = [i + 1 for i, r in enumerate(raw) if body_code_of(r["identity"]["system_version"]) == body_code_of(sv)]
+        pick = run_mod_fn("camera_profile_pick", [lf["size"], int(lf["fnv1a32_first_4096"], 16), lm["size"],
+                                                  int(lm["fnv1a32_first_4096"], 16), body_code_of(sv)], [])
+        check(f"firmware_{sv}:not_taken_for_{twins[0]}", pick == 0 or pick in own, f"pick {pick}")
     for sha, path in by_sha.items():
         if sha in used or path.name != "im.elf":
             continue

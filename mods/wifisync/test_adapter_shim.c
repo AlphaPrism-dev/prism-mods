@@ -176,6 +176,7 @@ static void lib_files_put(void) {
     }
     shim_file_put(LIBFSYS_PATH, g_lib_text[0]);
     shim_file_put(LIBMPR_PATH, g_lib_text[1]);
+    shim_file_put(VERSION_PATH, "38111_03.2019052701");   /* an ILCE-6400 */
 }
 
 /* The 8.2.5.7 profile of the generated header, moved onto the shim's copies. */
@@ -1580,12 +1581,21 @@ static void t_camera_profiles(void) {
         (ws_camera_profiles[0].camera_id_lo | ws_camera_profiles[0].camera_id_hi << 16) == 0xA6E41F02u &&
         (ws_camera_profiles[1].camera_id_lo | ws_camera_profiles[1].camera_id_hi << 16) == 0xA6C5B626u &&
         (ws_camera_profiles[2].camera_id_lo | ws_camera_profiles[2].camera_id_hi << 16) == 0xA6FB59F6u);
+    chk("profile_body_codes", ws_camera_profiles[0].body_code == 38111u && ws_camera_profiles[1].body_code == 38111u &&
+                              ws_camera_profiles[2].body_code == 38117u);
     chk("profile_pick_by_fingerprint",
-        camera_profile_pick(411548u, 0x61E41F02u, 12740352u, 0x7A4ED0D1u) == 0u /* the shim's table */ &&
+        camera_profile_pick(411548u, 0x61E41F02u, 12740352u, 0x7A4ED0D1u, 38111u) == 0u /* the shim's table */ &&
         camera_profile_pick(SHIM_LIB_LEN, fnv_bytes(g_lib_text[0], 4096u),
-                            SHIM_LIB_LEN, fnv_bytes(g_lib_text[1], 4096u)) == 2u &&
+                            SHIM_LIB_LEN, fnv_bytes(g_lib_text[1], 4096u), 38111u) == 2u &&
         camera_profile_pick(SHIM_LIB_LEN, fnv_bytes(g_lib_text[0], 4096u),
-                            SHIM_LIB_LEN, fnv_bytes(g_lib_text[1], 4096u) ^ 1u) == 0u);
+                            SHIM_LIB_LEN, fnv_bytes(g_lib_text[1], 4096u) ^ 1u, 38111u) == 0u);
+    /* The same libraries on another body (an ILCE-6100 has the ILCE-6400 8.2.6.0
+     * fingerprint): not this profile; no body read: none. */
+    chk("profile_pick_needs_the_body",
+        camera_profile_pick(SHIM_LIB_LEN, fnv_bytes(g_lib_text[0], 4096u),
+                            SHIM_LIB_LEN, fnv_bytes(g_lib_text[1], 4096u), 38115u) == 0u &&
+        camera_profile_pick(SHIM_LIB_LEN, fnv_bytes(g_lib_text[0], 4096u),
+                            SHIM_LIB_LEN, fnv_bytes(g_lib_text[1], 4096u), 0u) == 0u);
 
     /* Selection at ON: the decoy has other libraries, the 8.2.5.7 one is used. */
     profile_fresh();
@@ -1601,6 +1611,38 @@ static void t_camera_profiles(void) {
     chk("profile_first_match_wins_and_is_checked",
         fsys_resolve() == -1 && WS_STATE->cam_profile == 1u && shim_log_has("fsys_prologue_refused") &&
         WS_STATE->fsys.ready == 0u && WS_STATE->fsys.open == 0);
+
+    /* Two profiles with the same libraries, two bodies: each body gets its own. */
+    profile_fresh();
+    shim_profiles[0].fsys = shim_profiles[1].fsys;
+    shim_profiles[0].body_code = 38115u;                  /* an ILCE-6100 profile first in the table */
+    chk("profile_same_libraries_chosen_by_body", fsys_resolve() == 0 && WS_STATE->cam_profile == 2u &&
+                                                 shim_log_has("body_code"));
+    profile_fresh();
+    shim_profiles[0].fsys = shim_profiles[1].fsys;
+    shim_profiles[0].body_code = 38115u;
+    shim_file_put(VERSION_PATH, "38115_03.2021040601\n");
+    chk("profile_same_libraries_other_body", fsys_resolve() == 0 && WS_STATE->cam_profile == 1u);
+
+    /* The ILCE-6400 profile on another body, or no readable body: refused. */
+    profile_fresh();
+    shim_file_put(VERSION_PATH, "38115_03.2021040601");
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("profile_other_body_refuses_on", shim_log_has("on_refused_profile") && shim_log_has("camera_profile_none") &&
+                                         WS_STATE->cam_profile == 0u && site_is_orig() && shim_called(125) == 0 &&
+                                         shim_called(281) == 0);
+    {
+        static const char *bad[] = { 0, "", "garbage", "_03.2019052701", "38111", "123456789_01.2" };
+        uint32_t k, refused = 0;
+        for (k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
+            profile_fresh();
+            if (bad[k]) shim_file_put(VERSION_PATH, bad[k]); else shim_file_del(VERSION_PATH);
+            refused += fsys_resolve() == -2 && body_code_read() == 0u && WS_STATE->cam_profile == 0u;
+        }
+        chk("profile_unreadable_body_refused", refused == sizeof(bad) / sizeof(bad[0]));
+    }
 
     /* No profile: refused, the body's fingerprint logged, nothing touched. */
     profile_fresh();
