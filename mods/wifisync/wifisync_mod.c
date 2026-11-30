@@ -1310,7 +1310,11 @@ static void write_effective_cfg(const ws_config *c) {
     cfg_append(out, &o, sizeof(out), "\nstandby=");
     cfg_append(out, &o, sizeof(out), c->standby_mode ? "deep" : "low");
     cfg_append(out, &o, sizeof(out), "\n");
-    (void)write_file("/tmp_bt/wifisync/wifisync.cfg", out, o, 0);
+    /* Whole or not at all: ap.sh `up` (also run by the worker) may read it
+     * at any time, and a file caught empty makes it fall back to the
+     * published default passphrase. Written on the menu thread only. */
+    if (write_file("/tmp_bt/wifisync/wifisync.cfg.m", out, o, 0) == 0)
+        (void)sc3(SYS_rename, (int)"/tmp_bt/wifisync/wifisync.cfg.m", (int)"/tmp_bt/wifisync/wifisync.cfg", 0);
 }
 
 /* ------------------------------------------------------------- lifecycle */
