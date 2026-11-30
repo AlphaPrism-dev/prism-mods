@@ -288,6 +288,55 @@ static void t_on_refused_sony(void) {
     chk("on_refused_own_failure_downs", shim_log_has("on_refused_ap") && shim_log_has("ap_call_down"));
 }
 
+/* ---- our driver left loaded with nothing watching it: no daemon stays,
+ * and the next ON waits for the modules to be gone ---------------------- */
+static int killed9(int pid) {
+    uint32_t i;
+    for (i = 0; i < g_sh.ncalls && i < SHIM_CALLS; i++)
+        if (g_sh.calls[i].nr == 37 && g_sh.calls[i].a == pid && g_sh.calls[i].b == 9) return 1;
+    return 0;
+}
+static void ap_is_up(const char *modules) {
+    fresh();
+    server_up();
+    WS_STATE->ready = 1;
+    WS_STATE->srv.power = WS_POWER_ACTIVE;
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    shim_file_put("/proc/modules", modules);
+    shim_file_put("/tmp_bt/wifisync/wpa.pid", "321\n");
+    shim_file_put("/proc/321/comm", "wpa_supplicant\n");
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+}
+static void t_modules_left(void) {
+    ap_is_up("cfg80211 1 0 - Live 0x0\nbcmdhd 1 0 - Live 0x0\n");
+    g_sh.next_child.polls_to_exit = 0;           /* "ap.sh down" hangs: cut at its 10 s cap */
+    ws_on(0);
+    chk("off_modules_left_kills_daemons_and_marks",
+        shim_log_has("ap_timeout") && shim_log_has("modules_left_loaded") && killed9(321) &&
+        shim_file_get(AP_CHIP_DEAD_MARK) != 0 && shim_file_get("/tmp_bt/wifisync/wpa.pid") == 0);
+    ws_on(1);                                    /* the same camera session, modules still there */
+    chk("on_refused_while_modules_left", shim_log_has("on_refused_chip_dead") && shim_called(281) == 0);
+
+    ap_is_up("cfg80211 1 0 - Live 0x0\n");      /* "ap.sh down" unloaded the driver */
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(0);
+    chk("off_clean_leaves_no_mark", shim_log_has("ap_call_down") && !shim_log_has("modules_left_loaded") &&
+                                   !killed9(321) && shim_file_get(AP_CHIP_DEAD_MARK) == 0);
+
+    /* An ON whose "up" failed and whose "down" did not unload the driver: the same. */
+    fresh();
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    shim_file_put("/proc/modules", "bcmdhd 1 0 - Live 0x0\n");
+    shim_file_put("/tmp_bt/wifisync/wpa.pid", "321\n");
+    shim_file_put("/proc/321/comm", "wpa_supplicant\n");
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    g_sh.next_child.rc = 5;                      /* wpa_not_running */
+    ws_on(1);
+    chk("on_refused_ap_modules_left_marks", shim_log_has("on_refused_ap") && shim_log_has("modules_left_loaded") &&
+                                            killed9(321) && shim_file_get(AP_CHIP_DEAD_MARK) != 0);
+}
+
 /* ---- the suspend hook: GOT words read back after the install ---------- */
 static uint32_t g_linker_word;
 static void linker_resolves_open(void) {
@@ -507,6 +556,7 @@ int shim_run_all(void) {
     t_health();
     t_on_worker_alive();
     t_on_refused_sony();
+    t_modules_left();
     t_got_readback();
     t_on_pending();
     t_on_worker_file();

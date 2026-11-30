@@ -1038,6 +1038,20 @@ static void chip_check_kmsg(void) {
     chip_mark_dead(WS_DEAD_KMSG);
 }
 
+/* The AP was asked down and our driver is still loaded ("down" refused, cut
+ * or timed out, or an rmmod that failed), and from here nothing watches it:
+ * no suspend hook, no worker. A camera sleep then cuts the chip's power under
+ * the driver, and a daemon or a later "ap.sh up" that issues an ioctl to it
+ * blocks in D state, which makes the following suspend reboot the camera.
+ * Leave no daemon (SIGKILL by pidfile, no fork) and mark the chip: ON starts
+ * again only once the modules are gone. */
+static void guard_modules_left(void) {
+    if (!ap_owns_modules()) return;
+    kill_daemons_cb(0);
+    (void)write_file(AP_CHIP_DEAD_MARK, "1\n", 2u, 0);
+    platform_log("modules_left_loaded", WS_STATE->srv.ap_rc);
+}
+
 /* One dead-chip pass: SIGKILL the daemons; then the cold start if our
  * modules are already gone, else nothing until the camera restarts (rmmod
  * would block on the dead driver's lock). Returns 1 for the cold start. */
@@ -2133,6 +2147,7 @@ __attribute__((used)) void ws_on(int on) {
                 if (left) platform_log("off_busy", left);
             }
             ws_power_off(&WS_STATE->srv);      /* AP down + WL_REG_ON low */
+            guard_modules_left();
             save_state(ws_seq_floor(&WS_STATE->srv), ws_saved_floor(&WS_STATE->srv), 0);
             {
                 ws_wlan_ops wo;
@@ -2316,6 +2331,7 @@ __attribute__((used)) void ws_on(int on) {
          * Sony's Wi-Fi holds the chip: `down` would stop its daemons. */
         if (ws_on_refused_needs_down(WS_STATE->srv.ap_rc)) (void)run_ap("down");
         (void)gpio_power_off_safe();
+        guard_modules_left();
         WS_STATE->ready = 0;
         ml_close(WS_STATE->listen_fd);
         WS_STATE->listen_fd = -1;
