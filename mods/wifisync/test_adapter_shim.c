@@ -60,7 +60,8 @@ static void chk(const char *name, int cond) {
 static int ff_open(const char *path, uint32_t *handle, int flags) { (void)path; (void)handle; (void)flags; return -1; }
 static int ff_read(int h, void *buf, int32_t len) { (void)h; (void)buf; (void)len; return -1; }
 static int ff_close(int h) { (void)h; return 0; }
-static int ff_stat(const char *path, void *st) { (void)path; (void)st; return -1; }
+static uint32_t g_ff_stats;   /* Fsys_Stat calls: the card scan at work */
+static int ff_stat(const char *path, void *st) { (void)path; (void)st; g_ff_stats++; return -1; }
 static int ff_first(const char *pat, uint32_t attr, void *fi) { (void)pat; (void)attr; (void)fi; return -1; }
 static int ff_next(void *fi) { (void)fi; return -1; }
 
@@ -366,6 +367,30 @@ static void t_session_per_on(void) {
     chk("worker_of_an_older_on_leaves", g_sh.polls == 1u && shim_called_with(6, 50));
 }
 
+/* ---- once a stop is asked the worker leaves the card alone -------------- */
+static uint32_t scan_stats(uint32_t suspending) {
+    fresh();
+    server_up();
+    WS_STATE->srv.next_index = 10;               /* first sweep with a watch window, */
+    WS_STATE->srv.scan_end = 100;                /* which does not look at should_stop */
+    WS_STATE->srv.discovering = 1;
+    WS_STATE->srv.watch_index = 200;
+    WS_STATE->srv.suspending = suspending;
+    g_ff_stats = 0;
+    maintenance();
+    return g_ff_stats;
+}
+static void t_no_scan_when_stopping(void) {
+    chk("maintenance_scans_the_card", scan_stats(0) > 0u);
+    chk("no_card_scan_while_suspending", scan_stats(1) == 0u);
+    fresh();
+    server_up();
+    memset(__smod_bss, 0, sizeof(struct ws_mod_state));   /* the loader's load_code() */
+    g_ff_stats = 0;
+    maintenance();                               /* fs.stat is 0 here: a scan would jump to it */
+    chk("no_card_scan_on_a_zeroed_state", g_ff_stats == 0u);
+}
+
 /* ---- sockets: never blocked past one 200 ms slice when OFF comes -------- */
 static void stop_after_3_polls(void) {
     if (g_sh.polls >= 3u) WS_STATE->stop_flag = 1;
@@ -425,6 +450,7 @@ int shim_run_all(void) {
     t_on_worker_file();
     t_session();
     t_session_per_on();
+    t_no_scan_when_stopping();
     t_sock_stop();
     t_state_atomic();
     t_stack_prot();

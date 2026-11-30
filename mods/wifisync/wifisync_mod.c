@@ -1339,6 +1339,12 @@ static void plan_folder(void) {
 
 
 static void maintenance(void) {
+    /* Once a stop is asked (OFF, a camera suspend until its wake is handled,
+     * a state the loader zeroed under this worker): no card scan, no folder
+     * lookup, no power tick. The scan's short windows (watch, resync,
+     * backfill) do not look at should_stop, and Fsys is left alone while the
+     * camera goes to sleep. */
+    if (platform_should_stop(0)) return;
     uint32_t now = platform_now();
     if (WS_STATE->srv.capture_count != WS_STATE->last_cap_seen) {
         WS_STATE->last_cap_seen = WS_STATE->srv.capture_count;
