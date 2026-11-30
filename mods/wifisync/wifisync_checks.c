@@ -714,6 +714,11 @@ int ws_run_checks(void) {
     ws_queue_ack(&g_srv, 1);
     chk("queue_ack_moves", g_srv.q.ack == 1u && ws_queue_pending(&g_srv) == 0u);
     chk("queue_find_acked_gone", ws_queue_find(&g_srv, 1) < 0);
+    /* Seqs 1-3 listed, only 1 acked: OFF saves 3, so the next ON numbers
+     * from 4 and seq 2 or 3 never names another photo. */
+    (void)ws_queue_push(&g_srv, 2, WS_EXT_JPG, "DSC00002.JPG", 5000, 1);
+    (void)ws_queue_push(&g_srv, 3, WS_EXT_JPG, "DSC00003.JPG", 5000, 1);
+    chk("seq_floor_is_head", g_srv.q.ack == 1u && ws_seq_floor(&g_srv) == 3u);
 
     /* ---- Smart Single-Best ---- */
     reset_all();

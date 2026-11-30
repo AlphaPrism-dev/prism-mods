@@ -330,6 +330,10 @@ void ws_queue_ack(ws_server *s, uint32_t seq) {
     }
 }
 
+uint32_t ws_seq_floor(const ws_server *s) {
+    return (s->q.head > s->q.ack) ? s->q.head : s->q.ack;
+}
+
 /* ------------------------------------------------------- capture + scan */
 
 void ws_note_capture(ws_server *s) {

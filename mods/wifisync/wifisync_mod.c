@@ -1184,7 +1184,7 @@ static void ws_worker(void) {
         }
         maintenance();
         if (!WS_STATE->stop_flag && WS_STATE->srv.q.ack != WS_STATE->saved_ack) {
-            save_state(WS_STATE->srv.q.ack, WS_STATE->srv.acked_index, 1);
+            save_state(ws_seq_floor(&WS_STATE->srv), WS_STATE->srv.acked_index, 1);
             WS_STATE->saved_ack = WS_STATE->srv.q.ack;
         }
     }
@@ -1371,7 +1371,7 @@ __attribute__((used)) void ws_on(int on) {
             platform_log("worker_stop_timeout", 4000u);
         if (WS_STATE->ready) {
             ws_power_off(&WS_STATE->srv);      /* AP down + WL_REG_ON low */
-            save_state(WS_STATE->srv.q.ack, WS_STATE->srv.acked_index, 0);
+            save_state(ws_seq_floor(&WS_STATE->srv), WS_STATE->srv.acked_index, 0);
         }
         WS_STATE->ready = 0;
         platform_log("mod_off", 0);
