@@ -655,6 +655,13 @@ static void delay_ms(uint32_t ms) {
     (void)sc3(SYS_nanosleep, (int)&ts, 0, 0);
 }
 
+/* ws_platform.yield: the worker runs in the menu thread's real-time class;
+ * a real sleep (one tick at HZ=100) lets every lower-priority thread run. */
+static void platform_yield(void *ctx) {
+    (void)ctx;
+    delay_ms(2);
+}
+
 /* ---- AP script -----------------------------------------------------------
  * The canonical script lives in mods/wifisync/wifisync_ap.sh; the build
  * regenerates this header so the embedded fallback cannot drift. */
@@ -1616,6 +1623,7 @@ __attribute__((used)) void ws_on(int on) {
     fs.ctx = 0; fs.stat = wfs_stat; fs.open = wfs_open; fs.read = wfs_read; fs.close = wfs_close;
     plat.ctx = 0; plat.now_ms = platform_now_cb; plat.log = platform_log_cb;
     plat.set_power = platform_set_power; plat.should_stop = platform_should_stop;
+    plat.yield = platform_yield;
     ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
     WS_STATE->srv.standby_deep = WS_STATE->standby_deep;
     platform_log("standby_cfg", standby_cfg);

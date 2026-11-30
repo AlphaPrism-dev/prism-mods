@@ -30,6 +30,7 @@ static ws_config   g_cfg;
 static char        g_root[512];
 static char        g_state_dir[512];
 static uint8_t     g_io[256u * 1024u];
+static int         g_no_crc_step;       /* --no-crc-step: like the mod, no background CRC */
 static volatile sig_atomic_t g_stop;
 
 typedef struct host_file {
@@ -189,7 +190,7 @@ static void maintenance(void *ctx) {
     now = host_now(0);
     if ((uint32_t)(now - g_srv.last_scan_ms) >= 300u) {
         (void)ws_scan(&g_srv);
-        (void)ws_crc_step(&g_srv);
+        if (!g_no_crc_step) (void)ws_crc_step(&g_srv);
         ws_power_tick(&g_srv, now);
     }
 }
@@ -346,6 +347,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--first") && i + 1 < argc) g_cfg.first_index = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--forward") && i + 1 < argc) g_cfg.probe_forward = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--camera-cfg")) camera_cfg();
+        else if (!strcmp(argv[i], "--no-crc-step")) g_no_crc_step = 1;
         else if (!strcmp(argv[i], "--state-dir") && i + 1 < argc) snprintf(g_state_dir, sizeof(g_state_dir), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--cfg") && i + 1 < argc) {
             if (load_cfg_file(argv[++i]) != 0) { fprintf(stderr, "cannot read %s\n", argv[i]); return 2; }
@@ -356,7 +358,8 @@ int main(int argc, char **argv) {
         }
         else {
             fprintf(stderr, "usage: %s --root DIR [--port N] [--duration S] [--idle S] [--first N]"
-                            " [--forward N] [--camera-cfg] [--state-dir DIR] [--cfg FILE [--print-cfg]]\n", argv[0]);
+                            " [--forward N] [--camera-cfg] [--no-crc-step] [--state-dir DIR]"
+                            " [--cfg FILE [--print-cfg]]\n", argv[0]);
             return 2;
         }
     }
