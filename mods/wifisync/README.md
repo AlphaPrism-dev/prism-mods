@@ -84,16 +84,18 @@ says how), and compiled into one table (`wifisync_camera_profiles.h`):
 
 | Profile | Body, firmware, build | `target` | Suspend hook | Source |
 | --- | --- | --- | --- | --- |
+| `ilce6100-fwunk-8260` | ILCE-6100, menu version unknown, `8.2.6.0` | `ilce_6100` | yes (the `8.2.6.0` `im.elf`, same SHA-256) | one owner's read-only dump; `libInfraFsys.so` is the `8.2.6.0` file, `libmpr.so` its own with the `8.2.6.0` fingerprint (body code `38115`) ([porting guide](../../docs/WIFISYNC_PORTING.md#more-bodies-from-camera-dumps)) |
 | `ilce6400-fw200-8257` | ILCE-6400 2.00, `8.2.5.7` (Sony's public updater) | `ilce_6400_8257` | yes | the updater's files |
 | `ilce6400-fw200-8260` | ILCE-6400 2.00, `8.2.6.0` | `ilce_6400` | yes (the `8.2.5.7` ranges and GOT words, its own `im.elf`) | a read-only camera dump; every library value equals the one the former `ilce_6400` target pinned |
 | `ilce6400a-fw101-8276` | ILCE-6400A 1.01, `8.2.7.6` | `ilce_6400a` | yes | one owner's read-only dump |
+| `ilce7rm3a-fwunk-8260` | ILCE-7RM3A, menu version unknown, `8.2.6.0` | `ilce_7rm3a` | yes (the `8.2.6.0` `im.elf`, same SHA-256) | one owner's read-only dump; `libInfraFsys.so` is the `8.2.6.0` file, `libmpr.so` its own ([porting guide](../../docs/WIFISYNC_PORTING.md#more-bodies-from-camera-dumps)) |
 
 A profile holds (field names shared with the per-body profiles of `tools/fw_profiles`, pull
 request #1020, where both describe the same thing):
 
 * `identity`: `body`, `firmware`, `build`, the `target` name, and `system_version`, the
   first line of the root file system's `/version.txt` (its digits before `_` name the body:
-  `38111` ILCE-6400, `38115` ILCE-6100, `38117` ILCE-6400A); `/status` reports the first four
+  `38111` ILCE-6400, `38115` ILCE-6100, `38117` ILCE-6400A, `37161` ILCE-7RM3A); `/status` reports the first four
   (`model` is the body);
 * `camera_id`, what `/status` reports as such, and which the phone maps to a body: on the
   ILCE-6400 `0xA64` and the low 24 bits of `libInfraFsys.so`'s 4 KiB FNV-1a, as the
@@ -101,10 +103,10 @@ request #1020, where both describe the same thing):
   other body the FNV-1a of its body code is mixed in, since bodies share that library (the
   ILCE-6100 and ILCE-7RM3A have the ILCE-6400 `8.2.6.0` one). The ILCE-6400A's is therefore
   `a67af9ef`, no longer the `a6fb59f6` of earlier test builds of this change (the phone app
-  still names that id, #1024). The generator
-  refuses two profiles with one `camera_id`;
+  still names that id, #1024); the ILCE-6100's is `a6442ad5`, the ILCE-7RM3A's `a6e7a869`.
+  The generator refuses two profiles with one `camera_id`;
 * `radio`: `nvram`, the body's radio file under `/usr/share/network/nvram` that `ap.sh`
-  loads unless `wifisync.cfg` names one (`high/bcm4339_H_14.txt` on the three bodies here;
+  loads unless `wifisync.cfg` names one (`high/bcm4339_H_14.txt` in the five profiles here;
   that file when a profile leaves it out);
 * `files`: size, SHA-256 and FNV-1a of the first 4096 bytes of `libmpr.so` and
   `libInfraFsys.so`;
@@ -159,7 +161,7 @@ barrier and a cache flush on every CPU: the first word becomes `bx lr; nop`,
 then a 30 ms pause; the words at `+4` and `+8` take their new value; the first
 word takes its new value. A thread entering at any moment runs the old code,
 the new code, or the stub, which returns to the caller: harmless, read in the
-three `libmpr.so` builds (the function only prints to Sony's monitor console;
+five `libmpr.so` builds (the function only prints to Sony's monitor console;
 its one caller ignores `r0` and keeps only callee-saved registers; no other
 module imports it); a capture in that moment is not noted by the hook, the
 card scan still finds it. The Unicorn suite runs each of those states on each
@@ -175,7 +177,7 @@ found by name), so the same file loads on the ILCE-6400 and the ILCE-6400A
 builds of Mod Loader v2.
 
 The replayed `ldr r1, [pc, #0x100]` reads its word (at `+0x10C`) from the
-running `libmpr.so`, through that word's address. In the three `libmpr.so`
+running `libmpr.so`, through that word's address. In the five `libmpr.so`
 files the word carries `R_ARM_RELATIVE`: the dynamic linker added the library
 base to it, and it points at a log string that the callee reads when the
 `MprMonCtrl` byte at `[this+8]` is non-zero. The single-build packages and an
