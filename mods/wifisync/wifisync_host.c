@@ -28,6 +28,7 @@
 static ws_server   g_srv;
 static ws_config   g_cfg;
 static char        g_root[512];
+static char        g_card[512];         /* --card: the card root (DCIM/<folder>/<name>) for the catalog */
 static char        g_state_dir[512];
 static uint8_t     g_io[256u * 1024u];
 static int         g_no_crc_step;       /* --no-crc-step: like the mod, no background CRC */
@@ -44,15 +45,18 @@ static const char *base_of(const char *p) {
     return b;
 }
 
-static void host_join(char *out, size_t cap, const char *name) {
-    snprintf(out, cap, "%s/%s", g_root, name);
+/* "A:/..." under --card when given (the catalog's by-name routes); else the
+ * file name under --root, the one folder the queue watches. */
+static void host_path(char *out, size_t cap, const char *path) {
+    if (g_card[0] && !strncmp(path, "A:/", 3)) snprintf(out, cap, "%s/%s", g_card, path + 3);
+    else snprintf(out, cap, "%s/%s", g_root, base_of(path));
 }
 
 static int host_stat(void *ctx, const char *path, uint32_t *size, uint32_t *mtime) {
     struct stat st;
     char full[640];
     (void)ctx;
-    host_join(full, sizeof(full), base_of(path));
+    host_path(full, sizeof(full), path);
     if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
     *size = (uint32_t)st.st_size;
     *mtime = (uint32_t)st.st_mtime;
@@ -63,7 +67,7 @@ static int host_open(void *ctx, const char *path, void **handle) {
     host_file *hf;
     char full[640];
     (void)ctx;
-    host_join(full, sizeof(full), base_of(path));
+    host_path(full, sizeof(full), path);
     hf = (host_file *)calloc(1, sizeof(*hf));
     if (!hf) return -1;
     hf->fd = open(full, O_RDONLY);
@@ -320,6 +324,52 @@ static int host_list_dir(void *ctx, const char *dir, void (*each)(void *arg, con
     return 0;
 }
 
+/* The catalog's listings under --card: every entry of the directory in
+ * readdir order, with its size, its modification time as a FAT date and
+ * time (UTC), and FAT attributes (0x10 a directory, 0x01 read-only: no
+ * write permission for the owner, 0x20 otherwise). --cat-entry-ms adds that
+ * much clock per entry, like a slow FindNext; past the deadline the listing
+ * is cut. */
+static unsigned g_cat_entry_ms;
+static int host_cat_list(void *ctx, const char *dir, uint32_t deadline,
+                         void (*each)(void *arg, const ws_cat_item *it), void *arg) {
+    char full[640], ent[1024];
+    DIR *d;
+    struct dirent *e;
+    (void)ctx;
+    if (!g_card[0] || strncmp(dir, "A:/", 3) != 0) return -1;
+    snprintf(full, sizeof(full), "%s/%s", g_card, dir + 3);
+    d = opendir(full);
+    if (!d) return -1;
+    while ((e = readdir(d)) != 0) {
+        struct stat st;
+        ws_cat_item it;
+        memset(&it, 0, sizeof(it));
+        snprintf(ent, sizeof(ent), "%s/%s", full, e->d_name);
+        it.name = e->d_name;
+        if (stat(ent, &st) == 0) {
+            struct tm tm;
+            time_t t = st.st_mtime;
+            gmtime_r(&t, &tm);
+            it.size_lo = (uint32_t)((uint64_t)st.st_size & 0xFFFFFFFFu);
+            it.size_hi = (uint32_t)((uint64_t)st.st_size >> 32);
+            if (tm.tm_year >= 80)
+                it.fat_date = (uint16_t)(((tm.tm_year - 80) << 9) | ((tm.tm_mon + 1) << 5) | tm.tm_mday);
+            it.fat_time = (uint16_t)((tm.tm_hour << 11) | (tm.tm_min << 5) | (tm.tm_sec / 2));
+            it.attr = S_ISDIR(st.st_mode) ? 0x10u : (st.st_mode & S_IWUSR) ? 0x20u : 0x21u;
+            it.has_meta = 1;
+        }
+        each(arg, &it);
+        if (g_cat_entry_ms) {
+            struct timespec ts = { 0, (long)g_cat_entry_ms * 1000000L };
+            nanosleep(&ts, 0);
+        }
+        if ((int32_t)(host_now(0) - deadline) >= 0) { closedir(d); return 1; }
+    }
+    closedir(d);
+    return 0;
+}
+
 static void camera_cfg(void) {
     g_folder_mode = 1;
     g_cfg.probe_forward = 8;
@@ -383,6 +433,8 @@ int main(int argc, char **argv) {
     defaults();
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--root") && i + 1 < argc) snprintf(g_root, sizeof(g_root), "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--card") && i + 1 < argc) snprintf(g_card, sizeof(g_card), "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--cat-entry-ms") && i + 1 < argc) g_cat_entry_ms = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = (uint16_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--duration") && i + 1 < argc) duration = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--idle") && i + 1 < argc) g_cfg.idle_sec = (uint16_t)atoi(argv[++i]);
@@ -401,13 +453,15 @@ int main(int argc, char **argv) {
             return 0;
         }
         else {
-            fprintf(stderr, "usage: %s --root DIR [--port N] [--duration S] [--idle S] [--first N]"
+            fprintf(stderr, "usage: %s --root DIR | --card DIR [--port N] [--duration S] [--idle S] [--first N]"
                             " [--forward N] [--camera-cfg] [--no-crc-step] [--state-dir DIR]"
-                            " [--cfg FILE [--print-cfg]]\n", argv[0]);
+                            " [--cfg FILE [--print-cfg]] [--cat-entry-ms N]\n", argv[0]);
             return 2;
         }
     }
-    if (!g_root[0]) { fprintf(stderr, "--root is required\n"); return 2; }
+    /* --card alone: the queue watches the card's 100MSDCF. */
+    if (!g_root[0] && g_card[0]) snprintf(g_root, sizeof(g_root), "%.400s/DCIM/100MSDCF", g_card);
+    if (!g_root[0]) { fprintf(stderr, "--root or --card is required\n"); return 2; }
 
     fs.ctx = 0; fs.stat = host_stat; fs.open = host_open; fs.read = host_read; fs.close = host_close;
     memset(&plat, 0, sizeof(plat));
@@ -415,6 +469,10 @@ int main(int argc, char **argv) {
     plat.should_stop = host_should_stop;
     ws_init(&g_srv, &g_cfg, &fs, &plat, g_io, sizeof(g_io));
     snprintf(g_srv.fw, sizeof(g_srv.fw), "host-ref");
+    if (g_card[0]) {                       /* the card catalog: /catalog, /cpreview, /cfile, /cinfo */
+        g_srv.cat.ctx = 0;
+        g_srv.cat.list = host_cat_list;
+    }
     if (g_folder_mode) {
         ws_dir_ops dops;
         uint32_t files = 0;
