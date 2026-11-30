@@ -486,6 +486,16 @@ static void run_cfg_checks(void) {
     ws_memset(&c, 0, sizeof(c));
     chk("cfg_truncated_mid_key", ws_parse_cfg(&c, "camera_id=a6400abc\nfol") == 0 &&
                                  c.camera_id == 0xa6400abcu);
+    /* A published passphrase is flagged, not refused. */
+    chk("psk_public_default", ws_psk_is_public("a6400-wifisync") && ws_psk_is_public("change-this-passphrase"));
+    chk("psk_own_not_flagged", !ws_psk_is_public("my-own-long-secret") && !ws_psk_is_public(""));
+    {
+        ws_config c;
+        ws_memset(&c, 0, sizeof(c));
+        (void)ws_parse_cfg(&c, "psk=short\n");           /* under 8: becomes the default */
+        chk("psk_short_becomes_public", ws_psk_is_public(c.psk));
+    }
+
 }
 
 /* ws_wait_bounded with a fake child: exits after N polls, or never. */

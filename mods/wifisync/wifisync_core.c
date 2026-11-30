@@ -672,6 +672,8 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->ap_rc);
     buf_puts(w, ",\"standby_deep\":");
     buf_putu(w, s->standby_deep);
+    buf_puts(w, ",\"weak_passphrase\":");
+    buf_putu(w, s->weak_passphrase);
     buf_puts(w, ",\"ap_health\":");
     buf_putu(w, s->ap_health);
     buf_puts(w, ",\"last_ap_action\":\"");
@@ -1463,5 +1465,10 @@ void ws_init(ws_server *s, const ws_config *cfg, const ws_fs_ops *fs,
     s->start_ms = plat->now_ms ? plat->now_ms(plat->ctx) : 0u;
     s->last_activity_ms = s->start_ms;
     s->fw[0] = 0;
+    s->weak_passphrase = (uint32_t)ws_psk_is_public(s->cfg.psk);
     ws_crc_init(s);
+}
+
+int ws_psk_is_public(const char *psk) {
+    return ws_streq(psk, "a6400-wifisync") || ws_streq(psk, "change-this-passphrase");
 }

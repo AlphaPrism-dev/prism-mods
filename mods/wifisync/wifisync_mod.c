@@ -1525,6 +1525,9 @@ __attribute__((used)) void ws_on(int on) {
     WS_STATE->srv.standby_deep = WS_STATE->standby_deep;
     platform_log("standby_cfg", standby_cfg);
     platform_log("standby_deep", WS_STATE->standby_deep);
+    /* Not refused (the owner's setup may use it), but said: anyone nearby
+     * who knows a published passphrase can join, fetch and acknowledge. */
+    if (WS_STATE->srv.weak_passphrase) platform_log("weak_passphrase", 1);
     {
         char kv[64];
         uint32_t n = 0;

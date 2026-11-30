@@ -169,6 +169,7 @@ typedef struct ws_server {
     uint32_t    ap_rc;               /* set by the adapter: last ap.sh exit code (124 = timed out) */
     /* Observability, set by the adapter and reported by /status and /log. */
     uint32_t    standby_deep;        /* effective standby mode (the submenu overrides standby=) */
+    uint32_t    weak_passphrase;     /* 1: the AP passphrase is a public one (ws_psk_is_public) */
     uint32_t    ap_health;           /* bits: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded,
                                       * 8 wpa_supplicant alive */
     const char *last_ap_action;      /* "up", "down", "standby", "active" or 0 */
@@ -237,6 +238,11 @@ int ws_http_serve(ws_server *s, ws_conn *c);
  * Every line advances the cursor, so the loop ends at the text's NUL; it
  * also stops after WS_CFG_MAX_LINES lines. Returns 1 when a folder= key was applied. */
 int ws_parse_cfg(ws_config *c, const char *text);
+/* 1 when `psk` is a passphrase published in this repository: the built-in
+ * default (also what a psk under 8 characters becomes) or the sample one of
+ * wifisync.cfg. Anyone nearby who knows it can join the AP, list and fetch
+ * the photos and acknowledge them. ws_init() records it as weak_passphrase. */
+int ws_psk_is_public(const char *psk);
 
 /* ---- bounded wait for a helper process ---------------------------------- */
 /* The adapter runs ap.sh as a child from the camera's real-time menu thread
