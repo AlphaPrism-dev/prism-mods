@@ -334,6 +334,7 @@ struct ws_mod_state {
      * that worker sees session 0 and ends at its next stop check. */
     volatile uint32_t session;
     uint32_t   saved_ack;
+    uint32_t   saved_acks;          /* srv.acks when state was last saved */
     uint32_t   ap_up;
     uint32_t   standby_deep;
     uint32_t   custom_folder;
@@ -1324,9 +1325,13 @@ static void ws_worker(void) {
             }
         }
         maintenance();
-        if (!WS_STATE->stop_flag && WS_STATE->srv.q.ack != WS_STATE->saved_ack) {
-            save_state(ws_seq_floor(&WS_STATE->srv), WS_STATE->srv.acked_index, 1);
+        /* Per-file acks can record a photo without moving the watermark:
+         * save on either change, here on the worker, never on the menu thread. */
+        if (!WS_STATE->stop_flag &&
+            (WS_STATE->srv.q.ack != WS_STATE->saved_ack || WS_STATE->srv.acks != WS_STATE->saved_acks)) {
+            save_state(ws_seq_floor(&WS_STATE->srv), ws_saved_floor(&WS_STATE->srv), 1);
             WS_STATE->saved_ack = WS_STATE->srv.q.ack;
+            WS_STATE->saved_acks = WS_STATE->srv.acks;
         }
     }
     platform_log("worker_stop", 0);
@@ -1520,7 +1525,7 @@ __attribute__((used)) void ws_on(int on) {
             platform_log("worker_stop_timeout", 4000u);
         if (WS_STATE->ready) {
             ws_power_off(&WS_STATE->srv);      /* AP down + WL_REG_ON low */
-            save_state(ws_seq_floor(&WS_STATE->srv), WS_STATE->srv.acked_index, 0);
+            save_state(ws_seq_floor(&WS_STATE->srv), ws_saved_floor(&WS_STATE->srv), 0);
         }
         WS_STATE->ready = 0;
         platform_log("mod_off", 0);
@@ -1639,6 +1644,7 @@ __attribute__((used)) void ws_on(int on) {
     WS_STATE->last_cap_seen = WS_STATE->srv.capture_count;
     WS_STATE->rediscover_pending = 0;
     WS_STATE->saved_ack = WS_STATE->srv.q.ack;
+    WS_STATE->saved_acks = WS_STATE->srv.acks;
 
     WS_STATE->listen_fd = bind_listener(8765);
     platform_log("listen_fd", (uint32_t)WS_STATE->listen_fd);

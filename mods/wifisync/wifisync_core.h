@@ -79,12 +79,15 @@ typedef struct ws_entry {
     uint8_t  ext;                    /* enum ws_ext */
     uint8_t  ready;                  /* 1 = size confirmed, safe to serve */
     char     name[WS_NAME_MAX];
+    uint8_t  done;                   /* 1 = acknowledged by its own /ack (it may sit above
+                                      * the watermark until the older records are acked) */
 } ws_entry;
 
 typedef struct ws_queue {
     ws_entry slot[WS_QUEUE_CAP];
     uint32_t head;                   /* next seq to assign */
-    uint32_t ack;                    /* every seq <= ack is acknowledged */
+    uint32_t ack;                    /* watermark: every seq <= ack is acknowledged or
+                                      * superseded; records above it may be acked too (done) */
 } ws_queue;
 
 /* Read-only filesystem view (Sony Fsys on the camera, a RAM tree on the host). */
@@ -206,6 +209,11 @@ typedef struct ws_server {
         uint32_t value;
         char     msg[WS_LOG_MSG];
     } log_ring[WS_LOG_LINES];
+    uint32_t    acked_hi;            /* highest stem acknowledged by any /ack, in or out of
+                                      * order; saved as the OFF/ON floor (ws_saved_floor) */
+    uint32_t    acks;                /* accepted acks (per file); the adapters save the
+                                      * delivered record when it changes */
+    uint32_t    acked_seq_hi;        /* highest seq acknowledged (ws_saved_ack) */
 } ws_server;
 
 /* ---- initialisation ---------------------------------------------------- */
@@ -226,9 +234,24 @@ uint32_t ws_queue_push(ws_server *s, uint32_t index, uint8_t ext,
 int32_t  ws_queue_find(const ws_server *s, uint32_t seq);       /* slot or -1 */
 uint32_t ws_queue_pending(const ws_server *s);
 uint32_t ws_queue_next_pending(const ws_server *s);             /* seq or 0 */
-/* Advance the watermark to `seq` (records below it are passed too) and mark
- * the stem of `seq` itself as delivered. */
+/* Acknowledge one record (per file): mark `seq` delivered (its stem too), then
+ * advance the watermark over the contiguous run of delivered or superseded
+ * records from the bottom. A newer seq acked first does not pass older pending
+ * ones; acking in order moves the watermark exactly as the cumulative ack did.
+ * No-op for 0, a seq above head, at or below the watermark, superseded, or
+ * already done. */
 void ws_queue_ack(ws_server *s, uint32_t seq);
+/* Records acked above the watermark (they hold ring slots until it passes them). */
+uint32_t ws_queue_acked_ahead(const ws_server *s);
+/* The acked_index value the adapters save for OFF/ON: the highest stem the
+ * phone acknowledged, in or out of order, so a fallback to the legacy floor
+ * (no usable delivered record) never sends an acknowledged photo twice. */
+uint32_t ws_saved_floor(const ws_server *s);
+/* The ack value the adapters save for OFF/ON: the highest seq acknowledged
+ * (the watermark, or a record acked above it), so the seq numbering of the
+ * next ON never reuses a seq the phone already acknowledged. Equal to the
+ * watermark for an in-order client, as before. */
+uint32_t ws_saved_ack(const ws_server *s);
 /* The value the adapters save for OFF/ON ("ack=" in state.txt), which the
  * next ON restores as both watermark and head: the highest seq ever assigned
  * (head), so the next ON never hands out again a seq a client saw in a
