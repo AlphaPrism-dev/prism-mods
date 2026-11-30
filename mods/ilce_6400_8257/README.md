@@ -13,6 +13,7 @@ build as firmware 2.00, like the captured `8.2.6.0` build that `mods/open_gate/`
 | `BitrateBoost.mod` | `Bitrate Boost` | `4,288` | `e3fdd25087dfe734d834f74a1eac3443b495bab680095be942208912dc4fda32` |
 | `MovieNR.mod` | `Movie NR` | `3,880` | `c559e9be40163bab5789b786ecd1af6c0dbf3dcb377f8630bb92a6aa1909c433` |
 | `DcvSoft.mod` | `DCV Soft 50%` | `1,968` | `ac736c0454ed57fd0ea1c41a5d8176d2efdf0620ad43bd77cf163ea0cc9ed50f` |
+| `SLog3Ext.mod` | `S-Log3 Ext` | `1,456` | `dcb3656d7b3ad3774c94ccdc357ceb10a8ccce050765cf47f0844c775f9d2900` |
 
 Inputs: `av-cam.bin` `90d515cfec8b936f1ba9a69dcac462816b880297752a652474d67c4bba39125e`,
 `libmpr.so` `40a86215a4a03d30be0f12a492739898c509a5eb221586e774478c545b09bb12`.
@@ -24,6 +25,7 @@ bash mods/open_gate/build_wsl.sh artifacts/tests/og32-8257 --target ilce_6400_82
 bash mods/bitrate_boost/build_wsl.sh artifacts/tests/bitrate-boost
 bash mods/movie_nr/build_wsl.sh artifacts/tests/movie-nr
 bash mods/dcv_soft/build_wsl.sh artifacts/tests/dcv-soft
+bash mods/slog3_ext/build_wsl.sh artifacts/tests/slog3-ext
 ```
 
 Open Gate verification, method and limits: [external receipt](../../docs/evidence/external-open-gate-retail-200/README.md).
@@ -34,4 +36,5 @@ must be checked for this exact build before any RAM-only trial.
 `BitrateBoost.mod` (Bitrate Boost): verification, method and limits in its [external receipt](../../docs/evidence/external-bitrate-boost-retail-200/README.md).
 `MovieNR.mod` (Movie NR): verification, method and limits in its [external receipt](../../docs/evidence/external-movie-nr-retail-200/README.md).
 `DcvSoft.mod` (DCV Soft 50%): verification, method and limits in its [external receipt](../../docs/evidence/external-dcv-soft-retail-200/README.md).
+`SLog3Ext.mod` (S-Log3 Ext): verification, method and limits in its [external receipt](../../docs/evidence/external-slog3-ext-retail-200/README.md).
 Emulator and Unicorn only; not tested on a camera.
