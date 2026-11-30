@@ -309,6 +309,9 @@ def main() -> int:
         check("manifest_empty_after_ack", m["files"] == [], repr(m["files"]))
         st = client.status()
         check("status_queue_drained", st["queue_len"] == 0 and st["ack"] == st["queue_head"])
+        # Worker scheduling fields (the host server is never real-time) and the stop counter.
+        check("status_worker_sched", all(isinstance(st.get(k), int) for k in (
+            "worker_policy", "worker_policy_was", "worker_prio_was", "client_gone")), repr(st))
         # Transfer timing: the streams above are counted, the socket buffer is read back.
         check("status_transfer_timing", st["xfer_kib"] > 0 and st["xfer_reads"] > 0 and
               st["tcp_sndbuf"] > 0 and all(isinstance(st[k], int) for k in (
