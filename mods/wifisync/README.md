@@ -2,7 +2,7 @@
 
 | | |
 | :--- | :--- |
-| **Status** | **Not run on a camera yet:** camera half verified offline (72 core assertions, 93 Unicorn checks, 67 end-to-end TCP checks; [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md)); the public-updater `8.2.5.7` target is built offline only ([receipt](../../docs/evidence/external-wifisync-retail-200/README.md)) |
+| **Status** | **The public-updater `8.2.5.7` target has run on an ILCE-6400** (test builds of this code with later, unmerged WiFiSync changes on top, from 2026-11-29: ON/OFF, a multi-GB backlog to a phone; see #808, #809 and the PRs after them). The original 2.00 (`8.2.6.0`) target has not run on a camera. Offline evidence when the mod was first written: [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md) (72 core assertions, 93 Unicorn checks, 67 end-to-end TCP checks); the current counts are under Tests and receipts. [Receipt of the `8.2.5.7` build](../../docs/evidence/external-wifisync-retail-200/README.md). |
 | **Tested on** | Nothing yet on hardware |
 | **Known issues** | None reported; the physical 5 GHz AP gate is open |
 | **Not tested yet** | The 5 GHz access point on a camera, transfer speed, battery drain |
@@ -76,7 +76,8 @@ derived from `sizeof(struct ws_mod_state)`.
      before this fix froze the camera at ON as soon as the file had a comment, a
      blank line or a line without `=` (the parser looped forever inside `ws_on()`
      on the menu thread), and read only 767 bytes, so `folder=` in this example
-     was never reached)
+     was never reached; it is now applied, so the example runs in folder mode
+     on `100MSDCF`: delete that line to send only new photos)
    - optional `wifisync_ap.sh` → `E:\mods\wifisync_ap.sh` (overrides the embedded script)
 2. Install/load Mod Loader v2 as usual (`tools/research/install_mlv2.py` or the
    Mod Manager GUI). The `.mod` is RAM-only; a camera restart unloads it.
@@ -92,7 +93,7 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/status` | GET | JSON: `camera_id`, `fw`, `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering`, `ap_up` (the mod's view of the AP), `ap_rc` (last `ap.sh` exit code; 124 = timed out and killed), `standby_deep` (effective standby mode; the submenu overrides `standby=`), `ap_health` (checked every 5 s without forking: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded, 8 wpa_supplicant alive), `last_ap_action`, `last_ap_ms` and `worker_beat_ms` (uptime ms) |
-| `/log` | GET | The last 32 log lines kept in RAM, oldest first, as `uptime_ms message value` (`ap_call_up` is logged before each `ap.sh` call, `ap_timeout` and `ap_rc` after it) |
+| `/log` | GET | The last 32 log lines kept in RAM, oldest first, as `ms_since_boot message value` (CLOCK_MONOTONIC; `/status` `uptime_ms` counts from ON) (`ap_call_up` is logged before each `ap.sh` call, `ap_timeout` and `ap_rc` after it) |
 | `/events?since=N` | GET | Long poll (20 s): returns immediately when a scan enqueues a photo or the capture hook fires (`"woke":true`; after a bare capture notice `head` may not have advanced yet) |
 | `/manifest?since=N` | GET | Bounded page of unacknowledged files (`seq_id`, `name`, `ext`, `size`, `mtime`, `crc32` or `null`) |
 | `/file/<seq>` | GET | Stream with `X-File-Size`, whole-file `X-CRC32`, `Accept-Ranges: bytes`; `Range: bytes=<start>[-<end>]` returns `206` |
@@ -154,10 +155,13 @@ not guess them.
 `ACTIVE -> STANDBY` after `idle_sec` (default 45 s) with an empty queue.
 
 Every `ap.sh` call is capped: `up` 30 s, `down` 10 s, `standby`/`active` 4 s.
-Past the cap the script's process group is killed, `ap_timeout` is logged and
-`ap_rc` reads 124. ON and OFF run on the camera's menu thread, so an `ap.sh`
+The caps count 20 ms sleeps, so on a slow kernel tick the wall time can be
+longer; they still bound the wait. Past the cap the script's process group is
+killed, `ap_timeout` is logged and `ap_rc` reads 124; `wpa_supplicant -B` and
+`dhcpd` daemonize out of that group and are stopped by `ap.sh down`, not by the
+kill. ON and OFF run on the camera's menu thread, so an `ap.sh`
 blocked in the Wi-Fi driver (`ifconfig`, `wl`, `rmmod` on a wedged chip) used
-to freeze the camera at OFF; now the menu thread waits at most the cap. A new
+to freeze the camera at OFF; now the menu thread does not wait for it without bound. A new
 capture or a request forces `ACTIVE`.
 
 ## Tests and receipts
