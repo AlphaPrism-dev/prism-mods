@@ -347,10 +347,12 @@ def fit_fuji_cube_file_to_isp(
 # profiles (TingfengLuo `Linear.dcp` / abpy look tables) are a separate path.
 #
 # E0682 constraint: every input here is scene-referred.  The solver never
-# applies `cam_to_srgb` and never composes `STOCK_A0`; the display/still chain
+# applies `cam_to_srgb` and never composes `STOCK_A0`; a future still chain
 # applies `cam_to_srgb` exactly once and then consumes the relative matrix
 # returned by `as_relative_still_matrix()`.  Passing display-referred data in
 # would double the stock green boost, so callers must supply scene pairs.
+# The Rust still chain is the intended consumer; no production caller is wired
+# in this round.
 # ---------------------------------------------------------------------------
 
 PAIRED_SOLVER_LICENSE = "Apache-2.0"
@@ -360,17 +362,21 @@ PAIRED_SOLVER_SOURCE = (
 )
 PAIRED_E0682_RULE = (
     "scene-referred only: cam_to_srgb is applied once by the still chain and "
-    "must never run here or in the returned relative matrix (E0682)"
+    "must never run here or in the returned relative matrix (E0682); "
+    "no production still-chain caller is wired in this round"
 )
 
 
 @dataclass(frozen=True)
 class RelativeStillMatrix:
-    """Q10 relative look matrix for the E0682 still chain.
+    """Q10 relative look matrix: an interface for the E0682 still chain.
 
     `cam_to_srgb` is the chain's base matrix; this relative matrix is applied
     after it once.  It is deliberately a wrapper so no caller can silently
     pre-multiply `STOCK_A0` and double the stock green boost (E0682).
+
+    No production caller exists in this round: the Rust still chain is the
+    future consumer.  The solver itself only proves the scene-referred math.
     """
 
     q10: tuple[int, ...]
@@ -400,9 +406,17 @@ class PairedSolve:
 
 
 def _row_sum_q10(matrix: np.ndarray) -> list[int]:
-    out = [int(round(float(v) * 1024.0)) for v in np.asarray(matrix).reshape(-1)]
+    values = np.asarray(matrix, dtype=np.float64)
+    if values.shape != (3, 3):
+        raise ValueError(f"look matrix must be 3x3, got {values.shape}")
+    if not np.isfinite(values).all():
+        raise ValueError("look matrix contains a non-finite coefficient")
+    out = [int(round(float(v) * 1024.0)) for v in values.reshape(-1)]
     for r in range(3):
         out[r * 3 + r] -= sum(out[r * 3:r * 3 + 3]) - 1024
+    # The packed Q10 matrix stores signed 16-bit coefficients.
+    if any(abs(value) > 32767 for value in out):
+        raise ValueError(f"look matrix does not fit signed Q10 int16: {out}")
     return out
 
 
@@ -423,9 +437,13 @@ def _pin_neutral_axis(lattice: np.ndarray) -> None:
     differences of the surrounding control nodes.
     """
     n = lattice.shape[0]
-    for k in range(n - 1):
+    for k in range(n):
+        # Every diagonal node, including the final (1,1,1) corner, is pinned
+        # to zero so a neutral input interpolates to no residual tint.
+        lattice[k, k, k] = 0.0
+        if k == n - 1:
+            continue
         groups = (
-            ((k, k, k),),
             ((k + 1, k, k), (k, k + 1, k), (k, k, k + 1)),
             ((k + 1, k + 1, k), (k + 1, k, k + 1), (k, k + 1, k + 1)),
         )
