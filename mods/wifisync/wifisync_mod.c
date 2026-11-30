@@ -403,6 +403,77 @@ static uint32_t find_lib_base(const char *suffix) {
     return found;
 }
 
+/* ---- the worker stack, one mapping for the whole camera session ---------
+ * Mod Loader v2 zeroes this state at every ON, worker_stack included, so a
+ * stack mapped at each ON was never found again (64 KiB of address space per
+ * ON, never unmapped). Its address is kept in a file instead, and the
+ * mapping carries a cookie in its lowest word (the stack grows down from the
+ * top; the deepest worker chain uses about 10 KiB). An ON reuses it only when
+ * no worker is alive (checked before), /proc/self/maps still shows a
+ * read-write mapping over the whole range, and the cookie is there. */
+#define STACK_FILE       "/tmp_bt/wifisync/stack"
+#define WS_STACK_SIZE    (64u * 1024u)
+#define WS_STACK_COOKIE  0x4B545357u   /* "WSTK", xored with the address */
+
+/* 1 when /proc/self/maps has a read-write mapping covering [a, a + len). */
+static int maps_rw_covers(uint32_t a, uint32_t len) {
+    int fd = ml_open("/proc/self/maps", O_RDONLY);
+    char buf[512], line[128];
+    uint32_t lp = 0;
+    int n, i, found = 0;
+    if (fd < 0) return 0;
+    while (!found && (n = ml_read(fd, buf, sizeof(buf))) > 0) {
+        for (i = 0; i < n && !found; i++) {
+            if (buf[i] != '\n') {
+                if (lp + 1u < sizeof(line)) line[lp++] = buf[i];
+                continue;
+            }
+            line[lp] = 0;
+            lp = 0;
+            {
+                uint32_t adv = 0, lo, hi;
+                const char *q = line;
+                lo = parse_hex_u32(q, &adv);
+                if (!adv || q[adv] != '-') continue;
+                q += adv + 1u;
+                hi = parse_hex_u32(q, &adv);
+                if (!adv || q[adv] != ' ') continue;
+                q += adv + 1u;
+                if (q[0] == 'r' && q[1] == 'w' && lo <= a && a + len <= hi && a + len > a) found = 1;
+            }
+        }
+    }
+    ml_close(fd);
+    return found;
+}
+
+static uint32_t worker_stack_get(void) {
+    char b[16];
+    uint32_t n = 0, a = 0, adv = 0;
+    if (read_file(STACK_FILE, b, sizeof(b), &n) == 0) {
+        a = parse_hex_u32(b, &adv);
+        if (adv && a && !(a & 0xFFFu) && maps_rw_covers(a, WS_STACK_SIZE) &&
+            *(volatile const uint32_t *)a == (WS_STACK_COOKIE ^ a)) {
+            platform_log("stack_reused", 0);
+            return a;
+        }
+    }
+    a = ml_mmap(WS_STACK_SIZE);
+    if (a) {
+        char out[12];
+        uint32_t i = 0, v = a;
+        int k;
+        *(volatile uint32_t *)a = WS_STACK_COOKIE ^ a;
+        for (k = 7; k >= 0; k--) {
+            uint32_t d = (v >> (k * 4)) & 0xFu;
+            out[i++] = (char)(d < 10u ? '0' + d : 'a' + d - 10u);
+        }
+        out[i++] = '\n';
+        (void)write_file(STACK_FILE, out, i, 0);
+    }
+    return a;
+}
+
 static uint32_t fnv_file_prefix(const char *path, uint32_t bytes) {
     int fd = ml_open(path, O_RDONLY);
     char buf[256];
@@ -1395,7 +1466,7 @@ __attribute__((used)) void ws_on(int on) {
         return;
     }
     if (!WS_STATE->worker_stack) {
-        WS_STATE->worker_stack = ml_mmap(64u * 1024u);
+        WS_STATE->worker_stack = worker_stack_get();
         if (!WS_STATE->worker_stack) {
             platform_log("stack_mmap_failed", 0);
             WS_STATE->ready = 0;
@@ -1405,7 +1476,7 @@ __attribute__((used)) void ws_on(int on) {
     /* Set here, not only by the thread itself: an OFF and ON pressed before
      * it has run its first instruction must already see a live worker. */
     WS_STATE->worker_running = 1;
-    if (ml_clone(ws_worker, WS_STATE->worker_stack + 64u * 1024u - 8u) < 0) {
+    if (ml_clone(ws_worker, WS_STATE->worker_stack + WS_STACK_SIZE - 8u) < 0) {
         platform_log("clone_failed", 0);
         WS_STATE->worker_running = 0;
         WS_STATE->ready = 0;
