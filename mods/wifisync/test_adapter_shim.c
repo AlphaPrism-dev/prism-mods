@@ -80,10 +80,28 @@ static int ff_read(int h, void *buf, int32_t len) {
 }
 static int ff_close(int h) { (void)h; return 0; }
 static uint32_t g_ff_stats;   /* Fsys_Stat calls: the card scan at work */
-static uint32_t g_ff_stat_ms;  /* clock each Fsys_Stat costs */
+static uint32_t g_ff_stat_ms;  /* clock each Fsys_Stat of a missing name costs */
+/* Optional: stems 1..g_ff_photos have a 200,000-byte .JPG (a found name costs
+ * g_ff_hit_ms); every other name is missing. */
+static uint32_t g_ff_photos, g_ff_hit_ms;
+static int ff_stat_hit(const char *path, void *st) {
+    const char *b = strrchr(path, '/');
+    uint32_t n = 0, i;
+    b = b ? b + 1 : path;
+    if (!g_ff_photos || strlen(b) != 12u || strcmp(b + 8, ".JPG")) return 0;
+    for (i = 4; i < 8u; i++) n = n * 10u + (uint32_t)(b[i] - '0');
+    if (n < 1u || n > g_ff_photos) return 0;
+    memset(st, 0, 32);
+    ((uint8_t *)st)[0] = 0x40; ((uint8_t *)st)[1] = 0x0D; ((uint8_t *)st)[2] = 0x03;   /* 200,000 */
+    ((uint8_t *)st)[0x18] = 1;
+    return 1;
+}
 static int ff_stat(const char *path, void *st) {
-    (void)path; (void)st;
     g_ff_stats++;
+    if (ff_stat_hit(path, st)) {
+        g_sh.now_ms += g_ff_hit_ms;
+        return 0;
+    }
     g_sh.now_ms += g_ff_stat_ms;
     return -1;
 }
@@ -177,6 +195,7 @@ static void fresh(void) {
     g_ff_file = 0;
     g_ff_on_read = 0;
     g_ff_entries = g_ff_pos = g_ff_nexts = g_ff_next_ms = g_ff_next_hook = g_ff_stat_ms = 0;
+    g_ff_photos = g_ff_hit_ms = 0;
     g_ff_empty = 0;
     g_ff_dcim = g_ff_in_dcim = g_ff_in_empty = 0;
     g_ff_on_next = 0;
@@ -873,6 +892,91 @@ static void t_scan_duty(void) {
     chk("full_ring_no_card_work", WS_STATE->srv.q.head - WS_STATE->srv.q.ack == WS_QUEUE_CAP && g_ff_stats == 0u);
 }
 
+/* ---- a 3,000-photo folder at realistic lookup costs: progress and CPU --- */
+static uint32_t g_head_at_poll25, g_next_at_poll25;
+static void note_progress_then_stop(void) {
+    if (g_sh.polls == 25u) {
+        g_head_at_poll25 = WS_STATE->srv.q.head;
+        g_next_at_poll25 = WS_STATE->srv.next_index;
+    }
+    stop_after_polls();
+}
+/* One worker run: the whole folder listed (3,000 .JPG), a missing name `miss`
+ * ms and a found one miss/2 to look up, no phone, 600 polls (about 2 min). */
+static void big_folder_run(uint32_t miss, uint32_t *head5, uint32_t *next5, uint32_t *head,
+                           uint32_t *busy_pct) {
+    uint32_t files = 0, deadline, t0, waited0, total;
+    ws_dir_ops dops;
+    fresh();
+    server_up();
+    WS_STATE->custom_folder = 1;
+    WS_STATE->srv.cfg.scan_budget = 32u;
+    WS_STATE->srv.cfg.probe_forward = 8u;
+    g_ff_entries = 3000;
+    deadline = g_sh.now_ms + 60000u;
+    dops.ctx = &deadline;
+    dops.list = fsys_list_dir;
+    dops.newest_folder = 0;
+    (void)ws_folder_plan(&WS_STATE->srv, &dops, &files);
+    g_ff_file = 1;
+    g_ff_photos = 3000;
+    g_ff_stat_ms = miss;
+    g_ff_hit_ms = miss / 2u;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_head_at_poll25 = g_next_at_poll25 = 0;
+    g_stop_after_polls = 600;
+    g_sh.on_poll = note_progress_then_stop;
+    t0 = g_sh.now_ms;
+    waited0 = g_sh.slept_ms + g_sh.polled_ms;
+    ws_worker();
+    total = g_sh.now_ms - t0;
+    *head5 = g_head_at_poll25;
+    *next5 = g_next_at_poll25;
+    *head = WS_STATE->srv.q.head;
+    *busy_pct = (total - (g_sh.slept_ms + g_sh.polled_ms - waited0)) * 100u / total;
+    g_ff_file = 0;
+    printf("big folder %u ms a lookup: %u queued (next %u) after 25 polls, %u after %u ms, busy %u%%\n",
+           miss, *head5, *next5, *head, total, *busy_pct);
+}
+static void t_big_folder_costs(void) {
+    /* Expected: queued within the first 25 polls (about 5 s) and after the
+     * 600 (about 2 min); the CPU share stays at 20% or less. */
+    static const uint32_t cost[3] = { 2u, 10u, 30u }, at5[3] = { 100u, 50u, 15u },
+                          at120[3] = { 1024u, 1024u, 450u };
+    uint32_t k, head5, next5, head, busy, t0, stats;
+    char name[64];
+    for (k = 0; k < 3u; k++) {
+        big_folder_run(cost[k], &head5, &next5, &head, &busy);
+        snprintf(name, sizeof(name), "big_folder_%ums_queued_within_seconds", cost[k]);
+        chk(name, head5 >= at5[k] && next5 > at5[k]);
+        snprintf(name, sizeof(name), "big_folder_%ums_ring_fills", cost[k]);
+        chk(name, head >= at120[k]);
+        snprintf(name, sizeof(name), "big_folder_%ums_cpu_under_20_percent", cost[k]);
+        chk(name, busy <= 20u);
+    }
+    /* Steady state, nothing new on the card: the new-capture window looks up
+     * its first stem each second and its whole width every 5 s (it looked up
+     * all 8 stems, 16 lookups, every second). */
+    fresh();
+    server_up();
+    WS_STATE->srv.cfg.probe_forward = 8u;
+    WS_STATE->srv.next_index = 3001u;
+    WS_STATE->srv.scan_end = 3001u;
+    WS_STATE->srv.discovering = 0;
+    g_ff_stat_ms = 1;
+    g_ff_stats = 0;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 150;
+    g_sh.on_poll = stop_after_polls;
+    t0 = g_sh.now_ms;
+    ws_worker();
+    stats = g_ff_stats * 1000u / (g_sh.now_ms - t0);
+    printf("steady state: %u lookups a second\n", stats);
+    chk("steady_window_few_lookups", stats <= 6u);
+}
+
 /* ---- the worker's listing falls back like ON's; a cut A:/DCIM walk counts */
 static void t_relist_fallback(void) {
     uint8_t rec[WS_DELIVERED_REC];
@@ -1273,6 +1377,7 @@ int shim_run_all(void) {
     t_listing_retries();
     t_busy_bounded();
     t_scan_duty();
+    t_big_folder_costs();
     t_relist_fallback();
     t_off_without_hook();
     t_stack_reused();

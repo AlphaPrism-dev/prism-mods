@@ -35,6 +35,7 @@
  * pauses (ws_platform.yield) at least this often while it keeps working. */
 #define WS_YIELD_MS         50u
 #define WS_YIELD_BYTES      (1024u * 1024u)
+#define WS_WINDOW_NET_MS    5000u        /* a whole new-capture window pass at least this often */
 #define WS_SCAN_SLICE_MS    150u         /* card work of one ws_scan at most: at one scan a second,
                                           * background discovery keeps the CPU under ~20% */
 #define WS_SCAN_WALK_MS     50u          /* of that slice, what a walk waiting behind the
@@ -216,6 +217,11 @@ typedef struct ws_server {
                                       * range, probed every tick for new captures (0 = off) */
     uint32_t    present_hi;          /* highest stem the folder listing found (0 = no listing) */
     uint8_t     present[WS_DELIVERED_BYTES];  /* stems the listing found, up to present_hi */
+    uint8_t     present_arw[WS_DELIVERED_BYTES];  /* of those, the stems with a .ARW */
+    uint32_t    window_cap;          /* capture_count when the last whole window pass began */
+    uint32_t    window_ms;           /* when the last whole window pass ended */
+    uint32_t    window_pos;          /* next stem of a whole pass, from the window's mark */
+    uint32_t    window_pending;      /* 1: a whole pass is under way */
     uint32_t    refused_index;       /* backfill cursor: next stem the full queue refused,
                                       * walked behind next_index as room appears (0 = none) */
     uint32_t    verify_index;        /* after a listing of WS_LIST_VERIFY_MIN entries or more:
