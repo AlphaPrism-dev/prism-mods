@@ -1442,12 +1442,15 @@ int ws_comm_is(const char *comm, uint32_t len, const char *name) {
 /* ---------------------------------------------------------------- log ring */
 
 void ws_log_push(ws_server *s, uint32_t ms, const char *msg, uint32_t value) {
-    uint32_t slot = s->log_head % WS_LOG_LINES, i = 0;
+    /* Two threads push (the menu thread at ON/OFF, the worker): each claims
+     * its own line with one atomic add, so they never write the same line.
+     * A reader may see a line being written: /log can show it half done,
+     * the ring stays consistent. */
+    uint32_t slot = __atomic_fetch_add(&s->log_head, 1u, __ATOMIC_RELAXED) % WS_LOG_LINES, i = 0;
     s->log_ring[slot].ms = ms;
     s->log_ring[slot].value = value;
     while (msg && msg[i] && i + 1u < WS_LOG_MSG) { s->log_ring[slot].msg[i] = msg[i]; i++; }
     s->log_ring[slot].msg[i] = 0;
-    s->log_head++;
 }
 
 /* ------------------------------------------------------------- init */
