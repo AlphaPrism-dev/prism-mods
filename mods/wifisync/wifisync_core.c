@@ -967,6 +967,8 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, count_ready(s));
     buf_puts(w, ",\"bytes_pending\":");
     buf_putu64(w, ready_bytes(s));
+    buf_puts(w, ",\"previews_served\":");      /* additive: 200 answers on /preview */
+    buf_putu(w, s->previews_served);
     buf_puts(w, ",\"ap_up\":");             /* additive: AP state as the adapter sees it */
     buf_putu(w, s->ap_up);
     buf_puts(w, ",\"ap_rc\":");             /* last ap.sh exit code, 124 = timed out */
@@ -1243,6 +1245,269 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
         log_http(s, "serve_ms", (uint32_t)(s->last_activity_ms - t0));
     }
     return 0;
+}
+
+/* ------------------------------------------------------------- preview */
+/* Read-only walk of the TIFF structure Sony's .ARW uses. Everything is read
+ * from a buffer of the file's first bytes; offsets come from the file and are
+ * checked against both the buffer and the file size before use. */
+
+static uint32_t tiff_u16(const uint8_t *p, int be) {
+    return be ? (((uint32_t)p[0] << 8) | p[1]) : ((uint32_t)p[0] | ((uint32_t)p[1] << 8));
+}
+
+static uint32_t tiff_u32(const uint8_t *p, int be) {
+    if (!be) return get_le32(p);
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* Value of a one-element SHORT or LONG entry; 0 when the entry has another shape. */
+static int tiff_scalar(const uint8_t *entry, int be, uint32_t *out) {
+    uint32_t type = tiff_u16(entry + 2, be);
+    if (tiff_u32(entry + 4, be) != 1u) return 0;
+    if (type == 3u) { *out = tiff_u16(entry + 8, be); return 1; }
+    if (type == 4u) { *out = tiff_u32(entry + 8, be); return 1; }
+    return 0;
+}
+
+static void push_ifd(uint32_t *todo, uint32_t *ntodo, uint32_t off) {
+    if (off && *ntodo < WS_PREVIEW_IFDS) todo[(*ntodo)++] = off;
+}
+
+/* Keep the first structural error; it is reported only if no pair is valid. */
+static void first_error(int *err, int rc) {
+    if (*err == WS_PV_NONE) *err = rc;
+}
+
+static int preview_pair_check(uint32_t off, uint32_t len, uint32_t file_size) {
+    if (len < WS_PREVIEW_MIN) return WS_PV_NONE;
+    if (len > WS_PREVIEW_MAX) return WS_PV_TOO_LARGE;
+    if (off < 8u || off > file_size || len > file_size - off) return WS_PV_OUT_OF_RANGE;
+    return WS_PV_OK;
+}
+
+int ws_preview_find(const uint8_t *head, uint32_t head_len, uint32_t file_size,
+                    ws_preview_loc *out) {
+    uint32_t todo[WS_PREVIEW_IFDS], seen[WS_PREVIEW_IFDS];
+    uint32_t ntodo = 0, nseen = 0, k;
+    uint32_t best_off = 0, best_len = 0, best_ifd = 0;
+    int be, err = WS_PV_NONE;
+
+    if (!head || !out) return WS_PV_NOT_TIFF;
+    if (head_len > file_size) head_len = file_size;
+    if (head_len > WS_PREVIEW_HEAD) head_len = WS_PREVIEW_HEAD;   /* keeps every offset below 64 KiB */
+    if (head_len < 8u) return WS_PV_NOT_TIFF;
+    if (head[0] == 'I' && head[1] == 'I') be = 0;
+    else if (head[0] == 'M' && head[1] == 'M') be = 1;
+    else return WS_PV_NOT_TIFF;
+    if (tiff_u16(head + 2, be) != 42u) return WS_PV_NOT_TIFF;
+    push_ifd(todo, &ntodo, tiff_u32(head + 4, be));
+    if (!ntodo) return WS_PV_BAD_IFD;
+
+    while (ntodo && nseen < WS_PREVIEW_IFDS) {
+        uint32_t off = todo[--ntodo], n, end, i, jpeg_off = 0, jpeg_len = 0;
+        int have_off = 0, have_len = 0, revisit = 0, rc;
+        for (k = 0; k < nseen; k++)
+            if (seen[k] == off) revisit = 1;
+        if (revisit) {
+            first_error(&err, WS_PV_LOOP);
+            continue;
+        }
+        seen[nseen++] = off;
+        if (off < 8u || off > file_size - 2u) {
+            first_error(&err, WS_PV_BAD_IFD);
+            continue;
+        }
+        if (off > head_len - 2u) continue;          /* past the buffer: not read */
+        n = tiff_u16(head + off, be);
+        if (n > WS_PREVIEW_ENTRIES) {
+            first_error(&err, WS_PV_TOO_MANY);
+            continue;
+        }
+        end = off + 2u + n * 12u;                   /* off < 64 KiB, n <= 256: no wrap */
+        if (end + 4u > file_size) {
+            first_error(&err, WS_PV_BAD_IFD);
+            continue;
+        }
+        if (end + 4u > head_len) continue;          /* entries past the buffer */
+        for (i = 0; i < n; i++) {
+            const uint8_t *e = head + off + 2u + i * 12u;
+            uint32_t tag = tiff_u16(e, be), v;
+            if (tag == 0x0201u && tiff_scalar(e, be, &v)) {
+                jpeg_off = v;
+                have_off = 1;
+            } else if (tag == 0x0202u && tiff_scalar(e, be, &v)) {
+                jpeg_len = v;
+                have_len = 1;
+            } else if (tag == 0x014Au) {            /* SubIFDs: LONG or IFD offsets */
+                uint32_t type = tiff_u16(e + 2, be), count = tiff_u32(e + 4, be);
+                uint32_t arr = tiff_u32(e + 8, be);
+                if (type != 4u && type != 13u) continue;
+                if (count == 1u) {
+                    push_ifd(todo, &ntodo, arr);
+                    continue;
+                }
+                for (k = 0; k < count && k < WS_PREVIEW_IFDS; k++) {
+                    if (arr > head_len || head_len - arr < 4u * (k + 1u)) break;
+                    push_ifd(todo, &ntodo, tiff_u32(head + arr + 4u * k, be));
+                }
+            }
+        }
+        push_ifd(todo, &ntodo, tiff_u32(head + end, be));     /* next IFD in the chain */
+        if (!have_off || !have_len) continue;
+        rc = preview_pair_check(jpeg_off, jpeg_len, file_size);
+        if (rc != WS_PV_OK) {
+            first_error(&err, rc);              /* WS_PV_NONE leaves err as it is */
+            continue;
+        }
+        if (nseen == 1u) {                          /* IFD0: Sony's preview slot wins */
+            out->offset = jpeg_off;
+            out->length = jpeg_len;
+            out->ifd = off;
+            return WS_PV_OK;
+        }
+        if (jpeg_len > best_len) {
+            best_off = jpeg_off;
+            best_len = jpeg_len;
+            best_ifd = off;
+        }
+    }
+    if (!best_len) return err;
+    out->offset = best_off;
+    out->length = best_len;
+    out->ifd = best_ifd;
+    return WS_PV_OK;
+}
+
+/* Error name for a WS_PV_* code. A walk over one string literal, not a
+ * switch: a switch compiles to a TBB jump table, and the SMOD packer
+ * relocates any word of a .text data region that falls in a library range
+ * (one such table did, which would have corrupted it at load time). */
+static const char *preview_error_name(int rc) {
+    const char *p = "no_preview\0not_tiff\0bad_ifd\0ifd_too_many_entries\0"
+                    "ifd_loop\0preview_out_of_range\0preview_too_large";
+    uint32_t n = (rc < WS_PV_TOO_LARGE || rc > WS_PV_NONE) ? 6u : (uint32_t)(-rc - 1);
+    while (n--) p += ws_strlen(p) + 1u;
+    return p;
+}
+
+static int send_preview_error(ws_conn *c, int rc) {
+    char body[48];
+    ws_buf b;
+    buf_init(&b, body, sizeof(body));
+    buf_puts(&b, "{\"error\":\"");
+    buf_puts(&b, preview_error_name(rc));
+    buf_puts(&b, "\"}");
+    if (rc == WS_PV_NONE) return send_error(c, 404, "Not Found", body);
+    return send_error(c, 422, "Unprocessable Entity", body);
+}
+
+/* GET /preview/<seq>: one open, one forward pass (Fsys has no qualified seek):
+ * read up to WS_PREVIEW_HEAD bytes, locate the JPEG, skip to it, check its SOI
+ * marker, then stream exactly its length. Nothing is sent before the checks
+ * pass, so every refusal is a clean JSON error. */
+static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
+    uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
+    int32_t idx = ws_queue_find(s, seq);
+    ws_entry *e;
+    char path[WS_PATH_MAX];
+    char head[384];
+    ws_buf b;
+    void *h = 0;
+    ws_preview_loc loc;
+    uint32_t size, st_size = 0, st_mtime = 0, want, got = 0, buffered, left, i;
+    int n, rc;
+
+    if (idx < 0) return send_error(c, 404, "Not Found", "{\"error\":\"unknown_seq\"}");
+    e = &s->q.slot[(uint32_t)idx];
+    if (e->ext != WS_EXT_ARW) return send_error(c, 404, "Not Found", "{\"error\":\"not_arw\"}");
+    if (ws_build_path(&s->cfg, e->index, e->ext, path) != 0)
+        return send_error(c, 500, "Internal Server Error", "{\"error\":\"path\"}");
+    size = e->size;
+    if (fs_stat_(s, path, &st_size, &st_mtime) == 0) size = st_size;   /* bounds every offset */
+    if (fs_open_(s, path, &h) != 0) {
+        s->errors++;
+        log_http(s, "preview_open_fail", seq);
+        return send_error(c, 503, "Service Unavailable", "{\"error\":\"open_failed\"}");
+    }
+    want = size;
+    if (want > s->io_cap) want = s->io_cap;
+    if (want > WS_PREVIEW_HEAD) want = WS_PREVIEW_HEAD;
+    while (got < want) {
+        n = fs_read_(s, h, io + got, want - got);
+        if (n < 0) goto read_failed;
+        if (n == 0) {                       /* shorter than Stat said: trust the bytes */
+            size = got;
+            break;
+        }
+        got += (uint32_t)n;
+    }
+    rc = ws_preview_find(io, got, size, &loc);
+    if (rc != WS_PV_OK) {
+        fs_close_(s, h);
+        log_http(s, "preview_refused", (uint32_t)(-rc));
+        return send_preview_error(c, rc);
+    }
+    /* Bring the first bytes of the JPEG to the start of the buffer. */
+    if (loc.offset >= got) {
+        if (loc.offset > got && skip_bytes(s, h, loc.offset - got) != 0) goto read_failed;
+        buffered = 0;
+    } else {
+        buffered = got - loc.offset;
+        if (buffered > loc.length) buffered = loc.length;
+        for (i = 0; i < buffered; i++) io[i] = io[loc.offset + i];   /* moves down: no overlap hazard */
+    }
+    while (buffered < 2u) {                 /* loc.length >= WS_PREVIEW_MIN */
+        uint32_t room = s->io_cap - buffered;
+        if (room > loc.length - buffered) room = loc.length - buffered;
+        n = fs_read_(s, h, io + buffered, room);
+        if (n <= 0) goto read_failed;
+        buffered += (uint32_t)n;
+    }
+    if (io[0] != 0xFFu || io[1] != 0xD8u) {
+        fs_close_(s, h);
+        log_http(s, "preview_refused", 8u);
+        return send_error(c, 422, "Unprocessable Entity", "{\"error\":\"preview_not_jpeg\"}");
+    }
+    buf_init(&b, head, sizeof(head));
+    buf_puts(&b, "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ");
+    buf_putu(&b, loc.length);
+    buf_puts(&b, "\r\nX-File-Name: ");
+    buf_puts(&b, e->name);
+    buf_puts(&b, "\r\nX-Preview-Offset: ");
+    buf_putu(&b, loc.offset);
+    buf_puts(&b, "\r\nX-WS-Protocol: 1\r\nConnection: close\r\n\r\n");
+    if (b.over || c->send(c->ctx, head, b.len) != 0 || c->send(c->ctx, io, buffered) != 0) {
+        fs_close_(s, h);
+        return -1;
+    }
+    left = loc.length - buffered;
+    while (left) {
+        want = (left > s->io_cap) ? s->io_cap : left;
+        n = fs_read_(s, h, io, want);
+        if (n <= 0) {                       /* headers are out: only the close can signal it */
+            fs_close_(s, h);
+            s->errors++;
+            return -1;
+        }
+        if (c->send(c->ctx, io, (uint32_t)n) != 0) {
+            fs_close_(s, h);
+            return -1;
+        }
+        left -= (uint32_t)n;
+    }
+    fs_close_(s, h);
+    s->bytes_sent += loc.length;
+    s->previews_served++;
+    s->last_activity_ms = cb_now(s);
+    log_http(s, "preview_served", seq);
+    return 0;
+
+read_failed:
+    fs_close_(s, h);
+    s->errors++;
+    log_http(s, "preview_read_fail", seq);
+    return send_error(c, 503, "Service Unavailable", "{\"error\":\"read_failed\"}");
 }
 
 /* 1 when the file on the card no longer has the size the queue holds: it
@@ -1536,6 +1801,13 @@ int ws_http_serve(ws_server *s, ws_conn *c) {
         if (ws_parse_u32(target + 6, &seq) != 0)
             return send_error(c, 400, "Bad Request", "{\"error\":\"seq\"}");
         return serve_file(s, c, seq, have_range, range_start, range_end, have_end);
+    }
+    if (ws_strneq(target, "/preview/", 9)) {
+        if (!ws_streq(method, "GET"))
+            return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
+        if (ws_parse_u32(target + 9, &seq) != 0)
+            return send_error(c, 400, "Bad Request", "{\"error\":\"seq\"}");
+        return serve_preview(s, c, seq);
     }
     if (ws_strneq(target, "/ack/", 5)) {
         char body[256];

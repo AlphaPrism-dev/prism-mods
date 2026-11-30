@@ -31,6 +31,14 @@
 #define WS_CFG_MAX          2048u        /* wifisync.cfg bytes read, NUL included */
 #define WS_CFG_MAX_LINES    2048u        /* lines ws_parse_cfg() looks at, at most */
 
+/* GET /preview/<seq>: the embedded JPEG of a queued .ARW. Every bound below is
+ * a hard limit; a file outside them gets a 4xx and is not parsed further. */
+#define WS_PREVIEW_HEAD     65536u       /* bytes read from the file start to find the IFDs */
+#define WS_PREVIEW_MAX      (2u * 1024u * 1024u)  /* largest embedded JPEG served */
+#define WS_PREVIEW_MIN      4u           /* SOI + EOI; a shorter pair means "no preview" */
+#define WS_PREVIEW_IFDS     8u           /* IFDs visited per file (IFD0 chain + SubIFDs) */
+#define WS_PREVIEW_ENTRIES  256u         /* entries allowed in one IFD */
+
 /* Stems the phone acknowledged in this camera session: one bit per DCF index
  * 0..9999. Carried across OFF/ON by the adapter as a record of
  * WS_DELIVERED_REC bytes: magic, folder key, bitmap, CRC-32 (ws_delivered_*). */
@@ -180,6 +188,7 @@ typedef struct ws_server {
     uint8_t     present[WS_DELIVERED_BYTES];  /* stems the listing found, up to present_hi */
     uint32_t    refused_index;       /* backfill cursor: next stem the full queue refused,
                                       * walked behind next_index as room appears (0 = none) */
+    uint32_t    previews_served;
     uint8_t     delivered[WS_DELIVERED_BYTES];  /* stems acknowledged this camera session */
     uint32_t    ap_up;               /* set by the adapter: 1 while it believes the AP is up */
     uint32_t    ap_rc;               /* set by the adapter: last ap.sh exit code (124 = timed out) */
@@ -275,6 +284,35 @@ int      ws_delivered_load(ws_server *s, const uint8_t *rec, uint32_t len);
  * Returns 1 when the record was applied. */
 int      ws_restore(ws_server *s, uint32_t saved_ack, uint32_t saved_acked_index,
                     const uint8_t *rec, uint32_t rec_len, int folder_mode, uint32_t disc_max_idx);
+
+/* ---- embedded preview of a TIFF/ARW file ------------------------------- */
+enum ws_preview_rc {
+    WS_PV_OK           = 0,
+    WS_PV_NONE         = -1,   /* well formed, no usable JPEG pair   -> 404 no_preview */
+    WS_PV_NOT_TIFF     = -2,   /* not "II*\0" / "MM\0*", or < 8 bytes -> 422 not_tiff */
+    WS_PV_BAD_IFD      = -3,   /* IFD offset or extent past the file -> 422 bad_ifd */
+    WS_PV_TOO_MANY     = -4,   /* IFD entry count over the cap       -> 422 ifd_too_many_entries */
+    WS_PV_LOOP         = -5,   /* an IFD pointer revisits an IFD     -> 422 ifd_loop */
+    WS_PV_OUT_OF_RANGE = -6,   /* JPEG offset/length past the file   -> 422 preview_out_of_range */
+    WS_PV_TOO_LARGE    = -7    /* only JPEGs over WS_PREVIEW_MAX     -> 422 preview_too_large */
+};
+typedef struct ws_preview_loc {
+    uint32_t offset;
+    uint32_t length;
+    uint32_t ifd;                    /* file offset of the IFD that held the pair */
+} ws_preview_loc;
+/* Locate the preview JPEG from the first `head_len` bytes of a file of
+ * `file_size` bytes. Choice, in order:
+ *   1. the JPEGInterchangeFormat pair (0x0201/0x0202) of IFD0, Sony's ARW
+ *      preview slot (1616x1080 on the A6400 per E0789);
+ *   2. otherwise the largest valid pair of the IFD0 chain and IFD0's SubIFDs.
+ * Valid: WS_PREVIEW_MIN..WS_PREVIEW_MAX bytes, wholly inside the file. Larger
+ * embedded JPEGs (near full-size ones some bodies keep in IFD2) are never
+ * chosen. IFDs that start or end past `head_len` are skipped, not parsed.
+ * A structural error found after a valid pair does not hide that pair.
+ * Returns WS_PV_OK and fills *out, or a negative WS_PV_* code. */
+int ws_preview_find(const uint8_t *head, uint32_t head_len, uint32_t file_size,
+                    ws_preview_loc *out);
 
 /* ---- capture hook and scanning ---------------------------------------- */
 /* Called from the ConPutWriteStill interposition: O(1), no I/O, no locks. */
