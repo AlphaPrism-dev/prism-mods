@@ -80,7 +80,13 @@ static int ff_read(int h, void *buf, int32_t len) {
 }
 static int ff_close(int h) { (void)h; return 0; }
 static uint32_t g_ff_stats;   /* Fsys_Stat calls: the card scan at work */
-static int ff_stat(const char *path, void *st) { (void)path; (void)st; g_ff_stats++; return -1; }
+static uint32_t g_ff_stat_ms;  /* clock each Fsys_Stat costs */
+static int ff_stat(const char *path, void *st) {
+    (void)path; (void)st;
+    g_ff_stats++;
+    g_sh.now_ms += g_ff_stat_ms;
+    return -1;
+}
 /* A fake card listing: g_ff_entries entries named DSC0nnnn.JPG (from stem 1),
  * each FindNext costing g_ff_next_ms of clock; g_ff_on_next runs once at the
  * g_ff_next_hook-th FindNext. The find buffer used is recorded. */
@@ -158,7 +164,7 @@ static void fresh(void) {
     shim_reset();
     g_ff_file = 0;
     g_ff_on_read = 0;
-    g_ff_entries = g_ff_pos = g_ff_nexts = g_ff_next_ms = g_ff_next_hook = 0;
+    g_ff_entries = g_ff_pos = g_ff_nexts = g_ff_next_ms = g_ff_next_hook = g_ff_stat_ms = 0;
     g_ff_on_next = 0;
     g_ff_buf = 0;
     memset(__smod_bss, 0, sizeof(struct ws_mod_state));
@@ -775,6 +781,49 @@ static void t_listing_retries(void) {
                                          WS_STATE->srv.listing_abandoned == 1u && shim_log_has("folder_files"));
 }
 
+/* ---- no busy stretch of ours outlasts WS_YIELD_MS by much --------------- */
+static uint32_t busy_end(void) {
+    uint32_t tail = g_sh.now_ms - g_sh.busy_from;
+    return tail > g_sh.max_busy_ms ? tail : g_sh.max_busy_ms;
+}
+static void t_busy_bounded(void) {
+    ws_config cfg;
+    uint32_t max_idx = 0, files = 0, deadline;
+    ws_dir_ops dops;
+    /* A 3,000-photo folder at 1 ms per FindNext, as at ON on the menu thread:
+     * 3 s of walking without a sleep before this change. */
+    fresh();
+    cfg_defaults(&cfg);
+    g_ff_entries = 3000;
+    g_ff_next_ms = 1;
+    g_sh.busy_from = g_sh.now_ms;
+    g_sh.max_busy_ms = 0;
+    {
+        int rc = discover_dcim_dir(&cfg, &max_idx, g_sh.now_ms + 60000u);
+        chk("listing_sleeps_every_50ms", rc == 0 && max_idx == 3000u && busy_end() <= WS_YIELD_MS + 1u);
+    }
+    /* The worker's folder listing (15 s budget) the same. */
+    fresh();
+    server_up();
+    g_ff_entries = 3000;
+    g_ff_next_ms = 1;
+    deadline = g_sh.now_ms + WS_LIST_WORKER_MS;
+    dops.ctx = &deadline;
+    dops.list = fsys_list_dir;
+    dops.newest_folder = 0;
+    g_sh.busy_from = g_sh.now_ms;
+    g_sh.max_busy_ms = 0;
+    chk("worker_listing_sleeps_every_50ms", ws_folder_plan(&WS_STATE->srv, &dops, &files) == WS_PLAN_FOLDER &&
+                                            files == 3000u && busy_end() <= WS_YIELD_MS + 1u);
+    /* The first sweep of that folder, 5 ms per Fsys_Stat: the core's pace. */
+    WS_STATE->srv.cfg.scan_budget = 32u;
+    g_ff_stat_ms = 5;
+    g_sh.busy_from = g_sh.now_ms;
+    g_sh.max_busy_ms = 0;
+    (void)ws_scan(&WS_STATE->srv);
+    chk("sweep_sleeps_every_50ms", g_ff_stats >= 64u && busy_end() <= WS_YIELD_MS + 10u);
+}
+
 /* ---- without the hook: OFF after a possible sleep, no deep standby ------ */
 static void degraded_on(void) {
     fresh();
@@ -1029,6 +1078,7 @@ int shim_run_all(void) {
     t_zeroed_without_restore();
     t_listings();
     t_listing_retries();
+    t_busy_bounded();
     t_off_without_hook();
     t_stack_reused();
     t_hook_unavailable();

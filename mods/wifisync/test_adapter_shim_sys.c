@@ -280,7 +280,9 @@ int ws_shim_svc(int n, int a, int b, int c, int d, int e, int f) {
     case 162: { /* nanosleep */
         const int32_t *ts = (const int32_t *)P(a);
         uint32_t ms = (uint32_t)ts[0] * 1000u + (uint32_t)ts[1] / 1000000u;
+        if (g_sh.now_ms - g_sh.busy_from > g_sh.max_busy_ms) g_sh.max_busy_ms = g_sh.now_ms - g_sh.busy_from;
         g_sh.now_ms += ms ? ms : 1u;
+        g_sh.busy_from = g_sh.now_ms;
         g_sh.slept_ms += ms;
         g_sh.sleeps++;
         if (ms == 100u) g_sh.sleeps_100ms++;

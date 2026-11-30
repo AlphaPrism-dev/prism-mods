@@ -410,6 +410,7 @@ struct ws_mod_state {
     uint32_t   hook_unavail;        /* this ON runs without the suspend hook (another im.elf) */
     uint32_t   relist_left;         /* folder mode: worker listings still to try (ON's was cut) */
     uint32_t   relist_at;           /* platform ms of the next one */
+    uint32_t   walk_run_ms;         /* platform ms of the last card-walk pause (any thread) */
     uint32_t   alive_mono, alive_boot, alive_real;   /* the clocks at the worker's last look
                                     * that saw no sleep (without the hook; see off_sleep_why) */
     uint32_t   disc_max_idx;
@@ -748,8 +749,9 @@ static void delay_ms(uint32_t ms) {
     (void)sc3(SYS_nanosleep, (int)&ts, 0, 0);
 }
 
-/* ws_platform.yield: the worker runs in the menu thread's real-time class;
- * a real sleep (one tick at HZ=100) lets every lower-priority thread run. */
+/* ws_platform.yield: a real sleep (2 ms asked, up to one tick at HZ=100)
+ * between chunks of the worker's file and card work, so its Fsys calls come
+ * in bursts of at most WS_YIELD_MS. */
 static void platform_yield(void *ctx) {
     (void)ctx;
     delay_ms(2);
@@ -1224,7 +1226,13 @@ static int parse_dcf_media(const char *name, uint32_t *idx_out) {
 #define WS_WALK_DONE      0
 #define WS_WALK_FAILED    (-1)       /* FindFirst refused: no such folder, no entry point */
 #define WS_WALK_ABANDONED 1          /* stopped part way: OFF, a suspend, the deadline, the cap */
+#define WS_WALK_PAUSE_MS  5u         /* a walk sleeps this long after each WS_YIELD_MS of work */
 
+/* A walk sleeps WS_WALK_PAUSE_MS after every WS_YIELD_MS (50 ms) of
+ * FindNext work, counted across the walks of one listing, on the menu
+ * thread (real-time class) as on the worker: no stretch of ours keeps
+ * Sony's other threads (and the Fsys lock) waiting for longer than that,
+ * whatever the folder's size. */
 static int fsys_walk(const char *pat, uint32_t max_steps, uint32_t deadline,
                      void (*each)(void *arg, const char *name), void *arg) {
     uint8_t fb[2112] __attribute__((aligned(8)));
@@ -1235,9 +1243,15 @@ static int fsys_walk(const char *pat, uint32_t max_steps, uint32_t deadline,
     if (first(pat, 0x80u, fb) != 0) return WS_WALK_FAILED;
     for (step = 0; step < max_steps; step++) {
         const char *entry = *(const char * const *)fb;
+        uint32_t now;
         if (entry) each(arg, entry);
-        if (platform_should_stop(0) || (int32_t)(platform_now() - deadline) >= 0)
+        now = platform_now();
+        if (platform_should_stop(0) || (int32_t)(now - deadline) >= 0)
             return WS_WALK_ABANDONED;
+        if ((uint32_t)(now - WS_STATE->walk_run_ms) >= WS_YIELD_MS) {
+            delay_ms(WS_WALK_PAUSE_MS);
+            WS_STATE->walk_run_ms = platform_now();
+        }
         if (next(fb) != 0) return WS_WALK_DONE;
     }
     return WS_WALK_ABANDONED;       /* the cap: entries may be left unseen */
