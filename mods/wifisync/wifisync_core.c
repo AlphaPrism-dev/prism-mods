@@ -2249,6 +2249,34 @@ static void cfg_copy(char *dst, uint32_t cap, const char *v, uint32_t n) {
     dst[i] = 0;
 }
 
+/* 1 when v[0..n) is a safe relative radio file name for ap.sh: letters,
+ * digits, '.', '_', '-' and '/', no leading '/', no "..": it ends up in a
+ * module parameter path, never in anything a shell expands. */
+static int cfg_nvram_ok(const char *v, uint32_t n) {
+    uint32_t i;
+    if (n == 0 || n >= sizeof(((ws_config *)0)->nvram) || v[0] == '/') return 0;
+    for (i = 0; i < n; i++) {
+        char ch = v[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+              ch == '.' || ch == '_' || ch == '-' || ch == '/')) return 0;
+        if (ch == '.' && i + 1u < n && v[i + 1] == '.') return 0;
+    }
+    return 1;
+}
+
+/* 1 when v[0..n) is a `wl country` string: up to 7 letters, digits or '/'
+ * (empty: leave Sony's). */
+static int cfg_country_ok(const char *v, uint32_t n) {
+    uint32_t i;
+    if (n >= sizeof(((ws_config *)0)->country)) return 0;
+    for (i = 0; i < n; i++) {
+        char ch = v[i];
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '/'))
+            return 0;
+    }
+    return 1;
+}
+
 int ws_parse_cfg(ws_config *c, const char *text) {
     const char *p = text;
     int folder = 0;
@@ -2320,6 +2348,15 @@ int ws_parse_cfg(ws_config *c, const char *text) {
             }
             else if (ws_streq(key, "standby")) {
                 c->standby_mode = (vn >= 4 && v[0] == 'd' && v[1] == 'e') ? 1 : 0;
+            }
+            else if (ws_streq(key, "nvram")) {
+                if (cfg_nvram_ok(v, vn)) cfg_copy(c->nvram, sizeof(c->nvram), v, vn);
+            }
+            else if (ws_streq(key, "country")) {
+                if (cfg_country_ok(v, vn)) cfg_copy(c->country, sizeof(c->country), v, vn);
+            }
+            else if (ws_streq(key, "allow_2g")) {
+                if (vn == 1 && (v[0] == '0' || v[0] == '1')) c->allow_2g = (uint8_t)(v[0] - '0');
             }
             else if (ws_streq(key, "camera_id")) {
                 uint32_t x = 0, i;

@@ -2460,6 +2460,13 @@ static int load_config(ws_config *c) {
     } else {
         platform_log("config_default", 0);
     }
+    /* The radio file: wifisync.cfg's nvram= when set, else the camera
+     * profile's (the body's radio: high/bcm4339_H_14.txt on the ILCE-6400). */
+    if (!c->nvram[0] && camera_profile()) {
+        const ws_camera_profile *p = camera_profile();
+        for (i = 0; i + 1u < sizeof(c->nvram) && i < sizeof(p->nvram) && p->nvram[i]; i++) c->nvram[i] = p->nvram[i];
+        c->nvram[i] = 0;
+    }
     return folder;
 }
 
@@ -2477,7 +2484,7 @@ static void cfg_append_u2(char *out, uint32_t *o, uint32_t cap, uint32_t v) {
 }
 
 static void write_effective_cfg(const ws_config *c) {
-    char out[256];
+    char out[384];
     uint32_t o = 0;
     cfg_append(out, &o, sizeof(out), "ssid=");
     cfg_append(out, &o, sizeof(out), c->ssid);
@@ -2489,6 +2496,15 @@ static void write_effective_cfg(const ws_config *c) {
     cfg_append_u2(out, &o, sizeof(out), c->width);
     cfg_append(out, &o, sizeof(out), "\nstandby=");
     cfg_append(out, &o, sizeof(out), c->standby_mode ? "deep" : "low");
+    /* ap.sh's own keys, which it reads only from this file. */
+    if (c->nvram[0]) {
+        cfg_append(out, &o, sizeof(out), "\nnvram=");
+        cfg_append(out, &o, sizeof(out), c->nvram);
+    }
+    cfg_append(out, &o, sizeof(out), "\ncountry=");
+    cfg_append(out, &o, sizeof(out), c->country);
+    cfg_append(out, &o, sizeof(out), "\nallow_2g=");
+    cfg_append(out, &o, sizeof(out), c->allow_2g ? "1" : "0");
     cfg_append(out, &o, sizeof(out), "\n");
     /* Whole or not at all: ap.sh `up` (run by the worker on a wake or a
      * recovery) may read it at any time, and a file caught empty makes it

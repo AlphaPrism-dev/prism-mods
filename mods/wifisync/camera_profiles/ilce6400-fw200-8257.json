@@ -10,6 +10,9 @@
     "system_version": "38111_03.2019052701"
   },
   "camera_id": "0xa6e41f02",
+  "radio": {
+    "nvram": "high/bcm4339_H_14.txt"
+  },
   "files": {
     "libmpr.so": {
       "size": 12740352,
