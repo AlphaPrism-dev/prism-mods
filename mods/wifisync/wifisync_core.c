@@ -578,7 +578,7 @@ static const char *header_value(const char *head, const char *name, uint32_t nam
 }
 
 static int send_status(ws_server *s, ws_conn *c) {
-    char b[512];
+    char b[640];
     ws_buf o;
     ws_buf *w = &o;
     buf_init(w, b, sizeof(b));
@@ -610,6 +610,20 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->errors);
     buf_puts(w, ",\"uptime_ms\":");
     buf_putu(w, s->plat.now_ms ? (uint32_t)(s->plat.now_ms(s->plat.ctx) - s->start_ms) : 0u);
+    buf_puts(w, ",\"ap_up\":");             /* additive: AP state as the adapter sees it */
+    buf_putu(w, s->ap_up);
+    buf_puts(w, ",\"ap_rc\":");             /* last ap.sh exit code, 124 = timed out */
+    buf_putu(w, s->ap_rc);
+    buf_puts(w, ",\"standby_deep\":");
+    buf_putu(w, s->standby_deep);
+    buf_puts(w, ",\"ap_health\":");
+    buf_putu(w, s->ap_health);
+    buf_puts(w, ",\"last_ap_action\":\"");
+    buf_puts(w, s->last_ap_action ? s->last_ap_action : "");
+    buf_puts(w, "\",\"last_ap_ms\":");
+    buf_putu(w, s->last_ap_ms);
+    buf_puts(w, ",\"worker_beat_ms\":");
+    buf_putu(w, s->worker_beat_ms);
     buf_puts(w, "}");
     if (w->over) return -1;
     if (send_str(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ") != 0)
@@ -675,6 +689,34 @@ static int send_manifest(ws_server *s, ws_conn *c, uint32_t since) {
     }
     if (send_str(c, "\r\nConnection: close\r\n\r\n") != 0) return -1;
     return c->send(c->ctx, b, w->len);
+}
+
+static int send_log(ws_server *s, ws_conn *c) {
+    char b[WS_LOG_LINES * (10u + 1u + WS_LOG_MSG + 10u + 1u) + 16u];
+    ws_buf o;
+    uint32_t n = (s->log_head < WS_LOG_LINES) ? s->log_head : WS_LOG_LINES;
+    uint32_t first = s->log_head - n, k;
+    buf_init(&o, b, sizeof(b));
+    for (k = 0; k < n; k++) {
+        uint32_t slot = (first + k) % WS_LOG_LINES;
+        buf_putu(&o, s->log_ring[slot].ms);
+        buf_putc(&o, ' ');
+        buf_puts(&o, s->log_ring[slot].msg);
+        buf_putc(&o, ' ');
+        buf_putu(&o, s->log_ring[slot].value);
+        buf_putc(&o, '\n');
+    }
+    if (o.over) return -1;
+    if (send_str(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ") != 0) return -1;
+    {
+        char lenbuf[12];
+        ws_buf lb;
+        buf_init(&lb, lenbuf, sizeof(lenbuf));
+        buf_putu(&lb, o.len);
+        if (lb.over || c->send(c->ctx, lenbuf, lb.len) != 0) return -1;
+    }
+    if (send_str(c, "\r\nConnection: close\r\n\r\n") != 0) return -1;
+    return c->send(c->ctx, b, o.len);
 }
 
 static int send_error(ws_conn *c, uint32_t code, const char *reason, const char *body) {
@@ -1055,6 +1097,9 @@ int ws_http_serve(ws_server *s, ws_conn *c) {
     if (ws_streq(method, "GET") && ws_streq(target, "/status")) {
         return send_status(s, c);
     }
+    if (ws_streq(method, "GET") && ws_streq(target, "/log")) {
+        return send_log(s, c);
+    }
     if (ws_streq(method, "GET") && ws_streq(target, "/")) {
         return send_error(c, 200, "OK", "{\"service\":\"wifisync\",\"protocol\":1}");
     }
@@ -1112,6 +1157,178 @@ int ws_http_serve(ws_server *s, ws_conn *c) {
     }
     return send_error(c, 404, "Not Found", "{\"error\":\"no_route\"}");
 #undef WS_FAIL
+}
+
+/* ---------------------------------------------------------------- config */
+
+static void cfg_copy(char *dst, uint32_t cap, const char *v, uint32_t n) {
+    uint32_t i = 0;
+    while (i < n && v[i] && i + 1u < cap) { dst[i] = v[i]; i++; }
+    dst[i] = 0;
+}
+
+int ws_parse_cfg(ws_config *c, const char *text) {
+    const char *p = text;
+    int folder = 0;
+    uint32_t lines = 0;
+    /* The cursor strictly advances each pass (below); the line cap is a
+     * second bound, because this runs on the camera's real-time menu thread. */
+    while (*p && lines++ < WS_CFG_MAX_LINES) {
+        const char *line = p, *end;
+        uint32_t n = 0;
+        char key[24];
+        const char *eq;
+        while (*p && *p != '\n') p++;
+        end = p;
+        /* Step past the newline now: every `continue` below must still
+         * advance, or a comment, blank or '='-less line spins forever (it
+         * did, on the menu thread, at ON: a hard freeze on the camera). */
+        if (*p == '\n') p++;
+        while (n < (uint32_t)(end - line) && (line[n] == ' ' || line[n] == '\t')) n++;
+        if (n >= (uint32_t)(end - line) || line[n] == '#') continue;
+        eq = line + n;
+        while (eq < end && *eq != '=') eq++;
+        if (eq >= end) continue;
+        {
+            uint32_t kn = (uint32_t)(eq - (line + n));
+            if (kn >= sizeof(key)) kn = sizeof(key) - 1u;
+            for (uint32_t i = 0; i < kn; i++) key[i] = line[n + i];
+            key[kn] = 0;
+        }
+        {
+            const char *v = eq + 1;
+            uint32_t vn = (uint32_t)(end - v);
+            while (vn && (v[vn - 1] == '\r' || v[vn - 1] == ' ')) vn--;
+            if (ws_streq(key, "ssid")) cfg_copy(c->ssid, sizeof(c->ssid), v, vn);
+            else if (ws_streq(key, "psk")) cfg_copy(c->psk, sizeof(c->psk), v, vn);
+            else if (ws_streq(key, "folder")) {
+                char tmp[40];
+                uint32_t i = 0;
+                const char *pre = "A:/DCIM/";
+                while (*pre && i + 1u < sizeof(tmp)) tmp[i++] = *pre++;
+                cfg_copy(tmp + i, sizeof(tmp) - i, v, vn);
+                cfg_copy(c->dcim_dir, sizeof(c->dcim_dir), tmp, ws_strlen(tmp));
+                folder = 1;
+            }
+            else if (ws_streq(key, "channel")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0 && (x == 36 || x == 40 || x == 44 || x == 48))
+                    c->channel = (uint8_t)x;
+            }
+            else if (ws_streq(key, "width")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0 && (x == 20 || x == 40 || x == 80))
+                    c->width = (uint8_t)x;
+            }
+            else if (ws_streq(key, "idle_sec")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0 && x <= 3600) c->idle_sec = (uint16_t)x;
+            }
+            else if (ws_streq(key, "first_index")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0 && x >= 1 && x <= 9999) c->first_index = x;
+            }
+            else if (ws_streq(key, "min_jpg")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0) c->min_jpg = x;
+            }
+            else if (ws_streq(key, "min_arw")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0) c->min_arw = x;
+            }
+            else if (ws_streq(key, "standby")) {
+                c->standby_mode = (vn >= 4 && v[0] == 'd' && v[1] == 'e') ? 1 : 0;
+            }
+            else if (ws_streq(key, "camera_id")) {
+                uint32_t x = 0, i;
+                int ok = vn > 0;
+                for (i = 0; i < vn; i++) {
+                    char ch = v[i];
+                    int h;
+                    if (ch >= '0' && ch <= '9') h = ch - '0';
+                    else if (ch >= 'a' && ch <= 'f') h = ch - 'a' + 10;
+                    else if (ch >= 'A' && ch <= 'F') h = ch - 'A' + 10;
+                    else { ok = 0; break; }
+                    x = (x << 4) | (uint32_t)h;
+                }
+                if (ok) c->camera_id = x;
+            }
+        }
+    }
+    {
+        uint32_t l = ws_strlen(c->psk);
+        if (l < 8 || l > 63) cfg_copy(c->psk, sizeof(c->psk), "a6400-wifisync", 15);
+        l = ws_strlen(c->ssid);
+        if (l == 0 || l > 32) cfg_copy(c->ssid, sizeof(c->ssid), "A6400-5G-SYNC", 13);
+    }
+    return folder;
+}
+
+
+/* ---------------------------------------------------------- child wait */
+
+static uint32_t exit_code_of(int status) {
+    return ((status & 0x7F) == 0) ? (uint32_t)((status >> 8) & 0xFF) : 128u + (uint32_t)(status & 0x7F);
+}
+
+uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint32_t step_ms,
+                         int *wait_err) {
+    uint32_t waited = 0, i, rc;
+    int status = 0, r, gone = 0;
+    if (wait_err) *wait_err = 0;
+    if (!step_ms) step_ms = 20u;
+    for (;;) {
+        if (!gone) {
+            r = ops->poll_exit(ops->ctx, pid, &status);
+            if (r > 0) return exit_code_of(status);
+            if (r < 0) {                        /* reaped elsewhere (ECHILD) or a wait error */
+                gone = 1;
+                if (wait_err) *wait_err = r;
+            }
+        }
+        if (gone && ops->read_rc && ops->read_rc(ops->ctx, &rc)) return rc & 0xFFu;
+        if (waited >= cap_ms) break;
+        ops->sleep_ms(ops->ctx, step_ms);
+        waited += step_ms;
+    }
+    if (gone) return WS_WAIT_LOST;              /* gone, and no result file before the cap */
+    /* Outlived the cap: kill the whole group (the shell and what it started)
+     * and reap it if it goes; a child stuck in the kernel is left behind
+     * rather than waited for. */
+    ops->kill_group(ops->ctx, pid);
+    for (i = 0; i < 10u; i++) {
+        if (ops->poll_exit(ops->ctx, pid, &status) != 0) break;
+        ops->sleep_ms(ops->ctx, step_ms);
+    }
+    return WS_WAIT_TIMED_OUT;
+}
+
+int ws_wait_flag_clear(const volatile uint32_t *flag, uint32_t timeout_ms, uint32_t step_ms,
+                       const ws_clock_ops *ops) {
+    uint32_t t0 = ops->now_ms(ops->ctx);
+    if (!step_ms) step_ms = 10u;
+    while (*flag) {
+        if ((uint32_t)(ops->now_ms(ops->ctx) - t0) >= timeout_ms) return -1;
+        ops->sleep_ms(ops->ctx, step_ms);
+    }
+    return 0;
+}
+
+int ws_poll_step(int poll_rc, uint32_t revents) {
+    if (poll_rc == 0 || poll_rc == -4 /*EINTR*/) return WS_POLL_IDLE;
+    if (poll_rc > 0 && (revents & 1u /*POLLIN*/)) return WS_POLL_ACCEPT;
+    return WS_POLL_BACKOFF;
+}
+
+/* ---------------------------------------------------------------- log ring */
+
+void ws_log_push(ws_server *s, uint32_t ms, const char *msg, uint32_t value) {
+    uint32_t slot = s->log_head % WS_LOG_LINES, i = 0;
+    s->log_ring[slot].ms = ms;
+    s->log_ring[slot].value = value;
+    while (msg && msg[i] && i + 1u < WS_LOG_MSG) { s->log_ring[slot].msg[i] = msg[i]; i++; }
+    s->log_ring[slot].msg[i] = 0;
+    s->log_head++;
 }
 
 /* ------------------------------------------------------------- init */
