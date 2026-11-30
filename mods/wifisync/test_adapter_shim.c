@@ -710,6 +710,31 @@ static void t_stack_reused(void) {
     chk("stack_not_reused_without_cookie", shim_called(192) == mmaps_first + 1);
 }
 
+/* ---- fail closed: no suspend hook, no ON ------------------------------- */
+static void linker_takes_open_once(void) {
+    if (shim_got[0] == (uint32_t)(uintptr_t)im_open_hook) {
+        shim_got[0] = 0x40123457u;               /* im.elf's lazy binding, at that instant */
+        g_sh.on_dmb = 0;
+    }
+}
+static void t_hook_fail_closed(void) {
+    fresh();
+    shim_im_fn[4] ^= 0xFFu;                      /* another im.elf */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("on_refused_without_hook_before_any_ap", shim_log_has("on_refused_hook") && g_sh.nchildren == 0u &&
+                                                 shim_called(281) == 0 && WS_STATE->ready == 0u);
+    fresh();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    g_sh.on_dmb = linker_takes_open_once;
+    ws_on(1);
+    chk("on_hook_lost_at_install_undone", shim_log_has("on_refused_hook") && !shim_log_has("mod_active") &&
+                                          shim_log_has("ap_call_down") && shim_log_has("mod_off") &&
+                                          WS_STATE->ready == 0u && WS_STATE->srv.suspend_hook == 0u);
+}
+
 /* ---- the AP's logs on the 1 MiB tmpfs are emptied past their cap ------- */
 static void t_ap_logs_capped(void) {
     static char big[5000];
@@ -763,6 +788,7 @@ int shim_run_all(void) {
     t_zeroed_without_restore();
     t_listings();
     t_stack_reused();
+    t_hook_fail_closed();
     t_ap_logs_capped();
     t_cfg_written_whole();
     printf("checks=%d failures=%d\n", g_checks, g_fail);

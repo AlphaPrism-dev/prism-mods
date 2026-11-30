@@ -1628,7 +1628,10 @@ __attribute__((used)) static int im_close_hook(int fd) {
     return sc3(SYS_close, fd, 0, 0) < 0 ? -1 : 0;
 }
 
-static void suspend_hook_install(void) {
+/* Can the hook go in? 0 yes; 1 im.elf is not the pinned one (function, PLT
+ * stubs or path differ); 2 only one of the two GOT words is ours. Writes
+ * nothing. */
+static uint32_t suspend_hook_check(void) {
     volatile uint32_t *go = (volatile uint32_t *)IM_OPEN_GOT;
     volatile uint32_t *gc = (volatile uint32_t *)IM_CLOSE_GOT;
     uint32_t ho = (uint32_t)im_open_hook, hc = (uint32_t)im_close_hook;
@@ -1641,18 +1644,26 @@ static void suspend_hook_install(void) {
                    "\x5e\xbf\x00\x00\x6f\xbf\x00\x00\x74\xbf\x00\x00", 0x5Cu) ||
         !same_code(IM_OPEN_PLT, "\x00\xc6\x8f\xe2\x0b\xca\x8c\xe2\xac\xfd\xbc\xe5", 12u) ||
         !same_code(IM_CLOSE_PLT, "\x00\xc6\x8f\xe2\x0b\xca\x8c\xe2\x80\xfc\xbc\xe5", 12u) ||
-        !same_code(IM_SUSPEND_PATH, "/sys/power/state", 17u)) {
-        platform_log("suspend_hook_refused", 1);
-        return;
+        !same_code(IM_SUSPEND_PATH, "/sys/power/state", 17u))
+        return 1u;
+    if ((*go == ho) != (*gc == hc)) return 2u;
+    return 0u;
+}
+
+/* Returns 1 when the hook is in place (suspend_hook 1), 0 when refused. */
+static int suspend_hook_install(void) {
+    volatile uint32_t *go = (volatile uint32_t *)IM_OPEN_GOT;
+    volatile uint32_t *gc = (volatile uint32_t *)IM_CLOSE_GOT;
+    uint32_t ho = (uint32_t)im_open_hook, hc = (uint32_t)im_close_hook;
+    uint32_t why = suspend_hook_check();
+    if (why) {
+        platform_log("suspend_hook_refused", why);
+        return 0;
     }
     if (*go == ho && *gc == hc) {           /* still ours from an ON without OFF */
         WS_STATE->srv.suspend_hook = 1;
         platform_log("suspend_hook", 2);
-        return;
-    }
-    if (*go == ho || *gc == hc) {
-        platform_log("suspend_hook_refused", 2);
-        return;
+        return 1;
     }
     WS_STATE->got_open_orig = *go;
     WS_STATE->got_close_orig = *gc;
@@ -1676,11 +1687,12 @@ static void suspend_hook_install(void) {
             if (*gc == hc) *gc = WS_STATE->got_close_orig;
             WS_DMB();
             platform_log("suspend_hook_refused", 3);
-            return;
+            return 0;
         }
     }
     WS_STATE->srv.suspend_hook = 1;
     platform_log("suspend_hook", 1);
+    return 1;
 }
 
 static void suspend_hook_remove(void) {
@@ -2230,6 +2242,16 @@ __attribute__((used)) void ws_on(int on) {
     /* No older worker: this ON may run. Its session is a number of its own,
      * never 0: a worker of an earlier ON that the checks above could not see
      * (its file unwritten or unreadable) must not take this state for its own. */
+    {
+        /* Fail closed: without the suspend hook a camera sleep leaves our
+         * driver loaded on a chip that loses power, the crash already
+         * captured. Checked before anything is set up. */
+        uint32_t why = suspend_hook_check();
+        if (why) {
+            platform_log("on_refused_hook", why);
+            return;
+        }
+    }
     WS_STATE->session = platform_now() | 1u;
     if (fsys_resolve() != 0) {
         platform_log("on_refused_fsys", 0);
@@ -2361,7 +2383,13 @@ __attribute__((used)) void ws_on(int on) {
         on_abort();
         return;
     }
-    suspend_hook_install();
+    if (!suspend_hook_install()) {
+        /* Lost at the last step (a word not ours at the read-back): undo
+         * this ON the way OFF does (worker, AP, WL_REG_ON). */
+        platform_log("on_refused_hook", 3);
+        ws_on(0);
+        return;
+    }
     platform_log("mod_active", 0);
 }
 
