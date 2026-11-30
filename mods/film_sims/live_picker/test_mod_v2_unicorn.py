@@ -27,6 +27,7 @@ The suite needs `unicorn` (2.1.x) and the rebuilt skeleton; it skips, loudly, wh
 missing instead of passing on a stale asset.
 """
 import json
+import os
 import struct
 import sys
 import unittest
@@ -612,6 +613,226 @@ class TestLivePicker(unittest.TestCase):
         log = "".join(h.log)
         self.assertNotIn("playback_rearm", log)
         self.assertNotIn("playback_disarm", log)
+
+
+# --------------------------------------------------------------------------------------------------
+# MovieFilmSims container (BM-3.5). Built by `build_movie_macos.sh`; the suite skips loudly when the
+# artifact is absent instead of passing on a stale file.
+
+MOVIE_MOD = Path(os.environ.get("BIONZ_MOVIE_MOD", ROOT / "artifacts/tests/qemu-cp40/build/MovieFilmSims.mod"))
+MOVIE_BUILD = Path(os.environ.get("BIONZ_MOVIE_BUILD", ROOT / "artifacts/tests/qemu-cp40/build/build.json"))
+MOVIE_BASE = 0x40000000
+MOVIE_DISPATCH = 0x63D8FEC6
+MOVIE_RESUME = 0x63D8FED2
+MOVIE_STACK = 0x30000000
+MOVIE_STOP = 0x31000000
+MOVIE_CTX = 0x50000000
+MOVIE_RECORD = 0x50001000
+MOVIE_CC_OUT = 0x643AFB84
+MOVIE_LOG_PATH = "/tmp_bt/mods/movie_film_sims.log"
+MOVIE_LOG_FD = 6
+MOVIE_SMOD_MAGIC = 0x444F4D53
+MOVIE_FLAG_AUTO_ON = 8
+# Callee stub: record r0, r1 and LR, then return to the `blx` caller.
+CALLEE_STUB = bytes.fromhex("41f2000cc5f2000cccf80000ccf80410ccf808e07047")
+# Real `pop.w {r4, r5, r6, pc}`: returns through the replay's saved LR.
+RESUME_POP = bytes.fromhex("bde87080")
+
+
+def load_movie_assets():
+    if not (MOVIE_MOD.is_file() and MOVIE_BUILD.is_file()):
+        raise unittest.SkipTest(
+            f"movie container missing ({MOVIE_MOD}); run mods/film_sims/live_picker/build_movie_macos.sh")
+    mod = MOVIE_MOD.read_bytes()
+    record = json.loads(MOVIE_BUILD.read_text())
+    magic, version, flags, _name, code_len, _fnv, bss, on_off, off_off, hooks = struct.unpack_from(
+        "<III32s6I", mod)
+    if magic != MOVIE_SMOD_MAGIC or version != 2 or hooks != 1 or bss != 8:
+        raise AssertionError(f"unexpected SMOD v2 header: magic={magic:#x} v={version} hooks={hooks} bss={bss}")
+    if not flags & MOVIE_FLAG_AUTO_ON:
+        raise AssertionError("the movie container must be auto-on (the loader must not need a row press)")
+    target, length, fixup, orig, tmpl = struct.unpack_from("<IBB2x16s16s", mod, 68)
+    code_off = 68 + hooks * 40
+    code = mod[code_off:code_off + code_len]
+    if len(code) != code_len:
+        raise AssertionError("the movie container's code is truncated")
+    return mod, code, bss, on_off, off_off, record, target, length, fixup, orig, tmpl
+
+
+class MovieHarness:
+    """Emulates the loader's dispatcher patch and runs the mod's hook."""
+
+    def __init__(self, code, bss, record, on_off, orig, tmpl):
+        import unicorn as uc
+        from unicorn import arm_const as A
+
+        self.uc, self.A = uc, A
+        self.code = code
+        self.bss = bss
+        self.on_off = on_off
+        self.orig = orig
+        self.tmpl = tmpl
+        self.state = 0
+        self.log = []
+        self.resume_hits = 0
+        self.callee_hits = 0
+        self.replay_hits = 0
+        self.m = uc.Uc(uc.UC_ARCH_ARM, uc.UC_MODE_THUMB)
+        size = ((len(code) + bss) + 0xFFF) & ~0xFFF
+        self.m.mem_map(MOVIE_BASE, size)
+        self.m.mem_write(MOVIE_BASE, bytes(code) + bytes(bss))
+        self.m.mem_map(MOVIE_STACK, 0x10000)
+        self.m.mem_map(MOVIE_STOP, 0x1000)
+        self.m.mem_map(MOVIE_CTX, 0x2000)
+        self.m.mem_write(MOVIE_CTX + 0x0C, struct.pack("<I", MOVIE_CC_OUT))
+        # Dispatcher page: the loader writes the hook template and adds the mod base to its entry
+        # word (core.c hook_bytes). Reproduce that instead of the raw template.
+        self.m.mem_map(MOVIE_DISPATCH & ~0xFFF, 0x1000)
+        patched = bytearray(tmpl)
+        fixup = 6  # a 2-mod-4 target: nop; ldr.w pc,[pc,#0]; .word
+        entry = struct.unpack_from("<I", patched, fixup)[0] + MOVIE_BASE
+        struct.pack_into("<I", patched, fixup, entry)
+        self.m.mem_write(MOVIE_DISPATCH, bytes(patched))
+        self.m.mem_write(MOVIE_RESUME, RESUME_POP)
+        self.callee = int(record["derived"]["callee_va"], 0)
+        self.m.mem_map(0x63AD4000, 0x1000)
+        self.m.mem_write(self.callee, CALLEE_STUB)
+        self.m.hook_add(uc.UC_HOOK_INTR, self._intr)
+        self.m.hook_add(uc.UC_HOOK_CODE, self._resume, begin=MOVIE_RESUME, end=MOVIE_RESUME + 1)
+        self.m.hook_add(uc.UC_HOOK_CODE, self._callee, begin=self.callee, end=self.callee + 1)
+
+    def _resume(self, _mu, _a, _s, _u):
+        self.resume_hits += 1
+
+    def _callee(self, _mu, _a, _s, _u):
+        self.callee_hits += 1
+
+    def _intr(self, mu, _nr, _user):
+        A = self.A
+        nr = mu.reg_read(A.UC_ARM_REG_R7)
+        r = [mu.reg_read(getattr(A, f"UC_ARM_REG_R{i}")) for i in range(6)]
+        ret = 0
+        if nr == 5:
+            path = bytes(mu.mem_read(r[0], 96)).split(b"\0")[0].decode(errors="replace")
+            ret = MOVIE_LOG_FD if path == MOVIE_LOG_PATH else -1
+        elif nr == 4:
+            data = bytes(mu.mem_read(r[1], r[2]))
+            if r[0] == MOVIE_LOG_FD:
+                self.log.append(data.decode(errors="replace"))
+            ret = len(data)
+        elif nr != 6:
+            raise AssertionError(f"unexpected syscall {nr}")
+        mu.reg_write(A.UC_ARM_REG_R0, ret)
+
+    def _start(self, addr, args):
+        A = self.A
+        for reg, value in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3), args):
+            self.m.reg_write(reg, value)
+        self.m.reg_write(A.UC_ARM_REG_SP, MOVIE_STACK + 0xF000)
+        self.m.reg_write(A.UC_ARM_REG_LR, MOVIE_STOP | 1)
+        self.m.emu_start((addr & ~1) | 1, MOVIE_STOP, count=200000)
+
+    def life(self):
+        self._start(MOVIE_BASE + (self.on_off & ~1), (1, 0, 0, 0))
+
+    def dispatch(self):
+        self._start(MOVIE_DISPATCH, (0x1111, MOVIE_CTX, 0x2222, 0x3333))
+
+    def state_u32(self, at):
+        return struct.unpack("<I", self.m.mem_read(MOVIE_BASE + len(self.code) + at, 4))[0]
+
+    def record_words(self):
+        return struct.unpack("<3I", self.m.mem_read(MOVIE_RECORD, 12))
+
+
+class TestMovieContainer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("unicorn is not installed (pip install unicorn==2.1.4)")
+        (cls.mod, cls.code, cls.bss, cls.on_off, cls.off_off, cls.record, cls.target, cls.length,
+         cls.fixup, cls.orig, cls.tmpl) = load_movie_assets()
+
+    def harness(self):
+        return MovieHarness(self.code, self.bss, self.record, self.on_off, self.orig, self.tmpl)
+
+    def test_header_carries_the_dispatcher_hook_record(self):
+        # Hook record: target VA + stock 12 bytes + absolute jump template into the mod.
+        self.assertEqual(self.target, MOVIE_DISPATCH)
+        self.assertEqual(self.length, 12)
+        self.assertEqual(bytes(self.orig[:12]), bytes.fromhex(self.record["derived"]["hook_orig_hex"]))
+        self.assertEqual(self.fixup, 6,
+                         "a 2-mod-4 target uses nop; ldr.w pc,[pc,#0]; .word (fixup at 6)")
+        entry = struct.unpack_from("<I", self.tmpl, self.fixup)[0]
+        self.assertEqual(entry & ~1, self.record["symbols"]["movie_cc_hook"],
+                         "the fixup word carries the Thumb entry (bit 0 set by the packer)")
+        self.assertEqual(self.record["derived"]["resume_va"], f"0x{MOVIE_RESUME:08x}")
+
+    def test_lifecycle_arms_and_keeps_the_payload(self):
+        h = self.harness()
+        h.life()
+        log = "".join(h.log)
+        self.assertIn("movie_on 00020003", log, log)  # 2 looks, 3 slots
+        self.assertEqual(h.state_u32(0), 0x4D564C31)
+        self.assertEqual(h.bss, 8)
+        # The emitted EC/B8 tables are in the code image (BM-3.2 consumes them later).
+        self.assertGreater(len(self.code), 2 * 96 * 4, "the movie EC/B8 payload is embedded")
+        self.assertEqual(h.record_words(), (0, 0, 0), "the lifecycle writes no ISP table yet")
+
+    def test_dispatch_forwards_absolutely_and_logs_cc_out(self):
+        h = self.harness()
+        h.life()
+        h.dispatch()
+        a0, a1, lr = h.record_words()
+        self.assertEqual((a0, a1), (0x1111, MOVIE_CTX),
+                         "the stock handler receives the original r0/r1 (the replay did not clobber them)")
+        self.assertTrue(MOVIE_BASE <= (lr & ~1) < MOVIE_BASE + len(self.code),
+                        "the callee returned into the mod's replay, not the dispatcher caller")
+        self.assertEqual(h.callee_hits, 1)
+        self.assertEqual(h.resume_hits, 1)
+        self.assertEqual(h.state_u32(4), 1, "the dispatch counter advanced")
+        log = "".join(h.log)
+        self.assertIn(f"ccdispatch {MOVIE_CTX:08x}", log)
+        self.assertIn(f"ccout {MOVIE_CC_OUT:08x}", log)
+
+    def test_probe_is_bounded(self):
+        h = self.harness()
+        h.life()
+        for _ in range(10):
+            h.dispatch()
+        self.assertEqual(h.callee_hits, 10, "every dispatch still forwards to the stock handler")
+        self.assertEqual(h.state_u32(4), 8, "logging stops at MOVIE_NOTE_LIMIT")
+        self.assertEqual("".join(h.log).count("ccdispatch"), 8)
+
+    def test_inert_when_the_lifecycle_refused(self):
+        # Without the lifecycle the state magic stays zero: the hook forwards but writes no log.
+        h = self.harness()
+        h.dispatch()
+        self.assertEqual(h.callee_hits, 1, "forwarding does not depend on the state")
+        self.assertEqual("".join(h.log), "", "no dispatch is logged before the lifecycle arms it")
+
+    def test_byte_replay_would_call_the_wrong_target(self):
+        # The stock `bl` at +6 is PC-relative. Copying the 12 bytes elsewhere and executing them
+        # lands at a different address; the container must call the decoded absolute callee.
+        h = self.harness()
+        scratch = 0x70000000
+        h.m.mem_map(scratch, 0x2000)
+        h.m.mem_write(scratch, bytes(self.orig[:12]))
+        h.m.mem_write(scratch + 0x0C, b"\x00\xbf")  # stray filler
+        source = MOVIE_DISPATCH + 6
+        target = scratch + 6 + 4 + (h.callee - (source + 4))
+        h.m.mem_map(target & ~0xFFF, 0x1000)
+        def replay(mu, *a):
+            h.replay_hits += 1
+            mu.reg_write(h.A.UC_ARM_REG_PC, MOVIE_STOP)
+
+        h.m.hook_add(h.uc.UC_HOOK_CODE, replay, begin=target, end=target + 1)
+        h._start(scratch, (0x1111, MOVIE_CTX, 0, 0))
+        self.assertNotEqual(target, h.callee, "the PC-relative replay target differs from the absolute callee")
+        self.assertEqual(h.replay_hits, 1, "the replayed BL went to the wrong address")
+        self.assertEqual(h.callee_hits, 0, "the true handler was never called by replayed bytes")
 
 
 if __name__ == "__main__":

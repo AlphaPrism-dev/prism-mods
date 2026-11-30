@@ -22,6 +22,16 @@
 #include <stdint.h>
 #include "film_sim_live_payload.h"
 
+/* This file carries two containers built from the same shared source:
+ *   - the photo Live Picker (`film_sim_live_payload.h` + `bionz-preset`'s payload rewriter),
+ *     packed as `FilmSimulations.mod`;
+ *   - the movie movie-CC container (`movie_payload_generated.h`, emitted by
+ *     `bionz-cli pack --mode movie`), packed as `MovieFilmSims.mod` with a hook record on the
+ *     av-cam CC dispatcher (BM-3.5).
+ * A `-DLIVE_MOVIE` build compiles only the branch at the end of this file; the photo build ignores
+ * it, so the committed photo skeleton stays byte-for-byte reproducible. */
+#ifndef LIVE_MOVIE
+
 #define LIVE_MAGIC 0x46534c31u /* "FSL1" */
 
 #define KEY_ENTER_PRESS 0x15010052u
@@ -665,3 +675,111 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
     log_line("live_on", (s->idx << 16) | (uint32_t)(LP->lut_idx[s->idx] >= 0 ? 1u : 0u));
     __sync_synchronize();
 }
+
+#endif /* !LIVE_MOVIE */
+
+#ifdef LIVE_MOVIE
+/* ---------------- Movie container (BM-3.5) ----------------
+ *
+ * `movie_payload_generated.h` is written by `bionz-cli pack --target a6400_8257 --mode movie`
+ * and is the whole payload contract:
+ *   MOVIE_EC_PA / MOVIE_CC_PA / COLOR_B8_PA       physical writes (the dispatcher hands the
+ *                                                 color record to its handlers, E9252)
+ *   MOVIE_CC_DISPATCH_VA / MOVIE_CC_HOOK_ORIG     the 12-byte patch site and its stock bytes
+ *   MOVIE_CC_HOOK_RESUME                          +12, an instruction boundary (E9275)
+ *   MOVIE_CC_CTX_OFF                              r1 + 0x0c is the active `cc_out` (E9256)
+ *   MOVIE_NAMES / MOVIE_EC / COLOR_B8             per-look tables (BM-3.2 consumes them)
+ *
+ * This container only installs a pass-through probe: it forwards the dispatcher's first handler
+ * by absolute address (the stock `bl` at +6 is PC-relative, so replaying it from the mod would
+ * call the wrong target, E9256/E9275), resumes at +12, and records the first MOVIE_NOTE_LIMIT
+ * dispatches with the context and the resolved `cc_out`. It does not apply the look tables yet;
+ * their write timing is BM-3.2 work. An unknown or out-of-range look count fails closed: the
+ * lifecycle leaves the state magic at zero and the hook forwards without logging.
+ *
+ * The hook is installed by the loader only after the dispatcher still holds
+ * MOVIE_CC_HOOK_ORIG (the core's `targets_original` check), so the prologue identity is verified
+ * before any byte is patched. */
+#include "movie_payload_generated.h"
+
+#define MOVIE_STATE_MAGIC 0x4D564C31u /* "MVC1" */
+#define MOVIE_NOTE_LIMIT 8u
+#define MOVIE_LOG_PATH "/tmp_bt/mods/movie_film_sims.log"
+
+struct movie_state {
+    uint32_t magic;
+    uint32_t dispatches;
+};
+_Static_assert(sizeof(struct movie_state) == 8, "the loader reserves 8 bytes of bss");
+
+extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
+#define MV_STATE ((volatile struct movie_state *)__smod_bss)
+
+/* Replay of the dispatcher prologue: the first `bl` is called at its absolute address. */
+extern uint32_t movie_original_cc(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
+    __attribute__((visibility("hidden")));
+
+static long movie_sc3(long n, long a, long b, long c) {
+    register long r0 __asm__("r0") = a, r1 __asm__("r1") = b, r2 __asm__("r2") = c;
+    register long r7 __asm__("r7") = n;
+    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r7) : "memory");
+    return r0;
+}
+
+static void movie_log(const char *tag, uint32_t v) {
+    char buf[48];
+    int n = 0;
+    while (tag[n] && n < 24) {
+        buf[n] = tag[n];
+        n++;
+    }
+    buf[n++] = ' ';
+    for (int s = 28; s >= 0; s -= 4) {
+        unsigned d = (v >> s) & 0xfu;
+        buf[n++] = (char)(d < 10u ? '0' + d : 'a' + d - 10u);
+    }
+    buf[n++] = '\n';
+    int fd = (int)movie_sc3(5, (long)MOVIE_LOG_PATH, 0x441, 0644);
+    if (fd >= 0) {
+        movie_sc3(4, fd, (long)buf, n);
+        movie_sc3(6, fd, 0, 0);
+    }
+}
+
+/* Lifecycle: validate the payload shape, arm the dispatch probe. */
+__attribute__((section(".text.arri_life"), used)) void movie_life(int on) {
+    (void)on;
+    volatile struct movie_state *s = MV_STATE;
+    uint32_t n = MOVIE_N_LOOKS;
+    if (n < 1u || n > (uint32_t)MOVIE_LOOK_CAP) {
+        s->magic = 0u;
+        movie_log("n_looks", n);
+        return;
+    }
+    s->magic = MOVIE_STATE_MAGIC;
+    /* Keep the emitted per-look tables in the container (BM-3.2 consumes them). The empty asm
+     * makes the addresses live without executing anything; without it the unused const arrays are
+     * dropped and the container would ship no payload. */
+    __asm__ volatile("" : : "r"(MOVIE_EC), "r"(COLOR_B8), "r"(MOVIE_EC_STOCK),
+                     "r"(COLOR_B8_STOCK), "r"(MOVIE_NAMES), "r"(MOVIE_LUT_IDX));
+    movie_log("movie_on", (n << 16) | (uint32_t)MOVIE_N_SLOTS);
+}
+
+/* Dispatcher entry hook: reproduce the frame setup, call the stock handler absolutely, resume at
+ * +12, and log the first few calls. `a1` is the dispatcher context (`r1`); `r1 + MOVIE_CC_CTX_OFF`
+ * is the active output record (E9256). The returned value is the stock function's own return. */
+__attribute__((section(".text.arri_life"), used))
+uint32_t movie_cc_hook(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    volatile struct movie_state *s = MV_STATE;
+    uint32_t n = s->dispatches;
+    if (s->magic == MOVIE_STATE_MAGIC && n < MOVIE_NOTE_LIMIT) {
+        uint32_t ctx = a1;
+        uint32_t cc = *(const volatile uint32_t *)(uintptr_t)(ctx + (uint32_t)MOVIE_CC_CTX_OFF);
+        movie_log("ccdispatch", ctx);
+        movie_log("ccout", cc);
+        s->dispatches = n + 1u;
+    }
+    return movie_original_cc(a0, a1, a2, a3);
+}
+
+#endif /* LIVE_MOVIE */
