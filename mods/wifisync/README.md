@@ -2,10 +2,10 @@
 
 | | |
 | :--- | :--- |
-| **Status** | **Proof of concept.** Test builds of this code ran on one ILCE-6400 (`8.2.5.7`) in supervised sessions: AP up on 36/80, `ap_health` 15; a camera suspend with the driver loaded rebooted the camera, which the suspend handling below addresses; build `b211c054`, with the same suspend handling, synced about 400 photos and resumed by itself after a real power-save sleep (owner's observation; its `/log` lines were not collected). This tree adds camera profiles: one package for the ILCE-6400 `8.2.5.7` and `8.2.6.0` and the ILCE-6400A 1.01. It has run on no camera; it is verified offline (384 host checks (376 portable, 8 with real processes), 519 Unicorn checks with the `8.2.5.7`, `8.2.6.0`, ILCE-6400A and ILCE-6100 files, 168 end-to-end TCP checks, 148 adapter-shim checks, 45 profile-tool tests), and an earlier package of it ran in the ILCE-6400 `8.2.5.7` and ILCE-6400A 1.01 emulators (see [Camera profiles](#camera-profiles)); [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md) for the first version, [E2760](../../docs/evidence/2760-wifisync-power-save-suspend-dead-wifi-chip-and-pre-suspend-teardown.md) for the suspend crash |
-| **Tested on** | Test builds only, on one ILCE-6400 `8.2.5.7` (see Status); not this tree |
-| **Known issues** | None reported; the physical 5 GHz AP gate is open |
-| **Not tested yet** | The 5 GHz access point on a camera, transfer speed, battery drain |
+| **Status** | **Proof of concept.** Test builds of this code ran on one ILCE-6400 (`8.2.5.7`) in supervised sessions: AP up on 36/80, `ap_health` 15; a camera suspend with the driver loaded rebooted the camera, which the suspend handling below addresses; build `b211c054`, with the same suspend handling, synced about 400 photos and resumed by itself after a real power-save sleep (owner's observation; its `/log` lines were not collected). This tree adds camera profiles: one package for the ILCE-6400 `8.2.5.7` and `8.2.6.0` and the ILCE-6400A 1.01. This revision's own package (`99d16306`, three profiles) has not run on a camera. The package of the next change in this series, this code plus the ILCE-6100 and ILCE-7RM3A profiles (`3d9e46b3`), ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (owner's observation: Wi-Fi up after ON; a RAW+JPG burst taken during a sync arrived in full; the sync resumed by itself after a power-save sleep; no restart; no `/status` or log lines were collected). Not seen on hardware: OFF and the restore of the 12 bytes, OFF then ON, ON or OFF during a burst. No ILCE-6400 `8.2.6.0` or ILCE-6400A has run it. It is verified offline (384 host checks (376 portable, 8 with real processes), 519 Unicorn checks with the `8.2.5.7`, `8.2.6.0`, ILCE-6400A and ILCE-6100 files, 168 end-to-end TCP checks, 148 adapter-shim checks, 47 profile-tool tests), and an earlier test build of it ran in the ILCE-6400 `8.2.5.7` and ILCE-6400A 1.01 emulators (see [Camera profiles](#camera-profiles)); [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md) for the first version, [E2760](../../docs/evidence/2760-wifisync-power-save-suspend-dead-wifi-chip-and-pre-suspend-teardown.md) for the suspend crash |
+| **Tested on** | One ILCE-6400 `8.2.5.7`: earlier test builds, and the package of this code plus two profiles (see Status); not this revision's own package |
+| **Known issues** | None reported. The physical 5 GHz gate stays open: the AP came up on that camera, but no throughput was measured and no clean OFF was seen |
+| **Not tested yet** | On a camera: OFF and the restore of the capture hook's 12 bytes, OFF then ON, ON or OFF during a burst, transfer speed, battery drain; any body or build but the ILCE-6400 `8.2.5.7` |
 | **How to revert** | Turn it OFF in `MENU → Mods`, or power off (RAM-only) |
 | **What to send back** | The `/status` JSON, the AP channel, files transferred and time taken, via a [physical test report](../../.github/ISSUE_TEMPLATE/physical-test-report.yml) |
 
@@ -25,11 +25,11 @@ separate workstream.
 | Item | State |
 | --- | --- |
 | Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (384 checks: 376 portable, 8 with real processes), Cortex-A5 Unicorn-tested |
-| `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, no hook record, 3 camera profiles) | builds reproducibly; packaging and every profile checked offline against its own files; **not run on a camera** |
+| `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, no hook record, 3 camera profiles) | builds reproducibly; packaging and every profile checked offline against its own files; **this package not run on a camera**; the same code with two more profiles ran on one ILCE-6400 `8.2.5.7` (owner's observation, see Status) |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
-| 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; **not yet run on a camera** |
+| 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; the AP came up on one ILCE-6400 `8.2.5.7` (test builds: 36/80, `ap_health` 15; the package of this code plus two profiles: up after ON, band and channel not collected) |
 | Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (168 checks, including OFF/ON, `/preview`, progress fields, cfg parsing, a 3,000-photo folder) |
-| Physical camera validation (Phase 1/2 gates) | **open** — needs one supervised session |
+| Physical camera validation (Phase 1/2 gates) | **open**: owner's observations on one ILCE-6400 `8.2.5.7` only (see Status); the measured gates of [the design notes](../../docs/WIFISYNC_MOD.md) (throughput, one hook call per still, Range resume) need a supervised session |
 
 ## Files
 
@@ -88,8 +88,8 @@ says how), and compiled into one table (`wifisync_camera_profiles.h`):
 | `ilce6400-fw200-8260` | ILCE-6400 2.00, `8.2.6.0` | `ilce_6400` | yes (the `8.2.5.7` ranges and GOT words, its own `im.elf`) | a read-only camera dump; every library value equals the one the former `ilce_6400` target pinned |
 | `ilce6400a-fw101-8276` | ILCE-6400A 1.01, `8.2.7.6` | `ilce_6400a` | yes | one owner's read-only dump |
 
-A profile holds (field names shared with `tools/fw_profiles`' per-body profiles where both
-describe the same thing):
+A profile holds (field names shared with the per-body profiles of `tools/fw_profiles`, pull
+request #1020, where both describe the same thing):
 
 * `identity`: `body`, `firmware`, `build`, the `target` name, and `system_version`, the
   first line of the root file system's `/version.txt` (its digits before `_` name the body:
@@ -100,7 +100,8 @@ describe the same thing):
   single-build packages had it (`a6e41f02` for `8.2.5.7`, `a6c5b626` for `8.2.6.0`); on any
   other body the FNV-1a of its body code is mixed in, since bodies share that library (the
   ILCE-6100 and ILCE-7RM3A have the ILCE-6400 `8.2.6.0` one). The ILCE-6400A's is therefore
-  `a67af9ef`, no longer the `a6fb59f6` of the first multi-profile packages. The generator
+  `a67af9ef`, no longer the `a6fb59f6` of earlier test builds of this change (the phone app
+  still names that id, #1024). The generator
   refuses two profiles with one `camera_id`;
 * `radio`: `nvram`, the body's radio file under `/usr/share/network/nvram` that `ap.sh`
   loads unless `wifisync.cfg` names one (`high/bcm4339_H_14.txt` on the three bodies here;
@@ -177,14 +178,14 @@ The replayed `ldr r1, [pc, #0x100]` reads its word (at `+0x10C`) from the
 running `libmpr.so`, through that word's address. In the three `libmpr.so`
 files the word carries `R_ARM_RELATIVE`: the dynamic linker added the library
 base to it, and it points at a log string that the callee reads when the
-`MprMonCtrl` byte at `[this+8]` is non-zero. The single-build packages and the
-first multi-profile package (`c03bb2db`) passed the raw file word instead
+`MprMonCtrl` byte at `[this+8]` is non-zero. The single-build packages and an
+earlier test build of this change passed the raw file word instead
 (`0x00B2D17C` on `8.2.5.7`), a wrong pointer in that case; no camera run showed
 it, which fits that byte being 0 there. The Unicorn suite now runs the start of
 each firmware's `ConPutWriteStill` as it is and through the jump and
 trampoline, and compares every register and the stack at `+0x0E`.
 
-An earlier package of this change (`7fce66e0`, before the `ap.sh` keys and the per-body
+An earlier test build of this change (before the `ap.sh` keys and the per-body
 `camera_id`, so the ILCE-6400A logged its former id) ran in both emulators on 2026-11-30, each with its
 body's Mod Loader v2 build and the BCM4339 model: the ILCE-6400 `8.2.5.7` one (QEMU
 `sony-a6400`, public-updater inputs) and the ILCE-6400A 1.01 one (`sony-a6400a`, one owner's
@@ -201,7 +202,8 @@ a call through a trampoline (the ILCE-6400A emulator delivered no still capture;
 press on the `8.2.5.7` one could not be followed, see next), and `/status` once the AP had
 gone to low-power standby after its idle time (both forwards stopped answering then, while
 the worker was waiting in poll and `wlan0` was up; an earlier ILCE-6400A run answered in
-standby; not investigated). No camera has run this package.
+standby; not investigated). No camera has run this revision's package; the package of
+this code plus two more profiles ran on one ILCE-6400 `8.2.5.7` (see Status).
 
 The `8.2.5.7` and `8.2.6.0` profiles keep the addresses, checks and
 `camera_id` the former `ilce_6400_8257` and `ilce_6400` packages pinned
@@ -829,7 +831,7 @@ python3 -m unittest tests.test_wifisync_adapter_shim
 
 # profile tool (analyze, check, verify, libs), header generator and its refusals, the values the
 # former targets pinned, --from-dump; on synthetic ELF images, and on firmware folders listed in
-# WIFISYNC_FIRMWARE_DIRS (45 tests with the three folders, one skipped without an extra im.elf; WIFISYNC_EXTRA_IM_ELF=PATH adds one im.elf)
+# WIFISYNC_FIRMWARE_DIRS (47 tests with the three folders, one skipped without an extra im.elf; WIFISYNC_EXTRA_IM_ELF=PATH adds one im.elf)
 WIFISYNC_FIRMWARE_DIRS=PATH/fw-ilce6400-2.00-8.2.5.7:PATH/fw-8260/usr:PATH/fw-ilce6400a-1.01-extract \
     python -m unittest tests.test_wifisync_hook_profile
 python -m tools.research.wifisync_camera_header --check
@@ -854,9 +856,10 @@ python -m tools.research.wifisync_camera_header --check
 
 ## Known limits
 
-* The 5 GHz AP has not been run on hardware yet; the script logs
-  `5g_unavailable` and refuses unless `allow_2g=1` if `wl bands` does not
-  expose the `a` band. That gate is the Phase 1 Go/No-Go.
+* The AP has come up on one camera only, an ILCE-6400 `8.2.5.7` (test builds on
+  36/80; see Status), and no throughput was measured: the Phase 1 Go/No-Go
+  gate stays open. If `wl bands` does not expose the `a` band, the script logs
+  `5g_unavailable` and refuses unless `allow_2g=1`.
 * `Fsys` calls run from the worker thread with shared glibc TLS (the clone does
   not set `CLONE_SETTLS`); only read-only Fsys entry points are called.
 * Numbering across DCF folders (`100MSDCF` → `101MSDCF`) is not followed;
