@@ -1289,6 +1289,7 @@ static void run_status_widest_checks(void) {
         e->ready = 1;
         e->size = 0xFFFFFFFFu;
     }
+    g_srv.previews_served = 0xFFFFFFFFu;            /* /preview */
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
     k = conn_ops(&g_conn);
     body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;
