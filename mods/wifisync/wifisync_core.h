@@ -219,18 +219,28 @@ int ws_parse_cfg(ws_config *c, const char *text);
  * the camera when the script blocked in the Wi-Fi driver, so every wait is
  * capped: poll the child, and past the cap kill its process group. */
 #define WS_WAIT_TIMED_OUT   124u
+#define WS_WAIT_LOST        125u     /* child reaped elsewhere and no result file: unknown */
 typedef struct ws_child_ops {
     void *ctx;
-    /* waitpid(pid, WNOHANG): > 0 exited (*status set), 0 still running, < 0 error. */
+    /* waitpid(pid, WNOHANG): > 0 exited (*status set), 0 still running, < 0 -errno.
+     * -ECHILD is expected on the camera: im.elf has a SIGCHLD handler that
+     * reaps children, so it can collect ours between two polls. */
     int  (*poll_exit)(void *ctx, int pid, int *status);
     void (*kill_group)(void *ctx, int pid);      /* SIGKILL to the child's process group */
     void (*sleep_ms)(void *ctx, uint32_t ms);
+    /* The exit code the child's wrapper wrote to a file: 1 and *rc when the
+     * complete file is there, 0 when not (yet). May be NULL. */
+    int  (*read_rc)(void *ctx, uint32_t *rc);
 } ws_child_ops;
 /* Wait at most cap_ms (polling every step_ms) for child `pid`. Returns its
- * exit code 0..255 (128 + signal when killed by a signal), WS_WAIT_TIMED_OUT
- * after killing its group when it outlived the cap, or 255 on a wait error.
+ * exit code 0..255 (128 + signal when killed by a signal) from wait4, or
+ * from read_rc once wait4 says the child is gone (someone else reaped it);
+ * WS_WAIT_TIMED_OUT after killing its group when it outlived the cap;
+ * WS_WAIT_LOST when it is gone and no result file came before the cap.
+ * *wait_err (may be NULL) gets the first negative wait4 result, 0 if none.
  * Never waits longer than cap_ms plus a short reap window. */
-uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint32_t step_ms);
+uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint32_t step_ms,
+                         int *wait_err);
 
 /* Wait until *flag reads 0, by clock: at most timeout_ms of now_ms() time,
  * whatever each sleep really lasts (with HZ=100 a 1 ms sleep can take 10 ms,

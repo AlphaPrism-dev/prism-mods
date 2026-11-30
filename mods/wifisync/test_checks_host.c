@@ -1,10 +1,13 @@
-/* Host runner for the freestanding WiFiSync check suite, plus one host-only
- * check with real processes: a hung ap.sh stand-in must not hold the caller. */
+/* Host runner for the freestanding WiFiSync check suite, plus host-only
+ * checks with real processes, under a SIGCHLD handler that reaps every child
+ * (waitpid(-1)) the way im.elf's does on the camera. */
 #define _POSIX_C_SOURCE 200809L
 #include "wifisync_core.h"
 
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -20,9 +23,20 @@ extern unsigned int g_check_fail;
 
 int ws_run_checks(void);
 
+static char g_rc_path[64];
+
+static void reaper(int sig) {
+    int st;
+    (void)sig;
+    while (waitpid(-1, &st, WNOHANG) > 0) {}
+}
+
 static int real_poll(void *ctx, int pid, int *status) {
+    pid_t r;
     (void)ctx;
-    return (int)waitpid((pid_t)pid, status, WNOHANG);
+    r = waitpid((pid_t)pid, status, WNOHANG);
+    if (r < 0) return -10;                    /* ECHILD: reaped by the handler */
+    return (int)r;
 }
 
 static void real_kill(void *ctx, int pid) {
@@ -39,41 +53,95 @@ static void real_sleep(void *ctx, uint32_t ms) {
     nanosleep(&ts, 0);
 }
 
+/* Same rule as the mod: only a complete "<rc>\n" line counts. */
+static int real_read_rc(void *ctx, uint32_t *rc) {
+    char buf[8];
+    size_t n;
+    FILE *f = fopen(g_rc_path, "rb");
+    (void)ctx;
+    if (!f) return 0;
+    n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    if (n < 2 || buf[n - 1] != '\n') return 0;
+    *rc = (uint32_t)strtoul(buf, 0, 10);
+    return 1;
+}
+
 static double now_s(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-/* The same fork/setpgid/exec and bounded wait as run_ap() in wifisync_mod.c,
- * on a script that never returns (it waits on a child, like a blocked rmmod). */
-static int hung_script_check(void) {
-    ws_child_ops ops;
-    double t0, took;
-    uint32_t rc;
-    pid_t pid = fork();
+/* fork + setpgid + exec of run_ap()'s wrapper around `script`. */
+static pid_t spawn_wrapped(const char *script) {
+    char cmd[256];
+    pid_t pid;
+    snprintf(cmd, sizeof(cmd), "/bin/sh -c '%s'; r=$?; echo $r > %s; exit $r", script, g_rc_path);
+    unlink(g_rc_path);
+    pid = fork();
     if (pid == 0) {
         setpgid(0, 0);
-        execl("/bin/sh", "sh", "-c", "sleep 30 & wait", (char *)0);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)0);
         _exit(127);
     }
-    if (pid < 0) return 0;
+    return pid;
+}
+
+static int real_process_checks(void) {
+    ws_child_ops ops;
+    struct sigaction sa;
+    double t0, took;
+    uint32_t rc;
+    int err, ok = 1;
+    pid_t pid;
+
+    snprintf(g_rc_path, sizeof(g_rc_path), "/tmp/wifisync_ap_rc_%d", (int)getpid());
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = reaper;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGCHLD, &sa, 0);              /* like im.elf: someone else reaps */
     ops.ctx = 0;
     ops.poll_exit = real_poll;
     ops.kill_group = real_kill;
     ops.sleep_ms = real_sleep;
+
+    /* 1. The race: the handler reaps the script, wait4 gets ECHILD. Without
+     * the result file the code is lost (what broke ON in the emulator). */
+    ops.read_rc = 0;
+    pid = spawn_wrapped("exit 3");
+    rc = ws_wait_bounded(&ops, (int)pid, 1000u, 20u, &err);
+    printf("%s host_reaper_race_reproduced (rc=%u, wait_err=%d)\n",
+           (rc == WS_WAIT_LOST && err == -10) ? "PASS" : "FAIL", rc, err);
+    ok &= (rc == WS_WAIT_LOST && err == -10);
+
+    /* 2. With the result file the real exit code comes back. */
+    ops.read_rc = real_read_rc;
+    pid = spawn_wrapped("exit 3");
+    rc = ws_wait_bounded(&ops, (int)pid, 5000u, 20u, &err);
+    printf("%s host_reaper_rc_from_file (rc=%u, wait_err=%d)\n", rc == 3u ? "PASS" : "FAIL", rc, err);
+    ok &= (rc == 3u);
+    pid = spawn_wrapped("exit 0");
+    rc = ws_wait_bounded(&ops, (int)pid, 5000u, 20u, &err);
+    printf("%s host_reaper_rc0_from_file (rc=%u)\n", rc == 0u ? "PASS" : "FAIL", rc);
+    ok &= (rc == 0u);
+
+    /* 3. A hung script is still cut at the cap and its group killed. */
+    pid = spawn_wrapped("sleep 30 & wait");
     t0 = now_s();
-    rc = ws_wait_bounded(&ops, (int)pid, 500u, 20u);
+    rc = ws_wait_bounded(&ops, (int)pid, 500u, 20u, &err);
     took = now_s() - t0;
     printf("%s host_hung_script_times_out (rc=%u, %.2f s)\n",
            (rc == WS_WAIT_TIMED_OUT && took < 2.0) ? "PASS" : "FAIL", rc, took);
-    /* The group is gone: no process left with that group id. */
+    ok &= (rc == WS_WAIT_TIMED_OUT && took < 2.0);
     real_sleep(0, 100u);
-    {
-        int gone = (kill(-pid, 0) != 0);
-        printf("%s host_hung_script_group_killed\n", gone ? "PASS" : "FAIL");
-        return rc == WS_WAIT_TIMED_OUT && took < 2.0 && gone;
-    }
+    printf("%s host_hung_script_group_killed\n", kill(-pid, 0) != 0 ? "PASS" : "FAIL");
+    ok &= (kill(-pid, 0) != 0);
+
+    signal(SIGCHLD, SIG_DFL);
+    unlink(g_rc_path);
+    return ok;
 }
 
 int main(void) {
@@ -81,7 +149,7 @@ int main(void) {
     int failures = ws_run_checks();
     for (i = 0; i < g_check_count; i++)
         printf("%s %s\n", g_checks[i].pass ? "PASS" : "FAIL", g_checks[i].name);
-    if (!hung_script_check()) failures++;
-    printf("checks=%u failures=%d\n", g_check_count + 2u, failures);
+    if (!real_process_checks()) failures++;
+    printf("checks=%u failures=%d\n", g_check_count + 5u, failures);
     return failures ? 1 : 0;
 }

@@ -64,6 +64,7 @@
 #define SYS_write       4
 #define SYS_open        5
 #define SYS_close       6
+#define SYS_unlink      10
 #define SYS_kill        37
 #define SYS_setpgid     57
 #define SYS_sched_setscheduler 156
@@ -559,6 +560,19 @@ static void child_kill_group(void *ctx, int pid) {
 
 static void child_sleep_ms(void *ctx, uint32_t ms) { (void)ctx; delay_ms(ms); }
 
+#define AP_RC_PATH "/tmp_bt/wifisync/ap.rc"
+
+/* The wrapper writes "<rc>\n" with a shell builtin; only a complete line counts. */
+static int child_read_rc(void *ctx, uint32_t *rc) {
+    char buf[8];
+    uint32_t n = 0, v = 0;
+    (void)ctx;
+    if (read_file(AP_RC_PATH, buf, sizeof(buf), &n) != 0 || n < 2u || buf[n - 1u] != '\n') return 0;
+    if (ws_parse_u32(buf, &v) != 0 || v > 255u) return 0;
+    *rc = v;
+    return 1;
+}
+
 /* Caps: `up` loads modules and waits for wlan0 (3 s) and the AP (5 s);
  * the others are a few commands. A blocked driver can make any of them hang,
  * and ws_on() runs on the camera's real-time menu thread: never wait forever. */
@@ -569,16 +583,22 @@ static uint32_t ap_cap_ms(const char *action) {
 }
 
 static int run_ap(const char *action) {
-    const char *argv[4];
+    const char *argv[6];
     char env0[] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
     char *envp[2];
     ws_child_ops ops;
-    int pid;
+    int pid, wait_err = 0;
     uint32_t rc;
+    /* Run ap.sh through a wrapper that leaves its exit code in AP_RC_PATH:
+     * im.elf's SIGCHLD handler may reap the child before wait4 sees it.
+     * Builtins only (echo, exit): this BusyBox lacks some applets. */
     argv[0] = "/bin/sh";
-    argv[1] = "/tmp_bt/wifisync/ap.sh";
-    argv[2] = action;
-    argv[3] = 0;
+    argv[1] = "-c";
+    argv[2] = "/bin/sh /tmp_bt/wifisync/ap.sh \"$1\"; r=$?; echo $r > " AP_RC_PATH "; exit $r";
+    argv[3] = "sh";
+    argv[4] = action;
+    argv[5] = 0;
+    (void)sc3(SYS_unlink, (int)AP_RC_PATH, 0, 0);
     envp[0] = env0;
     envp[1] = 0;
     pid = sc3(SYS_fork, 0, 0, 0);
@@ -599,9 +619,12 @@ static int run_ap(const char *action) {
     ops.poll_exit = child_poll_exit;
     ops.kill_group = child_kill_group;
     ops.sleep_ms = child_sleep_ms;
-    rc = ws_wait_bounded(&ops, pid, ap_cap_ms(action), 20u);
+    ops.read_rc = child_read_rc;
+    rc = ws_wait_bounded(&ops, pid, ap_cap_ms(action), 20u, &wait_err);
     WS_STATE->srv.ap_rc = rc;
+    if (wait_err) platform_log("ap_wait_err", (uint32_t)(-wait_err));   /* 10 = ECHILD */
     if (rc == WS_WAIT_TIMED_OUT) platform_log("ap_timeout", ap_cap_ms(action));
+    if (rc == WS_WAIT_LOST) platform_log("ap_rc_unknown", 0);
     platform_log("ap_rc", rc);
     return rc == 0 ? 0 : -1;
 }

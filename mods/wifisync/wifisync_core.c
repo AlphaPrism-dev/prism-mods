@@ -1230,18 +1230,27 @@ static uint32_t exit_code_of(int status) {
     return ((status & 0x7F) == 0) ? (uint32_t)((status >> 8) & 0xFF) : 128u + (uint32_t)(status & 0x7F);
 }
 
-uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint32_t step_ms) {
-    uint32_t waited = 0, i;
-    int status = 0, r;
+uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint32_t step_ms,
+                         int *wait_err) {
+    uint32_t waited = 0, i, rc;
+    int status = 0, r, gone = 0;
+    if (wait_err) *wait_err = 0;
     if (!step_ms) step_ms = 20u;
     for (;;) {
-        r = ops->poll_exit(ops->ctx, pid, &status);
-        if (r > 0) return exit_code_of(status);
-        if (r < 0) return 255u;
+        if (!gone) {
+            r = ops->poll_exit(ops->ctx, pid, &status);
+            if (r > 0) return exit_code_of(status);
+            if (r < 0) {                        /* reaped elsewhere (ECHILD) or a wait error */
+                gone = 1;
+                if (wait_err) *wait_err = r;
+            }
+        }
+        if (gone && ops->read_rc && ops->read_rc(ops->ctx, &rc)) return rc & 0xFFu;
         if (waited >= cap_ms) break;
         ops->sleep_ms(ops->ctx, step_ms);
         waited += step_ms;
     }
+    if (gone) return WS_WAIT_LOST;              /* gone, and no result file before the cap */
     /* Outlived the cap: kill the whole group (the shell and what it started)
      * and reap it if it goes; a child stuck in the kernel is left behind
      * rather than waited for. */
