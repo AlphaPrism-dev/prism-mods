@@ -484,7 +484,7 @@ def check_profiles_against_firmware(vals: list[dict]) -> None:
     tr = trampolines(len(vals))
     for n, (prof, v) in enumerate(zip(raw, vals)):
         pid = prof["id"]
-        shas = {lib: prof["libraries"][lib]["sha256"] for lib in ("libmpr.so", "libInfraFsys.so")}
+        shas = {lib: prof["files"][lib]["sha256"] for lib in ("libmpr.so", "libInfraFsys.so")}
         sec = prof.get("suspend_hook")
         if sec:
             shas["im.elf"] = sec["im_elf"]["sha256"]
@@ -504,8 +504,8 @@ def check_profiles_against_firmware(vals: list[dict]) -> None:
                 check(f"profile_{pid}:{name}", ok, detail)
             fsys = files["libInfraFsys.so"].read_bytes()
             mpr = files["libmpr.so"].read_bytes()
-            pick = run_mod_fn("camera_profile_pick", [len(fsys), int(prof["libraries"]["libInfraFsys.so"]
-                              ["fnv1a32_first_4096"], 16), len(mpr), int(prof["libraries"]["libmpr.so"]
+            pick = run_mod_fn("camera_profile_pick", [len(fsys), int(prof["files"]["libInfraFsys.so"]
+                              ["fnv1a32_first_4096"], 16), len(mpr), int(prof["files"]["libmpr.so"]
                               ["fnv1a32_first_4096"], 16)], [])
             check(f"profile_{pid}:mod_picks_it_from_its_libraries", pick == n + 1, str(pick))
             entry = table + n * PROFILE_BYTES
