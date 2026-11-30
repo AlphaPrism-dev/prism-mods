@@ -586,8 +586,10 @@ static int probe_file(ws_server *s, uint32_t index, uint8_t ext,
 #define PICK_NO_ROOM 3   /* exists, must be sent, but the queue is full */
 
 /* Smart Single-Best: for one stem, .ARW wins whenever both exist; a lone .JPG
- * is sent as .JPG; a lone .ARW is sent as .ARW. Returns PICK_* or -1. */
-static int smart_pick(ws_server *s, uint32_t index) {
+ * is sent as .JPG; a lone .ARW is sent as .ARW. Returns PICK_* or -1.
+ * use_floor 0 skips the acked_index floor (the delivered bitmap still
+ * applies): for the backfill walk, see ws_scan. */
+static int smart_pick_in(ws_server *s, uint32_t index, int use_floor) {
     uint32_t arw_size = 0, arw_mtime = 0, jpg_size = 0, jpg_mtime = 0;
     int has_arw, has_jpg;
     char name[WS_NAME_MAX];
@@ -603,7 +605,7 @@ static int smart_pick(ws_server *s, uint32_t index) {
     } else {
         ext = WS_EXT_JPG; size = jpg_size; mtime = jpg_mtime;
     }
-    if ((s->acked_index && index <= s->acked_index) || ws_delivered_test(s, index))
+    if ((use_floor && s->acked_index && index <= s->acked_index) || ws_delivered_test(s, index))
         return PICK_KNOWN;
     if (build_name_with_prefix(s->cfg.prefix, index, ext, name) != 0) return -1;
     if (ws_queue_push(s, index, ext, name, size, mtime) != 0u) {
@@ -612,6 +614,10 @@ static int smart_pick(ws_server *s, uint32_t index) {
     }
     /* Refused: already queued (the push recorded any growth) or no room. */
     return ws_find_unacked(s, index, ext) ? PICK_KNOWN : PICK_NO_ROOM;
+}
+
+static int smart_pick(ws_server *s, uint32_t index) {
+    return smart_pick_in(s, index, 1);
 }
 
 int ws_scan(ws_server *s) {
@@ -749,7 +755,12 @@ int ws_scan(ws_server *s) {
                 break;
             }
             budget--;
-            r = smart_pick(s, s->refused_index);
+            /* A refused stem passed the acked_index floor when the sweep
+             * refused it. Acks since then raise that floor (an in-order
+             * client that acks a newer capture passes it), and the floor
+             * would skip the stem for the session; the delivered bitmap
+             * still says which photos the phone has. */
+            r = smart_pick_in(s, s->refused_index, 0);
             if (r == PICK_NO_ROOM) break;
             if (r == PICK_QUEUED) added++;
             s->refused_index++;
