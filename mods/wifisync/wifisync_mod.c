@@ -541,7 +541,10 @@ static int maps_rw_covers(uint32_t a, uint32_t len) {
     return found;
 }
 
-static uint32_t worker_stack_get(void) {
+/* Not inlined (as kmsg_sdio_fail_ms): ws_on() calls Sony's Fsys from its own
+ * frame on the camera's menu thread, and the 640 bytes of maps_rw_covers()'s
+ * buffers would sit under every one of those calls. */
+static __attribute__((noinline)) uint32_t worker_stack_get(void) {
     char b[16];
     uint32_t n = 0, a = 0, adv = 0;
     if (read_file(STACK_FILE, b, sizeof(b), &n) == 0) {
