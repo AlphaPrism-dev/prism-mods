@@ -1103,6 +1103,29 @@ static void run_cfg_checks(void) {
         (void)ws_parse_cfg(&c, "psk=short\n");           /* under 8: becomes the default */
         chk("psk_short_becomes_public", ws_psk_is_public(c.psk));
     }
+    /* ap.sh's keys: kept for the effective cfg, only in a safe shape. */
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "nvram=2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt\r\ncountry=JP/5\nallow_2g=1\n");
+    chk("cfg_ap_keys_parsed", ws_streq(c.nvram, "2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt") &&
+                              ws_streq(c.country, "JP/5") && c.allow_2g == 1u);
+    {
+        static const char *bad[] = { "nvram=/etc/passwd\n", "nvram=../../etc/x\n", "nvram=a b.txt\n",
+                                     "nvram=$(reboot)\n", "nvram=x;y\n", "nvram=\n",
+                                     "nvram=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt\n" };
+        uint32_t k, kept = 0;
+        for (k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
+            ws_memset(&c, 0, sizeof(c));
+            (void)ws_parse_cfg(&c, bad[k]);
+            kept += c.nvram[0] == 0;
+        }
+        chk("cfg_nvram_unsafe_ignored", kept == sizeof(bad) / sizeof(bad[0]));
+    }
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "country=J P\nallow_2g=yes\n");
+    chk("cfg_country_allow_2g_unsafe_ignored", c.country[0] == 0 && c.allow_2g == 0u);
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "country=US\ncountry=\n");
+    chk("cfg_country_empty_leaves_sony", c.country[0] == 0);
 
 }
 

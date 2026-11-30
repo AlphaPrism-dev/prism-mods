@@ -77,9 +77,16 @@ static int ff_open(const char *path, uint32_t *handle, int flags) {
     *handle = 77u;
     return 0;
 }
+static const char *g_ff_text;          /* when set, what Fsys_Read gives (A:/mods/wifisync.cfg) */
 static int ff_read(int h, void *buf, int32_t len) {
     (void)h;
     if (!g_ff_file) return -1;
+    if (g_ff_text) {
+        int32_t n = (int32_t)strlen(g_ff_text);
+        if (n > len) n = len;
+        memcpy(buf, g_ff_text, (size_t)n);
+        return n;
+    }
     if (g_ff_on_read) {
         void (*f)(void) = g_ff_on_read;
         g_ff_on_read = 0;
@@ -245,6 +252,7 @@ static void shim_maps_put(const char *extra) {
 static void fresh(void) {
     shim_reset();
     g_ff_file = 0;
+    g_ff_text = 0;
     g_ff_on_read = 0;
     g_ff_entries = g_ff_pos = g_ff_nexts = g_ff_next_ms = g_ff_next_hook = g_ff_stat_ms = 0;
     g_ff_photos = g_ff_hit_ms = 0;
@@ -1485,6 +1493,55 @@ static void t_cfg_written_whole(void) {
                                      shim_file_get("/tmp_bt/wifisync/wifisync.cfg.m") == 0);
 }
 
+/* ---- the effective cfg carries ap.sh's keys: the radio file of the
+ * profile unless wifisync.cfg names one, country, allow_2g --------------- */
+static void t_cfg_ap_keys(void) {
+    shim_file *f;
+    fresh();
+    snprintf(shim_profiles[1].nvram, sizeof(shim_profiles[1].nvram), "2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt");
+    g_ff_file = 1;
+    g_ff_text = "ssid=Cam\npsk=own-long-passphrase\n";
+    ws_cfg(1);
+    f = shim_file_get("/tmp_bt/wifisync/wifisync.cfg");
+    if (f) f->data[f->len < sizeof(f->data) ? f->len : sizeof(f->data) - 1u] = 0;
+    chk("ap_cfg_profile_radio_by_default",
+        f && strstr(f->data, "\nnvram=2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt\n") &&
+        strstr(f->data, "\ncountry=\n") && strstr(f->data, "\nallow_2g=0\n"));
+    g_ff_text = "ssid=Cam\npsk=own-long-passphrase\nnvram=high/bcm4339_H_14.txt\ncountry=JP\nallow_2g=1\n";
+    ws_cfg(1);
+    f = shim_file_get("/tmp_bt/wifisync/wifisync.cfg");
+    if (f) f->data[f->len < sizeof(f->data) ? f->len : sizeof(f->data) - 1u] = 0;
+    chk("ap_cfg_sd_keys_win", f && strstr(f->data, "\nnvram=high/bcm4339_H_14.txt\n") &&
+                              strstr(f->data, "\ncountry=JP\n") && strstr(f->data, "\nallow_2g=1\n") &&
+                              strstr(f->data, "ssid=Cam\n"));
+    g_ff_text = "nvram=../../etc/shadow\n";
+    ws_cfg(1);
+    f = shim_file_get("/tmp_bt/wifisync/wifisync.cfg");
+    if (f) f->data[f->len < sizeof(f->data) ? f->len : sizeof(f->data) - 1u] = 0;
+    chk("ap_cfg_unsafe_radio_falls_back", f && strstr(f->data, "\nnvram=2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt\n") &&
+                                          !strstr(f->data, ".."));
+}
+
+/* ---- /status reports the chosen profile, whatever the body ------------- */
+static void t_status_from_profile(void) {
+    fresh();
+    snprintf(shim_profiles[1].model, sizeof(shim_profiles[1].model), "ILCE-6400A");
+    snprintf(shim_profiles[1].target, sizeof(shim_profiles[1].target), "ilce_6400a");
+    snprintf(shim_profiles[1].build, sizeof(shim_profiles[1].build), "8.2.7.6");
+    snprintf(shim_profiles[1].firmware, sizeof(shim_profiles[1].firmware), "1.01");
+    snprintf(shim_profiles[1].id, sizeof(shim_profiles[1].id), "ilce6400a-fw101-8276");
+    shim_profiles[1].camera_id_lo = 0xF9EFu; shim_profiles[1].camera_id_hi = 0xA67Au;
+    g_ff_file = 1;
+    g_ff_text = "camera_id=a6400001\n";               /* an SD override does not win */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("status_identity_from_the_profile", shim_log_has("mod_active") &&
+        !strcmp(WS_STATE->srv.model, "ILCE-6400A") && !strcmp(WS_STATE->srv.target, "ilce_6400a") &&
+        !strcmp(WS_STATE->srv.build, "8.2.7.6") && !strcmp(WS_STATE->srv.firmware, "1.01") &&
+        !strcmp(WS_STATE->srv.profile, "ilce6400a-fw101-8276") && WS_STATE->srv.cfg.camera_id == 0xA67AF9EFu);
+}
+
 /* ---- the libraries are identified before im.elf's text is read -------- */
 static void t_hook_check_after_libraries(void) {
     fresh();
@@ -1580,7 +1637,19 @@ static void t_camera_profiles(void) {
     chk("profile_camera_ids_as_before",
         (ws_camera_profiles[0].camera_id_lo | ws_camera_profiles[0].camera_id_hi << 16) == 0xA6E41F02u &&
         (ws_camera_profiles[1].camera_id_lo | ws_camera_profiles[1].camera_id_hi << 16) == 0xA6C5B626u &&
-        (ws_camera_profiles[2].camera_id_lo | ws_camera_profiles[2].camera_id_hi << 16) == 0xA6FB59F6u);
+        (ws_camera_profiles[2].camera_id_lo | ws_camera_profiles[2].camera_id_hi << 16) == 0xA67AF9EFu);
+    /* One camera_id per profile: the phone maps it to a body. */
+    {
+        uint32_t i, k, distinct = 1;
+        for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++)
+            for (k = 0; k < i; k++)
+                if ((ws_camera_profiles[i].camera_id_lo | ws_camera_profiles[i].camera_id_hi << 16) ==
+                    (ws_camera_profiles[k].camera_id_lo | ws_camera_profiles[k].camera_id_hi << 16)) distinct = 0;
+        chk("profile_camera_ids_distinct", distinct);
+    }
+    chk("profile_radio_files", !strcmp(ws_camera_profiles[0].nvram, "high/bcm4339_H_14.txt") &&
+                               !strcmp(ws_camera_profiles[1].nvram, "high/bcm4339_H_14.txt") &&
+                               !strcmp(ws_camera_profiles[2].nvram, "high/bcm4339_H_14.txt"));
     chk("profile_body_codes", ws_camera_profiles[0].body_code == 38111u && ws_camera_profiles[1].body_code == 38111u &&
                               ws_camera_profiles[2].body_code == 38117u);
     chk("profile_pick_by_fingerprint",
@@ -1819,6 +1888,8 @@ int shim_run_all(void) {
     t_ap_logs_capped();
     t_cfg_written_whole();
     t_hook_check_after_libraries();
+    t_cfg_ap_keys();
+    t_status_from_profile();
     t_camera_profiles();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
