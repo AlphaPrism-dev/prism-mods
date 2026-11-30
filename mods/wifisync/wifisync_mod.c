@@ -69,6 +69,9 @@
 #define SYS_kill        37
 #define SYS_setpgid     57
 #define SYS_sched_setscheduler 156
+#define SYS_sched_getscheduler 157
+#define SYS_sched_getparam     155
+#define SYS_setpriority 97
 #define SYS_lseek       19
 #define SYS_ioctl       54
 #define SYS_chmod       15
@@ -273,6 +276,12 @@ static uint32_t platform_now_cb(void *ctx) { (void)ctx; return platform_now(); }
 
 static void log_ring_push(const char *msg, uint32_t value);   /* after WS_STATE below */
 
+/* wifisync.log (tmpfs) stops growing near 64 KiB: one "log_full" line, then
+ * nothing more until the file is removed. The RAM ring (/log) keeps going. */
+#define WS_LOG_FILE_MAX  65536u
+#define WS_LOG_FILE_STOP (WS_LOG_FILE_MAX - 128u)
+static uint32_t *log_full_said(void);   /* in the mod state, defined below it */
+
 static void platform_log_raw(const char *msg, uint32_t value) {
     char line[96];
     uint32_t i = 0, v = value;
@@ -288,7 +297,16 @@ static void platform_log_raw(const char *msg, uint32_t value) {
     line[i++] = '\n';
     fd = ml_open("/tmp_bt/mods/wifisync.log", O_WR_APPEND);
     if (fd < 0) return;
-    (void)ml_write_all(fd, line, i);
+    {
+        int size = sc3(SYS_lseek, fd, 0, 2 /* SEEK_END */);
+        if (size >= 0 && (uint32_t)size >= WS_LOG_FILE_STOP) {
+            if (!*log_full_said()) (void)ml_write_all(fd, "log_full 0\n", 11u);
+            *log_full_said() = 1;
+        } else {
+            (void)ml_write_all(fd, line, i);
+            *log_full_said() = 0;
+        }
+    }
     ml_close(fd);
 }
 
@@ -335,6 +353,7 @@ struct ws_mod_state {
      * that worker sees session 0 and ends at its next stop check. */
     volatile uint32_t session;
     uint32_t   saved_ack;
+    uint32_t   log_full_said;       /* "log_full" written to wifisync.log */
     uint32_t   saved_acks;          /* srv.acks when state was last saved */
     uint32_t   ap_up;
     uint32_t   standby_deep;
@@ -347,6 +366,8 @@ struct ws_mod_state {
 
 #define WS_STATE ((struct ws_mod_state *)__smod_bss)
 #define WS_BSS_MAGIC 0x53595357u   /* "WSYS" */
+
+static uint32_t *log_full_said(void) { return &WS_STATE->log_full_said; }
 
 static void log_ring_push(const char *msg, uint32_t value) {
     ws_log_push(&WS_STATE->srv, platform_now(), msg, value);
@@ -1157,6 +1178,16 @@ static int sock_send(void *ctx, const void *buf, uint32_t len) {
     return 0;
 }
 
+/* ws_conn.gone: the client hung up (a poll that does not wait). */
+static int sock_gone(void *ctx) {
+    struct pollfd_ p;
+    p.fd = (int)(uint32_t)ctx;
+    p.events = (short)0x2000;          /* POLLRDHUP */
+    p.revents = 0;
+    if (sc3(SYS_poll, (int)&p, 1, 0) <= 0) return 0;
+    return (p.revents & (0x0008 /*POLLERR*/ | 0x0010 /*POLLHUP*/ | 0x0020 /*POLLNVAL*/ | 0x2000)) ? 1 : 0;
+}
+
 static int sock_wait(void *ctx, uint32_t timeout_ms) {
     struct pollfd_ p;
     p.fd = (int)(uint32_t)ctx;
@@ -1293,6 +1324,25 @@ static void ws_worker(void) {
     (void)sc3(SYS_prctl, 15 /*PR_SET_NAME*/, (int)"wifisync", 0);   /* this thread only */
     worker_mark((uint32_t)sc3(224 /*SYS_gettid*/, 0, 0, 0));
     platform_log("worker_start", 0);
+    {
+        /* The worker is cloned from the camera's menu thread and inherits its
+         * scheduling class. A real-time worker doing long Fsys reads can
+         * starve the Wi-Fi driver's threads (bcmdhd SDIO/DPC). Record the
+         * inherited class first, then run as a normal task (SCHED_OTHER,
+         * nice 0), as the ap.sh child already does. */
+        int prm = 0;                                    /* struct sched_param */
+        int pol = sc3(SYS_sched_getscheduler, 0, 0, 0);
+        (void)sc3(SYS_sched_getparam, 0, (int)&prm, 0);
+        WS_STATE->srv.worker_policy_was = (uint32_t)pol;
+        WS_STATE->srv.worker_prio_was = (uint32_t)prm;
+        platform_log("worker_sched", (uint32_t)pol);
+        platform_log("worker_sched_prio", (uint32_t)prm);
+        prm = 0;
+        (void)sc3(SYS_sched_setscheduler, 0, 0 /* SCHED_OTHER */, (int)&prm);
+        (void)sc3(SYS_setpriority, 0 /* PRIO_PROCESS: this thread */, 0, 0);
+        WS_STATE->srv.worker_policy = (uint32_t)sc3(SYS_sched_getscheduler, 0, 0, 0);
+        platform_log("worker_sched_now", WS_STATE->srv.worker_policy);
+    }
     while (!WS_STATE->stop_flag && session && WS_STATE->session == session) {
         uint32_t beat = platform_now();
         WS_STATE->srv.worker_beat_ms = beat - WS_STATE->srv.start_ms;
@@ -1335,6 +1385,7 @@ static void ws_worker(void) {
                 k.send = sock_send;
                 k.wait = sock_wait;
                 k.idle = sock_idle;
+                k.gone = sock_gone;
                 (void)ws_http_serve(&WS_STATE->srv, &k);
                 ml_close(fd);
             }

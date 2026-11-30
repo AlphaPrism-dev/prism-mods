@@ -141,6 +141,21 @@ static int sc_send(void *ctx, const void *buf, uint32_t len) {
     return 0;
 }
 
+/* ws_conn.gone: the client hung up (a poll that does not wait). */
+static int sc_gone(void *ctx) {
+    sock_conn *c = (sock_conn *)ctx;
+    struct pollfd p;
+    short ev = 0;
+#ifdef __linux__
+    ev = 0x2000;                       /* POLLRDHUP */
+#endif
+    p.fd = c->fd;
+    p.events = ev;
+    p.revents = 0;
+    if (poll(&p, 1, 0) <= 0) return 0;
+    return (p.revents & (POLLHUP | POLLERR | POLLNVAL | ev)) ? 1 : 0;
+}
+
 static int sc_wait(void *ctx, uint32_t timeout_ms) {
     sock_conn *c = (sock_conn *)ctx;
     struct pollfd p;
@@ -431,6 +446,7 @@ int main(int argc, char **argv) {
                 k.send = sc_send;
                 k.wait = sc_wait;
                 k.idle = idle_cb;
+                k.gone = sc_gone;
                 (void)ws_http_serve(&g_srv, &k);
                 close(fd);
             }
