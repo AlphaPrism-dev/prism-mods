@@ -19,8 +19,12 @@
  *
  * ON : ORIL build header; slot 63 must point at the record; FNV-1a of words 0..87 and 96..104 must
  *      equal the retail record; words 88..95 must be all stock (then written) or all ours (no-op).
- * OFF: words 88..95 back to stock only if they are still ours; anything else is left alone.
- * Read-back of every write; rollback to stock on a write error. Log: /tmp_bt/mods/slog3_ext.log
+ * OFF: words 88..95 back to stock only if each is still stock or ours (this also undoes a partial
+ *      application); anything else is left alone.
+ * Read-back of every write; on a write error every top word is written back to stock and read back:
+ * "st=write_err rb=stock" only when all eight read back stock, else "st=write_err rb=fail"
+ * (error code 8; the record is left mixed and ON refuses it, OFF retries it).
+ * Log: /tmp_bt/mods/slog3_ext.log
  */
 #include <stdint.h>
 
@@ -121,7 +125,7 @@ static void apply(int enable, int reason) {
         else if (!(pg = map_page(fd, rec_pa, 3))) code = 1u;
     }
     volatile uint32_t *w = (volatile uint32_t *)(pg + (rec_pa & 0xfffu));
-    uint32_t state = 0u; /* 1 stock top, 2 ours, 3 other */
+    uint32_t state = 0u; /* 1 stock top, 2 ours, 3 other, 4 each word stock or ours (partial) */
     if (!code) {
         uint32_t h = 0x811C9DC5u;
         for (uint32_t i = 0; i < 105u; i++) {
@@ -130,14 +134,15 @@ static void apply(int enable, int reason) {
             for (uint32_t k = 0; k < 4u; k++) { h ^= (v >> (8u * k)) & 0xffu; h *= 0x01000193u; }
         }
         if (h != REC_FNV_EXP) code = 5u;
-        int all_stock = 1, all_ours = 1;
+        int all_stock = 1, all_ours = 1, all_known = 1;
         for (uint32_t i = 0; i < 8u; i++) {
             uint32_t v = w[88u + i];
             if (v != STOCK_TOP) all_stock = 0;
             if (v != ((uint32_t)ext_codes[i] << 6)) all_ours = 0;
+            if (v != STOCK_TOP && v != ((uint32_t)ext_codes[i] << 6)) all_known = 0;
         }
-        state = all_stock ? 1u : all_ours ? 2u : 3u;
-        if (!code && state == 3u) code = 6u;
+        state = all_stock ? 1u : all_ours ? 2u : all_known ? 4u : 3u;
+        if (!code && (state == 3u || (enable && state == 4u))) code = 6u;
     }
     lb_str(&l, " top=");
     lb_hex(&l, pg ? w[95] : 0u);
@@ -151,8 +156,8 @@ static void apply(int enable, int reason) {
         return;
     }
     uint32_t written = 0u;
-    int err = 0;
-    if ((enable && state == 1u) || (!enable && state == 2u)) {
+    int err = 0, rb_ok = 1;
+    if ((enable && state == 1u) || (!enable && (state == 2u || state == 4u))) {
         for (uint32_t i = 0; i < 8u; i++) {
             uint32_t want = enable ? ((uint32_t)ext_codes[i] << 6) : STOCK_TOP;
             w[88u + i] = want;
@@ -163,6 +168,8 @@ static void apply(int enable, int reason) {
         if (err) {
             for (uint32_t i = 0; i < 8u; i++) w[88u + i] = STOCK_TOP;
             __asm__ volatile("dsb sy" ::: "memory");
+            for (uint32_t i = 0; i < 8u; i++)
+                if (w[88u + i] != STOCK_TOP) rb_ok = 0;
         }
     }
     uint32_t top = w[95];
@@ -170,8 +177,8 @@ static void apply(int enable, int reason) {
     sc3(6 /* close */, fd, 0, 0);
     s->apply_count++;
     s->active = (!err && enable) ? 1u : 0u;
-    s->last_error_code = err ? 7u : 0u;
-    lb_str(&l, err ? " st=write_err rb=stock w=" : " st=ok w=");
+    s->last_error_code = !err ? 0u : rb_ok ? 7u : 8u;
+    lb_str(&l, !err ? " st=ok w=" : rb_ok ? " st=write_err rb=stock w=" : " st=write_err rb=fail w=");
     lb_hex(&l, written);
     lb_str(&l, " now=");
     lb_hex(&l, top);
