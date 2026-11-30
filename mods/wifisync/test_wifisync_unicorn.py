@@ -609,8 +609,16 @@ def check_profiles_against_firmware(vals: list[dict], rel: list[int], ref_lo: in
             pick = run_mod_fn("camera_profile_pick", prints + [body], [])
             check(f"profile_{pid}:mod_picks_it_from_its_libraries_and_body", pick == n + 1 and body > 0,
                   f"pick {pick}, body {body}")
-            other = [run_mod_fn("camera_profile_pick", prints + [b], []) for b in (0, body + 4, 38115)]
-            check(f"profile_{pid}:mod_refuses_its_libraries_on_another_body", other == [0, 0, 0], str(other))
+            # On another body these libraries pick that body's own profile with the same
+            # fingerprints (the ILCE-6100 one for the ILCE-6400 8.2.6.0's), or none.
+            bodies = (0, body + 4, 38115 if body != 38115 else 38111)
+            twin = {int(r["identity"]["system_version"].split("_", 1)[0]): i + 1
+                    for i, r in reversed(list(enumerate(raw)))
+                    if [r["files"]["libInfraFsys.so"]["size"], int(r["files"]["libInfraFsys.so"]["fnv1a32_first_4096"], 16),
+                        r["files"]["libmpr.so"]["size"], int(r["files"]["libmpr.so"]["fnv1a32_first_4096"], 16)] == prints}
+            other = [run_mod_fn("camera_profile_pick", prints + [b], []) for b in bodies]
+            check(f"profile_{pid}:mod_refuses_its_libraries_on_another_body",
+                  other == [twin.get(b, 0) for b in bodies], f"{other} for bodies {list(bodies)}")
             entry = table + n * PROFILE_BYTES
             tramp = (MOD_BASE + tr[n]["entry"]) | 1
 
@@ -693,7 +701,8 @@ def check_profiles_against_firmware(vals: list[dict], rel: list[int], ref_lo: in
             refused.append(mod_ranges_match(im_loads_of(bytes(data)), n) == 0)
         check(f"profile_{pid}_suspend:mod_refuses_a_changed_byte_in_each_range", all(refused), str(refused))
     # A firmware folder of another body whose libraries have a profile's fingerprint (the
-    # ILCE-6100 8.2.6.0 has the ILCE-6400 8.2.6.0's): the mod picks no profile there.
+    # ILCE-6100 8.2.6.0 has the ILCE-6400 8.2.6.0's): the mod does not pick that profile there
+    # (its own body's profile, or none).
     from tools.wifisync_hook_profile import body_code_of, library_print
     for d in firmware_dirs():
         f = firmware_files(d)

@@ -1604,12 +1604,28 @@ static int step_is(uint32_t k, uint32_t w0, uint32_t w1, uint32_t w2) {
 static int site_is_orig(void) {
     return !memcmp(shim_mpr_lib + SHIM_CAPTURE_OFF, ws_con_put_orig, sizeof(ws_con_put_orig));
 }
+/* A profile of the generated table by its id, or 0. */
+static const ws_camera_profile *profile_by_id(const char *id) {
+    uint32_t i;
+    for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++)
+        if (!strcmp(ws_camera_profiles[i].id, id)) return &ws_camera_profiles[i];
+    return 0;
+}
+static uint32_t camera_id_of(const ws_camera_profile *c) {
+    return c ? (c->camera_id_lo | c->camera_id_hi << 16) : 0u;
+}
 static void t_camera_profiles(void) {
     uint32_t i, k, base = (uint32_t)(uintptr_t)shim_fsys_lib;
+    const ws_camera_profile *p8257 = profile_by_id("ilce6400-fw200-8257");
+    const ws_camera_profile *p8260 = profile_by_id("ilce6400-fw200-8260");
+    const ws_camera_profile *p6400a = profile_by_id("ilce6400a-fw101-8276");
+    const ws_camera_profile *p6100 = profile_by_id("ilce6100-fwunk-8260");
+    const ws_camera_profile *p7rm3a = profile_by_id("ilce7rm3a-fwunk-8260");
     int ok;
-    /* The generated table: three bodies and builds, every capture site the
-     * 12 bytes the trampolines replay, ids unique, fingerprints distinct. */
-    ok = WS_CAMERA_PROFILE_COUNT == 3u;
+    /* The generated table: five bodies and builds, every capture site the
+     * 12 bytes the trampolines replay, ids unique, and no two profiles with
+     * the same fingerprints on the same body. */
+    ok = WS_CAMERA_PROFILE_COUNT == 5u;
     for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
         const ws_camera_profile *c = &ws_camera_profiles[i];
         uint32_t h = fnv_bytes(ws_con_put_orig, sizeof(ws_con_put_orig));
@@ -1618,40 +1634,55 @@ static void t_camera_profiles(void) {
         for (k = 0; k < i; k++)
             ok = ok && strcmp(c->id, ws_camera_profiles[k].id) &&
                  (c->mpr.len != ws_camera_profiles[k].mpr.len || c->fsys.len != ws_camera_profiles[k].fsys.len ||
-                  c->mpr.fnv_lo != ws_camera_profiles[k].mpr.fnv_lo || c->fsys.fnv_lo != ws_camera_profiles[k].fsys.fnv_lo);
+                  c->mpr.fnv_lo != ws_camera_profiles[k].mpr.fnv_lo || c->fsys.fnv_lo != ws_camera_profiles[k].fsys.fnv_lo ||
+                  c->body_code != ws_camera_profiles[k].body_code);
     }
-    chk("profile_table_three_builds_one_trampoline_shape", ok && g_profile_8257_found);
-    chk("profile_ids_of_the_three_builds",
-        !strcmp(ws_camera_profiles[0].id, "ilce6400-fw200-8257") &&
-        !strcmp(ws_camera_profiles[1].id, "ilce6400-fw200-8260") &&
-        !strcmp(ws_camera_profiles[2].id, "ilce6400a-fw101-8276") &&
-        ws_camera_profiles[0].has_suspend == 1u && ws_camera_profiles[1].has_suspend == 1u &&
-        ws_camera_profiles[2].has_suspend == 1u);
-    /* The camera_id each single-build package derived: 0xA64 | libInfraFsys FNV. */
+    chk("profile_table_five_builds_one_trampoline_shape", ok && g_profile_8257_found);
+    chk("profile_ids_of_the_five_builds",
+        p8257 && p8260 && p6400a && p6100 && p7rm3a &&
+        p8257->has_suspend == 1u && p8260->has_suspend == 1u && p6400a->has_suspend == 1u &&
+        p6100->has_suspend == 1u && p7rm3a->has_suspend == 1u);
+    /* The ILCE-6400 8.2.6.0 im.elf (8.2.5.7's section, its own id) is also the
+     * ILCE-6100 and ILCE-7RM3A one. */
     chk("profile_8260_suspend_section_is_8257s_with_its_own_id",
-        !memcmp(ws_camera_profiles[0].suspend.range, ws_camera_profiles[1].suspend.range,
-                sizeof(ws_camera_profiles[0].suspend.range)) &&
-        ws_camera_profiles[0].suspend.open_got == ws_camera_profiles[1].suspend.open_got &&
-        ws_camera_profiles[0].suspend.close_got == ws_camera_profiles[1].suspend.close_got &&
-        (ws_camera_profiles[1].suspend.id_lo | ws_camera_profiles[1].suspend.id_hi << 16) == 0xAB7EED01u);
+        p8257 && p8260 &&
+        !memcmp(p8257->suspend.range, p8260->suspend.range, sizeof(p8257->suspend.range)) &&
+        p8257->suspend.open_got == p8260->suspend.open_got &&
+        p8257->suspend.close_got == p8260->suspend.close_got &&
+        (p8260->suspend.id_lo | p8260->suspend.id_hi << 16) == 0xAB7EED01u);
+    chk("profile_6100_and_7rm3a_suspend_section_is_8260s",
+        p8260 && p6100 && p7rm3a &&
+        !memcmp(&p6100->suspend, &p8260->suspend, sizeof(p8260->suspend)) &&
+        !memcmp(&p7rm3a->suspend, &p8260->suspend, sizeof(p8260->suspend)));
+    /* camera_id: the ILCE-6400 keeps the value its single-build packages
+     * derived (0xA64 | libInfraFsys FNV); another body mixes its body code in,
+     * so the ILCE-6100 and ILCE-7RM3A (the 8.2.6.0 libInfraFsys.so) differ. */
     chk("profile_camera_ids_as_before",
-        (ws_camera_profiles[0].camera_id_lo | ws_camera_profiles[0].camera_id_hi << 16) == 0xA6E41F02u &&
-        (ws_camera_profiles[1].camera_id_lo | ws_camera_profiles[1].camera_id_hi << 16) == 0xA6C5B626u &&
-        (ws_camera_profiles[2].camera_id_lo | ws_camera_profiles[2].camera_id_hi << 16) == 0xA67AF9EFu);
+        camera_id_of(p8257) == 0xA6E41F02u && camera_id_of(p8260) == 0xA6C5B626u &&
+        camera_id_of(p6400a) == 0xA67AF9EFu && camera_id_of(p6100) == 0xA6442AD5u &&
+        camera_id_of(p7rm3a) == 0xA6E7A869u);
     /* One camera_id per profile: the phone maps it to a body. */
     {
-        uint32_t i, k, distinct = 1;
-        for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++)
+        uint32_t distinct = 1, radio = 1;
+        for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
             for (k = 0; k < i; k++)
-                if ((ws_camera_profiles[i].camera_id_lo | ws_camera_profiles[i].camera_id_hi << 16) ==
-                    (ws_camera_profiles[k].camera_id_lo | ws_camera_profiles[k].camera_id_hi << 16)) distinct = 0;
+                if (camera_id_of(&ws_camera_profiles[i]) == camera_id_of(&ws_camera_profiles[k])) distinct = 0;
+            if (strcmp(ws_camera_profiles[i].nvram, "high/bcm4339_H_14.txt")) radio = 0;
+        }
         chk("profile_camera_ids_distinct", distinct);
+        chk("profile_radio_files", radio);
     }
-    chk("profile_radio_files", !strcmp(ws_camera_profiles[0].nvram, "high/bcm4339_H_14.txt") &&
-                               !strcmp(ws_camera_profiles[1].nvram, "high/bcm4339_H_14.txt") &&
-                               !strcmp(ws_camera_profiles[2].nvram, "high/bcm4339_H_14.txt"));
-    chk("profile_body_codes", ws_camera_profiles[0].body_code == 38111u && ws_camera_profiles[1].body_code == 38111u &&
-                              ws_camera_profiles[2].body_code == 38117u);
+    chk("profile_body_codes", p8257 && p8260 && p6400a && p6100 && p7rm3a &&
+                              p8257->body_code == 38111u && p8260->body_code == 38111u &&
+                              p6400a->body_code == 38117u && p6100->body_code == 38115u &&
+                              p7rm3a->body_code == 37161u);
+    /* The ILCE-6100 has the ILCE-6400 8.2.6.0 fingerprints: only its body code
+     * tells them apart (the Unicorn suite runs the mod's pick on this table). */
+    chk("profile_6100_shares_8260s_fingerprints",
+        p8260 && p6100 && p6100->mpr.len == p8260->mpr.len && p6100->fsys.len == p8260->fsys.len &&
+        p6100->mpr.fnv_lo == p8260->mpr.fnv_lo && p6100->mpr.fnv_hi == p8260->mpr.fnv_hi &&
+        p6100->fsys.fnv_lo == p8260->fsys.fnv_lo && p6100->fsys.fnv_hi == p8260->fsys.fnv_hi &&
+        p6100->body_code != p8260->body_code);
     chk("profile_pick_by_fingerprint",
         camera_profile_pick(411548u, 0x61E41F02u, 12740352u, 0x7A4ED0D1u, 38111u) == 0u /* the shim's table */ &&
         camera_profile_pick(SHIM_LIB_LEN, fnv_bytes(g_lib_text[0], 4096u),
