@@ -228,13 +228,13 @@ static uint32_t file_len(const char *path) {
 }
 
 /* /tmp_bt is a 1 MiB tmpfs shared with Sony: the logs the AP writes there
- * (ap.sh's ap.log, wpa_supplicant's wpa.log) are emptied once past 64 KiB.
+ * (ap.sh's ap.log, wpa_supplicant's wpa.log) are emptied once past 32 KiB.
  * Their writers append (O_APPEND), so they go on at the new end. No fork. */
 #ifndef WS_AP_LOG_MAX                      /* the host shim's files are small */
-#define WS_AP_LOG_MAX 65536u
+#define WS_AP_LOG_MAX 32768u
 #endif
 static void ap_log_cap(const char *path) {
-    static const char note[] = "[wifisync] log emptied at 64 KiB\n";
+    static const char note[] = "[wifisync] log emptied at 32 KiB\n";
     if (file_len(path) > WS_AP_LOG_MAX) {
         int fd = ml_open(path, O_WR_TRUNC);
         if (fd >= 0) {
