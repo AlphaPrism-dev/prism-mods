@@ -8,6 +8,8 @@ embeds, then runs the real protocol matrix over TCP:
   * full download with size/CRC-32/SHA-256 agreement
   * interrupted transfer resumed with `Range: bytes=<offset>-`
   * POST /ack watermark, duplicate ack, 409 on a wrong size
+  * per-file acks: a newer photo acked first does not pass older pending
+    ones; holes, OFF/ON with holes, ack_mode/acked_ahead/ring_free in /status
   * /events long-poll wake on a new photo (and the head advancing)
   * a .ARW written after its sibling .JPG was queued supersedes the JPG
   * 15-photo mixed burst, no duplicates, every file bit-identical
@@ -312,6 +314,7 @@ def main() -> int:
 
         log.flush()
         run_backfill(server_exe)
+        run_per_file(server_exe)
         run_all_delivered(server_exe)
         run_legacy_state(server_exe)
         run_preview(server_exe)
@@ -397,9 +400,9 @@ def run_backfill(server_exe: Path) -> None:
     seq 4-7 are still pending: this is what the Android app does when its
     stored watermark is ahead of the camera's (camera_id is constant and seq
     restarts at 1 in every camera session), and what a newest-first client
-    would do. /ack moves the watermark past 4-7 (unchanged behaviour). The
-    phone then acknowledges seq 5 too (a duplicate answer). The OFF/ON must
-    bring back 4, 6 and 7, and not 1-3, 5 or 8."""
+    would do. Acks are per file: the watermark stays at 3. The phone then
+    acknowledges seq 5 too (a normal ack). The OFF/ON must bring back 4, 6
+    and 7, and not 1-3, 5 or 8."""
     tmp = Path(tempfile.mkdtemp(prefix="wifisync-b17-"))
     card, state = tmp / "card", tmp / "state"
     card.mkdir()
@@ -413,11 +416,11 @@ def run_backfill(server_exe: Path) -> None:
               repr(sorted(run1)))
         for i in (1, 2, 3, 8):
             res = _ack_file(srv, run1[f"DSC0{i:04d}.JPG"], photos[i])
-        check("b17_late_ack_moves_watermark", res["ack"] == run1["DSC00008.JPG"], repr(res))
-        # seq 5 was passed by the watermark without its own ack; the phone
-        # then acknowledges it (duplicate answer), so it counts as delivered.
+        check("b17_late_ack_keeps_watermark", res["ack"] == run1["DSC00003.JPG"], repr(res))
+        # seq 5 is still pending (per-file acks do not pass it): a normal ack.
         res = _ack_file(srv, run1["DSC00005.JPG"], photos[5])
-        check("b17_passed_seq_ack_is_duplicate", res.get("duplicate") is True, repr(res))
+        check("b17_older_seq_ack_recorded", res.get("duplicate") is None and
+              res["ack"] == run1["DSC00003.JPG"], repr(res))
         srv.stop()                                             # OFF
         photos[13] = make_photo(card, 13, "JPG", 3013)         # shot while OFF
         srv.start()                                            # ON
@@ -431,6 +434,68 @@ def run_backfill(server_exe: Path) -> None:
         photos[14] = make_photo(card, 14, "JPG", 3014)         # shot after ON
         check("b17_new_shot_after_on", bool(wait_until(
             lambda: "DSC00014.JPG" in srv.names(), timeout=15)))
+    finally:
+        srv.close()
+
+
+def _fetch_file(port: int, seq: int) -> tuple[int, bytes]:
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request("GET", f"/file/{seq}")
+    r = c.getresponse()
+    body = r.read()
+    c.close()
+    return r.status, body
+
+
+def run_per_file(server_exe: Path) -> None:
+    """Per-file acks over TCP with real files, as a priority-lane client
+    would use them: the newest photo first, then holes filled, then an
+    OFF/ON with holes still open."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-perfile-"))
+    card, state = tmp / "card", tmp / "state"
+    card.mkdir()
+    state.mkdir()
+    photos = {i: make_photo(card, i, "JPG", 3000 + i) for i in range(1, 13)}
+    srv = HostServer(server_exe, card, OUT / "server-perfile.log", "--camera-cfg", "--state-dir", str(state))
+    try:
+        srv.start()
+        run1 = srv.settled_manifest()
+        seq = {int(n[4:8]): s for n, s in run1.items()}
+        st = srv.json("/status")
+        check("pf_status_ack_mode", st.get("ack_mode") == "per_file" and st.get("acked_ahead") == 0 and
+              st.get("ring_free") == 1024 - 12, repr(st))
+        # The newest photo first: fetched, verified, acked; the watermark stays.
+        code, body = _fetch_file(srv.port, seq[12])
+        check("pf_newest_file_bytes", code == 200 and body == photos[12].read_bytes(), str(code))
+        res = _ack_file(srv, seq[12], photos[12])
+        check("pf_newest_ack_keeps_watermark", res["ack"] == 0 and res.get("duplicate") is None, repr(res))
+        names = set(srv.names())
+        check("pf_acked_ahead_not_listed", "DSC00012.JPG" not in names and "DSC00001.JPG" in names and
+              len(names) == 11, repr(sorted(names)))
+        check("pf_acked_ahead_file_404", _fetch_file(srv.port, seq[12])[0] == 404)
+        res = _ack_file(srv, seq[12], photos[12])
+        check("pf_repeat_ack_duplicate", res.get("duplicate") is True and res["ack"] == 0, repr(res))
+        st = srv.json("/status")
+        check("pf_status_acked_ahead", st["acked_ahead"] == 1 and st["queue_len"] == 12 and
+              st["ack"] == 0, repr(st))
+        # Holes: 10 and 5 acked; filling 1 moves the watermark to 1 only.
+        for i in (10, 5, 1):
+            res = _ack_file(srv, seq[i], photos[i])
+        check("pf_fill_bottom_moves_to_next_hole", res["ack"] == seq[1], repr(res))
+        srv.stop()                                             # OFF with holes 2-4, 6-9, 11
+        srv.start()                                            # ON
+        run2 = srv.settled_manifest()
+        got = sorted(int(n[4:8]) for n in run2)
+        check("pf_off_on_holes_requeued", got == [2, 3, 4, 6, 7, 8, 9, 11], repr(got))
+        check("pf_off_on_seq_after_acked", min(run2.values()) > seq[12], repr(sorted(run2.values())))
+        # An old client from here: in order, every ack moves the watermark.
+        acks = []
+        for name, s2 in sorted(run2.items(), key=lambda kv: kv[1]):
+            acks.append(_ack_file(srv, s2, photos[int(name[4:8])])["ack"])
+        check("pf_in_order_after_on", acks == sorted(run2.values()), repr(acks))
+        st = srv.json("/status")
+        check("pf_drained", st["queue_len"] == 0 and st["acked_ahead"] == 0 and st["ring_free"] == 1024,
+              repr(st))
     finally:
         srv.close()
 
