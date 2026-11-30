@@ -197,7 +197,8 @@ typedef struct ws_server {
     uint8_t     discovering;         /* 1 while the bounded first sweep is running */
     uint8_t     window_added;        /* 1 when the current window saw an existing photo
                                       * (queued, or already delivered) */
-    uint8_t     pad2[2];
+    uint8_t     floor_set;           /* 1 once sweep_floor holds this ON's floor */
+    uint8_t     pad2[1];
     uint32_t    boot_id;
     char        fw[24];              /* firmware/kernel identity string */
     /* The camera this package was built for, set by the adapter (empty on
@@ -212,6 +213,12 @@ typedef struct ws_server {
     uint8_t     present[WS_DELIVERED_BYTES];  /* stems the listing found, up to present_hi */
     uint32_t    refused_index;       /* backfill cursor: next stem the full queue refused,
                                       * walked behind next_index as room appears (0 = none) */
+    uint32_t    verify_index;        /* after a listing of WS_LIST_VERIFY_MIN entries or more:
+                                      * next stem up to present_hi it did not name, probed once,
+                                      * after everything else (0 = none) */
+    uint32_t    sweep_floor;         /* acked_index when this ON's first sweep began: acks
+                                      * during the sweep do not raise it (the delivered
+                                      * bitmap already names what they acknowledged) */
     uint32_t    previews_served;
     uint8_t     delivered[WS_DELIVERED_BYTES];  /* stems acknowledged this camera session */
     uint32_t    pace_ms;             /* clock at the last pause of a long file loop */
@@ -332,6 +339,12 @@ typedef struct ws_dir_ops {
 #define WS_PLAN_FALLBACK   1   /* it held none: the newest DCF folder (with photos) is used */
 #define WS_PLAN_NO_PHOTO   2   /* listing worked, no photo anywhere: tiny first sweep */
 #define WS_PLAN_NO_LISTING (-1)  /* nothing could be listed: the caller caps the blind sweep */
+/* A listing that looked at this many entries or more is checked afterwards:
+ * every stem up to its highest that it did not name is probed once, behind
+ * all other work. An emulated Fsys was seen to end a listing after 1,024
+ * entries (one 32 KiB FAT directory cluster) and the camera's own limit, if
+ * any, is not known; below this size the listing is trusted. */
+#define WS_LIST_VERIFY_MIN 1000u
 /* Folder mode at ON (after ws_init): list cfg.dcim_dir and mark the stems
  * that have a .JPG or .ARW. When it holds none (empty or missing), switch
  * cfg.dcim_dir to the newest DCF folder and list that. The first sweep then

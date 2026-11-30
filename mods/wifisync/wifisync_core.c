@@ -453,7 +453,7 @@ static int dcf_name(const char *name, uint32_t *index, char prefix[5]) {
 
 typedef struct plan_acc {
     ws_server *s;
-    uint32_t n, lo, hi;
+    uint32_t n, lo, hi, seen;
     char prefix[5];
 } plan_acc;
 
@@ -461,6 +461,7 @@ static void plan_each(void *arg, const char *name) {
     plan_acc *a = (plan_acc *)arg;
     uint32_t idx;
     char pfx[5];
+    a->seen++;
     if (!dcf_name(name, &idx, pfx)) return;
     a->s->present[idx >> 3] = (uint8_t)(a->s->present[idx >> 3] | (1u << (idx & 7u)));
     a->n++;
@@ -503,6 +504,7 @@ int ws_folder_plan(ws_server *s, const ws_dir_ops *ops, uint32_t *files) {
     s->cfg.discover_span = a.hi - a.lo + 1u;
     s->present_hi = a.hi;
     s->watch_index = (a.hi < 9999u) ? a.hi + 1u : 0u;
+    s->verify_index = (a.seen >= WS_LIST_VERIFY_MIN) ? 1u : 0u;
     *files = a.n;
     return plan;
 abandoned:
@@ -592,9 +594,9 @@ static int probe_file(ws_server *s, uint32_t index, uint8_t ext,
 
 /* Smart Single-Best: for one stem, .ARW wins whenever both exist; a lone .JPG
  * is sent as .JPG; a lone .ARW is sent as .ARW. Returns PICK_* or -1.
- * use_floor 0 skips the acked_index floor (the delivered bitmap still
- * applies): for the backfill walk, see ws_scan. */
-static int smart_pick_in(ws_server *s, uint32_t index, int use_floor) {
+ * Stems up to `floor` count as known (0: no floor; the delivered bitmap
+ * applies in every case): see ws_scan for which floor each walk uses. */
+static int smart_pick_in(ws_server *s, uint32_t index, uint32_t floor) {
     uint32_t arw_size = 0, arw_mtime = 0, jpg_size = 0, jpg_mtime = 0;
     int has_arw, has_jpg;
     char name[WS_NAME_MAX];
@@ -610,7 +612,7 @@ static int smart_pick_in(ws_server *s, uint32_t index, int use_floor) {
     } else {
         ext = WS_EXT_JPG; size = jpg_size; mtime = jpg_mtime;
     }
-    if ((use_floor && s->acked_index && index <= s->acked_index) || ws_delivered_test(s, index))
+    if (index <= floor || ws_delivered_test(s, index))
         return PICK_KNOWN;
     if (build_name_with_prefix(s->cfg.prefix, index, ext, name) != 0) return -1;
     if (ws_queue_push(s, index, ext, name, size, mtime) != 0u) {
@@ -622,7 +624,7 @@ static int smart_pick_in(ws_server *s, uint32_t index, int use_floor) {
 }
 
 static int smart_pick(ws_server *s, uint32_t index) {
-    return smart_pick_in(s, index, 1);
+    return smart_pick_in(s, index, s->acked_index);
 }
 
 int ws_scan(ws_server *s) {
@@ -640,6 +642,10 @@ int ws_scan(ws_server *s) {
         s->miss_run = 0;
         s->refused_index = 0;
         s->last_scan_ms = 0;
+        if (!s->floor_set) {
+            s->sweep_floor = s->acked_index;
+            s->floor_set = 1;
+        }
     }
     /* Burst quiet window: while the camera is writing, the SD card keeps its
      * full bandwidth and a half-written file is never enqueued. Nothing is
@@ -666,7 +672,7 @@ int ws_scan(ws_server *s) {
             if (wstop > 10000u) wstop = 10000u;
             for (p = s->watch_index; p < wstop && budget; p++) {
                 budget--;
-                r = smart_pick(s, p);
+                r = smart_pick_in(s, p, s->sweep_floor);
                 if (r == PICK_NO_ROOM) break;
                 if (r == PICK_QUEUED || r == PICK_KNOWN) {
                     if (r == PICK_QUEUED) added++;
@@ -684,7 +690,11 @@ int ws_scan(ws_server *s) {
             }
             budget--;
             if (cb_stop(s)) break;
-            r = smart_pick(s, i);
+            /* The floor of this ON, not the live one: the phone acks the
+             * window's photos above the sweep while it runs, and a floor
+             * raised past stems not reached yet would skip them for the
+             * session (the delivered bitmap names what was acked). */
+            r = smart_pick_in(s, i, s->sweep_floor);
             if (r == PICK_QUEUED || r == PICK_KNOWN || r == PICK_NO_ROOM) {
                 if (r == PICK_QUEUED) added++;
                 if (r == PICK_NO_ROOM && !s->refused_index) s->refused_index = i;
@@ -769,6 +779,24 @@ int ws_scan(ws_server *s) {
             if (r == PICK_NO_ROOM) break;
             if (r == PICK_QUEUED) added++;
             s->refused_index++;
+        }
+        /* A big listing is checked once it has served: each stem up to its
+         * highest that it did not name is probed, last, so a listing that
+         * ended early never hides a photo for good. */
+        while (s->verify_index && !s->refused_index && budget) {
+            i = s->verify_index;
+            if (i > s->present_hi) {
+                s->verify_index = 0;
+                cb_log(s, "listing_verified", i - 1u);
+                break;
+            }
+            if (listed_absent(s, i)) {
+                budget--;
+                r = smart_pick_in(s, i, s->sweep_floor);
+                if (r == PICK_NO_ROOM) break;
+                if (r == PICK_QUEUED) added++;
+            }
+            s->verify_index = i + 1u;
         }
     }
     s->last_scan_ms = now;
