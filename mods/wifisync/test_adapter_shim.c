@@ -901,6 +901,34 @@ static void t_relist_fallback(void) {
         !strcmp(WS_STATE->srv.cfg.dcim_dir, "A:/DCIM/102MSDCF") && WS_STATE->srv.present_hi == 50u &&
         WS_STATE->srv.next_index == 0u && ws_delivered_test(&WS_STATE->srv, 7u) &&
         !ws_delivered_test(&WS_STATE->srv, 8u) && shim_log_has("folder_fallback"));
+    /* The same, but the listing of the newest folder is cut in its turn
+     * (9,000 entries at 1 ms, the worker's 8 s): the folder is switched all
+     * the same, so its record is read and its sweep starts from the first
+     * stem; the worker lists again later. */
+    fresh();
+    server_up();
+    snprintf(WS_STATE->srv.cfg.dcim_dir, sizeof(WS_STATE->srv.cfg.dcim_dir), "A:/DCIM/102MSDCF");
+    WS_STATE->srv.delivered[0] = 0x80u;
+    f = shim_file_put("/tmp_bt/wifisync/delivered.bin", "");
+    f->len = ws_delivered_save(&WS_STATE->srv, rec, sizeof(rec));
+    memcpy(f->data, rec, f->len);
+    ws_delivered_clear(&WS_STATE->srv);
+    WS_STATE->srv.delivered[1] = 0x01u;          /* stem 8, of the configured folder's record */
+    snprintf(WS_STATE->srv.cfg.dcim_dir, sizeof(WS_STATE->srv.cfg.dcim_dir), "A:/DCIM/100MSDCF");
+    g_ff_entries = 9000;
+    g_ff_next_ms = 1;
+    g_ff_empty = "100MSDCF";
+    g_ff_dcim = 2;
+    WS_STATE->relist_left = 2;
+    WS_STATE->relist_at = g_sh.now_ms;
+    WS_STATE->srv.next_index = 300u;             /* the blind sweep of the configured folder */
+    WS_STATE->srv.last_scan_ms = g_sh.now_ms;
+    maintenance();
+    chk("worker_listing_cut_after_the_switch_reads_that_record",
+        !strcmp(WS_STATE->srv.cfg.dcim_dir, "A:/DCIM/102MSDCF") && WS_STATE->srv.present_hi == 0u &&
+        WS_STATE->relist_left == 1u && WS_STATE->srv.listing_abandoned == 1u &&
+        WS_STATE->srv.next_index == 0u && ws_delivered_test(&WS_STATE->srv, 7u) &&
+        !ws_delivered_test(&WS_STATE->srv, 8u));
     /* The configured folder is empty and the A:/DCIM walk is cut (cap). */
     fresh();
     server_up();

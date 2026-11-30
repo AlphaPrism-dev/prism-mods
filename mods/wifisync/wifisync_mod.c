@@ -1407,12 +1407,27 @@ static void plan_folder(void) {
 static void relist_folder(void) {
     ws_dir_ops dops;
     uint32_t files = 0, n = 0, deadline = platform_now() + WS_LIST_WORKER_MS;
+    uint32_t key = ws_delivered_key(&WS_STATE->srv);
     int plan;
     dops.ctx = &deadline;
     dops.list = fsys_list_dir;
     dops.newest_folder = fsys_newest_folder;
     WS_STATE->relist_left--;
     plan = ws_folder_plan(&WS_STATE->srv, &dops, &files);
+    if (ws_delivered_key(&WS_STATE->srv) != key) {
+        /* The delivered record is keyed by folder and filename prefix: ON's
+         * restore took it for what it knew then. The plan changed one of
+         * them: the fallback folder (also when the listing of that folder
+         * was then cut: the switch is already made), or the prefix a cut
+         * listing could not give. Read the record again for the new key
+         * (between two requests: the streaming buffer is free), and sweep
+         * the folder now in use from its start. */
+        ws_delivered_clear(&WS_STATE->srv);
+        if (read_file("/tmp_bt/wifisync/delivered.bin", (char *)WS_STATE->io,
+                      WS_DELIVERED_REC + 2u, &n) == 0)
+            (void)ws_delivered_load(&WS_STATE->srv, WS_STATE->io, n);
+        WS_STATE->srv.next_index = 0;
+    }
     if (plan == WS_PLAN_NO_LISTING) {
         WS_STATE->srv.listing_abandoned++;
         WS_STATE->relist_at = platform_now() + 30000u;
@@ -1420,16 +1435,7 @@ static void relist_folder(void) {
         return;
     }
     WS_STATE->relist_left = 0;
-    if (plan == WS_PLAN_FALLBACK) {
-        /* The delivered record is keyed by folder: ON's restore took it for
-         * the configured one. Read it again for this folder (between two
-         * requests: the streaming buffer is free). */
-        platform_log("folder_fallback", files);   /* the folder: dcim_dir in /status */
-        ws_delivered_clear(&WS_STATE->srv);
-        if (read_file("/tmp_bt/wifisync/delivered.bin", (char *)WS_STATE->io,
-                      WS_DELIVERED_REC + 2u, &n) == 0)
-            (void)ws_delivered_load(&WS_STATE->srv, WS_STATE->io, n);
-    }
+    if (plan == WS_PLAN_FALLBACK) platform_log("folder_fallback", files);   /* the folder: dcim_dir in /status */
     if (plan <= WS_PLAN_FALLBACK) WS_STATE->srv.next_index = 0;   /* a first sweep again */
     platform_log("folder_files", files);
 }
