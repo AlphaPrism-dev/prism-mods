@@ -33,7 +33,7 @@ Three receipts in one run:
    refuse a changed byte in each range. The start of that libmpr.so's
    ConPutWriteStill then runs twice, as it is and through the mod's jump and
    trampoline: both must reach `+0x0E` with the same registers and stack. An
-   im.elf with no profile of its own reports which section the mod would use.
+   im.elf with no profile of its own reports which sections the mod could use.
 
 A profile whose files are not given is skipped, which fails the run unless
 `--allow-skip` is given; a profile that records no file hash is only noted.
@@ -718,7 +718,10 @@ def check_profiles_against_firmware(vals: list[dict], rel: list[int], ref_lo: in
         picks = [mod_ranges_match(loads, i) if vals[i]["suspend"] else 0 for i in range(len(vals))]
         chosen = [raw[i]["id"] for i, r in enumerate(picks) if r == 1]
         if chosen:
-            note(f"im_elf_{sha[:8]}", f"{path}: no profile of its own; the mod would use the section of {chosen[0]}")
+            # The mod tries its own profile's section first (hook_profile_find), and the
+            # profile comes from the libraries, which a lone im.elf does not name.
+            note(f"im_elf_{sha[:8]}", f"{path}: no profile of its own; sections that fit: {', '.join(chosen)}; "
+                 f"the mod uses its own profile's when that one is listed, else {chosen[0]}")
         else:
             skip(f"im_elf_{sha[:8]}:mod_selects_a_section",
                  f"{path}: no section matches, the mod would run without the suspend hook; "
