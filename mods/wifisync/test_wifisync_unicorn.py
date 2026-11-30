@@ -5,13 +5,15 @@ Two independent receipts in one run:
 
 1. **Core behaviour on Cortex-A5 Thumb.** `wifisync_core.c` + `wifisync_checks.c`
    are cross-compiled with arm-linux-gnueabi-gcc, loaded into Unicorn and
-   `ws_run_checks()` executes 102 assertions (CRC-32 vectors, RLC-free queue,
+   `ws_run_checks()` executes 298 assertions (CRC-32 vectors, RLC-free queue,
    Smart Single-Best, discovery window, burst quiet window, HTTP/1.1 parsing,
-   Range bodies, ack watermark, long-poll wake, power machine, wifisync.cfg
-   parsing).
+   Range bodies, ack watermark, long-poll wake, power machine, delivered-stem
+   record and OFF/ON restore, backfill cursor, /status progress fields,
+   /preview TIFF walker and route, wifisync.cfg parsing).
 
 2. **SMOD v2 packaging.** The produced `WiFiSync.mod` is parsed strictly and
-   checked against the target's ILCE-6400 bytes: header/flags, bss size, one hook
+   checked against the target's ILCE-6400 bytes: header/flags, bss size (computed
+   from sizeof(struct ws_mod_state), code + bss within the loader's 1 MiB), one hook
    at `libmpr.so + 0x00869D24` (live camera) or `+ 0x008791A4` (public updater,
    `--target ilce_6400_8257`) whose original bytes equal that library file, the
    RLC1 resume word (hook + 0x0D), `ws_lit_r1` equal to the library word at hook
@@ -216,7 +218,7 @@ def run_unicorn(elf: Path) -> None:
     uc.reg_write(UC_ARM_REG_SP, 0x408FF000)
     uc.reg_write(UC_ARM_REG_LR, STOP)
     try:
-        uc.emu_start(fn, STOP, 0, 200_000_000)
+        uc.emu_start(fn, STOP, 0, 600_000_000)
     except UcError as exc:
         if bad:
             raise AssertionError(
@@ -250,6 +252,17 @@ def symbol(name: str) -> int:
     raise AssertionError(f"{name} missing from wifisync.sym")
 
 
+def struct_bss_bytes() -> int:
+    """sizeof(struct ws_mod_state), read from the ws_bss_size_bytes word the
+    mod embeds (the same value build_wsl.sh passes to the packer)."""
+    segs, _ = elf_load_segments(BUILD / "wifisync.elf")
+    addr = symbol("ws_bss_size_bytes")
+    for vaddr, blob, _memsz in segs:
+        if vaddr <= addr < vaddr + len(blob):
+            return struct.unpack_from("<I", blob, addr - vaddr)[0]
+    raise AssertionError("ws_bss_size_bytes not in a loaded segment")
+
+
 def verify_mod() -> None:
     mod_path = BUILD / "WiFiSync.mod"
     check("mod_exists", mod_path.is_file(), str(mod_path))
@@ -261,7 +274,11 @@ def verify_mod() -> None:
     check("mod_reloc_flag", bool(info.flags & SMOD_V2_FLAG_RELOC))
     check("mod_submenu_flag", bool(info.flags & SMOD_V2_FLAG_SUBMENU))
     check("mod_hook_count", info.hook_count == 1, str(info.hook_count))
-    check("mod_bss_311296", info.bss_size == 311296, str(info.bss_size))
+    want_bss = struct_bss_bytes()
+    check("mod_bss_matches_struct", info.bss_size == (want_bss + 4095) & ~4095,
+          f"{info.bss_size} != sizeof(struct ws_mod_state) {want_bss} page-aligned")
+    check("mod_code_plus_bss_within_loader_limit", info.code_size + info.bss_size <= 1024 * 1024,
+          f"{info.code_size} + {info.bss_size} > 1 MiB (tools/native_camera/mlv2/core.c)")
     hook = info.hooks[0]
     check("hook_target", int(str(hook["target"]), 16) == MPR_REF_BASE + CON_PUT_OFF, str(hook["target"]))
     code = blob[68 + 40:68 + 40 + info.code_size]
