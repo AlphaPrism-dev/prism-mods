@@ -1862,6 +1862,41 @@ static int wait_event(ws_server *s, ws_conn *c, uint32_t since) {
     }
 }
 
+/* One log line per request before it is served, "req <route> <seq>" with
+ * the Range start as the value, and one after, "req_end <rc>" with the time
+ * taken in ms: a crash then names the request in flight. */
+static void log_req(ws_server *s, const char *target, uint32_t range_start) {
+    char m[WS_LOG_MSG];
+    ws_buf b;
+    uint32_t seq = 0;
+    const char *route = "other";
+    if (ws_strneq(target, "/file/", 6)) { route = "file"; (void)ws_parse_u32(target + 6, &seq); }
+    else if (ws_strneq(target, "/ack/", 5)) { route = "ack"; (void)ws_parse_u32(target + 5, &seq); }
+    else if (ws_strneq(target, "/preview/", 9)) { route = "preview"; (void)ws_parse_u32(target + 9, &seq); }
+    else if (ws_strneq(target, "/status", 7)) route = "status";
+    else if (ws_strneq(target, "/events", 7)) route = "events";
+    else if (ws_strneq(target, "/manifest", 9)) route = "manifest";
+    else if (ws_strneq(target, "/log", 4)) route = "log";
+    buf_init(&b, m, sizeof(m));
+    buf_puts(&b, "req ");
+    buf_puts(&b, route);
+    buf_putc(&b, ' ');
+    buf_putu(&b, seq);
+    log_http(s, m, range_start);
+}
+
+static void log_req_end(ws_server *s, int rc, uint32_t ms) {
+    char m[WS_LOG_MSG];
+    ws_buf b;
+    buf_init(&b, m, sizeof(m));
+    buf_puts(&b, "req_end ");
+    if (rc < 0) { buf_putc(&b, '-'); buf_putu(&b, (uint32_t)(-rc)); }
+    else buf_putu(&b, (uint32_t)rc);
+    log_http(s, m, ms);
+}
+
+static int http_serve_one(ws_server *s, ws_conn *c);
+
 static uint32_t req_now(const ws_server *s) {
     return cb_now(s);                   /* read once: the state can be zeroed under us */
 }
@@ -1872,6 +1907,13 @@ static int req_stop(ws_server *s) {
 }
 
 int ws_http_serve(ws_server *s, ws_conn *c) {
+    uint32_t t0 = cb_now(s);
+    int rc = http_serve_one(s, c);
+    log_req_end(s, rc, cb_now(s) - t0);
+    return rc;
+}
+
+static int http_serve_one(ws_server *s, ws_conn *c) {
     char req[WS_REQ_MAX];
     uint32_t len = 0, head_len = 0;
     int n, found = 0;
@@ -1931,6 +1973,7 @@ int ws_http_serve(ws_server *s, ws_conn *c) {
 
     range = header_value(req, "Range", 5);
     parse_range(range, &have_range, &range_start, &have_end, &range_end);
+    log_req(s, target, have_range ? range_start : 0u);
 
     if (ws_streq(method, "GET") && ws_streq(target, "/status")) {
         return send_status(s, c);

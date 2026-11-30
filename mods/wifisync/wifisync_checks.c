@@ -194,8 +194,19 @@ static int fs_read(void *ctx, void *handle, void *buf, uint32_t len) {
 
 static int fs_close(void *ctx, void *handle) { (void)ctx; (void)handle; return 0; }
 static uint32_t now_ms(void *ctx) { (void)ctx; return g_fs.now; }
+/* The last log lines, to check the request lines. */
+#define CAP_LINES 8u
+static struct { char msg[WS_LOG_MSG]; uint32_t value; } g_cap[CAP_LINES];
+static uint32_t g_cap_n;
+
 static void plog(void *ctx, const char *msg, uint32_t value) {
     (void)ctx;
+    {
+        uint32_t i = 0, k = g_cap_n++ % CAP_LINES;
+        while (msg[i] && i + 1u < WS_LOG_MSG) { g_cap[k].msg[i] = msg[i]; i++; }
+        g_cap[k].msg[i] = 0;
+        g_cap[k].value = value;
+    }
 #ifdef WS_CHECK_DEBUG
     WS_DBG("log %s %u\n", msg, value);
 #else
@@ -1427,6 +1438,42 @@ static void run_client_gone_checks(void) {
                                contains(g_conn.resp, "\"client_gone\":4"));
 }
 
+
+/* Was "msg value" among the last CAP_LINES log lines? */
+static int logged(const char *msg, uint32_t value) {
+    uint32_t k;
+    for (k = 0; k < CAP_LINES && k < g_cap_n; k++)
+        if (ws_streq(g_cap[k].msg, msg) && g_cap[k].value == value) return 1;
+    return 0;
+}
+
+static void run_req_log_checks(void) {
+    ws_conn k;
+    reset_all();
+    fake_put(1, WS_EXT_JPG, 40000);
+    ws_scan(&g_srv);
+    g_cap_n = 0;
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("req_log_status", logged("req status 0", 0) && logged("req_end 0", 0));
+    g_cap_n = 0;
+    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\nRange: bytes=1234-\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("req_log_file_range", logged("req file 1", 1234u) && logged("req_end 0", 0));
+    g_cap_n = 0;
+    conn_init(&g_conn, &g_srv, "POST /ack/4294967295 HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("req_log_widest_fits", logged("req ack 4294967295", 0));
+    g_cap_n = 0;
+    conn_init(&g_conn, &g_srv, "nonsense\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("req_log_end_always", logged("req_end 0", 0));
+}
+
 /* Folder listing: fake DCIM with named folders holding DSC0<lo..hi>.JPG. */
 typedef struct fake_dcim {
     const char *folder;              /* "A:/DCIM/102MSDCF" holds photos lo..hi */
@@ -2210,6 +2257,7 @@ int ws_run_checks(void) {
     run_wait_checks();
     run_log_checks();
     run_client_gone_checks();
+    run_req_log_checks();
     run_status_widest_checks();
     run_request_deadline_checks();
     run_zeroed_state_checks();

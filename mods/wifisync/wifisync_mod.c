@@ -276,6 +276,12 @@ static uint32_t platform_now_cb(void *ctx) { (void)ctx; return platform_now(); }
 
 static void log_ring_push(const char *msg, uint32_t value);   /* after WS_STATE below */
 
+/* wifisync.log (tmpfs) stops growing near 64 KiB: one "log_full" line, then
+ * nothing more until the file is removed. The RAM ring (/log) keeps going. */
+#define WS_LOG_FILE_MAX  65536u
+#define WS_LOG_FILE_STOP (WS_LOG_FILE_MAX - 128u)
+static uint32_t *log_full_said(void);   /* in the mod state, defined below it */
+
 static void platform_log_raw(const char *msg, uint32_t value) {
     char line[96];
     uint32_t i = 0, v = value;
@@ -291,7 +297,16 @@ static void platform_log_raw(const char *msg, uint32_t value) {
     line[i++] = '\n';
     fd = ml_open("/tmp_bt/mods/wifisync.log", O_WR_APPEND);
     if (fd < 0) return;
-    (void)ml_write_all(fd, line, i);
+    {
+        int size = sc3(SYS_lseek, fd, 0, 2 /* SEEK_END */);
+        if (size >= 0 && (uint32_t)size >= WS_LOG_FILE_STOP) {
+            if (!*log_full_said()) (void)ml_write_all(fd, "log_full 0\n", 11u);
+            *log_full_said() = 1;
+        } else {
+            (void)ml_write_all(fd, line, i);
+            *log_full_said() = 0;
+        }
+    }
     ml_close(fd);
 }
 
@@ -338,6 +353,7 @@ struct ws_mod_state {
      * that worker sees session 0 and ends at its next stop check. */
     volatile uint32_t session;
     uint32_t   saved_ack;
+    uint32_t   log_full_said;       /* "log_full" written to wifisync.log */
     uint32_t   saved_acks;          /* srv.acks when state was last saved */
     uint32_t   ap_up;
     uint32_t   standby_deep;
@@ -350,6 +366,8 @@ struct ws_mod_state {
 
 #define WS_STATE ((struct ws_mod_state *)__smod_bss)
 #define WS_BSS_MAGIC 0x53595357u   /* "WSYS" */
+
+static uint32_t *log_full_said(void) { return &WS_STATE->log_full_said; }
 
 static void log_ring_push(const char *msg, uint32_t value) {
     ws_log_push(&WS_STATE->srv, platform_now(), msg, value);
