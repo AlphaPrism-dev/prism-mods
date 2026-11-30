@@ -47,6 +47,25 @@ stop_user() {
 }
 # Sony's own Wi-Fi holds the chip: bcmdhd is loaded and ap.sh did not load it.
 sony_holds_chip() { loaded bcmdhd && [ ! -f "$DIR/owned" ]; }
+# Run "$@" until it succeeds or about $1 ms have passed, $2 ms apart. Without
+# usleep in this BusyBox each pause is a whole second and counts as one, so
+# the waits of `up` stay inside the mod's 30 s cap either way.
+retry_ms() {
+  left=$1; step=$2; shift 2
+  while :; do
+    "$@" && return 0
+    [ "$left" -gt 0 ] || return 1
+    if usleep $((step * 1000)) 2>/dev/null; then
+      left=$((left - step))
+    else
+      sleep 1; left=$((left - 1000))
+    fi
+  done
+}
+wlan_present() { [ -d /sys/class/net/$IFACE ]; }
+ap_completed() {
+  wpa_cli -p "$DIR/ctrl" -i "$IFACE" status 2>/dev/null | grep -q 'wpa_state=COMPLETED'
+}
 down() {
   say down
   if sony_holds_chip; then
@@ -85,11 +104,7 @@ up() {
     ins_if mmc_core /usr/kmod/mmc_core.ko "" || return 1
     ins_if mmcioWrapper /usr/kmod/mmcioWrapper.ko "" || return 1
     ins_if bcmdhd /usr/kmod/bcmdhd.ko "firmware_path=/usr/wlan/bcm/bcm4339.bin nvram_path=/usr/share/network/nvram/$nvram op_mode=2" || return 1
-    i=0
-    while [ ! -d /sys/class/net/$IFACE ] && [ "$i" -lt 30 ]; do
-      usleep 100000 2>/dev/null || sleep 1; i=$((i+1))
-    done
-    [ -d /sys/class/net/$IFACE ] || { say wlan0_missing; return 1; }
+    retry_ms 3000 100 wlan_present || { say wlan0_missing; return 1; }
   fi
   stop_user
   ifconfig "$IFACE" "$IP" netmask 255.255.255.0 up
@@ -133,11 +148,7 @@ up() {
   } > "$DIR/wpa.conf"
   chmod 600 "$DIR/wpa.conf"
   wpa_supplicant -B -Dnl80211 -i "$IFACE" -c "$DIR/wpa.conf" -P "$DIR/wpa.pid" -f "$DIR/wpa.log"
-  i=0
-  while [ "$i" -lt 25 ]; do
-    wpa_cli -p "$DIR/ctrl" -i "$IFACE" status 2>/dev/null | grep -q 'wpa_state=COMPLETED' && break
-    usleep 200000 2>/dev/null || sleep 1; i=$((i+1))
-  done
+  retry_ms 5000 200 ap_completed || say ap_not_completed
   ifconfig "$IFACE" "$IP" netmask 255.255.255.0 up
   {
     echo 'default-lease-time 600;'

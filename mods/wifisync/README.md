@@ -163,6 +163,9 @@ so the worker also names itself `wifisync` and keeps its tid in
 state was zeroed (session 0) leaves its loop at the next check.
 
 Every `ap.sh` call is capped: `up` 30 s, `down` 10 s, `standby`/`active` 4 s.
+Inside `up`, the waits for `wlan0` (3 s) and for the AP (5 s) are bounded by
+time: without `usleep` in the camera's BusyBox they pause in whole seconds
+and count each one as a second (8 pauses at most, not 30 + 25).
 The caps count 20 ms sleeps, so on a slow kernel tick the wall time can be
 longer; they still bound the wait. Past the cap the script's process group is
 killed, `ap_timeout` is logged and `ap_rc` reads 124; `wpa_supplicant -B` and
