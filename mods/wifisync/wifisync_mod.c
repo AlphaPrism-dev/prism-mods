@@ -1773,6 +1773,27 @@ static uint32_t worker_alive(void) {
     return 0;
 }
 
+/* Mod Loader v2 zeroes the whole state before ws_on(1) runs, also under a
+ * worker that outlived OFF: ON can refuse to start, not undo that. The old
+ * thread still calls through ws_server, and a zeroed fs or io pointer there
+ * is a jump to address 0 inside im.elf. Give back what it calls through. The
+ * session stays 0, so should_stop() is true and each of its loops ends at
+ * its next check. */
+static void old_worker_callbacks(void) {
+    ws_server *s = &WS_STATE->srv;
+    s->plat.should_stop = platform_should_stop;     /* first: its loops end */
+    s->plat.now_ms = platform_now_cb;
+    s->plat.log = platform_log_cb;
+    s->plat.yield = platform_yield;
+    s->io = WS_STATE->io;
+    s->io_cap = sizeof(WS_STATE->io);
+    s->fs.stat = wfs_stat;
+    s->fs.open = wfs_open;
+    s->fs.read = wfs_read;
+    s->fs.close = wfs_close;
+    (void)fsys_resolve();       /* wfs_* answer -1 until the Fsys entry points are back */
+}
+
 static void ws_worker(void) {
     /* The listener this thread was started with: it polls, accepts on and
      * closes this one, whatever WS_STATE->listen_fd holds later. */
@@ -2176,6 +2197,7 @@ __attribute__((used)) void ws_on(int on) {
         /* On the camera the loader zeroed worker_running above: ask the file. */
         uint32_t tid = worker_alive();
         if (tid) {
+            old_worker_callbacks();
             platform_log("on_refused_worker", tid);
             return;
         }

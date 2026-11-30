@@ -57,8 +57,25 @@ static void chk(const char *name, int cond) {
 }
 
 /* ---- fake Sony Fsys: no SD file (the adapter's ON reads none it needs) --- */
-static int ff_open(const char *path, uint32_t *handle, int flags) { (void)path; (void)handle; (void)flags; return -1; }
-static int ff_read(int h, void *buf, int32_t len) { (void)h; (void)buf; (void)len; return -1; }
+static int  g_ff_file;                 /* 1: Fsys_Open works and Fsys_Read gives bytes */
+static void (*g_ff_on_read)(void);     /* called once, inside the first Fsys_Read */
+static int ff_open(const char *path, uint32_t *handle, int flags) {
+    (void)path; (void)flags;
+    if (!g_ff_file) return -1;
+    *handle = 77u;
+    return 0;
+}
+static int ff_read(int h, void *buf, int32_t len) {
+    (void)h;
+    if (!g_ff_file) return -1;
+    if (g_ff_on_read) {
+        void (*f)(void) = g_ff_on_read;
+        g_ff_on_read = 0;
+        f();
+    }
+    memset(buf, 0x5A, (size_t)len);
+    return len;
+}
 static int ff_close(int h) { (void)h; return 0; }
 static uint32_t g_ff_stats;   /* Fsys_Stat calls: the card scan at work */
 static int ff_stat(const char *path, void *st) { (void)path; (void)st; g_ff_stats++; return -1; }
@@ -68,6 +85,8 @@ static int ff_next(void *fi) { (void)fi; return -1; }
 /* A loaded mod: zeroed state, the magic, Fsys resolved, im.elf as on the camera. */
 static void fresh(void) {
     shim_reset();
+    g_ff_file = 0;
+    g_ff_on_read = 0;
     memset(__smod_bss, 0, sizeof(struct ws_mod_state));
     WS_STATE->magic = WS_BSS_MAGIC;
     WS_STATE->fsys.open = ff_open;
@@ -325,6 +344,49 @@ static void t_on_worker_file(void) {
                                         shim_file_get("/tmp_bt/wifisync/worker") == 0);
 }
 
+/* ---- the loader zeroes the state before ON can refuse: the old worker
+ * gets back what it calls through, and ends ------------------------------ */
+static void loader_zeroes_then_on(void) {
+    memset(__smod_bss, 0, sizeof(struct ws_mod_state));     /* Mod Loader v2 load_code() */
+    ws_on(1);
+}
+static void t_old_worker_survives_next_on(void) {
+    fresh();
+    server_up();
+    shim_file_put(WORKER_MARK, "2000\n");
+    shim_file_put("/proc/self/task/2000/comm", "wifisync\n");
+    loader_zeroes_then_on();
+    chk("refused_on_gives_old_worker_its_callbacks",
+        shim_log_has("on_refused_worker") && shim_called(281) == 0 &&
+        WS_STATE->srv.fs.stat == wfs_stat && WS_STATE->srv.fs.open == wfs_open &&
+        WS_STATE->srv.fs.read == wfs_read && WS_STATE->srv.fs.close == wfs_close &&
+        WS_STATE->srv.io == WS_STATE->io && WS_STATE->srv.io_cap == sizeof(WS_STATE->io) &&
+        WS_STATE->srv.plat.should_stop == platform_should_stop &&
+        WS_STATE->srv.plat.now_ms == platform_now_cb &&
+        WS_STATE->session == 0u && platform_should_stop(0) == 1);
+
+    /* The same with the old worker inside a /file transfer, in Fsys_Read,
+     * when ON is pressed: it comes back to a zeroed ws_server. */
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    (void)ws_queue_push(&WS_STATE->srv, 1, WS_EXT_JPG, "DSC00001.JPG", 600000u, 0);
+    g_ff_file = 1;
+    g_ff_on_read = loader_zeroes_then_on;
+    shim_file_put("/proc/self/task/1000/comm", "wifisync\n");   /* the worker (tid 1000) names itself */
+    g_sh.accept_rc = 60;
+    g_sh.recv_len = (uint32_t)snprintf(g_sh.recv_data, sizeof(g_sh.recv_data), "GET /file/1 HTTP/1.1\r\n\r\n");
+    g_sh.poll_script[0] = SHIM_POLL_READY;       /* the listener */
+    g_sh.poll_script[1] = SHIM_POLL_READY;       /* the request head */
+    g_sh.poll_script[2] = SHIM_POLL_READY;       /* room for the answer's head */
+    g_sh.poll_script_n = 3;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;       /* the client has not hung up */
+    ws_worker();
+    chk("old_worker_in_a_transfer_survives_next_on",
+        shim_log_has("on_refused_worker") && g_sh.accepts == 1u && g_sh.sends == 1u &&
+        shim_called_with(6, 60) && shim_called_with(6, 50) && shim_file_get(WORKER_MARK) == 0);
+}
+
 /* ---- zeroed state (session 0) stops the worker and the long loops ------- */
 static void t_session(void) {
     fresh();
@@ -448,6 +510,7 @@ int shim_run_all(void) {
     t_got_readback();
     t_on_pending();
     t_on_worker_file();
+    t_old_worker_survives_next_on();
     t_session();
     t_session_per_on();
     t_no_scan_when_stopping();
