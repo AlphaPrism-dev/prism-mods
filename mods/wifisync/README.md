@@ -324,7 +324,10 @@ and a reboot). So the mod never issues an ioctl to a chip that may be dead:
   line (read with `syslog(2)`, no fork, nothing consumed: every 5 s and
   before every `ap.sh` call that would ioctl), or when the camera woke from a
   suspend with our modules still loaded. `chip_dead <why>` is logged and
-  `/tmp_bt/wifisync/chip_dead` written.
+  `/tmp_bt/wifisync/chip_dead` written. Lines logged up to the end of an
+  `ap.sh up` that succeeded (it read the chip's bands) or of an unload that
+  took the driver away are not counted: they may come from that call's own
+  `insmod` or `rmmod`. A real loss keeps logging, so it is still seen.
 * Then `up`, `down`, `standby` and `active` are refused (122). The worker
   sends SIGKILL to wpa_supplicant and dhcpd by pidfile (no fork; SIGTERM
   would make wpa_supplicant deinit through the driver), then starts one

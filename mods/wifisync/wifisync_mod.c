@@ -972,6 +972,15 @@ static void chip_mark_dead(uint32_t why) {
     (void)write_file(AP_CHIP_DEAD_MARK, "1\n", 2u, 0);
 }
 
+/* A call of ours just proved the chip alive ("ap.sh up" read its bands) or
+ * took the driver away: the failure lines logged so far, some of them by that
+ * call's own insmod or rmmod, are not a dead chip. A real loss keeps logging,
+ * so the next check still sees a new stamp. */
+static void kmsg_rebase(void) {
+    uint32_t k = kmsg_sdio_fail_ms();
+    if (k) WS_STATE->kmsg_seen = k;
+}
+
 /* A new failure stamp (not merely a newer one: the stamps may restart). */
 static void chip_check_kmsg(void) {
     uint32_t k = kmsg_sdio_fail_ms();
@@ -993,11 +1002,7 @@ static int dead_chip_step(void) {
     if (r & WS_DR_STUCK) platform_log("unload_stuck", WS_STATE->srv.unload_pgid);
     if (!(r & WS_DR_COLD)) return 0;
     (void)sc3(SYS_unlink, (int)AP_CHIP_DEAD_MARK, 0, 0);
-    {
-        /* rmmod on the dead bus logs failures of its own: they are expected. */
-        uint32_t k = kmsg_sdio_fail_ms();
-        if (k) WS_STATE->kmsg_seen = k;
-    }
+    kmsg_rebase();      /* rmmod on the dead bus logs failures of its own: they are expected */
     platform_log("unload_done", WS_STATE->srv.unload_tries);
     return 1;
 }
@@ -1017,7 +1022,10 @@ static int ap_cold_start(void) {
     if (rc != 0) return 254;
     delay_ms(150);
     rc = run_ap("up");
-    if (rc == 0) WS_STATE->ap_up = 1;
+    if (rc == 0) {
+        WS_STATE->ap_up = 1;
+        kmsg_rebase();
+    }
     WS_STATE->srv.ap_up = WS_STATE->ap_up;
     return rc;
 }
@@ -1631,6 +1639,7 @@ static void presuspend(void) {
             uint32_t left = ap_groups_settle(spent < PRESUSPEND_SETTLE_MS ? PRESUSPEND_SETTLE_MS - spent : 0u);
             if (left) platform_log("presuspend_busy", left);
             rc = run_ap("suspend");
+            if (rc == 0) kmsg_rebase();
         }
     }
     if (!wlan_mods_loaded()) {
