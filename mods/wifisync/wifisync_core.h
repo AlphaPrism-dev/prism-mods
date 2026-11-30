@@ -302,10 +302,11 @@ uint32_t ws_queue_acked_ahead(const ws_server *s);
  * phone acknowledged, in or out of order, so a fallback to the legacy floor
  * (no usable delivered record) never sends an acknowledged photo twice. */
 uint32_t ws_saved_floor(const ws_server *s);
-/* The ack value the adapters save for OFF/ON: the highest seq acknowledged
- * (the watermark, or a record acked above it), so the seq numbering of the
- * next ON never reuses a seq the phone already acknowledged. Equal to the
- * watermark for an in-order client, as before. */
+/* The ack value the adapters save for OFF/ON ("ack=" in state.txt), which the
+ * next ON restores as both watermark and head: the highest seq ever assigned
+ * (head), so the seq numbering of the next ON never reuses a seq a client has
+ * seen in a manifest, acknowledged or not (a reused seq could name another
+ * photo). Equal to the watermark once the queue is drained. */
 uint32_t ws_saved_ack(const ws_server *s);
 /* The value the adapters save for OFF/ON ("ack=" in state.txt), which the
  * next ON restores as both watermark and head: the highest seq ever assigned
@@ -360,6 +361,9 @@ int      ws_delivered_load(ws_server *s, const uint8_t *rec, uint32_t len);
  *   disc_max_idx       without folder=: the card's highest stem at ON (0 =
  *                      none); only newer photos are sent
  * Returns 1 when the record was applied. */
+/* A saved seq above this is taken as corrupt and numbering restarts at 1:
+ * the queue loops (seq <= head) would never end at 4294967295. */
+#define WS_SEQ_RESTORE_MAX  0x7FFFFFFFu
 int      ws_restore(ws_server *s, uint32_t saved_ack, uint32_t saved_acked_index,
                     const uint8_t *rec, uint32_t rec_len, int folder_mode, uint32_t disc_max_idx);
 

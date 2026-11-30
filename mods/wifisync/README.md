@@ -101,6 +101,13 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 | `/ack/<seq>` | POST | Body `{"size":N,"crc32":"hex"}`; verifies and acknowledges that one file; the watermark `ack` in the answer moves over the run of acknowledged files from the bottom; idempotent. The size on the card is read again first: a file that changed since it was served (still being written) answers `409` `file_changed`, and the next `/file` sends the whole photo |
 | `/preview/<seq>` | GET | Embedded JPEG of a queued `.ARW` (`image/jpeg`, exact `Content-Length`, `X-Preview-Offset`); `404` for a `.JPG`, an unknown seq or no preview; `422` with an error code for a malformed file; read-only, the queue is not touched |
 
+Seq numbers keep increasing across OFF/ON: OFF saves the highest seq ever
+assigned (`ack=` in `/tmp_bt/wifisync/state.txt`) and the next ON numbers
+from there, so a seq a client saw in a manifest never names another photo
+(before, the photos listed but not acked got their seqs again, possibly on
+other files). A saved seq above 2^31 - 1 is taken as corrupt and numbering
+restarts (the queue loops would never end at 4294967295).
+
 ### Transfer timing
 
 Summed over every `/file` stream since ON, aborted ones included, so a slow

@@ -404,6 +404,7 @@ int ws_restore(ws_server *s, uint32_t saved_ack, uint32_t saved_acked_index,
                const uint8_t *rec, uint32_t rec_len, int folder_mode, uint32_t disc_max_idx) {
     int applied;
     s->acked_index = saved_acked_index;
+    if (saved_ack > WS_SEQ_RESTORE_MAX) saved_ack = 0u;
     if (saved_ack > 0u) {
         s->q.ack = saved_ack;               /* seq numbering continues after it */
         s->q.head = saved_ack;
@@ -546,7 +547,8 @@ uint32_t ws_saved_floor(const ws_server *s) {
 }
 
 uint32_t ws_saved_ack(const ws_server *s) {
-    return (s->acked_seq_hi > s->q.ack) ? s->acked_seq_hi : s->q.ack;
+    uint32_t v = (s->acked_seq_hi > s->q.ack) ? s->acked_seq_hi : s->q.ack;
+    return (s->q.head > v) ? s->q.head : v;
 }
 
 uint32_t ws_seq_floor(const ws_server *s) {

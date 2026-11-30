@@ -336,6 +336,7 @@ def main() -> int:
         run_legacy_state(server_exe)
         run_preview(server_exe)
         run_growing(server_exe)
+        run_seq_continuity(server_exe)
         run_cfg(server_exe)
         run_cfg_values(server_exe)
         _write_receipt(tmp, port, proc, state)
@@ -406,6 +407,32 @@ def _ack_file(srv: HostServer, seq: int, path: Path) -> dict:
     if status != 200:
         raise AssertionError(f"ack {seq} -> HTTP {status} {body[:80]!r}")
     return json.loads(body)
+
+
+def run_seq_continuity(server_exe: Path) -> None:
+    """Seqs are not reused across OFF/ON: photos 1-4 are listed as seq 1-4,
+    only seq 1 is acked, and after OFF/ON the photos still to send get seqs
+    above 4. Reused, seq 2 could name another photo than the one a client
+    saw under it before OFF."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-seq-"))
+    card, state = tmp / "card", tmp / "state"
+    card.mkdir()
+    state.mkdir()
+    photos = {i: make_photo(card, i, "JPG", 3000 + i) for i in range(1, 5)}
+    srv = HostServer(server_exe, card, OUT / "server-seq.log", "--camera-cfg", "--state-dir", str(state))
+    try:
+        srv.start()
+        run1 = srv.settled_manifest()
+        _ack_file(srv, run1["DSC00001.JPG"], photos[1])
+        srv.stop()                                             # OFF, seq 2-4 listed, not acked
+        srv.start()                                            # ON
+        run2 = srv.settled_manifest()
+        check("seq_off_on_same_photos", sorted(run2) == ["DSC00002.JPG", "DSC00003.JPG", "DSC00004.JPG"],
+              repr(sorted(run2)))
+        check("seq_off_on_not_reused", min(run2.values()) > max(run1.values()),
+              f"{sorted(run1.values())} then {sorted(run2.values())}")
+    finally:
+        srv.close()
 
 
 def run_backfill(server_exe: Path) -> None:

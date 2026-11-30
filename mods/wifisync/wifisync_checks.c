@@ -2089,7 +2089,7 @@ static void run_per_file_ack_checks(void) {
     for (k = 7; k >= 2u; k--) ws_queue_ack(&g_srv, k);
     chk("pf_hole_holds_watermark", g_srv.q.ack == 0u && ws_queue_acked_ahead(&g_srv) == 7u &&
                                    g_srv.acked_index == 0u && g_srv.acked_hi == 8u && ws_saved_floor(&g_srv) == 8u &&
-                                   ws_saved_ack(&g_srv) == 8u);
+                                   ws_saved_ack(&g_srv) == g_srv.q.head);
     post_ack(1, 2000);
     chk("pf_fill_jumps_watermark", contains(g_conn.resp, "\"ack\":8,") && g_srv.q.ack == 8u &&
                                    ws_queue_acked_ahead(&g_srv) == 0u && g_srv.acked_index == 8u);
@@ -2205,8 +2205,20 @@ static void run_per_file_ack_checks(void) {
     ws_queue_ack(&g_srv, 5);
     ws_queue_ack(&g_srv, 9);
     chk("pf_off_state", g_srv.q.ack == 0u && g_srv.acked_index == 0u && ws_saved_floor(&g_srv) == 9u &&
-                        ws_saved_ack(&g_srv) == 9u);
+                        ws_saved_ack(&g_srv) == 10u);
     n = ws_delivered_save(&g_srv, rec, sizeof(rec));
+    /* Seqs 1-10 were listed: the next ON numbers from 11, so a seq a client
+     * saw never names another photo (photo 10 was never acked). */
+    {
+        uint32_t saved = ws_saved_ack(&g_srv);
+        reset_all();
+        (void)ws_restore(&g_srv, saved, 9, 0, 0, 1, 0);
+        chk("seq_not_reused_after_off_on", ws_queue_push(&g_srv, 3, WS_EXT_JPG, "DSC00003.JPG", 2000, 1) == 11u);
+        reset_all();
+        (void)ws_restore(&g_srv, 0xFFFFFFFFu, 0, 0, 0, 1, 0);
+        chk("restore_corrupt_seq_bounded", g_srv.q.head <= WS_SEQ_RESTORE_MAX && g_srv.q.ack == g_srv.q.head &&
+                                           ws_queue_pending(&g_srv) == 0u && ws_queue_acked_ahead(&g_srv) == 0u);
+    }
     reset_all();
     chk("pf_on_record_applies", ws_restore(&g_srv, 9, 9, rec, n, 1, 0) == 1 && g_srv.acked_index == 0u);
     sweep();
