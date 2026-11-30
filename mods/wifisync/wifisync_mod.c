@@ -79,6 +79,7 @@
 #define SYS_poll        168
 #define SYS_mmap2       192
 #define SYS_clock_gettime 263
+#define SYS_prctl       172
 #define SYS_socket      281
 #define SYS_bind        282
 #define SYS_listen      284
@@ -304,6 +305,10 @@ struct ws_mod_state {
     uint32_t   stop_flag;
     uint32_t   worker_running;
     uint32_t   ready;
+    /* Set by ON once it may start. Mod Loader v2 zeroes this whole state at
+     * every ON (load_code), also under a worker that outlived the last OFF:
+     * that worker sees session 0 and ends at its next stop check. */
+    volatile uint32_t session;
     uint32_t   saved_ack;
     uint32_t   ap_up;
     uint32_t   standby_deep;
@@ -729,7 +734,7 @@ static int platform_set_power(void *ctx, uint32_t state) {
 
 static int platform_should_stop(void *ctx) {
     (void)ctx;
-    return WS_STATE->stop_flag ? 1 : 0;
+    return (WS_STATE->stop_flag || !WS_STATE->session) ? 1 : 0;
 }
 
 static int is_ascii_digit(char c) { return c >= '0' && c <= '9'; }
@@ -982,11 +987,48 @@ static uint32_t ap_health_bits(void) {
     return bits;
 }
 
+/* The worker's tid in a file while it runs: Mod Loader v2 zeroes the mod
+ * state at every ON, worker_running included, so a worker that outlived OFF
+ * is only seen from here. 0 removes the file. */
+#define WORKER_MARK "/tmp_bt/wifisync/worker"
+static void worker_mark(uint32_t tid) {
+    char d[12], out[12];
+    uint32_t n = 0, i = 0;
+    if (!tid) { (void)sc3(SYS_unlink, (int)WORKER_MARK, 0, 0); return; }
+    while (tid) { d[n++] = (char)('0' + tid % 10u); tid /= 10u; }
+    while (n) out[i++] = d[--n];
+    out[i++] = '\n';
+    (void)write_file(WORKER_MARK, out, i, 0);
+}
+
+/* That worker is still running: /proc/self/task/<tid>/comm says "wifisync"
+ * (the name it gave itself; a reused tid of an im.elf thread does not). */
+static uint32_t worker_alive(void) {
+    char b[24], path[40], d[12];
+    uint32_t n = 0, tid = 0, i = 0, k = 0, v;
+    const char *s = "/proc/self/task/";
+    if (read_file(WORKER_MARK, b, sizeof(b), &n) != 0 || ws_parse_u32(b, &tid) != 0 || !tid) return 0;
+    while (*s) path[i++] = *s++;
+    for (v = tid; v; v /= 10u) d[k++] = (char)('0' + v % 10u);
+    while (k) path[i++] = d[--k];
+    for (s = "/comm"; *s; ) path[i++] = *s++;
+    path[i] = 0;
+    if (read_file(path, b, sizeof(b), &n) == 0 && ws_comm_is(b, n, "wifisync")) return tid;
+    (void)sc3(SYS_unlink, (int)WORKER_MARK, 0, 0);
+    return 0;
+}
+
 static void ws_worker(void) {
+    /* The listener this thread was started with: it polls, accepts on and
+     * closes this one, whatever WS_STATE->listen_fd holds later. */
+    int lfd = WS_STATE->listen_fd;
+    uint32_t session = WS_STATE->session;
     uint32_t last_health_ms = 0;
     WS_STATE->worker_running = 1;
+    (void)sc3(SYS_prctl, 15 /*PR_SET_NAME*/, (int)"wifisync", 0);   /* this thread only */
+    worker_mark((uint32_t)sc3(224 /*SYS_gettid*/, 0, 0, 0));
     platform_log("worker_start", 0);
-    while (!WS_STATE->stop_flag) {
+    while (!WS_STATE->stop_flag && session && WS_STATE->session == session) {
         uint32_t beat = platform_now();
         WS_STATE->srv.worker_beat_ms = beat - WS_STATE->srv.start_ms;
         if ((uint32_t)(beat - last_health_ms) >= 5000u) {      /* every 5 s, no fork */
@@ -996,14 +1038,14 @@ static void ws_worker(void) {
             WS_STATE->srv.ap_health = h;
         }
         struct pollfd_ p;
-        p.fd = WS_STATE->listen_fd;
+        p.fd = lfd;
         p.events = POLLIN;
         p.revents = 0;
         int pr = sc3(SYS_poll, (int)&p, 1, 200);
         int step = ws_poll_step(pr, (uint32_t)(uint16_t)p.revents);
         if (step == WS_POLL_BACKOFF) delay_ms(100);   /* poll did not wait: do not spin */
         if (step == WS_POLL_ACCEPT) {
-            int fd = sc3(SYS_accept, WS_STATE->listen_fd, 0, 0);
+            int fd = sc3(SYS_accept, lfd, 0, 0);
             if (fd < 0) delay_ms(100);     /* a pending connection accept refuses would spin */
             if (fd >= 0) {
                 ws_conn k;
@@ -1032,8 +1074,9 @@ static void ws_worker(void) {
         }
     }
     platform_log("worker_stop", 0);
-    if (WS_STATE->listen_fd >= 0) ml_close(WS_STATE->listen_fd);
-    WS_STATE->listen_fd = -1;
+    if (lfd >= 0) ml_close(lfd);
+    if (WS_STATE->listen_fd == lfd) WS_STATE->listen_fd = -1;
+    worker_mark(0);
     WS_STATE->worker_running = 0;
 }
 
@@ -1221,10 +1264,29 @@ __attribute__((used)) void ws_on(int on) {
     }
 
     platform_log("mod_on", 0);
-    if (WS_STATE->ready) {
+    switch (ws_on_gate(WS_STATE->ready, WS_STATE->worker_running)) {
+    case WS_ON_ALREADY:
         platform_log("on_already_active", 0);
         return;
+    case WS_ON_WORKER_ALIVE:
+        /* OFF gave up waiting (worker_stop_timeout) and that thread is still
+         * in a socket call or an Fsys read. It uses srv, the listener and the
+         * worker stack: setting them up again under it crashes im.elf. Leave
+         * everything as it is; the next ON press works once it has ended. */
+        platform_log("on_refused_worker", 0);
+        return;
+    default:
+        break;
     }
+    {
+        /* On the camera the loader zeroed worker_running above: ask the file. */
+        uint32_t tid = worker_alive();
+        if (tid) {
+            platform_log("on_refused_worker", tid);
+            return;
+        }
+    }
+    WS_STATE->session = 1;                    /* no older worker: this ON may run */
     if (fsys_resolve() != 0) {
         platform_log("on_refused_fsys", 0);
         return;
@@ -1333,8 +1395,12 @@ __attribute__((used)) void ws_on(int on) {
             return;
         }
     }
+    /* Set here, not only by the thread itself: an OFF and ON pressed before
+     * it has run its first instruction must already see a live worker. */
+    WS_STATE->worker_running = 1;
     if (ml_clone(ws_worker, WS_STATE->worker_stack + 64u * 1024u - 8u) < 0) {
         platform_log("clone_failed", 0);
+        WS_STATE->worker_running = 0;
         WS_STATE->ready = 0;
         return;
     }

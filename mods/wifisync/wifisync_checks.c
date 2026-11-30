@@ -585,6 +585,14 @@ static void run_wait_checks(void) {
                                           ws_poll_step(1, 0x0010u) == WS_POLL_BACKOFF &&
                                           ws_poll_step(1, 0x0020u) == WS_POLL_BACKOFF &&
                                           ws_poll_step(-9, 0) == WS_POLL_BACKOFF);
+    /* ON while the worker of the previous ON is still alive must not start:
+     * ws_init() would zero the ws_server that thread is using. */
+    chk("on_gate_start_when_idle", ws_on_gate(0, 0) == WS_ON_START);
+    chk("on_gate_already_on", ws_on_gate(1, 1) == WS_ON_ALREADY && ws_on_gate(1, 0) == WS_ON_ALREADY);
+    chk("on_gate_refuses_live_worker", ws_on_gate(0, 1) == WS_ON_WORKER_ALIVE);
+    /* The worker names itself "wifisync"; a tid reused by an im.elf thread is not it. */
+    chk("comm_is_worker", ws_comm_is("wifisync\n", 9u, "wifisync") && !ws_comm_is("im.elf\n", 7u, "wifisync") &&
+                          !ws_comm_is("wifisync2\n", 10u, "wifisync"));
 }
 
 /* RAM log ring and GET /log. */

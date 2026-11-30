@@ -154,6 +154,14 @@ not guess them.
 
 `ACTIVE -> STANDBY` after `idle_sec` (default 45 s) with an empty queue.
 
+OFF waits 4 s for the worker. If the worker is still alive after that (a
+socket call, an Fsys read), the next ON is refused (`on_refused_worker`)
+until it has ended: it would otherwise set up the server, the listener and
+a second worker under it. Mod Loader v2 zeroes the mod's state at every ON,
+so the worker also names itself `wifisync` and keeps its tid in
+`/tmp_bt/wifisync/worker` while it runs; ON asks that file. A worker whose
+state was zeroed (session 0) leaves its loop at the next check.
+
 Every `ap.sh` call is capped: `up` 30 s, `down` 10 s, `standby`/`active` 4 s.
 The caps count 20 ms sleeps, so on a slow kernel tick the wall time can be
 longer; they still bound the wait. Past the cap the script's process group is

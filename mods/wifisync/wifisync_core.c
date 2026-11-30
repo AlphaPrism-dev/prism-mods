@@ -1320,6 +1320,21 @@ int ws_poll_step(int poll_rc, uint32_t revents) {
     return WS_POLL_BACKOFF;
 }
 
+int ws_on_gate(uint32_t ready, uint32_t worker_running) {
+    if (ready) return WS_ON_ALREADY;
+    if (worker_running) return WS_ON_WORKER_ALIVE;
+    return WS_ON_START;
+}
+
+int ws_comm_is(const char *comm, uint32_t len, const char *name) {
+    uint32_t n = ws_strlen(name), i;
+    if (!n) return 0;
+    if (len == n + 1u && comm[n] == '\n') len = n;
+    if (len != n) return 0;
+    for (i = 0; i < n; i++) if (comm[i] != name[i]) return 0;
+    return 1;
+}
+
 /* ---------------------------------------------------------------- log ring */
 
 void ws_log_push(ws_server *s, uint32_t ms, const char *msg, uint32_t value) {
