@@ -21,18 +21,19 @@
 #include "test_adapter_shim.h"
 
 /* im.elf's suspend function, PLT stubs, path and GOT words: the shim's own
- * copies (same bytes as on the camera), so suspend_hook_install() can run. */
+ * copies (same bytes as on the camera), so suspend_hook_install() can run.
+ * The mod reads them through a profile table of the shim's (WS_HOOK_PROFILES):
+ * [0] a decoy whose function hash is wrong, [1] the 8.2.5.7 profile of the
+ * generated header with its addresses moved onto these copies. */
+#include "wifisync_hook_profiles.h"
 static uint8_t  shim_im_fn[0x5C];
 static uint8_t  shim_open_plt[12], shim_close_plt[12];
 static char     shim_power_path[17];
 static uint32_t shim_got[2] __attribute__((aligned(4)));
+static ws_hook_profile shim_profiles[2];
 #define WS_AP_LOG_MAX   4096u
-#define IM_SUSPEND_FN   ((uint32_t)(uintptr_t)shim_im_fn)
-#define IM_SUSPEND_PATH ((uint32_t)(uintptr_t)shim_power_path)
-#define IM_OPEN_PLT     ((uint32_t)(uintptr_t)shim_open_plt)
-#define IM_CLOSE_PLT    ((uint32_t)(uintptr_t)shim_close_plt)
-#define IM_OPEN_GOT     ((uint32_t)(uintptr_t)&shim_got[0])
-#define IM_CLOSE_GOT    ((uint32_t)(uintptr_t)&shim_got[1])
+#define WS_HOOK_PROFILES shim_profiles
+#define SHIM_8257_LOG_ID 0x866729EBu   /* hook_profiles/ilce6400-fw200-8257.json */
 
 #include "wifisync_mod.c"
 
@@ -113,6 +114,45 @@ static int ff_next(void *fi) {
     return 0;
 }
 
+/* The 8.2.5.7 profile of the generated header, moved onto the shim's copies. */
+static int g_profile_8257_found;
+static void shim_profiles_set(void) {
+    uint32_t i;
+    const uint32_t at[WS_HOOK_RANGES] = {
+        (uint32_t)(uintptr_t)shim_im_fn, (uint32_t)(uintptr_t)shim_power_path,
+        (uint32_t)(uintptr_t)shim_open_plt, (uint32_t)(uintptr_t)shim_close_plt };
+    memset(shim_profiles, 0, sizeof(shim_profiles));
+    g_profile_8257_found = 0;
+    for (i = 0; i < sizeof(ws_hook_profiles) / sizeof(ws_hook_profiles[0]); i++)
+        if ((ws_hook_profiles[i].id_lo | ws_hook_profiles[i].id_hi << 16) == SHIM_8257_LOG_ID) {
+            shim_profiles[1] = ws_hook_profiles[i];
+            g_profile_8257_found = 1;
+        }
+    for (i = 0; i < WS_HOOK_RANGES; i++) shim_profiles[1].range[i].addr = at[i];
+    shim_profiles[1].open_got = (uint32_t)(uintptr_t)&shim_got[0];
+    shim_profiles[1].close_got = (uint32_t)(uintptr_t)&shim_got[1];
+    shim_profiles[0] = shim_profiles[1];
+    shim_profiles[0].range[WS_HOOK_FN].fnv_lo ^= 1u;      /* another build's function */
+}
+
+/* /proc/self/maps: one read-write line over the shim's im.elf copies, then `extra`. */
+static void shim_maps_put(const char *extra) {
+    char maps[256];
+    uintptr_t lo = (uintptr_t)shim_im_fn, hi = (uintptr_t)shim_im_fn + sizeof(shim_im_fn);
+    const uintptr_t a[4] = { (uintptr_t)shim_open_plt, (uintptr_t)shim_close_plt,
+                             (uintptr_t)shim_power_path, (uintptr_t)shim_got };
+    const size_t n[4] = { sizeof(shim_open_plt), sizeof(shim_close_plt), sizeof(shim_power_path),
+                          sizeof(shim_got) };
+    int i;
+    for (i = 0; i < 4; i++) {
+        if (a[i] < lo) lo = a[i];
+        if (a[i] + n[i] > hi) hi = a[i] + n[i];
+    }
+    snprintf(maps, sizeof(maps), "%08x-%08x rw-p 00000000 00:00 0\n%s",
+             (unsigned)(lo & ~(uintptr_t)0xFFF), (unsigned)((hi + 0xFFF) & ~(uintptr_t)0xFFF), extra);
+    shim_file_put("/proc/self/maps", maps);
+}
+
 /* A loaded mod: zeroed state, the magic, Fsys resolved, im.elf as on the camera. */
 static void fresh(void) {
     shim_reset();
@@ -137,6 +177,8 @@ static void fresh(void) {
     memcpy(shim_close_plt, "\x00\xc6\x8f\xe2\x0b\xca\x8c\xe2\x80\xfc\xbc\xe5", 12);
     memcpy(shim_power_path, "/sys/power/state", 17);
     shim_got[0] = shim_got[1] = GOT_PLT0;
+    shim_profiles_set();
+    shim_maps_put("");
 }
 
 /* ws_server set up as ON does, for the paths that need it (worker loop). */
@@ -411,6 +453,24 @@ static void t_got_readback(void) {
     chk("got_hook_installed", shim_got[0] == (uint32_t)(uintptr_t)im_open_hook &&
                               shim_got[1] == (uint32_t)(uintptr_t)im_close_hook &&
                               WS_STATE->srv.suspend_hook == 1u && shim_log_has("got_open"));
+    chk("hook_profile_8257_in_generated_table", g_profile_8257_found);
+    chk("hook_profile_first_match_wins", WS_STATE->hook_profile == 2u && shim_log_has("hook_profile"));
+    {
+        /* The suspend open is recognised by the profile's path address (the
+         * same text elsewhere is another open). Not ready: no teardown here. */
+        static char other[17] = "/sys/power/state";
+        int fd;
+        WS_STATE->ready = 0;
+        shim_file_put("/sys/power/state", "");
+        fd = im_open_hook(other, 0, 0);
+        chk("hook_open_other_path_untouched", fd >= 0 && WS_STATE->susp_fd == 0u);
+        (void)im_close_hook(fd);
+        fd = im_open_hook(shim_power_path, 0, 0);
+        chk("hook_open_profile_path_tracked", fd >= 0 && WS_STATE->susp_fd == (uint32_t)fd + 1u);
+        (void)im_close_hook(fd);
+        chk("hook_close_marks_resume", WS_STATE->susp_fd == 0u);
+        WS_STATE->ready = 1;
+    }
     suspend_hook_remove();
     chk("got_hook_removed", shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0);
     fresh();
@@ -738,7 +798,7 @@ static void t_stack_reused(void) {
     fresh();
     snprintf(maps, sizeof(maps), "%08x-%08x rw-p 00000000 00:00 0\n",
              (unsigned)(uintptr_t)g_sh.mmap_area, (unsigned)(uintptr_t)g_sh.mmap_area + 0x10000u);
-    shim_file_put("/proc/self/maps", maps);
+    shim_maps_put(maps);
     snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
     g_sh.next_child.polls_to_exit = 1;
     ws_on(1);
@@ -830,6 +890,9 @@ static void linker_takes_open_once(void) {
     }
 }
 static void t_hook_lost(void) {
+    fresh();
+    shim_file_put("/proc/self/maps", "00001000-00002000 r-xp 00000000 00:00 0\n");   /* copies unmapped */
+    chk("hook_refused_when_ranges_unmapped", suspend_hook_check() == 1u && WS_STATE->hook_profile == 0u);
     fresh();
     snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
     g_sh.next_child.polls_to_exit = 1;

@@ -423,6 +423,7 @@ struct ws_mod_state {
     volatile uint32_t susp_fd;      /* fd + 1 of im.elf's open /sys/power/state, 0 none */
     uint32_t   got_open_orig;       /* im.elf GOT words before our interposition */
     uint32_t   got_close_orig;
+    uint32_t   hook_profile;        /* 1 + index of the hook profile in use, 0 none */
     /* Set by ON once it may start. Mod Loader v2 zeroes this whole state at
      * every ON (load_code), also under a worker that outlived the last OFF:
      * that worker sees session 0 and ends at its next stop check. */
@@ -527,8 +528,9 @@ static uint32_t find_lib_base(const char *suffix) {
 #define WS_STACK_SIZE    (64u * 1024u)
 #define WS_STACK_COOKIE  0x4B545357u   /* "WSTK", xored with the address */
 
-/* 1 when /proc/self/maps has a read-write mapping covering [a, a + len). */
-static int maps_rw_covers(uint32_t a, uint32_t len) {
+/* 1 when /proc/self/maps has a readable mapping covering [a, a + len),
+ * writable too when `w`. */
+static int maps_covers(uint32_t a, uint32_t len, int w) {
     int fd = ml_open("/proc/self/maps", O_RDONLY);
     char buf[512], line[128];
     uint32_t lp = 0;
@@ -551,7 +553,7 @@ static int maps_rw_covers(uint32_t a, uint32_t len) {
                 hi = parse_hex_u32(q, &adv);
                 if (!adv || q[adv] != ' ') continue;
                 q += adv + 1u;
-                if (q[0] == 'r' && q[1] == 'w' && lo <= a && a + len <= hi && a + len > a) found = 1;
+                if (q[0] == 'r' && (!w || q[1] == 'w') && lo <= a && a + len <= hi && a + len > a) found = 1;
             }
         }
     }
@@ -560,14 +562,14 @@ static int maps_rw_covers(uint32_t a, uint32_t len) {
 }
 
 /* Not inlined (as kmsg_sdio_fail_ms): ws_on() calls Sony's Fsys from its own
- * frame on the camera's menu thread, and the 640 bytes of maps_rw_covers()'s
+ * frame on the camera's menu thread, and the 640 bytes of maps_covers()'s
  * buffers would sit under every one of those calls. */
 static __attribute__((noinline)) uint32_t worker_stack_get(void) {
     char b[16];
     uint32_t n = 0, a = 0, adv = 0;
     if (read_file(STACK_FILE, b, sizeof(b), &n) == 0) {
         a = parse_hex_u32(b, &adv);
-        if (adv && a && !(a & 0xFFFu) && maps_rw_covers(a, WS_STACK_SIZE) &&
+        if (adv && a && !(a & 0xFFFu) && maps_covers(a, WS_STACK_SIZE, 1) &&
             *(volatile const uint32_t *)a == (WS_STACK_COOKIE ^ a)) {
             platform_log("stack_reused", 0);
             return a;
@@ -1644,29 +1646,40 @@ static void ap_recover(void) {
 }
 
 /* ---- camera suspend: im.elf's /sys/power/state, interposed ----------------
- * ILCE-6400 2.00 (8.2.5.7) im.elf, non-PIE at 0x8000: the 0x0092014F handler
- * (0x9C48) calls 0x93D8, which opens "/sys/power/state" (0xBF5E) through
- * open@plt and writes "warm" (mode 0x27) or "mem", then close@plt. The write
- * returns once Linux has resumed. Same chain as E0799 (ILCE-7M3 4.04). Only
- * these two im.elf GOT words change, in RAM; OFF puts them back. The hooks do
- * not chain to libc: open and close are raw syscalls (im.elf's own code never
- * reads errno: no __errno_location import). */
-#ifndef IM_SUSPEND_FN                    /* the host shim points these at its own copies */
-#define IM_SUSPEND_FN    0x000093D8u
-#define IM_SUSPEND_PATH  0x0000BF5Eu
-#define IM_OPEN_PLT      0x00008E6Cu
-#define IM_CLOSE_PLT     0x00009024u
-#define IM_OPEN_GOT      0x00014C20u
-#define IM_CLOSE_GOT     0x00014CACu
+ * im.elf is non-PIE (fixed addresses). Its handler of upm message 0x0092014F
+ * calls one function that opens "/sys/power/state" through open@plt and
+ * writes "warm" (mode 0x27) or "mem", then close@plt. The write returns once
+ * Linux has resumed. Same chain as E0799 (ILCE-7M3 4.04). In the ILCE-6400
+ * 2.00 (8.2.5.7) im.elf the function is 0x93D8, called at 0x9C60 in the
+ * 0x0092014F case at 0x9C48. Where these pieces sit differs per build: a hook
+ * profile (mods/wifisync/hook_profiles/<build>.json, written by
+ * tools/wifisync_hook_profile.py, compiled into wifisync_hook_profiles.h;
+ * see docs/WIFISYNC_PORTING.md) gives the address, length and FNV-1a of the
+ * function, its path string and both PLT stubs, and the two GOT words. ON
+ * uses the first profile whose ranges are mapped and hash the same here.
+ * Only those two im.elf GOT words change, in RAM; OFF puts them back. The
+ * hooks do not chain to libc: open and close are raw syscalls (im.elf's own
+ * code never reads errno: no __errno_location import, checked by the tool). */
+#include "wifisync_hook_profiles.h"
+#ifndef WS_HOOK_PROFILES                 /* the host shim points these at its own copies */
+#define WS_HOOK_PROFILES ws_hook_profiles
 #endif
+#define WS_HOOK_PROFILE_N (sizeof(WS_HOOK_PROFILES) / sizeof(WS_HOOK_PROFILES[0]))
 
 #define PRESUSPEND_SETTLE_MS 3000u   /* for the worker's cut ap.sh call to be gone */
 #define OFF_SETTLE_MS        3000u   /* the same at OFF, on the menu thread */
 
 static void presuspend(void);
 
+/* The hook profile in use (chosen at ON), or 0. */
+static const ws_hook_profile *hook_profile_in_use(void) {
+    uint32_t i = WS_STATE->hook_profile;
+    return (i && i <= WS_HOOK_PROFILE_N) ? &WS_HOOK_PROFILES[i - 1u] : 0;
+}
+
 __attribute__((used)) static int im_open_hook(const char *path, int flags, int mode) {
-    int susp = path == (const char *)IM_SUSPEND_PATH;
+    const ws_hook_profile *p = hook_profile_in_use();
+    int susp = p && path == (const char *)p->range[WS_HOOK_PATH].addr;
     int fd;
     if (susp) presuspend();             /* before the write: the chip is still alive */
     fd = sc3(SYS_open, (int)path, flags, mode);
@@ -1687,38 +1700,74 @@ __attribute__((used)) static int im_close_hook(int fd) {
     return sc3(SYS_close, fd, 0, 0) < 0 ? -1 : 0;
 }
 
-/* Can the hook go in? 0 yes; 1 im.elf is not the pinned one (function, PLT
- * stubs or path differ); 2 only one of the two GOT words is ours. Writes
- * nothing. */
-static uint32_t suspend_hook_check(void) {
-    volatile uint32_t *go = (volatile uint32_t *)IM_OPEN_GOT;
-    volatile uint32_t *gc = (volatile uint32_t *)IM_CLOSE_GOT;
+/* FNV-1a 32 of n bytes of this process at a; the caller checked the mapping. */
+static uint32_t fnv_mem(uint32_t a, uint32_t n) {
+    const volatile uint8_t *b = (const volatile uint8_t *)a;
+    uint32_t h = 2166136261u, i;
+    for (i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
+    return h;
+}
+
+/* 1 when every range of p hashes as p says. Reads p's ranges only. A real
+ * function (noipa): the Unicorn check calls it against an im.elf image. */
+static __attribute__((noipa, used)) int hook_ranges_match(const ws_hook_profile *p) {
+    uint32_t k;
+    for (k = 0; k < WS_HOOK_RANGES; k++) {
+        const ws_hook_range *r = &p->range[k];
+        uint32_t h = fnv_mem(r->addr, r->len);
+        if ((h & 0xFFFFu) != r->fnv_lo || (h >> 16) != r->fnv_hi) return 0;
+    }
+    return 1;
+}
+
+/* 1 + index of the first profile whose ranges are mapped readable and match
+ * here and whose GOT words are mapped writable; 0 none. Nothing is read
+ * where /proc/self/maps shows no mapping, so the profile of another build
+ * cannot fault im.elf. Not inlined: maps_covers()'s buffers stay off ws_on's
+ * frame (see worker_stack_get). */
+static __attribute__((noinline)) uint32_t hook_profile_find(void) {
+    uint32_t i, k;
+    for (i = 0; i < WS_HOOK_PROFILE_N; i++) {
+        const ws_hook_profile *p = &WS_HOOK_PROFILES[i];
+        int ok = maps_covers(p->open_got, 4u, 1) && maps_covers(p->close_got, 4u, 1);
+        for (k = 0; ok && k < WS_HOOK_RANGES; k++)
+            ok = maps_covers(p->range[k].addr, p->range[k].len, 0);
+        if (ok && hook_ranges_match(p)) return i + 1u;
+    }
+    return 0;
+}
+
+/* Can the hook go in? 0 yes, the profile in use set; 1 no hook profile
+ * matches this im.elf (none for this build, or its function, PLT stubs or
+ * path differ); 2 only one of the two GOT words is ours. Writes nothing in
+ * im.elf. Not inlined, as before profiles: ws_on's frame stays as it was. */
+static __attribute__((noinline)) uint32_t suspend_hook_check(void) {
+    const ws_hook_profile *p;
+    volatile uint32_t *go, *gc;
     uint32_t ho = (uint32_t)im_open_hook, hc = (uint32_t)im_close_hook;
-    if (!same_code(IM_SUSPEND_FN,
-                   "\xb0\xb5\x41\xf2\x01\x01\x00\xaf\x05\x46\x11\x48\xff\xf7\x42\xed"
-                   "\x04\x1e\x19\xdb\x01\x2d\x05\xd1\x01\xf0\xdc\xfa\x20\x46\x0d\x49"
-                   "\x04\x22\x0a\xe0\x01\xf0\xf4\xfa\x10\xb1\x01\xf0\xd3\xfa\x06\xe0"
-                   "\x01\xf0\xd0\xfa\x08\x49\x20\x46\x03\x22\xff\xf7\xbe\xed\x20\x46"
-                   "\xff\xf7\x04\xee\x00\x20\xb0\xbd\x4f\xf0\xff\x30\xb0\xbd\x00\xbf"
-                   "\x5e\xbf\x00\x00\x6f\xbf\x00\x00\x74\xbf\x00\x00", 0x5Cu) ||
-        !same_code(IM_OPEN_PLT, "\x00\xc6\x8f\xe2\x0b\xca\x8c\xe2\xac\xfd\xbc\xe5", 12u) ||
-        !same_code(IM_CLOSE_PLT, "\x00\xc6\x8f\xe2\x0b\xca\x8c\xe2\x80\xfc\xbc\xe5", 12u) ||
-        !same_code(IM_SUSPEND_PATH, "/sys/power/state", 17u))
-        return 1u;
+    WS_STATE->hook_profile = hook_profile_find();
+    p = hook_profile_in_use();
+    if (!p) return 1u;
+    go = (volatile uint32_t *)p->open_got;
+    gc = (volatile uint32_t *)p->close_got;
     if ((*go == ho) != (*gc == hc)) return 2u;
     return 0u;
 }
 
 /* Returns 1 when the hook is in place (suspend_hook 1), 0 when refused. */
 static int suspend_hook_install(void) {
-    volatile uint32_t *go = (volatile uint32_t *)IM_OPEN_GOT;
-    volatile uint32_t *gc = (volatile uint32_t *)IM_CLOSE_GOT;
+    const ws_hook_profile *p;
+    volatile uint32_t *go, *gc;
     uint32_t ho = (uint32_t)im_open_hook, hc = (uint32_t)im_close_hook;
     uint32_t why = suspend_hook_check();
     if (why) {
         platform_log("suspend_hook_refused", why);
         return 0;
     }
+    p = hook_profile_in_use();
+    go = (volatile uint32_t *)p->open_got;
+    gc = (volatile uint32_t *)p->close_got;
+    platform_log("hook_profile", p->id_lo | p->id_hi << 16);
     if (*go == ho && *gc == hc) {           /* still ours from an ON without OFF */
         WS_STATE->srv.suspend_hook = 1;
         platform_log("suspend_hook", 2);
@@ -1755,12 +1804,15 @@ static int suspend_hook_install(void) {
 }
 
 static void suspend_hook_remove(void) {
-    volatile uint32_t *go = (volatile uint32_t *)IM_OPEN_GOT;
-    volatile uint32_t *gc = (volatile uint32_t *)IM_CLOSE_GOT;
-    if (*go == (uint32_t)im_open_hook && WS_STATE->got_open_orig) *go = WS_STATE->got_open_orig;
-    WS_DMB();
-    if (*gc == (uint32_t)im_close_hook && WS_STATE->got_close_orig) *gc = WS_STATE->got_close_orig;
-    WS_DMB();
+    const ws_hook_profile *p = hook_profile_in_use();
+    if (p) {
+        volatile uint32_t *go = (volatile uint32_t *)p->open_got;
+        volatile uint32_t *gc = (volatile uint32_t *)p->close_got;
+        if (*go == (uint32_t)im_open_hook && WS_STATE->got_open_orig) *go = WS_STATE->got_open_orig;
+        WS_DMB();
+        if (*gc == (uint32_t)im_close_hook && WS_STATE->got_close_orig) *gc = WS_STATE->got_close_orig;
+        WS_DMB();
+    }
     WS_STATE->srv.suspend_hook = 0;
 }
 
@@ -2324,8 +2376,9 @@ __attribute__((used)) void ws_on(int on) {
         return;
     }
     {
-        /* The suspend hook needs the im.elf it was made for (8.2.5.7's; the
-         * 8.2.6.0 one could not be read). With another im.elf this ON runs
+        /* The suspend hook needs an im.elf one of its hook profiles matches
+         * (hook_profiles/, docs/WIFISYNC_PORTING.md; 8.2.5.7's, and no
+         * 8.2.6.0 one yet). With another im.elf this ON runs
          * without it: a camera sleep is then seen at wake (the sleep clock
          * ran ahead, or the kernel log shows SDIO failures) and handled as
          * a dead chip: our daemons get SIGKILL by pidfile, no ioctl, no

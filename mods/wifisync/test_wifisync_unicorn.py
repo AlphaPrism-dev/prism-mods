@@ -18,17 +18,31 @@ Two independent receipts in one run:
    RLC1 resume word (hook + 0x0D), `ws_lit_r1` equal to the library word at hook
    + 0x10C, submenu table (3 items), and the Thumb lifecycle entries.
 
+3. **Suspend-hook profiles.** The profile table compiled into the mod equals
+   `mods/wifisync/hook_profiles/*.json`. For every im.elf at hand (the public
+   updater's, `--im-elf PATH`, repeatable, or `WIFISYNC_IM_ELF`), its profile
+   is re-derived from the file by `tools/wifisync_hook_profile.py`, and the
+   mod's own `hook_ranges_match()` runs in Unicorn on that im.elf mapped at its
+   addresses: it must accept that profile, refuse it once any byte of a range
+   changes, and an im.elf with no profile of its own reports which profile, if
+   any, the mod would use (docs/WIFISYNC_PORTING.md).
+
 The public-updater library is required for `ilce_6400_8257`. For the default
-target the two library checks are skipped when the captured library is absent,
-and a skip makes the run fail unless `--allow-skip` is given.
+target the two library checks are skipped when the captured library is absent.
+A profile listing the build target whose im.elf is absent is skipped too; a
+skip makes the run fail unless `--allow-skip` is given. The im.elf of a profile
+for another target is checked when present and only noted when absent.
 
 Usage (from the repository root, Windows Python with Unicorn installed):
     python mods/wifisync/test_wifisync_unicorn.py artifacts/tests/wifisync-build [--allow-skip]
     python mods/wifisync/test_wifisync_unicorn.py artifacts/tests/wifisync-build-8257 --target ilce_6400_8257
+    python mods/wifisync/test_wifisync_unicorn.py artifacts/tests/wifisync-build --im-elf PATH/TO/im.elf
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -55,6 +69,7 @@ STACK = 0x40800000
 STOP = 0x40F00000
 CHECKS: list[dict] = []
 SKIPPED: list[dict] = []
+NOTES: list[dict] = []
 
 
 def option(name: str, default: str) -> str:
@@ -64,6 +79,16 @@ def option(name: str, default: str) -> str:
         if arg.startswith(name + "="):
             return arg.split("=", 1)[1]
     return default
+
+
+def options(name: str) -> list[str]:
+    out = []
+    for i, arg in enumerate(sys.argv):
+        if arg == name and i + 1 < len(sys.argv):
+            out.append(sys.argv[i + 1])
+        elif arg.startswith(name + "="):
+            out.append(arg.split("=", 1)[1])
+    return out
 
 
 TARGET = option("--target", "ilce_6400")
@@ -298,7 +323,7 @@ def verify_mod() -> None:
     else:
         for name in ("hook_orig_bytes_match_firmware", "ws_lit_r1_matches_firmware_literal"):
             skip(name, f"{MPR} not present")
-    check_imelf_suspend_hook(blob)
+    check_hook_profiles()
     patch = bytes.fromhex(str(hook["tmpl_hex"]))
     check("hook_template_jump", patch[:4] == b"\xdf\xf8\x04\xf0"
           or patch[:6] == b"\x00\xbf\xdf\xf8\x00\xf0", patch.hex())
@@ -317,46 +342,125 @@ def verify_mod() -> None:
     check("pack_on_off_present", bool(pack) and "code_bytes" in pack, str(pack.get("code_bytes")))
 
 
-def imelf_jump_slots(im: bytes) -> dict:
-    """JUMP_SLOT GOT address per symbol name, from im.elf's .rel.plt."""
-    shoff, = struct.unpack_from("<I", im, 0x20)
-    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", im, 0x2E)
-    secs = [struct.unpack_from("<10I", im, shoff + i * shentsize) for i in range(shnum)]
-    names_off = secs[shstrndx][4]
+PROFILE_DIR = MOD / "hook_profiles"
+PROFILE_WORDS = 2 + 4 * 4 + 2          # sizeof(ws_hook_profile) / 4
+MOD_BASE = 0x40000000                  # the mod is position-independent, linked at 0
 
-    def name(off: int) -> str:
-        return im[off:im.index(b"\0", off)].decode()
 
-    by = {name(names_off + sh[0]): sh for sh in secs}
-    rel, dynsym, dynstr = by[".rel.plt"], by[".dynsym"], by[".dynstr"]
-    out = {}
-    for i in range(rel[5] // 8):
-        off, info = struct.unpack_from("<II", im, rel[4] + i * 8)
-        st_name, = struct.unpack_from("<I", im, dynsym[4] + (info >> 8) * 16)
-        out[name(dynstr[4] + st_name)] = off
+def note(name: str, detail: str) -> None:
+    NOTES.append({"name": name, "detail": detail})
+    print(f"NOTE {name}  {detail}")
+
+
+def mod_segments() -> list[tuple[int, bytes, int]]:
+    segs, _ = elf_load_segments(BUILD / "wifisync.elf")
+    return segs
+
+
+def map_pages(uc: Uc, regions: list[tuple[int, int]]) -> None:
+    pages = sorted({p for lo, hi in regions for p in range(lo & ~0xFFF, (hi + 0xFFF) & ~0xFFF, 0x1000)})
+    start = prev = None
+    for page in pages + [None]:
+        if page is not None and prev is not None and page == prev + 0x1000:
+            prev = page
+            continue
+        if start is not None:
+            uc.mem_map(start, prev + 0x1000 - start)
+        start = prev = page
+
+
+def mod_ranges_match(im_loads: list[tuple[int, bytes, int]], entry: int) -> int:
+    """r0 of the mod's hook_ranges_match(&table[entry]) with im.elf's PT_LOADs mapped."""
+    uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+    segs = mod_segments()
+    regions = [(MOD_BASE + v, MOD_BASE + v + m) for v, _, m in segs]
+    regions += [(v, v + m) for v, _, m in im_loads]
+    regions += [(0x40800000, 0x40900000), (STOP, STOP + 0x1000)]
+    map_pages(uc, regions)
+    for v, blob, _ in segs:
+        uc.mem_write(MOD_BASE + v, blob)
+    for v, blob, _ in im_loads:
+        uc.mem_write(v, blob)
+    from unicorn.arm_const import UC_ARM_REG_R0
+    uc.reg_write(UC_ARM_REG_R0, MOD_BASE + symbol("ws_hook_profiles") + entry * PROFILE_WORDS * 4)
+    uc.reg_write(UC_ARM_REG_SP, 0x408FF000)
+    uc.reg_write(UC_ARM_REG_LR, STOP | 1)
+    uc.emu_start((MOD_BASE + symbol("hook_ranges_match")) | 1, STOP, 0, 5_000_000)
+    return uc.reg_read(UC_ARM_REG_R0)
+
+
+def im_loads_of(data: bytes) -> list[tuple[int, bytes, int]]:
+    phoff, = struct.unpack_from("<I", data, 0x1C)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x2A)
+    out = []
+    for i in range(phnum):
+        p_type, p_off, p_vaddr, _, p_filesz, p_memsz, _, _ = struct.unpack_from("<8I", data, phoff + i * phentsize)
+        if p_type == 1:
+            out.append((p_vaddr, data[p_off:p_off + p_filesz], p_memsz))
     return out
 
 
-def check_imelf_suspend_hook(blob: bytes) -> None:
-    """The im.elf bytes and GOT words the suspend hook pins, against the firmware."""
-    imelf = RETAIL_LIB.parent / "bin/im.elf"
-    names = ("imelf_suspend_fn_pinned", "imelf_suspend_path", "imelf_plt_pinned",
-             "imelf_open_got_0x14c20", "imelf_close_got_0x14cac")
-    if TARGET != "ilce_6400_8257" or not imelf.is_file():
-        for n in names:
-            skip(n, f"{imelf} not present or not the 8.2.5.7 target")
-        return
-    im = imelf.read_bytes()
+def check_hook_profiles() -> None:
+    """The suspend-hook profile table against the JSON profiles and every im.elf at hand."""
+    from tools.research.wifisync_hook_header import load_profiles
+    from tools.wifisync_hook_profile import Image, verify
 
-    def at(va: int, n: int) -> bytes:
-        return im[va - 0x8000:va - 0x8000 + n]
+    files = sorted(PROFILE_DIR.glob("*.json"))
+    raw = [json.loads(f.read_text(encoding="utf-8")) for f in files]
+    vals = load_profiles(PROFILE_DIR)
+    table = symbol("ws_hook_profiles")
+    code = next(blob for v, blob, _ in mod_segments() if v <= table < v + len(blob))
+    words = list(struct.unpack_from(f"<{PROFILE_WORDS * len(vals)}I", code, table))
+    want = []
+    for v in vals:
+        want += [v["log_id"] & 0xFFFF, v["log_id"] >> 16]
+        for addr, n, h in v["ranges"]:
+            want += [addr, n, h & 0xFFFF, h >> 16]
+        want += v["got"]
+    check("hook_profile_table_matches_json", words == want, f"{len(vals)} profile(s)")
+    check("hook_profile_words_never_relocated", all(w < 0x04000000 for w in words))
 
-    check("imelf_suspend_fn_pinned", at(0x93D8, 0x5C) in blob, at(0x93D8, 0x5C).hex())
-    check("imelf_suspend_path", at(0xBF5E, 17) == b"/sys/power/state\0")
-    check("imelf_plt_pinned", at(0x8E6C, 12) in blob and at(0x9024, 12) in blob)
-    slots = imelf_jump_slots(im)
-    check("imelf_open_got_0x14c20", slots.get("open") == 0x14C20, hex(slots.get("open", 0)))
-    check("imelf_close_got_0x14cac", slots.get("close") == 0x14CAC, hex(slots.get("close", 0)))
+    paths = [Path(p) for p in options("--im-elf")]
+    if os.environ.get("WIFISYNC_IM_ELF"):
+        paths.append(Path(os.environ["WIFISYNC_IM_ELF"]))
+    paths.append(RETAIL_LIB.parent / "bin/im.elf")
+    present = {}
+    for path in paths:
+        if path.is_file():
+            present.setdefault(hashlib.sha256(path.read_bytes()).hexdigest(), path)
+        elif str(path) in options("--im-elf"):
+            check("im_elf_given_exists", False, str(path))
+    for n, prof in enumerate(raw):
+        pid, sha = prof["id"], prof["im_elf"]["sha256"]
+        path = present.pop(sha, None)
+        if path is None:
+            msg = (f"im.elf of {pid} (SHA-256 {sha[:16]}...) not present: pass --im-elf PATH "
+                   "(docs/WIFISYNC_PORTING.md)")
+            (skip if TARGET in prof["targets"] else note)(f"hook_profile_{pid}", msg)
+            continue
+        img = Image.from_file(path)
+        for name, ok, detail in verify(prof, img):
+            check(f"hook_profile_{pid}:{name}", ok, detail)
+        loads = im_loads_of(img.data)
+        picks = [mod_ranges_match(loads, i) for i in range(len(vals))]
+        check(f"hook_profile_{pid}:mod_accepts_it", picks[n] == 1, str(picks))
+        check(f"hook_profile_{pid}:mod_first_match_is_it", picks.index(1) == n if 1 in picks else False,
+              str(picks))
+        refused = []
+        for addr, length, _ in vals[n]["ranges"]:
+            data = bytearray(img.data)
+            off = img.off(addr + length // 2)
+            data[off] ^= 0xFF
+            refused.append(mod_ranges_match(im_loads_of(bytes(data)), n) == 0)
+        check(f"hook_profile_{pid}:mod_refuses_a_changed_byte_in_each_range", all(refused), str(refused))
+    for sha, path in present.items():
+        img_loads = im_loads_of(path.read_bytes())
+        picks = [mod_ranges_match(img_loads, i) for i in range(len(vals))]
+        chosen = [raw[i]["id"] for i, r in enumerate(picks) if r == 1]
+        check(f"im_elf_{sha[:8]}:mod_selects_a_profile", bool(chosen),
+              f"{path}: no profile matches; port it (docs/WIFISYNC_PORTING.md)")
+        if chosen:
+            note(f"im_elf_{sha[:8]}", f"{path}: no profile of its own; the mod would use {chosen[0]}")
 
 
 def main() -> int:
@@ -369,6 +473,7 @@ def main() -> int:
         "target": TARGET,
         "checks": CHECKS,
         "skipped": SKIPPED,
+        "notes": NOTES,
         "failures": [c for c in CHECKS if not c["pass"]],
         "arm_elf": str(elf),
         "mod": str(BUILD / "WiFiSync.mod"),

@@ -33,6 +33,8 @@ common=(-mthumb -mcpu=cortex-a5 -mno-unaligned-access -mfpu=vfpv3-d16 -mfloat-ab
         -Wall -Wextra -Werror -fpie -fvisibility=hidden)
 
 python3 -m tools.research.wifisync_embed --out "$OUT/wifisync_ap_script.h"
+# The suspend-hook profile table must match mods/wifisync/hook_profiles/ (docs/WIFISYNC_PORTING.md).
+python3 -m tools.research.wifisync_hook_header --check
 
 arm-linux-gnueabi-gcc "${common[@]}" "${target_defs[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_core.c" -o "$OUT/wifisync_core.o"
 arm-linux-gnueabi-gcc "${common[@]}" "${target_defs[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_mod.c"  -o "$OUT/wifisync_mod.o"
