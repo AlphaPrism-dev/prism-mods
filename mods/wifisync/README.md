@@ -299,8 +299,12 @@ definition was found). Every walk:
 
 A listing is trusted to name every photo of the folder, with one guard: a
 listing of 1,000 entries or more is checked once it has served. Every stem
-up to its highest that it did not name is probed once, after the new-capture
-window and the refused backfill (`listing_verified` in `/log`). An emulated
+up to its highest that it did not name is probed once, under both
+extensions, after the new-capture window and the refused backfill
+(`listing_verified` in `/log`). The check is a net: it does not hold the AP
+at full power (the idle rule below), and in a folder with many unused
+numbers it lasts long (core harness, 1,530 photos over 9,900 numbers: two
+hours at 30 ms a lookup, 14 minutes at 5 ms). An emulated
 Fsys was seen to end a listing after 1,024 entries (`folder_files 1022`: one
 32 KiB FAT directory cluster of 8.3 entries, `.` and `..` included); whether
 the camera's Fsys has such a limit is not known. The host matrix lists 3,000
@@ -333,16 +337,34 @@ The window itself is cheap now: it looks up its first stem at every scan
 (where the next shot lands) and its whole width (`probe_forward`, 8 in folder
 mode) only after a capture the hook reported, or every 5 s as a net
 (`WS_WINDOW_NET_MS`); a whole pass cut by the scan's bound goes on at the
-next scan, so it still reaches 8 stems with slow lookups. Below the highest
-listed stem a photo the floor or the delivered bitmap covers costs no
-lookup, and only the extension the listing saw is looked up (the `.ARW`
-when one was listed, else the `.JPG`). Adapter shim, 3,000 listed photos, a
+next scan, so it still reaches 8 stems with slow lookups. The mark only
+passes a stem that was looked up in the same scan: when the part of a pass
+that goes on from an earlier scan finds a photo, the stems before that part
+are looked up again at once (6 at most, whatever the slice says), since a
+photo may have landed on one of them in between; left to a later scan they
+could be hidden for the session, once the phone has acknowledged the photo
+found first. One limit is left: a pass needs time for one stem after the
+first in a scan. From 75 ms a lookup (50 ms while a walk waits behind) the
+first stem uses the slice, the pass does not move, and the window reaches
+its first stem only, as it did before with such lookups.
+
+Below the highest listed stem a photo the floor or the delivered bitmap
+covers costs no lookup, and a stem the listing named is looked up under the
+extension it saw only (the `.ARW` when one was listed, else the `.JPG`). Two
+limits keep a listing that is not whole from hiding a RAW file: a stem the
+listing did not name gets both lookups (the check of a big listing, the
+resync behind the mark), and in a folder where the listing named any `.ARW`
+a stem seen with its `.JPG` alone is looked up as `.ARW` too. A folder of
+`.JPG` only costs one lookup a stem. Adapter shim, 3,000 listed photos, a
 missing name 2/10/30 ms to look up and a found one half that, no phone,
 about 2 minutes: 148/102/20 photos queued in the first 5 s, 1,024/1,024/566
 after 2 minutes, 1%/5%/14% of the time busy; steady state with nothing new,
 4 lookups a second (16 before). The idle rule (STANDBY after `idle_sec` with
-an empty queue) waits while the first sweep, the refused backfill or the
-check of a big listing is running.
+an empty queue) waits while the first sweep or the refused backfill is
+running, not for the check of a big listing. Core harness, a folder already
+delivered, nothing to send: STANDBY 73 s after ON for 872 photos, about
+150 s for 2,922 (a delivered stem costs no lookup, the sweep passes 32 of
+them a scan).
 
 With a full ring (1,024 records) nothing more can be
 queued: past the first sweep the scan then does no card work until acks
