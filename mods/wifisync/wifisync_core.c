@@ -239,7 +239,7 @@ int32_t ws_queue_find(const ws_server *s, uint32_t seq) {
     {
         uint32_t slot = ws_slot_of(s, seq);
         if (s->q.slot[slot].seq != seq) return -1;
-        if (!s->q.slot[slot].ready) return -1;
+        if (!s->q.slot[slot].ready || s->q.slot[slot].done) return -1;
         return (int32_t)slot;
     }
 }
@@ -248,7 +248,8 @@ static uint32_t ws_min_size_for(const ws_server *s, uint8_t ext) {
     return (ext == WS_EXT_ARW) ? s->cfg.min_arw : s->cfg.min_jpg;
 }
 
-/* Is a file with the same index and extension already queued (unacked)? */
+/* Is a file with the same index and extension in the ring above the
+ * watermark (pending, or acked ahead of it)? */
 static ws_entry *ws_find_unacked(ws_server *s, uint32_t index, uint8_t ext) {
     uint32_t seq;
     for (seq = s->q.ack + 1u; seq <= s->q.head; seq++) {
@@ -272,7 +273,7 @@ uint32_t ws_queue_push(ws_server *s, uint32_t index, uint8_t ext,
      * CRC so the next /file computes it over the final bytes. */
     old = ws_find_unacked(s, index, ext);
     if (old) {
-        if (size > old->size) {
+        if (!old->done && size > old->size) {
             old->size = size;
             old->mtime = mtime;
             old->crc_state = WS_CRC_PENDING;
@@ -496,26 +497,49 @@ int ws_folder_plan(ws_server *s, const ws_dir_ops *ops, uint32_t *files) {
     return plan;
 }
 
-void ws_queue_ack(ws_server *s, uint32_t seq) {
-    if (seq > s->q.head) return;
-    if (seq > s->q.ack) {
-        s->q.ack = seq;
-        {
-            uint32_t slot = ws_slot_of(s, seq);
-            if (s->q.slot[slot].seq == seq) {
-                if (s->q.slot[slot].index > s->acked_index)
-                    s->acked_index = s->q.slot[slot].index;
-                delivered_set(s, s->q.slot[slot].index);
-            }
-        }
-        /* Skip superseded (dropped) records so the watermark can pass them. */
-        while (s->q.ack < s->q.head) {
-            uint32_t slot = ws_slot_of(s, s->q.ack + 1u);
-            if (s->q.slot[slot].seq == s->q.ack + 1u && s->q.slot[slot].ready) break;
-            s->q.ack++;
-        }
-        s->events++;
+/* Watermark: pass every record at the bottom that needs nothing more, i.e.
+ * acknowledged on its own (done) or superseded (not ready). Bounded by the
+ * ring: head - ack <= WS_QUEUE_CAP. The legacy acked_index floor rises only
+ * with the watermark, so it never passes a photo still pending below it. */
+static void queue_advance(ws_server *s) {
+    while (s->q.ack < s->q.head) {
+        const ws_entry *n = &s->q.slot[ws_slot_of(s, s->q.ack + 1u)];
+        if (n->seq == s->q.ack + 1u && n->ready && !n->done) break;
+        if (n->seq == s->q.ack + 1u && n->done && n->index > s->acked_index)
+            s->acked_index = n->index;
+        s->q.ack++;
     }
+}
+
+void ws_queue_ack(ws_server *s, uint32_t seq) {
+    ws_entry *e;
+    if (seq == 0u || seq > s->q.head || seq <= s->q.ack) return;
+    e = &s->q.slot[ws_slot_of(s, seq)];
+    if (e->seq != seq || e->done || !e->ready) return;   /* superseded: the watermark passes it */
+    e->done = 1;
+    delivered_set(s, e->index);
+    if (e->index > s->acked_hi) s->acked_hi = e->index;
+    if (seq > s->acked_seq_hi) s->acked_seq_hi = seq;
+    s->acks++;
+    queue_advance(s);
+    s->events++;
+}
+
+uint32_t ws_queue_acked_ahead(const ws_server *s) {
+    uint32_t seq, n = 0;
+    for (seq = s->q.ack + 1u; seq <= s->q.head; seq++) {
+        const ws_entry *e = &s->q.slot[ws_slot_of(s, seq)];
+        if (e->seq == seq && e->done) n++;
+    }
+    return n;
+}
+
+uint32_t ws_saved_floor(const ws_server *s) {
+    return (s->acked_hi > s->acked_index) ? s->acked_hi : s->acked_index;
+}
+
+uint32_t ws_saved_ack(const ws_server *s) {
+    return (s->acked_seq_hi > s->q.ack) ? s->acked_seq_hi : s->q.ack;
 }
 
 uint32_t ws_seq_floor(const ws_server *s) {
@@ -754,7 +778,7 @@ int ws_crc_step(ws_server *s) {
     uint32_t seq;
     for (seq = s->q.ack + 1u; seq <= s->q.head; seq++) {
         ws_entry *e = &s->q.slot[ws_slot_of(s, seq)];
-        if (e->seq != seq || e->crc_state != WS_CRC_PENDING) continue;
+        if (e->seq != seq || e->done || e->crc_state != WS_CRC_PENDING) continue;
         if (compute_entry_crc(s, e) != 0) {
             e->crc_state = WS_CRC_NONE;
             s->errors++;
@@ -792,12 +816,13 @@ void ws_power_off(ws_server *s) {
     power_apply(s, WS_POWER_OFF);
 }
 
-/* Number of entries the phone still has to fetch (superseded records excluded). */
+/* Number of entries the phone still has to fetch (superseded records and
+ * records already acked above the watermark excluded). */
 static uint32_t count_ready(const ws_server *s) {
     uint32_t seq, n = 0;
     for (seq = s->q.ack + 1u; seq <= s->q.head; seq++) {
         const ws_entry *e = &s->q.slot[ws_slot_of(s, seq)];
-        if (e->seq == seq && e->ready) n++;
+        if (e->seq == seq && e->ready && !e->done) n++;
     }
     return n;
 }
@@ -915,7 +940,7 @@ static uint64_t ready_bytes(const ws_server *s) {
     uint64_t n = 0;
     for (seq = s->q.ack + 1u; seq <= s->q.head; seq++) {
         const ws_entry *e = &s->q.slot[ws_slot_of(s, seq)];
-        if (e->seq == seq && e->ready) n += e->size;
+        if (e->seq == seq && e->ready && !e->done) n += e->size;   /* not acked ahead */
     }
     return n;
 }
@@ -985,6 +1010,14 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->last_ap_ms);
     buf_puts(w, ",\"worker_beat_ms\":");
     buf_putu(w, s->worker_beat_ms);
+    /* Additive: acks are per file, so a client may download out of order.
+     * acked_ahead records sit above the watermark and still hold ring slots;
+     * ring_free is what the scan can queue before the oldest pending record
+     * is acked. */
+    buf_puts(w, ",\"ack_mode\":\"per_file\",\"acked_ahead\":");
+    buf_putu(w, ws_queue_acked_ahead(s));
+    buf_puts(w, ",\"ring_free\":");
+    buf_putu(w, WS_QUEUE_CAP - ws_queue_pending(s));
     buf_puts(w, "}");
     if (w->over) return -1;
     if (send_str(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ") != 0)
@@ -1014,7 +1047,7 @@ static int send_manifest(ws_server *s, ws_conn *c, uint32_t since) {
     for (seq = (since > s->q.ack ? since : s->q.ack) + 1u; seq <= s->q.head; seq++) {
         ws_entry *e = &s->q.slot[ws_slot_of(s, seq)];
         if (e->seq != seq) continue;
-        if (!e->ready) continue;
+        if (!e->ready || e->done) continue;      /* superseded, or acked ahead of the watermark */
         if (len++) buf_putc(w, ',');
         buf_puts(w, "{\"seq_id\":");
         buf_putu(w, e->seq);
@@ -1560,12 +1593,16 @@ static int handle_ack(ws_server *s, ws_conn *c, uint32_t seq, const char *body, 
     idx = ws_queue_find(s, seq);
     if (idx < 0) {
         /* An acknowledgement is idempotent: repeating it after the watermark
-         * moved reports the same success without touching the queue. */
-        if (seq != 0u && seq <= s->q.ack && seq <= s->q.head) {
-            /* The watermark may have passed this record without its own ack
-             * (a later seq was acked first). If the ring still holds it and
-             * the body matches, the phone does have this photo: record it,
-             * so an OFF/ON does not send it again. The answer is unchanged. */
+         * moved, or for a record already acked ahead of the watermark, reports
+         * the same success without touching the queue. */
+        const ws_entry *ahead = &s->q.slot[ws_slot_of(s, seq)];
+        if (seq != 0u && seq <= s->q.head &&
+            (seq <= s->q.ack || (ahead->seq == seq && ahead->done))) {
+            /* Per-file acks never pass a pending record, so a passed one was
+             * acked or superseded. Kept for a record passed without its own
+             * ack by an older build: if the ring still holds it and the body
+             * matches, the phone does have this photo: record it, so an
+             * OFF/ON does not send it again. The answer is unchanged. */
             const ws_entry *old = &s->q.slot[ws_slot_of(s, seq)];
             if (old->seq == seq && old->ready && (!has_size || want_size == old->size) &&
                 (!has_crc || old->crc_state != WS_CRC_KNOWN || want_crc == old->crc32))

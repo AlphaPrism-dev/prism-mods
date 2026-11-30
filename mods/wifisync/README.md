@@ -19,11 +19,11 @@ separate workstream.
 
 | Item | State |
 | --- | --- |
-| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (230 checks), Cortex-A5 Unicorn-tested |
+| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (263 checks), Cortex-A5 Unicorn-tested |
 | `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, 1 hook) | builds reproducibly; packaging checked offline; `8.2.5.7` target built and packaging-checked offline, **not run on a camera** |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; **not yet run on a camera** |
-| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (135 checks, including OFF/ON, progress fields, `/preview`) |
+| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (147 checks, including OFF/ON, progress fields, `/preview`, per-file acks) |
 | Physical camera validation (Phase 1/2 gates) | **open** — needs one supervised session |
 
 ## Files
@@ -40,7 +40,7 @@ separate workstream.
 | `wifisync_host.c` | x86-64 reference server (same core, real sockets/files); `--state-dir` stands in for OFF/ON, `--camera-cfg` applies the camera's folder-mode values. `--cfg` parses a `wifisync.cfg` like the mod, `--print-cfg` prints the result and exits. |
 | `test_wifisync_host.py` | Protocol matrix over TCP (discovery, Smart rule, resume, ack, events, burst). |
 | `test_wifisync_unicorn.py` | Runs the core on Cortex-A5 Thumb in Unicorn + strict `.mod` packaging checks. |
-| `test_checks_host.c`, `wifisync_checks.c` | 225 portable assertions shared by both runners; `test_checks_host.c` adds 5 host-only checks with real processes. |
+| `test_checks_host.c`, `wifisync_checks.c` | 258 portable assertions shared by both runners; `test_checks_host.c` adds 5 host-only checks with real processes. |
 | `fuzz_preview.c` | Fuzz harness for the `/preview` TIFF walker under AddressSanitizer; a tool, not run by the suite (build line in its header). |
 
 ## Build
@@ -93,12 +93,12 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/status` | GET | JSON: `camera_id`, `fw`, `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering`, `ap_up` (the mod's view of the AP), `ap_rc` (last `ap.sh` exit code; 124 = timed out and killed), `standby_deep` (effective standby mode; the submenu overrides `standby=`), `weak_passphrase` (1: the AP passphrase is a published one, the built-in default, which a `psk` under 8 characters also becomes, or the sample of `wifisync.cfg`; anyone nearby who knows it can join, fetch and acknowledge photos; ON is not refused, `weak_passphrase 1` is logged), `ap_health` (checked every 5 s without forking: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded, 8 wpa_supplicant alive), `last_ap_action`, `last_ap_ms` and `worker_beat_ms` (uptime ms), and for a progress bar `queue_ready` (files still to fetch; unlike `queue_len` it skips a `.JPG` superseded by its `.ARW`) and `bytes_pending` (their total size, may exceed 2^32) |
+| `/status` | GET | JSON: `camera_id`, `fw`, `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering`, `ap_up` (the mod's view of the AP), `ap_rc` (last `ap.sh` exit code; 124 = timed out and killed), `standby_deep` (effective standby mode; the submenu overrides `standby=`), `weak_passphrase` (1: the AP passphrase is a published one, the built-in default, which a `psk` under 8 characters also becomes, or the sample of `wifisync.cfg`; anyone nearby who knows it can join, fetch and acknowledge photos; ON is not refused, `weak_passphrase 1` is logged), `ap_health` (checked every 5 s without forking: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded, 8 wpa_supplicant alive), `last_ap_action`, `last_ap_ms` and `worker_beat_ms` (uptime ms), and for a progress bar `queue_ready` (files still to fetch; unlike `queue_len` it skips a `.JPG` superseded by its `.ARW`) and `bytes_pending` (their total size, may exceed 2^32), and `ack_mode` (`"per_file"`: a client may download and ack out of order), `acked_ahead` (records acked above the watermark) and `ring_free` (records the queue can still take, `1024 - queue_len`) |
 | `/log` | GET | The last 32 log lines kept in RAM, oldest first, as `ms_since_boot message value` (CLOCK_MONOTONIC; `/status` `uptime_ms` counts from ON) (`ap_call_up` is logged before each `ap.sh` call, `ap_timeout` and `ap_rc` after it) |
 | `/events?since=N` | GET | Long poll (20 s): returns immediately when a scan enqueues a photo or the capture hook fires (`"woke":true`; after a bare capture notice `head` may not have advanced yet) |
 | `/manifest?since=N` | GET | Bounded page of unacknowledged files (`seq_id`, `name`, `ext`, `size`, `mtime`, `crc32` or `null`) |
 | `/file/<seq>` | GET | Stream with `X-File-Size`, whole-file `X-CRC32`, `Accept-Ranges: bytes`; `Range: bytes=<start>[-<end>]` returns `206` |
-| `/ack/<seq>` | POST | Body `{"size":N,"crc32":"hex"}`; verifies, advances the watermark, idempotent. The size on the card is read again first: a file that changed since it was served (still being written) answers `409` `file_changed`, and the next `/file` sends the whole photo |
+| `/ack/<seq>` | POST | Body `{"size":N,"crc32":"hex"}`; verifies and acknowledges that one file; the watermark `ack` in the answer moves over the run of acknowledged files from the bottom; idempotent. The size on the card is read again first: a file that changed since it was served (still being written) answers `409` `file_changed`, and the next `/file` sends the whole photo |
 | `/preview/<seq>` | GET | Embedded JPEG of a queued `.ARW` (`image/jpeg`, exact `Content-Length`, `X-Preview-Offset`); `404` for a `.JPG`, an unknown seq or no preview; `422` with an error code for a malformed file; read-only, the queue is not touched |
 
 The PC client resumes with `Range: bytes=<.part size>-`, verifies size + CRC-32,
@@ -150,6 +150,28 @@ One DCF stem (`DSC0xxxx`) produces at most one transfer:
 A late `.ARW` supersedes an already queued `.JPG` of the same stem; the
 superseded record is skipped by the ack watermark.
 
+## Per-file acknowledgements
+
+`POST /ack/<seq>` acknowledges that one file (same `size` and CRC checks as
+before). The watermark `ack` (every seq at or below it is acknowledged or
+superseded) then moves over the contiguous run of acknowledged records from
+the bottom, so a newer photo acknowledged first no longer passes older ones
+still pending.
+
+* A client that acks in order sees exactly the cumulative behaviour of before:
+  each ack moves the watermark to that seq.
+* A record acked above the watermark leaves `/manifest` and `/file` answers
+  `404` for it; acking it again is a `duplicate` answer.
+* It still holds its ring slot until the watermark passes it: the queue holds
+  1,024 records from the watermark up. `ring_free` in `/status` says how many
+  more the scan can queue. A client that fetches new photos first should keep
+  fetching the oldest pending one too, or new photos wait for room once the
+  ring is full.
+* OFF saves the highest seq acknowledged (not only the watermark), so the next
+  ON never reuses a seq the phone acknowledged, and the highest stem
+  acknowledged as the legacy `acked_index` floor, used only when
+  `delivered.bin` is unusable.
+
 ## Discovery model (no directory API)
 
 The mod reads the card through Sony's **read-only Fsys API** (`Fsys_Open` flag
@@ -178,8 +200,8 @@ directories in v1. Instead it probes `DSC0<index>.ARW`/`.JPG` with `Fsys_Stat`:
 
 ### OFF/ON in one camera session
 
-OFF writes `/tmp_bt/wifisync/state.txt` (the `ack` watermark, so seq numbers
-continue) and `delivered.bin` (one bit per DCF stem the phone acknowledged with
+OFF writes `/tmp_bt/wifisync/state.txt` (the highest seq acknowledged, so seq
+numbers continue after it) and `delivered.bin` (one bit per DCF stem the phone acknowledged with
 `POST /ack`, with a key of the folder and the filename prefix actually used,
 and a CRC-32). `/tmp_bt` is a tmpfs, so both live until the camera powers off.
 
@@ -195,10 +217,9 @@ and a CRC-32). `/tmp_bt` is a tmpfs, so both live until the camera powers off.
   (everything up to the highest acknowledged number) applies: photos may be
   skipped, never sent twice.
 
-`POST /ack/<seq>` answers as before: it moves the watermark to `seq` and passes
-the records below it in the current session. Acknowledging such a passed seq
-afterwards (a duplicate answer) still records that photo as delivered when the
-`size` (and a known CRC) match.
+`POST /ack/<seq>` records that one photo as delivered (see
+[Per-file acknowledgements](#per-file-acknowledgements)); the photos below it
+that the phone has not acknowledged stay queued in the current session too.
 
 Directory enumeration through `Fsys_FindFirst/Next` is the next contract to
 verify; the DTA layout and the third argument are not qualified yet, so v1 does
@@ -257,7 +278,7 @@ never stopped by name.
 ## Tests and receipts
 
 ```bash
-# 230 core checks on x86-64 (225 shared assertions + 5 host-only process checks; real files/sockets in the matrix below)
+# 263 core checks on x86-64 (258 shared assertions + 5 host-only process checks; real files/sockets in the matrix below)
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   gcc -std=c11 -Wall -Wextra -Werror -O2 -Imods/wifisync \
   -o artifacts/tests/wifisync/host/wifisync_checks \
@@ -265,10 +286,10 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   mods/wifisync/test_checks_host.c && \
   ./artifacts/tests/wifisync/host/wifisync_checks"
 
-# end-to-end protocol matrix (135 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
+# end-to-end protocol matrix (147 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/test_wifisync_host.py"
 
-# Cortex-A5 Thumb + packaging (249 checks for 8.2.5.7; 247 + 2 skips without the live libmpr.so) -> artifacts/tests/wifisync-unicorn/receipt.json
+# Cortex-A5 Thumb + packaging (282 checks for 8.2.5.7; 280 + 2 skips without the live libmpr.so) -> artifacts/tests/wifisync-unicorn/receipt.json
 .\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build --no-build
 # same for the 8.2.5.7 target -> artifacts/tests/wifisync-unicorn/receipt-ilce_6400_8257.json
 .\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build-8257 --no-build --target ilce_6400_8257

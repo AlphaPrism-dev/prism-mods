@@ -18,7 +18,7 @@ typedef struct ws_check_result {
     uint32_t pass;
 } ws_check_result;
 
-#define WS_MAX_CHECKS 256u
+#define WS_MAX_CHECKS 320u
 
 ws_check_result g_checks[WS_MAX_CHECKS];
 uint32_t g_check_count;
@@ -529,18 +529,29 @@ static uint32_t queued_stems_between(uint32_t lo, uint32_t hi) {
 }
 
 static void post_ack(uint32_t seq, uint32_t size) {
-    char req[96];
-    ws_buf_lite b;
+    char req[96], body[24];
+    ws_buf_lite b, j;
     ws_conn k;
+    blite_init(&j, body, sizeof(body));
+    blite_puts(&j, "{\"size\":");
+    blite_putu(&j, size);
+    blite_puts(&j, "}");
     blite_init(&b, req, sizeof(req));
     blite_puts(&b, "POST /ack/");
     blite_putu(&b, seq);
-    blite_puts(&b, " HTTP/1.1\r\nContent-Length: 13\r\n\r\n{\"size\":");
-    blite_putu(&b, size);
-    blite_puts(&b, "}");
+    blite_puts(&b, " HTTP/1.1\r\nContent-Length: ");
+    blite_putu(&b, j.len);
+    blite_puts(&b, "\r\n\r\n");
+    blite_puts(&b, body);
     conn_init(&g_conn, &g_srv, req);
     k = conn_ops(&g_conn);
     (void)ws_http_serve(&g_srv, &k);
+}
+
+/* An old client: acknowledge every pending seq up to `to`, oldest first. */
+static void ack_in_order(uint32_t to) {
+    uint32_t seq;
+    for (seq = g_srv.q.ack + 1u; seq <= to; seq++) ws_queue_ack(&g_srv, seq);
 }
 
 /* B17: what an OFF/ON must and must not bring back, plus the cursor rules.
@@ -549,23 +560,26 @@ static void run_backfill_checks(void) {
     uint8_t rec[WS_DELIVERED_REC];
     uint32_t n, k;
 
-    /* Run 1: ten photos, the phone acknowledges seq 8 while 1-7 are pending. */
+    /* Run 1: ten photos, the phone acknowledges seq 8 while 1-7 are pending.
+     * Acks are per file: the watermark stays below the pending photos. */
     reset_all();
     g_range_lo = 1; g_range_hi = 10;
     sweep();
     chk("b17_run1_queued_10", g_srv.q.head == 10u);
     ws_queue_ack(&g_srv, 8);
-    chk("b17_ack_watermark_jumps", g_srv.q.ack == 8u && g_srv.acked_index == 8u);
+    chk("b17_late_ack_keeps_watermark", g_srv.q.ack == 0u && g_srv.acked_index == 0u &&
+                                        g_srv.acked_hi == 8u);
     chk("b17_delivered_only_acked_stem",
         ws_delivered_test(&g_srv, 8) && !ws_delivered_test(&g_srv, 7) && !ws_delivered_test(&g_srv, 1));
 
-    /* An ack the watermark already passed still records its own photo when
-     * the body matches; the answer stays a duplicate. */
+    /* An older pending seq acked afterwards is a normal ack (it was not
+     * passed); a wrong size is refused and records nothing. */
     post_ack(3, 2000);
-    chk("dup_ack_records_photo", contains(g_conn.resp, "\"duplicate\":true") && ws_delivered_test(&g_srv, 3));
+    chk("out_of_order_ack_records_photo", contains(g_conn.resp, "\"acked\":true") &&
+                                          !contains(g_conn.resp, "\"duplicate\"") &&
+                                          ws_delivered_test(&g_srv, 3) && g_srv.q.ack == 0u);
     post_ack(4, 1999);
-    chk("dup_ack_wrong_size_not_recorded", contains(g_conn.resp, "\"duplicate\":true") &&
-                                           !ws_delivered_test(&g_srv, 4));
+    chk("out_of_order_ack_wrong_size_409", contains(g_conn.resp, "409") && !ws_delivered_test(&g_srv, 4));
     n = ws_delivered_save(&g_srv, rec, sizeof(rec));
     chk("b17_record_size", n == WS_DELIVERED_REC && ws_delivered_save(&g_srv, rec, 8) == 0u);
 
@@ -662,7 +676,7 @@ static void run_backfill_checks(void) {
     fake_put(1121, WS_EXT_JPG, 3000);                   /* new shot while the queue is full */
     ws_scan(&g_srv);
     chk("gap_full_queue_waits", g_srv.q.head == WS_QUEUE_CAP);
-    ws_queue_ack(&g_srv, g_srv.q.head);
+    ack_in_order(g_srv.q.head);
     ws_scan(&g_srv);
     chk("gap_new_shot_first", g_srv.q.slot[0].seq == WS_QUEUE_CAP + 1u &&   /* seq 1025 reuses slot 0 */
                               g_srv.q.slot[0].index == 1121u);
@@ -1290,6 +1304,9 @@ static void run_status_widest_checks(void) {
         e->size = 0xFFFFFFFFu;
     }
     g_srv.previews_served = 0xFFFFFFFFu;            /* /preview */
+    /* per-file acks: 24 records acked above the watermark (acked_ahead 2
+     * digits; queue_ready stays at 4 digits with the 1000 still pending) */
+    for (i = 1; i <= 24u; i++) g_srv.q.slot[(g_srv.q.ack + i - 1u) % WS_QUEUE_CAP].done = 1;
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
     k = conn_ops(&g_conn);
     body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;
@@ -1420,6 +1437,216 @@ static void run_folder_plan_checks(void) {
     sweep();
     chk("plan_gap_skipped_without_fsys", files == 21u && g_srv.q.head == 21u &&
                                          g_fs.stats - stats0 <= 2u * 21u + 2u * 8u * 4u);
+    g_range_lo = g_range_hi = 0;
+}
+
+
+/* ---- per-file acknowledgements ---------------------------------------- */
+
+static void http(const char *req) {
+    ws_conn k;
+    conn_init(&g_conn, &g_srv, req);
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+}
+
+/* The cumulative ack (upstream main before per-file acks), kept as the
+ * reference an in-order client must still see. */
+typedef struct old_ack_model { uint32_t ack, acked_index; } old_ack_model;
+
+static void old_ack(old_ack_model *m, uint32_t seq) {
+    const ws_queue *q = &g_srv.q;
+    uint32_t slot;
+    if (seq > q->head || seq <= m->ack) return;
+    m->ack = seq;
+    slot = (seq - 1u) % WS_QUEUE_CAP;
+    if (q->slot[slot].seq == seq && q->slot[slot].index > m->acked_index) m->acked_index = q->slot[slot].index;
+    while (m->ack < q->head) {
+        slot = m->ack % WS_QUEUE_CAP;
+        if (q->slot[slot].seq == m->ack + 1u && q->slot[slot].ready) break;
+        m->ack++;
+    }
+}
+
+/* First seq the manifest lists after the watermark (0 = none). */
+static uint32_t first_listed(void) {
+    uint32_t seq;
+    for (seq = g_srv.q.ack + 1u; seq <= g_srv.q.head; seq++) {
+        const ws_entry *e = &g_srv.q.slot[(seq - 1u) % WS_QUEUE_CAP];
+        if (e->seq == seq && e->ready && !e->done) return seq;
+    }
+    return 0;
+}
+
+static void run_per_file_ack_checks(void) {
+    uint8_t rec[WS_DELIVERED_REC];
+    uint32_t n, k, acks0;
+
+    /* Ten photos; the phone fetches the newest first. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 10;
+    sweep();
+    post_ack(8, 2000);
+    chk("pf_newer_first_keeps_watermark", contains(g_conn.resp, "\"ack\":0,") && g_srv.q.ack == 0u &&
+                                          ws_queue_acked_ahead(&g_srv) == 1u && ws_delivered_test(&g_srv, 8) &&
+                                          !ws_delivered_test(&g_srv, 7));
+    http("GET /manifest?since=0 HTTP/1.1\r\n\r\n");
+    chk("pf_acked_ahead_not_listed", contains(g_conn.resp, "DSC00007.JPG") && contains(g_conn.resp, "DSC00009.JPG") &&
+                                     !contains(g_conn.resp, "DSC00008.JPG"));
+    http("GET /file/8 HTTP/1.1\r\n\r\n");
+    chk("pf_acked_ahead_file_404", contains(g_conn.resp, "404"));
+    http("GET /file/3 HTTP/1.1\r\n\r\n");
+    chk("pf_older_still_served", contains(g_conn.resp, "HTTP/1.1 200 OK") && resp_content_length(g_conn.resp) == 2000u);
+    acks0 = g_srv.acks;
+    post_ack(8, 2000);
+    chk("pf_repeat_is_duplicate", contains(g_conn.resp, "\"duplicate\":true") && g_srv.acks == acks0 &&
+                                  g_srv.q.ack == 0u);
+    http("GET /status HTTP/1.1\r\n\r\n");
+    chk("pf_status_ack_mode", contains(g_conn.resp, "\"ack_mode\":\"per_file\""));
+    chk("pf_status_acked_ahead", contains(g_conn.resp, "\"acked_ahead\":1,") &&
+                                 contains(g_conn.resp, "\"queue_len\":10,") &&
+                                 contains(g_conn.resp, "\"ring_free\":1014"));
+    chk("pf_status_progress_skips_acked_ahead", contains(g_conn.resp, "\"queue_ready\":9,") &&
+                                                contains(g_conn.resp, "\"bytes_pending\":18000,"));
+
+    /* A hole at the bottom holds the watermark; filling it passes the whole
+     * run of acked records at once. */
+    for (k = 7; k >= 2u; k--) ws_queue_ack(&g_srv, k);
+    chk("pf_hole_holds_watermark", g_srv.q.ack == 0u && ws_queue_acked_ahead(&g_srv) == 7u &&
+                                   g_srv.acked_index == 0u && g_srv.acked_hi == 8u && ws_saved_floor(&g_srv) == 8u &&
+                                   ws_saved_ack(&g_srv) == 8u);
+    post_ack(1, 2000);
+    chk("pf_fill_jumps_watermark", contains(g_conn.resp, "\"ack\":8,") && g_srv.q.ack == 8u &&
+                                   ws_queue_acked_ahead(&g_srv) == 0u && g_srv.acked_index == 8u);
+    ws_queue_ack(&g_srv, 10);
+    chk("pf_second_hole", g_srv.q.ack == 8u && ws_queue_acked_ahead(&g_srv) == 1u);
+    ws_queue_ack(&g_srv, 9);
+    chk("pf_second_fill", g_srv.q.ack == 10u && ws_queue_pending(&g_srv) == 0u && g_srv.acked_index == 10u);
+    acks0 = g_srv.acks;
+    ws_queue_ack(&g_srv, 0);
+    ws_queue_ack(&g_srv, 11);
+    ws_queue_ack(&g_srv, 9);
+    chk("pf_ack_out_of_range_ignored", g_srv.acks == acks0 && g_srv.q.ack == 10u);
+
+    /* Superseded record below an out-of-order ack: the .JPG of stem 40
+     * (seq 1) is superseded by its .ARW (seq 3); seq 3 acked, then seq 2. */
+    reset_all();
+    ws_queue_push(&g_srv, 40, WS_EXT_JPG, "DSC00040.JPG", 8000, 1);
+    ws_queue_push(&g_srv, 41, WS_EXT_JPG, "DSC00041.JPG", 8000, 1);
+    ws_queue_push(&g_srv, 40, WS_EXT_ARW, "DSC00040.ARW", 300000, 1);
+    ws_queue_ack(&g_srv, 1);                       /* superseded: not ackable */
+    chk("pf_superseded_not_ackable", g_srv.acks == 0u && !ws_delivered_test(&g_srv, 40));
+    ws_queue_ack(&g_srv, 3);
+    chk("pf_superseded_then_hole", g_srv.q.ack == 1u && ws_queue_acked_ahead(&g_srv) == 1u);
+    ws_queue_ack(&g_srv, 2);
+    chk("pf_superseded_passed", g_srv.q.ack == 3u && g_srv.acked_index == 41u);
+
+    /* An old client acking in manifest order sees exactly the cumulative
+     * watermark, acked_index and answers of before, with late .ARW files
+     * superseding queued .JPG files along the way. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 30;
+    sweep();
+    {
+        old_ack_model m;
+        uint32_t same = 1, steps = 0, seq, late = 0;
+        char want[24];
+        ws_buf_lite b;
+        m.ack = 0; m.acked_index = 0;
+        while ((seq = first_listed()) != 0u && steps < 64u) {
+            if (steps == 3u || steps == 11u) {
+                /* a late .ARW of the stem two ahead supersedes its queued .JPG */
+                uint32_t stem = g_srv.q.slot[(seq + 1u) % WS_QUEUE_CAP].index;
+                ws_queue_push(&g_srv, stem, WS_EXT_ARW, "DSC0LATE.ARW", 300000, 1);
+                late++;
+                seq = first_listed();
+            }
+            post_ack(seq, g_srv.q.slot[(seq - 1u) % WS_QUEUE_CAP].size);
+            old_ack(&m, seq);
+            blite_init(&b, want, sizeof(want));
+            blite_puts(&b, "\"ack\":");
+            blite_putu(&b, m.ack);
+            blite_puts(&b, ",");
+            if (g_srv.q.ack != m.ack || g_srv.acked_index != m.acked_index || !contains(g_conn.resp, want) ||
+                ws_queue_acked_ahead(&g_srv) != 0u)
+                same = 0;
+            steps++;
+        }
+        chk("pf_in_order_matches_cumulative", same && late == 2u && steps == 30u &&
+                                              g_srv.q.ack == g_srv.q.head && ws_saved_floor(&g_srv) == g_srv.acked_index &&
+                                              ws_saved_ack(&g_srv) == g_srv.q.ack);
+    }
+
+    /* Ring wrap with holes: seqs above WS_QUEUE_CAP reuse slots 0.. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 1100;
+    sweep();
+    ack_in_order(1000);
+    for (k = 0; k < 4u; k++) ws_scan(&g_srv);
+    chk("pf_wrap_setup", g_srv.q.head == 1100u && g_srv.q.ack == 1000u && g_srv.q.slot[0].seq == 1025u);
+    ws_queue_ack(&g_srv, 1100);
+    ws_queue_ack(&g_srv, 1050);
+    ws_queue_ack(&g_srv, 1025);
+    http("GET /manifest?since=1020 HTTP/1.1\r\n\r\n");
+    chk("pf_wrap_holes_not_listed", ws_queue_acked_ahead(&g_srv) == 3u && g_srv.q.ack == 1000u &&
+                                    contains(g_conn.resp, "\"seq_id\":1024,") &&
+                                    !contains(g_conn.resp, "\"seq_id\":1025,") &&
+                                    contains(g_conn.resp, "\"seq_id\":1026,"));
+    ack_in_order(1024);
+    chk("pf_wrap_passes_acked_slot", g_srv.q.ack == 1025u);
+    for (k = 1026; k <= 1099u; k++) if (k != 1050u) ws_queue_ack(&g_srv, k);
+    chk("pf_wrap_drained", g_srv.q.ack == 1100u && ws_queue_pending(&g_srv) == 0u &&
+                           ws_queue_acked_ahead(&g_srv) == 0u);
+
+    /* Full ring with holes: every record but the oldest acked. Nothing is
+     * overwritten and new photos wait; acking the oldest frees the ring. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 1100;
+    sweep();
+    for (k = 2; k <= WS_QUEUE_CAP; k++) ws_queue_ack(&g_srv, k);
+    fake_put(1101, WS_EXT_JPG, 3000);              /* new shot */
+    ws_scan(&g_srv);
+    http("GET /status HTTP/1.1\r\n\r\n");
+    chk("pf_full_holes_waits", g_srv.q.head == WS_QUEUE_CAP && g_srv.q.ack == 0u &&
+                               contains(g_conn.resp, "\"ring_free\":0") &&
+                               contains(g_conn.resp, "\"acked_ahead\":1023,"));
+    http("GET /file/1 HTTP/1.1\r\n\r\n");
+    chk("pf_full_holes_oldest_intact", g_srv.q.slot[0].seq == 1u && contains(g_conn.resp, "HTTP/1.1 200 OK"));
+    ws_queue_ack(&g_srv, 1);
+    chk("pf_full_holes_fill_frees_ring", g_srv.q.ack == WS_QUEUE_CAP && ws_queue_pending(&g_srv) == 0u &&
+                                         g_srv.acked_index == WS_QUEUE_CAP);
+    ws_scan(&g_srv);
+    chk("pf_full_holes_new_shot_first", g_srv.q.slot[0].seq == WS_QUEUE_CAP + 1u &&
+                                        g_srv.q.slot[0].index == 1101u);
+    for (k = 0; k < 4u; k++) ws_scan(&g_srv);
+    chk("pf_full_holes_backfill_resumes", queued_stems_between(1025, 1100) == 76u && g_srv.refused_index == 0u);
+
+    /* OFF/ON with holes (folder=): the photos acked out of order are not
+     * sent again, the ones below them that were never acked are. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 10;
+    sweep();
+    ws_queue_ack(&g_srv, 2);
+    ws_queue_ack(&g_srv, 5);
+    ws_queue_ack(&g_srv, 9);
+    chk("pf_off_state", g_srv.q.ack == 0u && g_srv.acked_index == 0u && ws_saved_floor(&g_srv) == 9u &&
+                        ws_saved_ack(&g_srv) == 9u);
+    n = ws_delivered_save(&g_srv, rec, sizeof(rec));
+    reset_all();
+    chk("pf_on_record_applies", ws_restore(&g_srv, 9, 9, rec, n, 1, 0) == 1 && g_srv.acked_index == 0u);
+    sweep();
+    chk("pf_on_seq_after_acked", g_srv.q.slot[9].seq == 10u && g_srv.q.slot[9].index == 1u);
+    chk("pf_on_requeues_never_acked", g_srv.q.head == 16u && queued_stems_between(1, 1) == 1u &&
+                                      queued_stems_between(3, 4) == 2u && queued_stems_between(6, 8) == 3u &&
+                                      queued_stems_between(10, 10) == 1u);
+    chk("pf_on_acked_not_resent", queued_stems_between(2, 2) == 0u && queued_stems_between(5, 5) == 0u &&
+                                  queued_stems_between(9, 9) == 0u);
+    /* Same, the record lost: the saved floor (highest acked, 9) applies, so
+     * nothing acknowledged is sent twice (stems below it may be skipped). */
+    reset_all();
+    chk("pf_on_no_record_floor", ws_restore(&g_srv, 9, 9, 0, 0, 1, 0) == 0 && g_srv.acked_index == 9u);
+    sweep();
+    chk("pf_on_no_record_never_twice", g_srv.q.head == 10u && queued_stems_between(10, 10) == 1u);
     g_range_lo = g_range_hi = 0;
 }
 
@@ -1624,7 +1851,7 @@ int ws_run_checks(void) {
     chk("full_queue_stops_at_cap", g_srv.q.head == WS_QUEUE_CAP);
     /* The cursor marks the end of the card; refused stems wait on the backfill cursor. */
     chk("full_queue_cursor", g_srv.next_index == 1501u && g_srv.refused_index == WS_QUEUE_CAP + 1u);
-    ws_queue_ack(&g_srv, g_srv.q.head);
+    ack_in_order(g_srv.q.head);
     { uint32_t k; for (k = 0; k < 64u; k++) ws_scan(&g_srv); }
     chk("full_queue_drains_rest", g_srv.q.head == 1500u);
     g_range_lo = g_range_hi = 0;
@@ -1636,6 +1863,7 @@ int ws_run_checks(void) {
     run_preview_parser_checks();
     run_preview_http_checks();
     run_preview_io_checks();
+    run_per_file_ack_checks();
     run_folder_plan_checks();
     run_cfg_checks();
     run_status_progress_checks();

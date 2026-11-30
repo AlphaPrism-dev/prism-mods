@@ -214,7 +214,7 @@ static void save_state(void) {
     state_path(path, sizeof(path), "state.txt");
     f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "ack=%u\nacked_index=%u\n", g_srv.q.ack, g_srv.acked_index);
+    fprintf(f, "ack=%u\nacked_index=%u\n", ws_saved_ack(&g_srv), ws_saved_floor(&g_srv));
     fclose(f);
     {
         uint8_t rec[WS_DELIVERED_REC];
@@ -335,7 +335,7 @@ int main(int argc, char **argv) {
     int listener, one = 1;
     struct sockaddr_in addr;
     time_t start;
-    uint32_t saved_ack;
+    uint32_t saved_ack, saved_acks;
 
     defaults();
     for (int i = 1; i < argc; i++) {
@@ -401,6 +401,7 @@ int main(int argc, char **argv) {
     start = time(0);
     ws_power_on(&g_srv);
     saved_ack = g_srv.q.ack;
+    saved_acks = g_srv.acks;
     while (!g_stop) {
         struct pollfd p;
         p.fd = listener;
@@ -427,9 +428,10 @@ int main(int argc, char **argv) {
             }
         }
         maintenance(0);
-        if (g_srv.q.ack != saved_ack) {    /* same trigger as the mod's worker loop */
+        if (g_srv.q.ack != saved_ack || g_srv.acks != saved_acks) {   /* same trigger as the mod's worker loop */
             save_state();
             saved_ack = g_srv.q.ack;
+            saved_acks = g_srv.acks;
         }
         if (duration > 0 && (time(0) - start) > duration) break;
     }
