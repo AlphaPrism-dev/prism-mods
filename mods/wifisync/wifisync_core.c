@@ -2199,7 +2199,10 @@ uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint
             }
         }
         if (gone && ops->read_rc && ops->read_rc(ops->ctx, &rc)) return rc & 0xFFu;
+        /* The clock decides when there is one; the count of sleeps asked for
+         * is a backstop at four times the cap, should that clock stand still. */
         if ((ops->now_ms ? (uint32_t)(ops->now_ms(ops->ctx) - t0) : waited) >= cap_ms) break;
+        if (ops->now_ms && waited / 4u >= cap_ms) break;
         ops->sleep_ms(ops->ctx, step_ms);
         waited += step_ms;
     }
