@@ -23,7 +23,7 @@ separate workstream.
 | `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, 1 hook) | builds reproducibly; packaging checked offline; `8.2.5.7` target built and packaging-checked offline, **not run on a camera** |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; **not yet run on a camera** |
-| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (148 checks, including OFF/ON, progress fields, `/preview`, per-file acks) |
+| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (148 checks, including OFF/ON, progress fields, `/preview`, per-file acks, resume with the CRC unknown, cfg parsing) |
 | Physical camera validation (Phase 1/2 gates) | **open** — needs one supervised session |
 
 ## Files
@@ -97,7 +97,7 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 | `/log` | GET | The last 32 log lines kept in RAM, oldest first, as `ms_since_boot message value` (CLOCK_MONOTONIC; `/status` `uptime_ms` counts from ON) (`ap_call_up` is logged before each `ap.sh` call, `ap_timeout` and `ap_rc` after it) |
 | `/events?since=N` | GET | Long poll (20 s): returns immediately when a scan enqueues a photo or the capture hook fires (`"woke":true`; after a bare capture notice `head` may not have advanced yet) |
 | `/manifest?since=N` | GET | Bounded page of unacknowledged files (`seq_id`, `name`, `ext`, `size`, `mtime`, `crc32` or `null`) |
-| `/file/<seq>` | GET | Stream with `X-File-Size`, whole-file `X-CRC32`, `Accept-Ranges: bytes`; `Range: bytes=<start>[-<end>]` returns `206` |
+| `/file/<seq>` | GET | Stream with `X-File-Size`, whole-file `X-CRC32`, `Accept-Ranges: bytes`; `Range: bytes=<start>[-<end>]` returns `206` (an end past the file means the rest of it, an end below the start makes the Range ignored, a start at or past the end gives `416`) |
 | `/ack/<seq>` | POST | Body `{"size":N,"crc32":"hex"}`; verifies and acknowledges that one file; the watermark `ack` in the answer moves over the run of acknowledged files from the bottom; idempotent. The size on the card is read again first: a file that changed since it was served (still being written) answers `409` `file_changed`, and the next `/file` sends the whole photo |
 | `/preview/<seq>` | GET | Embedded JPEG of a queued `.ARW` (`image/jpeg`, exact `Content-Length`, `X-Preview-Offset`); `404` for a `.JPG`, an unknown seq or no preview; `422` with an error code for a malformed file; read-only, the queue is not touched |
 
@@ -124,11 +124,15 @@ The PC client resumes with `Range: bytes=<.part size>-`, verifies size + CRC-32,
 renames atomically and only then POSTs the ack.
 
 `X-CRC32` on `/file/<seq>` is the literal `pending` when the server does not
-hold the file's CRC yet and streams the whole file (no `Range`): it computes
-the CRC during that same stream and has it once the last byte is sent. A client
-must not compare the header with `pending`; the reference client then reads the
-CRC from `/manifest?since=<seq-1>` before renaming the `.part` file. Ranged
-requests compute the CRC first and always carry the hex value.
+hold the file's CRC yet: it computes the CRC during that same stream and has
+it once the last byte is sent. This holds for a whole file and for a resume
+(`Range: bytes=<start>-`): the skipped prefix is read once, for the skip and
+the CRC together, instead of a whole-file CRC pass first. A client must not
+compare the header with `pending`; the reference client then reads the CRC from
+`/manifest?since=<seq-1>` before renaming the `.part` file, and `/ack` checks
+the CRC it sends. A bounded range that stops before the end of the file leaves
+the CRC pending; an `/ack` carrying a CRC then computes it (one read of the
+file) before comparing.
 
 ## Embedded preview (`/preview/<seq>`)
 
