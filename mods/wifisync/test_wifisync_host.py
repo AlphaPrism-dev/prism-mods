@@ -375,15 +375,26 @@ def run_cfg(server_exe: Path) -> None:
     hostile = tmp / "hostile.cfg"
     hostile.write_bytes(b"# comment\r\n\r\n   \nnot a key\n\t\ncamera_id=a6400abc\r\n"
                         b"folder=100MSDCF\n" + b"#" * 900)
+    own = tmp / "own.cfg"
+    own.write_bytes(b"psk=a-passphrase-of-our-own\n")
+    short = tmp / "short.cfg"
+    short.write_bytes(b"psk=short\n")
+    # The sample passphrase, and a psk under 8 characters (it becomes the
+    # built-in default), are public: flagged. The hostile file sets no psk, so
+    # the host keeps its own test passphrase.
+    weak = {"shipped": 1, "hostile": 0, "own_psk": 0, "short_psk": 1}
     with open(OUT / "server-cfg.log", "w", encoding="utf-8") as log:
-        for name, cfg in (("shipped", MOD / "wifisync.cfg"), ("hostile", hostile)):
+        for name, cfg in (("shipped", MOD / "wifisync.cfg"), ("hostile", hostile), ("own_psk", own),
+                          ("short_psk", short)):
             proc = _start_with_cfg(server_exe, card, cfg, log)
             try:
                 ok = wait_until(lambda: _probe(proc.port), timeout=10)
                 check(f"cfg_{name}_parsed_server_up", bool(ok))
+                st = json.loads(_get(proc.port, "/status")[2])
                 if name == "hostile":
-                    st = json.loads(_get(proc.port, "/status")[2])
                     check("cfg_hostile_key_after_junk_applied", st["camera_id"] == "a6400abc", repr(st))
+                check(f"cfg_{name}_weak_passphrase", st.get("weak_passphrase") == weak[name],
+                      repr(st.get("weak_passphrase")))
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)

@@ -486,6 +486,16 @@ static void run_cfg_checks(void) {
     ws_memset(&c, 0, sizeof(c));
     chk("cfg_truncated_mid_key", ws_parse_cfg(&c, "camera_id=a6400abc\nfol") == 0 &&
                                  c.camera_id == 0xa6400abcu);
+    /* A published passphrase is flagged, not refused. */
+    chk("psk_public_default", ws_psk_is_public("a6400-wifisync") && ws_psk_is_public("change-this-passphrase"));
+    chk("psk_own_not_flagged", !ws_psk_is_public("my-own-long-secret") && !ws_psk_is_public(""));
+    {
+        ws_config c;
+        ws_memset(&c, 0, sizeof(c));
+        (void)ws_parse_cfg(&c, "psk=short\n");           /* under 8: becomes the default */
+        chk("psk_short_becomes_public", ws_psk_is_public(c.psk));
+    }
+
 }
 
 /* ws_wait_bounded with a fake child: exits after N polls, or never. */
@@ -657,6 +667,32 @@ static void run_request_deadline_checks(void) {
     g_srv.plat.should_stop = stop_now;      /* OFF */
     chk("request_head_stops_at_off", ws_http_serve(&g_srv, &k) == -1 && g_trickle_recvs == 0u);
     g_srv.plat.should_stop = 0;
+}
+
+/* /status with every field at its widest: every counter at 4294967295, the
+ * longest fw string and action, a full ring. It must be served, with
+ * WS_STATUS_MARGIN bytes to spare for new fields. */
+static void run_status_widest_checks(void) {
+    ws_conn k;
+    uint32_t i, body;
+    reset_all();
+    g_srv.q.ack = 0xFFFFFFFFu - WS_QUEUE_CAP;
+    g_srv.q.head = 0xFFFFFFFFu;
+    g_srv.cfg.camera_id = 0xFFFFFFFFu;
+    g_srv.power = 0xFFFFFFFFu;
+    g_srv.cfg.channel = g_srv.cfg.width = g_srv.discovering = 0xFFu;
+    g_srv.capture_count = g_srv.next_index = g_srv.errors = g_srv.files_served = 0xFFFFFFFFu;
+    g_srv.start_ms = g_fs.now + 1u;                     /* uptime 4294967295 */
+    g_srv.ap_up = g_srv.ap_rc = g_srv.standby_deep = g_srv.ap_health = 0xFFFFFFFFu;
+    g_srv.last_ap_ms = g_srv.worker_beat_ms = 0xFFFFFFFFu;
+    g_srv.last_ap_action = "standby";
+    for (i = 0; i + 1u < sizeof(g_srv.fw); i++) g_srv.fw[i] = 'F';
+    g_srv.fw[i] = 0;
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;
+    chk("status_widest_served", body != 0xFFFFFFFFu && contains(g_conn.resp, "\"worker_beat_ms\":4294967295"));
+    chk("status_widest_has_margin", body != 0xFFFFFFFFu && body + WS_STATUS_MARGIN <= WS_STATUS_MAX);
 }
 
 /* RAM log ring and GET /log. */
@@ -891,6 +927,7 @@ int ws_run_checks(void) {
     run_cfg_checks();
     run_wait_checks();
     run_log_checks();
+    run_status_widest_checks();
     run_request_deadline_checks();
     run_zeroed_state_checks();
 
