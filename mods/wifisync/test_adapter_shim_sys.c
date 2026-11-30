@@ -294,7 +294,14 @@ int ws_shim_svc(int n, int a, int b, int c, int d, int e, int f) {
         int r = g_sh.poll_script_n > g_sh.poll_i ? g_sh.poll_script[g_sh.poll_i++] : g_sh.poll_default;
         g_sh.polls++;
         if (g_sh.on_poll) g_sh.on_poll();
-        if (r == SHIM_POLL_TIMEOUT) { g_sh.now_ms += (uint32_t)c; p->revents = 0; return 0; }
+        if (r == SHIM_POLL_TIMEOUT) {
+            if (g_sh.now_ms - g_sh.busy_from > g_sh.max_busy_ms) g_sh.max_busy_ms = g_sh.now_ms - g_sh.busy_from;
+            g_sh.now_ms += (uint32_t)c;
+            g_sh.polled_ms += (uint32_t)c;
+            g_sh.busy_from = g_sh.now_ms;
+            p->revents = 0;
+            return 0;
+        }
         if (r == SHIM_POLL_ERR) { p->revents = 0x0008; return 1; }
         p->revents = p->events;
         return 1;

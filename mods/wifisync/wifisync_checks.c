@@ -2159,15 +2159,16 @@ static void run_pace_checks(void) {
     ack_with_crc(2, 40000, 0x12345678u);
     chk("pace_ack_crc", contains(g_conn.resp, "409") && g_fs.yields - y0 == 5u);
     g_fs.pace_read_ms = 0;
-    /* A sweep: 2 stats per stem at 1 ms each, 128 stems per call: about
-     * 256 ms, so about 5 pauses. */
+    /* A sweep: 2 stats per stem at 1 ms each, 128 stems per call, but one
+     * call works WS_SCAN_SLICE_MS (150 ms) at most: 2 or 3 pauses. */
     reset_all();
     g_range_lo = 1; g_range_hi = 400;
     g_fs.pace_stat_ms = 1;
     y0 = g_fs.yields;
     g_srv.next_index = 0;
     ws_scan(&g_srv);
-    chk("pace_sweep", g_srv.q.head > 0u && g_fs.yields - y0 >= 4u && g_fs.yields - y0 <= 6u);
+    chk("pace_sweep", g_srv.q.head > 0u && g_fs.yields - y0 >= 2u && g_fs.yields - y0 <= 3u &&
+                      g_srv.next_index < 1u + 128u);
     g_fs.pace_stat_ms = 0;
     g_range_lo = g_range_hi = 0;
     /* No clock movement, nothing long: no pause. */

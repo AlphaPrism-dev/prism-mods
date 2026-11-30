@@ -795,6 +795,61 @@ static void t_listing_retries(void) {
                                          WS_STATE->srv.listing_abandoned == 1u && shim_log_has("folder_files"));
 }
 
+/* ---- background discovery: CPU duty bounded, nothing while the ring is full */
+static void t_scan_duty(void) {
+    uint32_t files = 0, deadline, t0, waited0, i;
+    ws_dir_ops dops;
+    /* Folder mode, 3,000 listed stems, 30 ms per Fsys_Stat (what a lookup
+     * in a 3,000-entry FAT folder can cost under emulation), 120 s of the
+     * worker's loop with no phone. */
+    fresh();
+    server_up();
+    WS_STATE->srv.cfg.scan_budget = 32u;
+    g_ff_entries = 3000;
+    deadline = g_sh.now_ms + 60000u;
+    dops.ctx = &deadline;
+    dops.list = fsys_list_dir;
+    dops.newest_folder = 0;
+    (void)ws_folder_plan(&WS_STATE->srv, &dops, &files);
+    g_ff_stat_ms = 30;
+    g_ff_stats = 0;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 600;
+    g_sh.on_poll = stop_after_polls;
+    t0 = g_sh.now_ms;
+    waited0 = g_sh.slept_ms + g_sh.polled_ms;
+    ws_worker();
+    {
+        uint32_t total = g_sh.now_ms - t0, waited = g_sh.slept_ms + g_sh.polled_ms - waited0;
+        printf("sweep duty %u ms busy of %u ms, %u stats\n", total - waited, total, g_ff_stats);
+        chk("sweep_duty_under_20_percent", g_ff_stats > 100u && (total - waited) * 5u <= total);
+    }
+    /* Past the first sweep, the ring full and nobody downloading: no Fsys
+     * call at all (the window and the backfill each probed a stem a tick,
+     * and the backfill walked on over stems it found missing). */
+    fresh();
+    server_up();
+    WS_STATE->srv.cfg.scan_budget = 32u;
+    WS_STATE->srv.next_index = 3001u;
+    WS_STATE->srv.scan_end = 3001u;
+    WS_STATE->srv.discovering = 0;
+    WS_STATE->srv.refused_index = 1u;
+    for (i = 1; i <= WS_QUEUE_CAP; i++) {
+        char name[WS_NAME_MAX];
+        (void)ws_build_name(i, WS_EXT_JPG, name);
+        (void)ws_queue_push(&WS_STATE->srv, i, WS_EXT_JPG, name, 100000u, 1u);
+    }
+    g_ff_stat_ms = 30;
+    g_ff_stats = 0;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 100;
+    g_sh.on_poll = stop_after_polls;
+    ws_worker();
+    chk("full_ring_no_card_work", WS_STATE->srv.q.head - WS_STATE->srv.q.ack == WS_QUEUE_CAP && g_ff_stats == 0u);
+}
+
 /* ---- the worker's listing falls back like ON's; a cut A:/DCIM walk counts */
 static void t_relist_fallback(void) {
     uint8_t rec[WS_DELIVERED_REC];
@@ -874,10 +929,11 @@ static void t_busy_bounded(void) {
     /* The first sweep of that folder, 5 ms per Fsys_Stat: the core's pace. */
     WS_STATE->srv.cfg.scan_budget = 32u;
     g_ff_stat_ms = 5;
+    g_ff_stats = 0;
     g_sh.busy_from = g_sh.now_ms;
     g_sh.max_busy_ms = 0;
     (void)ws_scan(&WS_STATE->srv);
-    chk("sweep_sleeps_every_50ms", g_ff_stats >= 64u && busy_end() <= WS_YIELD_MS + 10u);
+    chk("sweep_sleeps_every_50ms", g_ff_stats >= 20u && busy_end() <= WS_YIELD_MS + 10u);
 }
 
 /* ---- without the hook: OFF after a possible sleep, no deep standby ------ */
@@ -1135,6 +1191,7 @@ int shim_run_all(void) {
     t_listings();
     t_listing_retries();
     t_busy_bounded();
+    t_scan_duty();
     t_relist_fallback();
     t_off_without_hook();
     t_stack_reused();

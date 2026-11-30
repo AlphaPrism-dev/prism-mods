@@ -606,6 +606,9 @@ static int smart_pick_in(ws_server *s, uint32_t index, uint32_t floor) {
     pace(s, 0);                     /* a sweep is many Fsys calls: pause like a file loop */
     has_arw = probe_file(s, index, WS_EXT_ARW, &arw_size, &arw_mtime);
     has_jpg = probe_file(s, index, WS_EXT_JPG, &jpg_size, &jpg_mtime);
+    /* One scan works WS_SCAN_SLICE_MS at most, then waits for the next
+     * (once a second on the camera): Fsys lookups in a big folder cost CPU. */
+    if ((uint32_t)(cb_now(s) - s->scan_t0) >= WS_SCAN_SLICE_MS) s->scan_left = 0;
     if (has_arw < 0 || has_jpg < 0) return -1;
     if (!has_arw && !has_jpg) return PICK_MISSING;
     if (has_arw) {
@@ -630,7 +633,7 @@ static int smart_pick(ws_server *s, uint32_t index) {
 
 int ws_scan(ws_server *s) {
     uint32_t now = cb_now(s);
-    uint32_t budget, added = 0;
+    uint32_t added = 0;
     uint32_t i, p, stop;
     int r;
 
@@ -656,7 +659,14 @@ int ws_scan(ws_server *s) {
         s->last_scan_ms = now;
         return 0;
     }
-    budget = s->cfg.scan_budget ? s->cfg.scan_budget : 128u;
+    /* A full ring takes nothing: past the first sweep (which still has to
+     * find where the card's run ends), no card work until acks free room. */
+    if (!s->discovering && ws_queue_pending(s) >= WS_QUEUE_CAP) {
+        s->last_scan_ms = now;
+        return 0;
+    }
+    s->scan_left = s->cfg.scan_budget ? s->cfg.scan_budget : 128u;
+    s->scan_t0 = now;
     pace_start(s);
 
     if (s->discovering) {
@@ -671,8 +681,8 @@ int ws_scan(ws_server *s) {
             uint32_t fwd = s->cfg.probe_forward ? s->cfg.probe_forward : 64u;
             uint32_t wstop = s->watch_index + fwd;
             if (wstop > 10000u) wstop = 10000u;
-            for (p = s->watch_index; p < wstop && budget; p++) {
-                budget--;
+            for (p = s->watch_index; p < wstop && s->scan_left; p++) {
+                s->scan_left--;
                 r = smart_pick_in(s, p, s->sweep_floor);
                 if (r == PICK_NO_ROOM) break;
                 if (r == PICK_QUEUED || r == PICK_KNOWN) {
@@ -683,19 +693,31 @@ int ws_scan(ws_server *s) {
                 }
             }
         }
-        while (s->next_index < s->scan_end && budget) {
+        while (s->next_index < s->scan_end && s->scan_left) {
             i = s->next_index;
             if (listed_absent(s, i)) {          /* the listing says no photo: no Fsys call */
                 s->next_index++;
                 continue;
             }
-            budget--;
+            s->scan_left--;
             if (cb_stop(s)) break;
             /* The floor of this ON, not the live one: the phone acks the
              * window's photos above the sweep while it runs, and a floor
              * raised past stems not reached yet would skip them for the
              * session (the delivered bitmap names what was acked). */
             r = smart_pick_in(s, i, s->sweep_floor);
+            if (r == PICK_NO_ROOM && s->present_hi) {
+                /* The ring is full and a listing says where the photos
+                 * are: the rest of the range is the backfill's (from here,
+                 * as acks free room; the window watches above it), with no
+                 * probe now. Without a listing the sweep goes on probing
+                 * (time-sliced) to find where the run ends. */
+                if (!s->refused_index) s->refused_index = i;
+                s->next_index = s->scan_end;
+                s->window_added = 1;
+                s->miss_run = 0;
+                break;
+            }
             if (r == PICK_QUEUED || r == PICK_KNOWN || r == PICK_NO_ROOM) {
                 if (r == PICK_QUEUED) added++;
                 if (r == PICK_NO_ROOM && !s->refused_index) s->refused_index = i;
@@ -737,8 +759,8 @@ int ws_scan(ws_server *s) {
         p = s->next_index;
         stop = p + fwd;
         if (stop > 10000u) stop = 10000u;
-        while (p < stop && budget) {
-            budget--;
+        while (p < stop && s->scan_left) {
+            s->scan_left--;
             if (cb_stop(s)) break;
             r = smart_pick(s, p);
             if (r == PICK_NO_ROOM) break;       /* the mark must not pass it */
@@ -765,12 +787,16 @@ int ws_scan(ws_server *s) {
          * appears, after the window has offered any new capture the free
          * slot; a missing stem (a deleted shot) only advances the walk, so no
          * gap can stall it. */
-        while (s->refused_index && budget) {
+        while (s->refused_index && s->scan_left) {
             if (s->refused_index >= s->next_index) {
                 s->refused_index = 0;
                 break;
             }
-            budget--;
+            if (listed_absent(s, s->refused_index)) {   /* no photo there: no Fsys call */
+                s->refused_index++;
+                continue;
+            }
+            s->scan_left--;
             /* A refused stem passed the acked_index floor when the sweep
              * refused it. Acks since then raise that floor (an in-order
              * client that acks a newer capture passes it), and the floor
@@ -784,7 +810,7 @@ int ws_scan(ws_server *s) {
         /* A big listing is checked once it has served: each stem up to its
          * highest that it did not name is probed, last, so a listing that
          * ended early never hides a photo for good. */
-        while (s->verify_index && !s->refused_index && budget) {
+        while (s->verify_index && !s->refused_index && s->scan_left) {
             i = s->verify_index;
             if (i > s->present_hi) {
                 s->verify_index = 0;
@@ -792,7 +818,7 @@ int ws_scan(ws_server *s) {
                 break;
             }
             if (listed_absent(s, i)) {
-                budget--;
+                s->scan_left--;
                 r = smart_pick_in(s, i, s->sweep_floor);
                 if (r == PICK_NO_ROOM) break;
                 if (r == PICK_QUEUED) added++;
