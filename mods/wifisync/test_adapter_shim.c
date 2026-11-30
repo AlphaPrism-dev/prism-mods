@@ -340,6 +340,32 @@ static void t_session(void) {
                                                 shim_file_get("/tmp_bt/wifisync/worker") == 0);
 }
 
+/* ---- each ON has a session of its own: an older worker never adopts it -- */
+static uint32_t on_session_at(uint32_t now) {
+    fresh();
+    WS_STATE->session = 0;                       /* as the loader leaves it */
+    g_sh.now_ms = now;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;           /* ap.sh up succeeds */
+    ws_on(1);
+    return WS_STATE->session;
+}
+static void next_on_after_first_poll(void) {
+    if (g_sh.polls >= 1u) WS_STATE->session = 0x777u;
+}
+static void t_session_per_on(void) {
+    uint32_t a = on_session_at(100000u), b = on_session_at(160000u);
+    chk("on_session_is_its_own", a != 0u && b != 0u && a != b);
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    WS_STATE->session = 0x555u;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_sh.on_poll = next_on_after_first_poll;     /* a later ON set the state up again */
+    ws_worker();
+    chk("worker_of_an_older_on_leaves", g_sh.polls == 1u && shim_called_with(6, 50));
+}
+
 /* ---- sockets: never blocked past one 200 ms slice when OFF comes -------- */
 static void stop_after_3_polls(void) {
     if (g_sh.polls >= 3u) WS_STATE->stop_flag = 1;
@@ -398,6 +424,7 @@ int shim_run_all(void) {
     t_on_pending();
     t_on_worker_file();
     t_session();
+    t_session_per_on();
     t_sock_stop();
     t_state_atomic();
     t_stack_prot();

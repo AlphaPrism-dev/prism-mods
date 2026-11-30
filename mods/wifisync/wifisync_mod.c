@@ -2174,7 +2174,10 @@ __attribute__((used)) void ws_on(int on) {
             return;
         }
     }
-    WS_STATE->session = 1;                    /* no older worker: this ON may run */
+    /* No older worker: this ON may run. Its session is a number of its own,
+     * never 0: a worker of an earlier ON that the checks above could not see
+     * (its file unwritten or unreadable) must not take this state for its own. */
+    WS_STATE->session = platform_now() | 1u;
     if (fsys_resolve() != 0) {
         platform_log("on_refused_fsys", 0);
         return;
