@@ -65,13 +65,8 @@ wlan_present() { [ -d /sys/class/net/$IFACE ]; }
 ap_completed() {
   wpa_cli -p "$DIR/ctrl" -i "$IFACE" status 2>/dev/null | grep -q 'wpa_state=COMPLETED'
 }
-down() {
-  say down
-  if sony_holds_chip; then
-    say "down skipped: Sony WiFi holds the chip"
-    return 0
-  fi
-  stop_user
+# Our modules only (owned), no ifconfig, no wl: safe to call on a dead chip.
+unload_mods() {
   if [ -f "$DIR/owned" ]; then
     for m in bcmdhd mmcioWrapper mmc_core cfg80211 compat wlanIrq; do
       loaded "$m" && rmmod "$m" 2>>"$LOG" || true
@@ -79,6 +74,15 @@ down() {
   fi
   rm -f "$DIR/owned"
   echo 'state=OFF' > "$STATE" 2>/dev/null
+}
+down() {
+  say down
+  if sony_holds_chip; then
+    say "down skipped: Sony WiFi holds the chip"
+    return 0
+  fi
+  stop_user
+  unload_mods
   return 0
 }
 # /tmp_bt is a 1 MiB tmpfs: each `up` starts a new ap.log and wpa.log and
@@ -177,7 +181,10 @@ case "${1:-status}" in
   down) down ;;
   standby) wl -i "$IFACE" pm 2 2>>"$LOG" && echo 'state=STANDBY' > "$STATE" ;;
   active) wl -i "$IFACE" pm 0 2>>"$LOG" && echo 'state=ACTIVE' > "$STATE" ;;
+  # The chip may be dead (Sony power-save cut its power): the mod already
+  # killed wpa_supplicant and dhcpd; unload the modules without any ioctl.
+  unload) say unload; unload_mods; ! loaded bcmdhd ;;
   status) cat "$STATE" 2>/dev/null || echo 'state=OFF' ;;
-  *) echo 'usage: ap.sh up|down|standby|active|status' >&2; exit 2 ;;
+  *) echo 'usage: ap.sh up|down|standby|active|unload|status' >&2; exit 2 ;;
 esac
 exit $?

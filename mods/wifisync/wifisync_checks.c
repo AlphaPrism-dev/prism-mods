@@ -25,7 +25,7 @@ uint32_t g_check_count;
 uint32_t g_check_fail;
 
 static void chk(const char *name, int cond) {
-    if (g_check_count >= WS_MAX_CHECKS) return;
+    if (g_check_count >= WS_MAX_CHECKS) { g_check_fail++; return; }   /* never drop one silently */
     g_checks[g_check_count].name = name;
     g_checks[g_check_count].pass = cond ? 1u : 0u;
     g_check_count++;
@@ -404,7 +404,8 @@ static void run_protocol_checks(void) {
         chk("http_status_identity", contains(c.resp, "a6400001"));
         chk("http_status_queue_len", contains(c.resp, "\"queue_len\":1"));
         chk("http_status_no_overflow", c.overflow == 0);
-        chk("http_status_ap_recovery", contains(c.resp, "\"ap_recoveries\":0,\"last_recover_rc\":0}"));
+        chk("http_status_ap_recovery", contains(c.resp, "\"ap_recoveries\":0,\"last_recover_rc\":0,"));
+        chk("http_status_dead_chip", contains(c.resp, "\"chip_dead\":0,\"unload_stuck\":0,\"wakes\":0}"));
     }
 
     /* Manifest lists the queued ARW only. */
@@ -1229,6 +1230,119 @@ static void run_ap_watch_checks(void) {
     ws_ap_watch_reset(&g_srv);
     chk("apw_reset_forgets_backoff", g_srv.ap_attempts == 0u && g_srv.ap_lost_checks == 0u &&
                                      ws_ap_watch(&g_srv, gone, t + 200u, 0) == 0u);
+}
+
+/* A fake WLAN side for the dead-chip pass: modules, daemons, our groups. */
+typedef struct fake_wlan {
+    int loaded;                     /* bcmdhd/mmcioWrapper in /proc/modules */
+    uint32_t kills, spawns, next_pgid;
+    uint32_t alive[8];              /* live process groups */
+    uint32_t unload_unloads;        /* 1: an unload that finishes takes the modules away */
+} fake_wlan;
+static fake_wlan g_fw;
+static int fw_loaded(void *ctx) { return ((fake_wlan *)ctx)->loaded; }
+static void fw_kill(void *ctx) { ((fake_wlan *)ctx)->kills++; }
+static int fw_spawn_unload(void *ctx) {
+    fake_wlan *w = (fake_wlan *)ctx;
+    uint32_t i;
+    w->spawns++;
+    w->next_pgid++;
+    for (i = 0; i < 8u; i++) if (!w->alive[i]) { w->alive[i] = w->next_pgid; break; }
+    return (int)w->next_pgid;
+}
+static int fw_alive(void *ctx, int pgid) {
+    fake_wlan *w = (fake_wlan *)ctx;
+    uint32_t i;
+    for (i = 0; i < 8u; i++) if (w->alive[i] == (uint32_t)pgid) return 1;
+    return 0;
+}
+static void fw_finish(uint32_t pgid) {     /* that group exits */
+    uint32_t i;
+    for (i = 0; i < 8u; i++) if (g_fw.alive[i] == pgid) g_fw.alive[i] = 0;
+    if (g_fw.unload_unloads) g_fw.loaded = 0;
+}
+
+/* Dead chip: SIGKILL first, one background unload at a time, the backoff,
+ * a stuck group blocking every spawn, no ioctl action until the cold start. */
+static void run_dead_chip_checks(void) {
+    ws_wlan_ops o;
+    uint32_t t = 300000u, r, i, ioctl_ok = 0;
+    const char *ioctl_actions[4] = { "up", "down", "standby", "active" };
+    const char *kmsg =
+        "ignored partial line mmcio_read_ioreg failed!\n"
+        "<6>[  150.000100] usb 1-1: new device\n"
+        "<3>[  212.873688] request_cmd52 mmcio_write_ioreg failed!\n"
+        "<3>[  212.931535] request_cmd52 mmcio_read_ioreg failed!\n"
+        "<6>[  213.000000] mmcio_ok line without the word\n";
+    reset_all();
+    ws_memset(&g_fw, 0, sizeof(g_fw));
+    g_fw.loaded = 1;
+    g_fw.next_pgid = 100;
+    o.ctx = &g_fw;
+    o.modules_loaded = fw_loaded;
+    o.kill_daemons = fw_kill;
+    o.spawn_unload = fw_spawn_unload;
+    o.group_alive = fw_alive;
+    g_srv.ap_up = 1;
+    chk("dead_gate_open_when_alive", ws_ap_gate(&g_srv, "up", &o) == 0u);
+    chk("dead_step_idle_when_alive", ws_dead_restart_step(&g_srv, t, &o) == 0u && g_fw.kills == 0u);
+    /* The camera woke with the driver loaded. */
+    chk("dead_mark_once", ws_chip_mark_dead(&g_srv, WS_DEAD_WAKE) == 1 && g_srv.ap_up == 0u &&
+                          ws_chip_mark_dead(&g_srv, WS_DEAD_KMSG) == 0 && g_srv.chip_dead_why == WS_DEAD_WAKE);
+    for (i = 0; i < 4u; i++) ioctl_ok |= (ws_ap_gate(&g_srv, ioctl_actions[i], &o) != WS_AP_REFUSED);
+    chk("dead_no_wl_no_ifconfig", ioctl_ok == 0u);
+    chk("dead_unload_allowed", ws_ap_gate(&g_srv, "unload", &o) == 0u);
+    r = ws_dead_restart_step(&g_srv, t, &o);
+    chk("dead_first_step_kills_then_unloads", r == (WS_DR_KILLED | WS_DR_SPAWNED) && g_fw.kills == 1u &&
+                                              g_fw.spawns == 1u && g_srv.unload_pgid == 101u);
+    /* While the unload runs: nothing new, whatever the time; stuck reported once. */
+    r = 0;
+    for (i = 1; i < 10u; i++) r |= ws_dead_restart_step(&g_srv, t + i * 1000u, &o);
+    chk("dead_one_unload_at_a_time", r == 0u && g_fw.spawns == 1u && g_fw.kills == 1u);
+    chk("dead_unload_stuck_reported", ws_dead_restart_step(&g_srv, t + 10000u, &o) == WS_DR_STUCK &&
+                                      g_srv.unload_stuck == 1u);
+    chk("dead_unload_stuck_once", ws_dead_restart_step(&g_srv, t + 60000u, &o) == 0u && g_fw.spawns == 1u);
+    chk("dead_stuck_blocks_every_call", ws_ap_gate(&g_srv, "unload", &o) == WS_AP_BUSY &&
+                                        ws_ap_gate(&g_srv, "down", &o) == WS_AP_BUSY);
+    /* It ends but the modules are still loaded: retry after the backoff. */
+    fw_finish(101u);
+    t += 61000u;
+    chk("dead_retry_after_failed_unload", ws_dead_restart_step(&g_srv, t, &o) == WS_DR_SPAWNED &&
+                                          g_fw.spawns == 2u);
+    fw_finish(102u);
+    chk("dead_retry_waits_15s", ws_dead_restart_step(&g_srv, t + 14000u, &o) == 0u && g_fw.spawns == 2u);
+    chk("dead_retry_after_15s", ws_dead_restart_step(&g_srv, t + 15000u, &o) == WS_DR_SPAWNED &&
+                                g_fw.spawns == 3u);
+    /* This one takes the modules away: cold start, the gate opens again. */
+    g_fw.unload_unloads = 1;
+    fw_finish(103u);
+    r = ws_dead_restart_step(&g_srv, t + 16000u, &o);
+    chk("dead_unloaded_cold_start", r == WS_DR_COLD && !g_srv.chip_dead && !g_srv.unload_stuck);
+    chk("dead_gate_open_after_cold", ws_ap_gate(&g_srv, "up", &o) == 0u);
+    /* A timed-out call of ours still alive blocks the next one. */
+    g_fw.loaded = 1;
+    g_fw.unload_unloads = 0;
+    g_fw.alive[0] = 555u;
+    ws_child_track(&g_srv, 555u);
+    chk("dead_tracked_group_busy", ws_child_busy(&g_srv, &o) == 1u && ws_ap_gate(&g_srv, "up", &o) == WS_AP_BUSY);
+    (void)ws_chip_mark_dead(&g_srv, WS_DEAD_KMSG);
+    r = ws_dead_restart_step(&g_srv, t + 20000u, &o);
+    chk("dead_busy_group_no_spawn", r == (WS_DR_KILLED | WS_DR_BUSY) && g_fw.spawns == 3u);
+    g_fw.alive[0] = 0;
+    chk("dead_group_gone_spawns", ws_dead_restart_step(&g_srv, t + 20200u, &o) == WS_DR_SPAWNED &&
+                                  g_fw.spawns == 4u && ws_child_busy(&g_srv, &o) == 1u);
+    /* Modules already gone when found dead: cold start at once, no spawn. */
+    reset_all();
+    ws_memset(&g_fw, 0, sizeof(g_fw));
+    (void)ws_chip_mark_dead(&g_srv, WS_DEAD_KMSG);
+    chk("dead_no_modules_cold_at_once", ws_dead_restart_step(&g_srv, t, &o) == (WS_DR_KILLED | WS_DR_COLD) &&
+                                        g_fw.spawns == 0u);
+    /* Kernel log: newest SDIO failure stamp; the cut first line is ignored. */
+    chk("kmsg_newest_sdio_fail", ws_kmsg_sdio_fail_ms(kmsg, ws_strlen(kmsg)) == 212931u);
+    chk("kmsg_none", ws_kmsg_sdio_fail_ms("x\n<6>[ 1.000000] mmc0: ok\n", 26u) == 0u);
+    chk("kmsg_first_line_cut", ws_kmsg_sdio_fail_ms("[ 9.000000] mmcio_x failed\n", 27u) == 0u);
+    chk("kmsg_no_stamp", ws_kmsg_sdio_fail_ms("x\nmmcio_x failed\n", 17u) == 0u);
+    chk("kmsg_empty", ws_kmsg_sdio_fail_ms("", 0u) == 0u);
 }
 
 static void run_wait_checks(void) {
@@ -2318,6 +2432,7 @@ int ws_run_checks(void) {
     run_status_progress_checks();
     run_wait_checks();
     run_ap_watch_checks();
+    run_dead_chip_checks();
     run_log_checks();
     run_client_gone_checks();
     run_req_log_checks();

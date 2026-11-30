@@ -1063,6 +1063,12 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->ap_recoveries);
     buf_puts(w, ",\"last_recover_rc\":");
     buf_putu(w, s->last_recover_rc);
+    buf_puts(w, ",\"chip_dead\":");
+    buf_putu(w, s->chip_dead ? s->chip_dead_why : 0u);
+    buf_puts(w, ",\"unload_stuck\":");
+    buf_putu(w, s->unload_stuck);
+    buf_puts(w, ",\"wakes\":");
+    buf_putu(w, s->wakes);
     buf_puts(w, ",\"worker_policy\":");        /* additive: 0 = SCHED_OTHER */
     buf_putu(w, s->worker_policy);
     buf_puts(w, ",\"worker_policy_was\":");
@@ -2247,6 +2253,143 @@ uint32_t ws_ap_watch(ws_server *s, uint32_t health, uint32_t now_ms, int woke) {
     s->ap_attempts++;
     s->ap_next_try_ms = now_ms + ws_ap_backoff_ms(s->ap_attempts);
     return out | WS_AP_RECOVER;
+}
+
+/* -------------------------------------------------------------- dead chip */
+
+void ws_child_track(ws_server *s, uint32_t pgid) {
+    uint32_t i;
+    if (!pgid) return;
+    for (i = 0; i < WS_PEND_MAX; i++) if (s->pend_pgid[i] == pgid) return;
+    for (i = 0; i < WS_PEND_MAX; i++) {
+        if (!s->pend_pgid[i]) { s->pend_pgid[i] = pgid; return; }
+    }
+    /* Full: every slot holds a live group, so spawning is refused anyway. */
+}
+
+uint32_t ws_child_busy(ws_server *s, const ws_wlan_ops *ops) {
+    uint32_t i, n = 0;
+    for (i = 0; i < WS_PEND_MAX; i++) {
+        if (!s->pend_pgid[i]) continue;
+        if (ops->group_alive(ops->ctx, (int)s->pend_pgid[i])) n++;
+        else s->pend_pgid[i] = 0;
+    }
+    return n;
+}
+
+uint32_t ws_ap_gate(ws_server *s, const char *action, const ws_wlan_ops *ops) {
+    if (ws_child_busy(s, ops)) return WS_AP_BUSY;
+    if (s->chip_dead && !ws_streq(action, "unload")) return WS_AP_REFUSED;
+    return 0;
+}
+
+int ws_chip_mark_dead(ws_server *s, uint32_t why) {
+    if (s->chip_dead) return 0;
+    s->chip_dead = 1;
+    s->chip_dead_why = why;
+    s->daemons_killed = 0;
+    s->unload_tries = 0;
+    s->unload_next_ms = 0;
+    s->unload_stuck = 0;
+    s->ap_up = 0;
+    return 1;
+}
+
+uint32_t ws_dead_restart_step(ws_server *s, uint32_t now_ms, const ws_wlan_ops *ops) {
+    uint32_t out = 0;
+    int pgid;
+    if (!s->chip_dead) return 0;
+    if (!s->daemons_killed) {           /* before anything: they would ioctl the dead chip */
+        ops->kill_daemons(ops->ctx);
+        s->daemons_killed = 1;
+        out |= WS_DR_KILLED;
+    }
+    if (s->unload_pgid) {
+        if (ops->group_alive(ops->ctx, (int)s->unload_pgid)) {
+            if (!s->unload_stuck && (uint32_t)(now_ms - s->unload_start_ms) >= WS_UNLOAD_STUCK_MS) {
+                s->unload_stuck = 1;
+                out |= WS_DR_STUCK;
+            }
+            return out;                 /* one at a time: wait for it, however long */
+        }
+        s->unload_pgid = 0;
+    }
+    if (!ops->modules_loaded(ops->ctx)) {
+        s->chip_dead = 0;
+        s->unload_stuck = 0;
+        return out | WS_DR_COLD;
+    }
+    if (ws_child_busy(s, ops)) return out | WS_DR_BUSY;
+    if (s->unload_tries && (int32_t)(now_ms - s->unload_next_ms) < 0) return out;
+    s->unload_tries++;
+    s->unload_next_ms = now_ms + ws_ap_backoff_ms(s->unload_tries);
+    pgid = ops->spawn_unload(ops->ctx);
+    if (pgid > 0) {
+        s->unload_pgid = (uint32_t)pgid;
+        s->unload_start_ms = now_ms;
+        ws_child_track(s, (uint32_t)pgid);
+        out |= WS_DR_SPAWNED;
+    }
+    return out;
+}
+
+static int has_at(const char *p, const char *end, const char *lit) {
+    while (*lit) {
+        if (p >= end || *p != *lit) return 0;
+        p++;
+        lit++;
+    }
+    return 1;
+}
+
+/* "[  212.873688]" at p -> 212873 ms; 0 when p does not hold a stamp. */
+static uint32_t kmsg_stamp_ms(const char *p, const char *end) {
+    uint32_t sec = 0, ms = 0, frac = 0;
+    if (p >= end || *p != '[') return 0;
+    p++;
+    while (p < end && *p == ' ') p++;
+    if (p >= end || *p < '0' || *p > '9') return 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        if (sec > 400000000u) return 0;
+        sec = sec * 10u + (uint32_t)(*p++ - '0');
+    }
+    if (p >= end || *p != '.') return 0;
+    p++;
+    while (p < end && *p >= '0' && *p <= '9') {
+        if (frac < 3u) ms = ms * 10u + (uint32_t)(*p - '0');
+        frac++;
+        p++;
+    }
+    if (frac < 3u || p >= end || *p != ']' || sec > 4000000u) return 0;
+    return sec * 1000u + ms;
+}
+
+uint32_t ws_kmsg_sdio_fail_ms(const char *buf, uint32_t len) {
+    uint32_t i, start = 0, newest = 0;
+    int whole = 0;          /* the first line may be cut: only lines after a '\n' */
+    for (i = 0; i <= len; i++) {
+        const char *q, *stamp, *eol;
+        int mmcio = 0, failed = 0;
+        if (i < len && buf[i] != '\n') continue;
+        q = buf + start;
+        eol = buf + i;
+        start = i + 1u;
+        if (!whole) { whole = 1; continue; }
+        if (q < eol && *q == '<') {                 /* "<3>" priority prefix */
+            while (q < eol && *q != '>') q++;
+            if (q < eol) q++;
+        }
+        stamp = q;
+        for (; q < eol && !failed; q++) {
+            if (!mmcio) mmcio = has_at(q, eol, "mmcio_");
+            else failed = has_at(q, eol, "failed");
+        }
+        if (failed) {
+            uint32_t ms = kmsg_stamp_ms(stamp, eol);
+            if (ms > newest) newest = ms;
+        }
+    }
+    return newest;
 }
 
 int ws_on_refused_needs_down(uint32_t ap_rc) {

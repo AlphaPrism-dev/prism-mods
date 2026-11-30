@@ -164,6 +164,8 @@ typedef struct ws_config {
     uint32_t camera_id;              /* stable identity reported by /status */
 } ws_config;
 
+#define WS_PEND_MAX 4u               /* process groups of ours tracked until they are gone */
+
 #define WS_LIVE 0x4556494Cu   /* "LIVE": set by ws_init(); 0 once the loader zeroed the state */
 typedef struct ws_server {
     uint32_t    live;                /* WS_LIVE while this server is set up */
@@ -221,6 +223,17 @@ typedef struct ws_server {
     uint32_t    ap_next_try_ms;      /* earliest platform time of the next recovery */
     uint32_t    ap_recoveries;       /* recoveries attempted since ON */
     uint32_t    last_recover_rc;     /* ap_rc of the last recovery's ap.sh up */
+    /* Suspend awareness (ws_dead_restart_step, ws_on_wake). */
+    uint32_t    chip_dead;           /* the chip may be gone: no wl, no ifconfig until unloaded */
+    uint32_t    chip_dead_why;       /* WS_DEAD_KMSG, WS_DEAD_WAKE or WS_DEAD_MARKER */
+    uint32_t    daemons_killed;      /* wpa_supplicant and dhcpd got SIGKILL for this loss */
+    uint32_t    unload_pgid;         /* process group of the background "ap.sh unload", 0 none */
+    uint32_t    unload_start_ms;
+    uint32_t    unload_next_ms;      /* earliest platform time of the next unload attempt */
+    uint32_t    unload_tries;
+    uint32_t    unload_stuck;        /* 1: the unload outlived WS_UNLOAD_STUCK_MS (D state) */
+    uint32_t    pend_pgid[WS_PEND_MAX]; /* process groups of ours that may still be alive */
+    uint32_t    wakes;               /* wakes from a camera suspend seen since ON */
     const char *last_ap_action;      /* "up", "down", "standby", "active" or 0 */
     uint32_t    last_ap_ms;          /* uptime ms when that ap.sh call started */
     uint32_t    worker_beat_ms;      /* uptime ms of the worker's last loop pass */
@@ -420,6 +433,8 @@ int ws_psk_is_public(const char *psk);
 #define WS_WAIT_TIMED_OUT   124u
 #define WS_WAIT_LOST        125u     /* child reaped elsewhere and no result file: unknown */
 #define WS_WAIT_STOPPED     126u     /* stop() asked to give up (OFF): group killed */
+#define WS_AP_REFUSED       122u     /* the adapter refused an ap.sh call (dead chip, suspend) */
+#define WS_AP_BUSY          123u     /* an older ap.sh group of ours is still alive */
 typedef struct ws_child_ops {
     void *ctx;
     /* waitpid(pid, WNOHANG): > 0 exited (*status set), 0 still running, < 0 -errno.
@@ -482,6 +497,49 @@ uint32_t ws_ap_watch(ws_server *s, uint32_t health, uint32_t now_ms, int woke);
 /* The AP is meant to be off (OFF, deep standby): forget a loss in progress. */
 void ws_ap_watch_reset(ws_server *s);
 uint32_t ws_ap_backoff_ms(uint32_t attempts_done);
+
+/* ---- Dead chip -----------------------------------------------------------
+ * Sony power-save suspends Linux and the Wi-Fi chip loses power. A driver
+ * left loaded then waits on the dead SDIO bus: any wl or ifconfig ioctl
+ * blocks in D state, and a task in D state makes the next suspend fail
+ * (kernel BUG at kernel/power/suspend.c:214, reboot). So once the chip may be
+ * dead nothing of ours issues an ioctl: daemons get SIGKILL (no fork), the
+ * modules are unloaded by one background "ap.sh unload" (rmmod only), and
+ * only then the AP is cold-started. Never two of our process groups at once. */
+#define WS_DEAD_KMSG        1u       /* the kernel logged SDIO register accesses failing */
+#define WS_DEAD_WAKE        2u       /* the driver stayed loaded across a camera suspend */
+#define WS_DEAD_MARKER      3u       /* found dead before an OFF, the modules still loaded */
+#define WS_UNLOAD_STUCK_MS  10000u   /* an unload older than this is reported stuck */
+typedef struct ws_wlan_ops {
+    void *ctx;
+    int  (*modules_loaded)(void *ctx);         /* bcmdhd or mmcioWrapper in /proc/modules */
+    void (*kill_daemons)(void *ctx);           /* SIGKILL wpa_supplicant and dhcpd by pidfile */
+    int  (*spawn_unload)(void *ctx);           /* start "ap.sh unload": process group, or <= 0 */
+    int  (*group_alive)(void *ctx, int pgid);  /* any process left in that group */
+} ws_wlan_ops;
+/* Remember a process group that may outlive its wait (timed out, stopped). */
+void ws_child_track(ws_server *s, uint32_t pgid);
+/* Groups of ours still alive, after forgetting the finished ones. Nothing new
+ * may be spawned while this is not 0. */
+uint32_t ws_child_busy(ws_server *s, const ws_wlan_ops *ops);
+/* May "ap.sh <action>" run now? 0 yes; WS_AP_BUSY while a group of ours is
+ * alive; WS_AP_REFUSED when the chip may be dead and the action would ioctl
+ * it. "unload" (rmmod only) is the one action allowed on a dead chip. */
+uint32_t ws_ap_gate(ws_server *s, const char *action, const ws_wlan_ops *ops);
+/* Enter the dead-chip state (WS_DEAD_*). Returns 1 when newly entered. */
+int ws_chip_mark_dead(ws_server *s, uint32_t why);
+#define WS_DR_KILLED   1u            /* daemons got SIGKILL */
+#define WS_DR_SPAWNED  2u            /* a background unload started */
+#define WS_DR_STUCK    4u            /* the unload just passed WS_UNLOAD_STUCK_MS */
+#define WS_DR_COLD     8u            /* modules gone: cold-start the AP now */
+#define WS_DR_BUSY    16u            /* an older group of ours is alive: nothing spawned */
+/* One worker pass in the dead-chip state; returns WS_DR_* bits. Unload
+ * attempts are spaced like recoveries (5 s, 15 s, 30 s, 60 s); one at a time. */
+uint32_t ws_dead_restart_step(ws_server *s, uint32_t now_ms, const ws_wlan_ops *ops);
+/* The newest kernel-log line that reports an SDIO register access failure
+ * ("mmcio_" ... "failed", as after Sony power-save), as kernel ms from its
+ * "[ sss.uuuuuu]" stamp; 0 when none. buf is a syslog(2) READ_ALL copy. */
+uint32_t ws_kmsg_sdio_fail_ms(const char *buf, uint32_t len);
 
 /* ap.sh `up` exit code when Sony's own Wi-Fi holds the chip (bcmdhd loaded,
  * not by ap.sh): nothing of ours was started. */

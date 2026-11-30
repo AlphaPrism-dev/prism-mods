@@ -311,6 +311,36 @@ group is killed and `ap_stopped` logged. When `bcmdhd` is loaded but not by
 `ap.sh` (Sony's own Wi-Fi holds the chip), the recovery touches nothing and
 logs `ap_recover_busy` (`last_recover_rc` 3, as `ap.sh up` would return).
 
+### Dead chip
+
+Sony power-save suspends Linux, and the Wi-Fi chip loses power. A driver left
+loaded then waits on a dead SDIO bus (`request_cmd52 mmcio_read_ioreg failed!`
+in the kernel log): any `wl` or `ifconfig` blocks in D state on `rtnl_lock`
+behind bcmdhd's SDIO lock, and at the next suspend the freezer gives up on it
+(`Freezing of tasks failed`, then `kernel BUG at kernel/power/suspend.c:214`
+and a reboot). So the mod never issues an ioctl to a chip that may be dead:
+
+* The chip counts as dead when the kernel log shows a new `mmcio_... failed`
+  line (read with `syslog(2)`, no fork, nothing consumed: every 5 s and
+  before every `ap.sh` call that would ioctl), or when the camera woke from a
+  suspend with our modules still loaded. `chip_dead <why>` is logged and
+  `/tmp_bt/wifisync/chip_dead` written.
+* Then `up`, `down`, `standby` and `active` are refused (122). The worker
+  sends SIGKILL to wpa_supplicant and dhcpd by pidfile (no fork; SIGTERM
+  would make wpa_supplicant deinit through the driver), then starts one
+  background `ap.sh unload` (rmmod of our modules only, no `ifconfig`, no
+  `wl`) and does not wait for it. When its process group is gone and the
+  modules with it, the AP is cold-started as at ON. A failed unload is retried
+  after 5 s, 15 s, 30 s, then every 60 s.
+* One at a time: every `ap.sh` call that timed out or was stopped is tracked
+  by process group (`kill(-pgid, 0)`); while one is alive no `ap.sh` call is
+  spawned (123). An unload older than 10 s logs `unload_stuck`.
+* WL_REG_ON is not pulsed while the modules are loaded (the existing rule):
+  the SDIO commands already fail within about 1.4 ms each in the kernel log;
+  what blocks is the driver's own lock, which a pulse cannot release.
+* OFF on a dead chip sends the SIGKILLs and leaves one background unload.
+  ON is refused while `chip_dead` exists and the modules are still loaded.
+
 ## Tests and receipts
 
 ```bash
