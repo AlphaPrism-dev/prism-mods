@@ -752,8 +752,14 @@ static void delay_ms(uint32_t ms) {
 /* ws_platform.yield: a real sleep (2 ms asked, up to one tick at HZ=100)
  * between chunks of the worker's file and card work, so its Fsys calls come
  * in bursts of at most WS_YIELD_MS. */
+static void alive_stamp(void);
+static int clocks_jumped(void);
 static void platform_yield(void *ctx) {
     (void)ctx;
+    /* Without the hook a long request or sweep still counts as a look by
+     * the worker (see off_sleep_why): OFF in the middle of a long send is
+     * not a stalled worker. */
+    if (WS_STATE->hook_unavail && !clocks_jumped()) alive_stamp();
     delay_ms(2);
 }
 

@@ -1038,6 +1038,19 @@ static void t_off_without_hook(void) {
     ws_on(0);
     chk("off_without_hook_unseen_kills_only", WS_STATE->srv.chip_dead_why == WS_DEAD_UNSEEN &&
                                               !shim_log_has("ap_call_down") && killed9(321));
+    /* 12 s inside one long send, pausing every second as the file loops do:
+     * the worker still looked, OFF runs ap.sh down. */
+    degraded_on();
+    {
+        uint32_t k;
+        for (k = 0; k < 12u; k++) {
+            g_sh.now_ms += 1000u;
+            platform_yield(0);
+        }
+    }
+    ws_on(0);
+    chk("off_without_hook_after_long_send_runs_down", shim_log_has("ap_call_down") &&
+                                                      !shim_log_has("off_no_chip_commands"));
     /* standby=deep (the submenu) is never used without the hook. */
     fresh();
     shim_im_fn[4] ^= 0xFFu;
