@@ -1065,8 +1065,8 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->last_recover_rc);
     buf_puts(w, ",\"chip_dead\":");
     buf_putu(w, s->chip_dead ? s->chip_dead_why : 0u);
-    buf_puts(w, ",\"unload_stuck\":");
-    buf_putu(w, s->unload_stuck);
+    buf_puts(w, ",\"restart_needed\":");
+    buf_putu(w, s->restart_needed);
     buf_puts(w, ",\"wakes\":");
     buf_putu(w, s->wakes);
     buf_puts(w, ",\"suspend_hook\":");
@@ -2296,7 +2296,7 @@ uint32_t ws_child_wait_gone(ws_server *s, const ws_wlan_ops *ops, uint32_t timeo
 
 uint32_t ws_ap_gate(ws_server *s, const char *action, const ws_wlan_ops *ops) {
     if (ws_child_busy(s, ops)) return WS_AP_BUSY;
-    if (s->chip_dead && !ws_streq(action, "unload")) return WS_AP_REFUSED;
+    if (s->chip_dead) return WS_AP_REFUSED;
     if (s->suspending && !ws_streq(action, "suspend")) return WS_AP_REFUSED;
     return 0;
 }
@@ -2317,47 +2317,28 @@ int ws_chip_mark_dead(ws_server *s, uint32_t why) {
     s->chip_dead = 1;
     s->chip_dead_why = why;
     s->daemons_killed = 0;
-    s->unload_tries = 0;
-    s->unload_next_ms = 0;
-    s->unload_stuck = 0;
+    s->restart_needed = 0;
     s->ap_up = 0;
     return 1;
 }
 
 uint32_t ws_dead_restart_step(ws_server *s, uint32_t now_ms, const ws_wlan_ops *ops) {
     uint32_t out = 0;
-    int pgid;
+    (void)now_ms;
     if (!s->chip_dead) return 0;
     if (!s->daemons_killed) {           /* before anything: they would ioctl the dead chip */
         ops->kill_daemons(ops->ctx);
         s->daemons_killed = 1;
         out |= WS_DR_KILLED;
     }
-    if (s->unload_pgid) {
-        if (ops->group_alive(ops->ctx, (int)s->unload_pgid)) {
-            if (!s->unload_stuck && (uint32_t)(now_ms - s->unload_start_ms) >= WS_UNLOAD_STUCK_MS) {
-                s->unload_stuck = 1;
-                out |= WS_DR_STUCK;
-            }
-            return out;                 /* one at a time: wait for it, however long */
-        }
-        s->unload_pgid = 0;
-    }
     if (!ops->modules_loaded(ops->ctx)) {
         s->chip_dead = 0;
-        s->unload_stuck = 0;
+        s->restart_needed = 0;
         return out | WS_DR_COLD;
     }
-    if (ws_child_busy(s, ops)) return out | WS_DR_BUSY;
-    if (s->unload_tries && (int32_t)(now_ms - s->unload_next_ms) < 0) return out;
-    s->unload_tries++;
-    s->unload_next_ms = now_ms + ws_ap_backoff_ms(s->unload_tries);
-    pgid = ops->spawn_unload(ops->ctx);
-    if (pgid > 0) {
-        s->unload_pgid = (uint32_t)pgid;
-        s->unload_start_ms = now_ms;
-        ws_child_track(s, (uint32_t)pgid);
-        out |= WS_DR_SPAWNED;
+    if (!s->restart_needed) {           /* no rmmod: it would block on the driver's lock */
+        s->restart_needed = 1;
+        out |= WS_DR_RESTART;
     }
     return out;
 }

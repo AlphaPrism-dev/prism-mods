@@ -806,7 +806,7 @@ static int run_ap(const char *action) {
     uint32_t rc;
     char rc_path[48];
     wlan_ops(&wo);
-    if (!ws_streq(action, "unload")) chip_check_kmsg();     /* no fork: the kernel log */
+    chip_check_kmsg();                          /* no fork: the kernel log */
     /* Never stack (a timed-out rmmod or wl may sit in D state), never ioctl a
      * chip that may be dead. */
     rc = ws_ap_gate(&WS_STATE->srv, action, &wo);
@@ -943,20 +943,10 @@ static void kill_daemons_cb(void *ctx) {
     kill_pidfile_now("/tmp_bt/wifisync/dhcpd.pid", "dhcpd");
 }
 
-/* Background "ap.sh unload": not waited for, the worker polls its group. */
-static int spawn_unload_cb(void *ctx) {
-    char rc_path[48];
-    int pid;
-    (void)ctx;
-    pid = ap_spawn("unload", rc_path, sizeof(rc_path));
-    return pid > 0 ? pid : 0;
-}
-
 static void wlan_ops(ws_wlan_ops *o) {
     o->ctx = 0;
     o->modules_loaded = modules_loaded_cb;
     o->kill_daemons = kill_daemons_cb;
-    o->spawn_unload = spawn_unload_cb;
     o->group_alive = group_alive_cb;
 }
 
@@ -1009,20 +999,20 @@ static void chip_check_kmsg(void) {
     chip_mark_dead(WS_DEAD_KMSG);
 }
 
-/* One dead-chip pass: SIGKILL the daemons, one background unload at a time,
- * and the cold start once the modules are gone. Returns 1 for the cold start. */
+/* One dead-chip pass: SIGKILL the daemons; then the cold start if our
+ * modules are already gone, else nothing until the camera restarts (rmmod
+ * would block on the dead driver's lock). Returns 1 for the cold start. */
 static int dead_chip_step(void) {
     ws_wlan_ops wo;
     uint32_t r;
     wlan_ops(&wo);
     r = ws_dead_restart_step(&WS_STATE->srv, platform_now(), &wo);
     if (r & WS_DR_KILLED) platform_log("dead_daemons_killed", 0);
-    if (r & WS_DR_SPAWNED) platform_log("unload_start", WS_STATE->srv.unload_pgid);
-    if (r & WS_DR_STUCK) platform_log("unload_stuck", WS_STATE->srv.unload_pgid);
+    if (r & WS_DR_RESTART) platform_log("restart_camera", WS_STATE->srv.chip_dead_why);
     if (!(r & WS_DR_COLD)) return 0;
     (void)sc3(SYS_unlink, (int)AP_CHIP_DEAD_MARK, 0, 0);
-    kmsg_rebase();      /* rmmod on the dead bus logs failures of its own: they are expected */
-    platform_log("unload_done", WS_STATE->srv.unload_tries);
+    kmsg_rebase();
+    platform_log("dead_modules_gone", 0);
     return 1;
 }
 
@@ -1056,7 +1046,7 @@ static int platform_set_power(void *ctx, uint32_t state) {
         if (!WS_STATE->srv.chip_dead) (void)run_ap("down");    /* refused if the chip just died */
         WS_STATE->ap_up = 0;
         WS_STATE->srv.ap_up = 0;
-        /* Dead chip: SIGKILL the daemons and leave one background unload. */
+        /* Dead chip: SIGKILL the daemons, nothing else while our modules stay. */
         if (!WS_STATE->srv.chip_dead || dead_chip_step()) (void)gpio_power_off_safe();
         return 0;
     }
@@ -2078,14 +2068,15 @@ __attribute__((used)) void ws_on(int on) {
         break;
     }
     {
-        /* A chip found dead before the last OFF: start only once its modules
-         * are gone (the background unload left at OFF may still run, or be
-         * stuck in D state: then nothing of ours touches the driver). */
+        /* A chip found dead before the last OFF, its modules still loaded:
+         * nothing of ours may touch that driver (rmmod included) until the
+         * camera restarts, which clears /tmp_bt. */
         int fd = ml_open(AP_CHIP_DEAD_MARK, O_RDONLY);
         if (fd >= 0) {
             ml_close(fd);
             if (wlan_mods_loaded()) {
                 platform_log("on_refused_chip_dead", 0);
+                platform_log("restart_camera", WS_DEAD_MARKER);
                 return;
             }
             (void)sc3(SYS_unlink, (int)AP_CHIP_DEAD_MARK, 0, 0);

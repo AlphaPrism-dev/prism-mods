@@ -325,28 +325,31 @@ and a reboot). So the mod never issues an ioctl to a chip that may be dead:
   before every `ap.sh` call that would ioctl), or when the camera woke from a
   suspend with our modules still loaded. `chip_dead <why>` is logged and
   `/tmp_bt/wifisync/chip_dead` written. Lines logged up to the end of an
-  `ap.sh up` that succeeded (it read the chip's bands) or of an unload that
+  `ap.sh up` that succeeded (it read the chip's bands) or of a teardown that
   took the driver away are not counted: they may come from that call's own
   `insmod` or `rmmod`. A real loss keeps logging, so it is still seen.
-* Then `up`, `down`, `standby` and `active` are refused (122). The worker
-  sends SIGKILL to wpa_supplicant and dhcpd by pidfile (no fork; SIGTERM
-  would make wpa_supplicant deinit through the driver; only while
-  `/proc/<pid>/comm` still names the daemon, else `pidfile_stale` is logged:
-  a pid left by a daemon that died may have been reused), then starts one
-  background `ap.sh unload` (rmmod of our modules only, no `ifconfig`, no
-  `wl`) and does not wait for it. When its process group is gone and the
-  modules with it, the AP is cold-started as at ON. A failed unload is retried
-  after 5 s, 15 s, 30 s, then every 60 s.
+* Then every `ap.sh` action is refused (122). The worker sends SIGKILL to
+  wpa_supplicant and dhcpd by pidfile (no fork; SIGTERM would make
+  wpa_supplicant deinit through the driver; only while `/proc/<pid>/comm`
+  still names the daemon, else `pidfile_stale` is logged: a pid left by a
+  daemon that died may have been reused), and stops there. No `rmmod`:
+  Sony's `bcmdhd` unload goes `dhd_bus_stop` -> `dhd_os_sdlock`, the lock a
+  stuck `wl` was seen waiting on, so it would block in D state and the next
+  suspend would reboot the camera. While our modules stay loaded Wi-Fi stays
+  off until the camera restarts (which clears `/tmp_bt`): `restart_camera`
+  is logged once and `/status` shows `restart_needed: 1`. If the modules are
+  already gone, the AP is cold-started as at ON (`dead_modules_gone`).
 * One at a time: every `ap.sh` call that timed out or was stopped is tracked
   by process group (`kill(-pgid, 0)`); while one is alive no `ap.sh` call is
-  spawned (123). An unload older than 10 s logs `unload_stuck`.
+  spawned (123).
 * WL_REG_ON is not pulsed while the modules are loaded (the existing rule):
   the SDIO commands already fail within about 1.4 ms each in the kernel log;
   what blocks is the driver's own lock, which a pulse cannot release.
 * OFF first waits up to 3 s for the group of a call it just cut, so its
   `ap.sh down` is not refused (`off_busy` when one is still alive).
-* OFF on a dead chip sends the SIGKILLs and leaves one background unload.
-  ON is refused while `chip_dead` exists and the modules are still loaded.
+* OFF on a dead chip sends the SIGKILLs only. ON is refused while
+  `chip_dead` exists and the modules are still loaded (`on_refused_chip_dead`,
+  then `restart_camera 3`): restart the camera to get Wi-Fi back.
 
 ### Camera suspend
 

@@ -224,14 +224,11 @@ typedef struct ws_server {
     uint32_t    ap_recoveries;       /* recoveries attempted since ON */
     uint32_t    last_recover_rc;     /* ap_rc of the last recovery's ap.sh up */
     /* Suspend awareness (ws_dead_restart_step, ws_on_wake). */
-    uint32_t    chip_dead;           /* the chip may be gone: no wl, no ifconfig until unloaded */
+    uint32_t    chip_dead;           /* the chip may be gone: no wl, no ifconfig, no rmmod */
     uint32_t    chip_dead_why;       /* WS_DEAD_KMSG, WS_DEAD_WAKE or WS_DEAD_MARKER */
     uint32_t    daemons_killed;      /* wpa_supplicant and dhcpd got SIGKILL for this loss */
-    uint32_t    unload_pgid;         /* process group of the background "ap.sh unload", 0 none */
-    uint32_t    unload_start_ms;
-    uint32_t    unload_next_ms;      /* earliest platform time of the next unload attempt */
-    uint32_t    unload_tries;
-    uint32_t    unload_stuck;        /* 1: the unload outlived WS_UNLOAD_STUCK_MS (D state) */
+    uint32_t    restart_needed;      /* 1: the chip is dead with our modules loaded; Wi-Fi
+                                      * stays off until the camera restarts */
     uint32_t    pend_pgid[WS_PEND_MAX]; /* process groups of ours that may still be alive */
     uint32_t    wakes;               /* wakes from a camera suspend seen since ON */
     uint32_t    suspending;          /* the camera is suspending: only "ap.sh suspend" may run */
@@ -507,19 +504,19 @@ uint32_t ws_ap_backoff_ms(uint32_t attempts_done);
  * Sony power-save suspends Linux and the Wi-Fi chip loses power. A driver
  * left loaded then waits on the dead SDIO bus: any wl or ifconfig ioctl
  * blocks in D state, and a task in D state makes the next suspend fail
- * (kernel BUG at kernel/power/suspend.c:214, reboot). So once the chip may be
- * dead nothing of ours issues an ioctl: daemons get SIGKILL (no fork), the
- * modules are unloaded by one background "ap.sh unload" (rmmod only), and
- * only then the AP is cold-started. Never two of our process groups at once. */
+ * (kernel BUG at kernel/power/suspend.c:214, reboot). rmmod bcmdhd takes the
+ * same SDIO lock (dhd_bus_stop -> dhd_os_sdlock), so it would block too. Once
+ * the chip may be dead nothing of ours touches the driver: the daemons get
+ * SIGKILL (no fork), and while our modules stay loaded Wi-Fi stays off until
+ * the camera restarts (restart_needed). If the modules are already gone, the
+ * AP is cold-started. Never two of our process groups at once. */
 #define WS_DEAD_KMSG        1u       /* the kernel logged SDIO register accesses failing */
 #define WS_DEAD_WAKE        2u       /* the driver stayed loaded across a camera suspend */
 #define WS_DEAD_MARKER      3u       /* found dead before an OFF, the modules still loaded */
-#define WS_UNLOAD_STUCK_MS  10000u   /* an unload older than this is reported stuck */
 typedef struct ws_wlan_ops {
     void *ctx;
     int  (*modules_loaded)(void *ctx);         /* bcmdhd or mmcioWrapper in /proc/modules */
     void (*kill_daemons)(void *ctx);           /* SIGKILL wpa_supplicant and dhcpd by pidfile */
-    int  (*spawn_unload)(void *ctx);           /* start "ap.sh unload": process group, or <= 0 */
     int  (*group_alive)(void *ctx, int pgid);  /* any process left in that group */
 } ws_wlan_ops;
 /* Remember a process group that may outlive its wait (timed out, stopped). */
@@ -534,19 +531,17 @@ uint32_t ws_child_busy(ws_server *s, const ws_wlan_ops *ops);
 uint32_t ws_child_wait_gone(ws_server *s, const ws_wlan_ops *ops, uint32_t timeout_ms,
                             uint32_t step_ms, const ws_clock_ops *clk);
 /* May "ap.sh <action>" run now? 0 yes; WS_AP_BUSY while a group of ours is
- * alive; WS_AP_REFUSED when the chip may be dead and the action would ioctl
- * it ("unload", rmmod only, is the one action allowed on a dead chip), or
- * while the camera suspends (only "suspend" then). */
+ * alive; WS_AP_REFUSED for every action while the chip may be dead (all of
+ * them reach the driver), and while the camera suspends (only "suspend"). */
 uint32_t ws_ap_gate(ws_server *s, const char *action, const ws_wlan_ops *ops);
 /* Enter the dead-chip state (WS_DEAD_*). Returns 1 when newly entered. */
 int ws_chip_mark_dead(ws_server *s, uint32_t why);
 #define WS_DR_KILLED   1u            /* daemons got SIGKILL */
-#define WS_DR_SPAWNED  2u            /* a background unload started */
-#define WS_DR_STUCK    4u            /* the unload just passed WS_UNLOAD_STUCK_MS */
+#define WS_DR_RESTART  2u            /* our modules stay loaded: restart_needed just set */
 #define WS_DR_COLD     8u            /* modules gone: cold-start the AP now */
-#define WS_DR_BUSY    16u            /* an older group of ours is alive: nothing spawned */
-/* One worker pass in the dead-chip state; returns WS_DR_* bits. Unload
- * attempts are spaced like recoveries (5 s, 15 s, 30 s, 60 s); one at a time. */
+/* One worker pass in the dead-chip state; returns WS_DR_* bits. It never
+ * spawns anything: SIGKILL to the daemons once, then either the cold start
+ * (modules gone) or nothing until the camera restarts. */
 uint32_t ws_dead_restart_step(ws_server *s, uint32_t now_ms, const ws_wlan_ops *ops);
 /* ---- Camera suspend ------------------------------------------------------
  * im.elf writes "mem" or "warm" to /sys/power/state when upm says the camera
