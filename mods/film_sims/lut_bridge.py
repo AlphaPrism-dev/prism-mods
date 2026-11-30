@@ -414,8 +414,10 @@ def _row_sum_q10(matrix: np.ndarray) -> list[int]:
     out = [int(round(float(v) * 1024.0)) for v in values.reshape(-1)]
     for r in range(3):
         out[r * 3 + r] -= sum(out[r * 3:r * 3 + 3]) - 1024
-    # The packed Q10 matrix stores signed 16-bit coefficients.
-    if any(abs(value) > 32767 for value in out):
+    # The packed Q10 matrix stores signed 16-bit coefficients.  The lower
+    # bound follows decompose.py:26, whose contract accepts -32768 (int16 min),
+    # so an asymmetric check is required; anything below it still fails closed.
+    if any(value < -32768 or value > 32767 for value in out):
         raise ValueError(f"look matrix does not fit signed Q10 int16: {out}")
     return out
 
