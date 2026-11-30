@@ -75,6 +75,7 @@ typedef struct shim_state {
     void     (*on_sleep)(void);
     void     (*on_poll)(void);
     void     (*on_dmb)(void);
+    void     (*on_call)(int nr, int a);   /* after each call is recorded, before it runs */
     shim_call  calls[SHIM_CALLS];
     uint32_t   ncalls;
 } shim_state;

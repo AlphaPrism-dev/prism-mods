@@ -153,6 +153,7 @@ static void child_write_rc(shim_child *ch) {
 int ws_shim_svc(int n, int a, int b, int c, int d, int e, int f) {
     (void)e; (void)f;
     record(n, a, b, c);
+    if (g_sh.on_call) g_sh.on_call(n, a);
     switch (n) {
     case 1:     /* exit */
         g_sh.exit_code = a;

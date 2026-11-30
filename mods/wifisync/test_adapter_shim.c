@@ -192,6 +192,30 @@ static void t_worker_pauses(void) {
     chk("worker_closes_its_listener", shim_called_with(6, 50) && WS_STATE->worker_running == 0u);
 }
 
+/* ---- the worker's last act is removing its file: ON is refused while the
+ * file names it, so nothing it writes can land in a state set up again. */
+static uint32_t g_running_at_unmark, g_listen_at_unmark;
+static void see_unmark(int nr, int a) {
+    if (nr == 10 && !strcmp((const char *)(uintptr_t)(uint32_t)a, WORKER_MARK)) {
+        g_running_at_unmark = WS_STATE->worker_running;
+        g_listen_at_unmark = (uint32_t)WS_STATE->listen_fd;
+    }
+}
+static void t_worker_exit_order(void) {
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 1;
+    g_sh.on_poll = stop_after_polls;
+    g_running_at_unmark = 99u;
+    g_listen_at_unmark = 99u;
+    g_sh.on_call = see_unmark;
+    ws_worker();
+    chk("worker_removes_its_file_last", g_running_at_unmark == 0u && g_listen_at_unmark == (uint32_t)-1 &&
+                                        shim_file_get(WORKER_MARK) == 0);
+}
+
 /* ---- OFF waits for the worker by the clock, 4 s ------------------------ */
 static void t_off_wait(void) {
     fresh();
@@ -365,6 +389,7 @@ int shim_run_all(void) {
     t_run_ap();
     t_sock_send();
     t_worker_pauses();
+    t_worker_exit_order();
     t_off_wait();
     t_health();
     t_on_worker_alive();

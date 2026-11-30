@@ -1907,8 +1907,11 @@ static void ws_worker(void) {
     platform_log("worker_stop", 0);
     if (lfd >= 0) ml_close(lfd);
     if (WS_STATE->listen_fd == lfd) WS_STATE->listen_fd = -1;
-    worker_mark(0);
     WS_STATE->worker_running = 0;
+    /* Last: ON is refused while this file names a live "wifisync" thread, so
+     * once it is gone this thread must not write to the state any more (a
+     * new ON may already have set it up again). */
+    worker_mark(0);
 }
 
 /* -------------------------------------------------------------- config */
