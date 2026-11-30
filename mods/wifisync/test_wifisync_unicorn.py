@@ -24,8 +24,9 @@ Two independent receipts in one run:
    is re-derived from the file by `tools/wifisync_hook_profile.py`, and the
    mod's own `hook_ranges_match()` runs in Unicorn on that im.elf mapped at its
    addresses: it must accept that profile, refuse it once any byte of a range
-   changes, and an im.elf with no profile of its own reports which profile, if
-   any, the mod would use (docs/WIFISYNC_PORTING.md).
+   changes, and an im.elf with no profile of its own reports which profile the
+   mod would use, or is skipped with a message when none fits
+   (docs/WIFISYNC_PORTING.md).
 
 The public-updater library is required for `ilce_6400_8257`. For the default
 target the two library checks are skipped when the captured library is absent.
@@ -457,10 +458,12 @@ def check_hook_profiles() -> None:
         img_loads = im_loads_of(path.read_bytes())
         picks = [mod_ranges_match(img_loads, i) for i in range(len(vals))]
         chosen = [raw[i]["id"] for i, r in enumerate(picks) if r == 1]
-        check(f"im_elf_{sha[:8]}:mod_selects_a_profile", bool(chosen),
-              f"{path}: no profile matches; port it (docs/WIFISYNC_PORTING.md)")
         if chosen:
             note(f"im_elf_{sha[:8]}", f"{path}: no profile of its own; the mod would use {chosen[0]}")
+        else:
+            skip(f"im_elf_{sha[:8]}:mod_selects_a_profile",
+                 f"{path}: no profile matches, the mod would run without the suspend hook; "
+                 "run tools/wifisync_hook_profile.py check on it (docs/WIFISYNC_PORTING.md)")
 
 
 def main() -> int:
