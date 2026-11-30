@@ -1305,6 +1305,21 @@ static void run_dead_chip_checks(void) {
     r = ws_dead_restart_step(&g_srv, t + 300000u, &o);
     chk("dead_modules_gone_cold_start", r == WS_DR_COLD && !g_srv.chip_dead && !g_srv.restart_needed);
     chk("dead_gate_open_after_cold", ws_ap_gate(&g_srv, "up", &o) == 0u);
+    /* The tracked groups go to a file at OFF (the loader zeroes the mod's
+     * state at every ON) and come back from it. */
+    {
+        uint32_t pg[WS_PEND_MAX] = { 0, 4242u, 0, 17u }, back[WS_PEND_MAX];
+        char txt[32];
+        uint32_t n = ws_pend_format(pg, WS_PEND_MAX, txt, sizeof(txt));
+        chk("pend_format", n == 8u && ws_memcmp(txt, "4242\n17\n", 8u) == 0);
+        chk("pend_round_trip", ws_pend_parse(txt, n, back, WS_PEND_MAX) == 2u &&
+                               back[0] == 4242u && back[1] == 17u);
+        chk("pend_none_empty", ws_pend_format(back, 0u, txt, sizeof(txt)) == 0u);
+        chk("pend_too_small_none", ws_pend_format(pg, WS_PEND_MAX, txt, 6u) == 0u);
+        chk("pend_parse_skips_junk", ws_pend_parse("x1\n0\n12a\n9999999999\n33", 22u, back, 4u) == 1u &&
+                                     back[0] == 33u);
+        chk("pend_parse_bounded", ws_pend_parse("1\n2\n3\n", 6u, back, 2u) == 2u && back[1] == 2u);
+    }
     /* A timed-out call of ours still alive blocks the next one. */
     g_fw.loaded = 1;
     g_fw.alive[0] = 555u;

@@ -799,6 +799,17 @@ static int wlan_mods_loaded(void);
 static void chip_check_kmsg(void);
 static void wlan_ops(ws_wlan_ops *o);
 
+/* Our process groups that may outlive their wait, kept in a file as well:
+ * the loader zeroes the mod's state at every ON, and a call of ours left in
+ * the kernel before OFF must still block the next ON. */
+#define AP_PEND_FILE "/tmp_bt/wifisync/pending"
+static void pend_save(void) {
+    char buf[48];
+    uint32_t n = ws_pend_format(WS_STATE->srv.pend_pgid, WS_PEND_MAX, buf, sizeof(buf));
+    if (n) (void)write_file(AP_PEND_FILE, buf, n, 0);
+    else (void)sc3(SYS_unlink, (int)AP_PEND_FILE, 0, 0);
+}
+
 static int run_ap(const char *action) {
     ws_child_ops ops;
     ws_wlan_ops wo;
@@ -842,8 +853,10 @@ static int run_ap(const char *action) {
     rc = ws_wait_bounded(&ops, pid, ap_cap_ms(action), 20u, &wait_err);
     /* Killed or lost: a child in D state may outlive the kill. Track the group
      * so nothing new is spawned until it is gone. */
-    if (rc == WS_WAIT_TIMED_OUT || rc == WS_WAIT_STOPPED || rc == WS_WAIT_LOST)
+    if (rc == WS_WAIT_TIMED_OUT || rc == WS_WAIT_STOPPED || rc == WS_WAIT_LOST) {
         ws_child_track(&WS_STATE->srv, (uint32_t)pid);
+        pend_save();
+    }
     WS_STATE->ap_busy = 0;
     WS_STATE->srv.ap_rc = rc;
     if (rc == WS_WAIT_STOPPED) platform_log("ap_stopped", 0);
@@ -2065,6 +2078,12 @@ __attribute__((used)) void ws_on(int on) {
             }
             ws_power_off(&WS_STATE->srv);      /* AP down + WL_REG_ON low */
             save_state(ws_seq_floor(&WS_STATE->srv), ws_saved_floor(&WS_STATE->srv), 0);
+            {
+                ws_wlan_ops wo;
+                wlan_ops(&wo);
+                (void)ws_child_busy(&WS_STATE->srv, &wo);   /* forget the groups that are gone */
+                pend_save();
+            }
         }
         WS_STATE->ready = 0;
         platform_log("mod_off", 0);
@@ -2085,6 +2104,22 @@ __attribute__((used)) void ws_on(int on) {
         return;
     default:
         break;
+    }
+    {
+        /* A call of ours that outlived the last OFF (its group saved by
+         * pend_save): never start while it may still be in the kernel. */
+        char pb[48];
+        uint32_t pn = 0, pg[WS_PEND_MAX], k, i;
+        if (read_file(AP_PEND_FILE, pb, sizeof(pb), &pn) == 0) {
+            k = ws_pend_parse(pb, pn, pg, WS_PEND_MAX);
+            for (i = 0; i < k; i++) {
+                if (group_alive_cb(0, (int)pg[i])) {
+                    platform_log("on_refused_pending", pg[i]);
+                    return;
+                }
+            }
+            (void)sc3(SYS_unlink, (int)AP_PEND_FILE, 0, 0);
+        }
     }
     {
         /* A chip found dead before the last OFF, its modules still loaded:

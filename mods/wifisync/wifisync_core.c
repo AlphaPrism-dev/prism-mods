@@ -2294,6 +2294,35 @@ uint32_t ws_child_wait_gone(ws_server *s, const ws_wlan_ops *ops, uint32_t timeo
     return n;
 }
 
+uint32_t ws_pend_format(const uint32_t *pgids, uint32_t n, char *out, uint32_t cap) {
+    uint32_t i, o = 0;
+    for (i = 0; i < n; i++) {
+        char d[10];
+        uint32_t v = pgids[i], k = 0;
+        if (!v) continue;
+        while (v) { d[k++] = (char)('0' + v % 10u); v /= 10u; }
+        if (o + k + 1u > cap) return 0;
+        while (k) out[o++] = d[--k];
+        out[o++] = '\n';
+    }
+    return o;
+}
+
+uint32_t ws_pend_parse(const char *buf, uint32_t len, uint32_t *out, uint32_t max) {
+    uint32_t i = 0, n = 0;
+    while (i < len && n < max) {
+        uint32_t v = 0, digits = 0, ok = 1;
+        while (i < len && buf[i] != '\n') {
+            char c = buf[i++];
+            if (c < '0' || c > '9' || digits >= 9u) ok = 0;
+            else { v = v * 10u + (uint32_t)(c - '0'); digits++; }
+        }
+        i++;                                    /* the newline */
+        if (ok && digits && v) out[n++] = v;
+    }
+    return n;
+}
+
 uint32_t ws_ap_gate(ws_server *s, const char *action, const ws_wlan_ops *ops) {
     if (ws_child_busy(s, ops)) return WS_AP_BUSY;
     if (s->chip_dead) return WS_AP_REFUSED;

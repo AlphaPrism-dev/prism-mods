@@ -341,7 +341,10 @@ and a reboot). So the mod never issues an ioctl to a chip that may be dead:
   already gone, the AP is cold-started as at ON (`dead_modules_gone`).
 * One at a time: every `ap.sh` call that timed out or was stopped is tracked
   by process group (`kill(-pgid, 0)`); while one is alive no `ap.sh` call is
-  spawned (123).
+  spawned (123). Mod Loader v2 zeroes the mod's state at every ON, so the
+  tracked groups are also kept in `/tmp_bt/wifisync/pending` (written when a
+  group is tracked and at OFF); ON is refused (`on_refused_pending <pgid>`)
+  while one of them is still alive.
 * WL_REG_ON is not pulsed while the modules are loaded (the existing rule):
   the SDIO commands already fail within about 1.4 ms each in the kernel log;
   what blocks is the driver's own lock, which a pulse cannot release.

@@ -530,6 +530,13 @@ uint32_t ws_child_busy(ws_server *s, const ws_wlan_ops *ops);
  * still alive (0: all gone). */
 uint32_t ws_child_wait_gone(ws_server *s, const ws_wlan_ops *ops, uint32_t timeout_ms,
                             uint32_t step_ms, const ws_clock_ops *clk);
+/* The tracked groups as text ("<pgid>\n" each), so they outlive the mod's
+ * state: the loader zeroes it at every ON. Returns the bytes written (0 when
+ * none is tracked or `cap` is too small for them all). */
+uint32_t ws_pend_format(const uint32_t *pgids, uint32_t n, char *out, uint32_t cap);
+/* Read that text back: at most `max` non-zero pgids into out[], in order.
+ * Anything that is not a decimal number on its own line is skipped. */
+uint32_t ws_pend_parse(const char *buf, uint32_t len, uint32_t *out, uint32_t max);
 /* May "ap.sh <action>" run now? 0 yes; WS_AP_BUSY while a group of ours is
  * alive; WS_AP_REFUSED for every action while the chip may be dead (all of
  * them reach the driver), and while the camera suspends (only "suspend"). */
