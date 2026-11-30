@@ -1449,7 +1449,7 @@ static void run_folder_plan_checks(void) {
 }
 
 
-/* ---- Range: RFC 7233 edges ------------------------------------------- */
+/* ---- Range: resume in one pass, RFC 7233 edges ------------------------ */
 
 static void range_get(const char *req) {
     ws_conn k;
@@ -1458,8 +1458,100 @@ static void range_get(const char *req) {
     (void)ws_http_serve(&g_srv, &k);
 }
 
+static void ack_with_crc(uint32_t seq, uint32_t size, uint32_t crc) {
+    static const char hx[] = "0123456789abcdef";
+    char req[160], body[48];
+    ws_buf_lite b, j;
+    ws_conn k;
+    int i;
+    blite_init(&j, body, sizeof(body));
+    blite_puts(&j, "{\"size\":");
+    blite_putu(&j, size);
+    blite_puts(&j, ",\"crc32\":\"");
+    for (i = 28; i >= 0; i -= 4) { char h[2]; h[0] = hx[(crc >> i) & 0xFu]; h[1] = 0; blite_puts(&j, h); }
+    blite_puts(&j, "\"}");
+    blite_init(&b, req, sizeof(req));
+    blite_puts(&b, "POST /ack/");
+    blite_putu(&b, seq);
+    blite_puts(&b, " HTTP/1.1\r\nContent-Length: ");
+    blite_putu(&b, j.len);
+    blite_puts(&b, "\r\n\r\n");
+    blite_puts(&b, body);
+    conn_init(&g_conn, &g_srv, req);
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+}
+
+/* CRC-32 of the fake file DSC0<index> of `size` bytes, in 4 KiB pieces. */
+static uint32_t pattern_crc(uint32_t index, uint32_t size) {
+    uint8_t buf[4096];
+    uint32_t pos = 0, crc = 0xFFFFFFFFu;
+    while (pos < size) {
+        uint32_t n = (size - pos > sizeof(buf)) ? (uint32_t)sizeof(buf) : size - pos, i;
+        for (i = 0; i < n; i++) buf[i] = pattern_byte(index, pos + i);
+        crc = ws_crc32_update(&g_srv, crc, buf, n);
+        pos += n;
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
 static void run_range_checks(void) {
+    uint32_t reads0, want;
     const char *body;
+
+    /* A resume (bytes=N-) of a 40,000-byte file whose CRC is not known yet:
+     * one pass, 5 reads to skip 20,000 bytes and 5 to send them with a 4 KiB
+     * buffer (before: 10 more for a whole-file CRC pass first), X-CRC32
+     * pending, the CRC known at the end. Small files keep the Unicorn run
+     * inside its instruction budget. */
+    reset_all();
+    fake_put(1, WS_EXT_JPG, 40000);
+    ws_scan(&g_srv);
+    want = pattern_crc(1, 40000);
+    reads0 = g_fs.reads;
+    range_get("GET /file/1 HTTP/1.1\r\nRange: bytes=20000-\r\n\r\n");
+    body = resp_body(g_conn.resp);
+    chk("resume_one_pass", contains(g_conn.resp, "206 Partial Content") && g_fs.reads - reads0 == 10u &&
+                           resp_content_length(g_conn.resp) == 20000u &&
+                           body && (uint8_t)body[0] == pattern_byte(1, 20000u) &&
+                           (uint8_t)body[19999] == pattern_byte(1, 39999u));
+    chk("resume_crc_pending_header", contains(g_conn.resp, "X-CRC32: pending"));
+    chk("resume_crc_known_after", g_srv.q.slot[0].crc_state == WS_CRC_KNOWN && g_srv.q.slot[0].crc32 == want);
+    range_get("GET /file/1 HTTP/1.1\r\nRange: bytes=20000-\r\n\r\n");
+    chk("resume_again_hex_header", contains(g_conn.resp, "X-CRC32: ") && !contains(g_conn.resp, "pending"));
+    ack_with_crc(1, 40000, want ^ 1u);
+    chk("resume_ack_wrong_crc_409", contains(g_conn.resp, "409") && g_srv.q.ack == 0u);
+    ack_with_crc(1, 40000, want);
+    chk("resume_ack_right_crc", contains(g_conn.resp, "\"acked\":true") && g_srv.q.ack == 1u);
+
+    /* bytes=0- reads the file once too (before: twice). */
+    reset_all();
+    fake_put(1, WS_EXT_JPG, 40000);
+    ws_scan(&g_srv);
+    reads0 = g_fs.reads;
+    range_get("GET /file/1 HTTP/1.1\r\nRange: bytes=0-\r\n\r\n");
+    chk("range_from_zero_one_pass", contains(g_conn.resp, "Content-Range: bytes 0-39999/40000") &&
+                                    g_fs.reads - reads0 == 10u && g_srv.q.slot[0].crc_state == WS_CRC_KNOWN);
+
+    /* A bounded range does not reach the end: the CRC stays pending (no
+     * whole-file read for 10 bytes); an ack with a CRC computes it then. */
+    reset_all();
+    fake_put(2, WS_EXT_JPG, 40000);
+    ws_scan(&g_srv);
+    want = pattern_crc(2, 40000);
+    reads0 = g_fs.reads;
+    range_get("GET /file/1 HTTP/1.1\r\nRange: bytes=10-19\r\n\r\n");
+    body = resp_body(g_conn.resp);
+    chk("bounded_no_whole_read", contains(g_conn.resp, "Content-Range: bytes 10-19/40000") &&
+                                 resp_content_length(g_conn.resp) == 10u && g_fs.reads - reads0 == 2u &&
+                                 body && (uint8_t)body[0] == pattern_byte(2, 10u) &&
+                                 contains(g_conn.resp, "X-CRC32: pending") &&
+                                 g_srv.q.slot[0].crc_state == WS_CRC_PENDING);
+    ack_with_crc(1, 40000, want ^ 0x80000000u);
+    chk("bounded_ack_computes_crc", contains(g_conn.resp, "409") && g_srv.q.slot[0].crc_state == WS_CRC_KNOWN &&
+                                    g_srv.q.slot[0].crc32 == want);
+    ack_with_crc(1, 40000, want);
+    chk("bounded_ack_right_crc", contains(g_conn.resp, "\"acked\":true"));
 
     /* RFC 7233 edges: never a wrapped length. */
     reset_all();
@@ -1710,13 +1802,13 @@ static void run_timing_checks(void) {
     chk("timing_full_file", g_srv.xfer_bytes == 200000u && g_srv.xfer_reads == 49u &&
                             g_srv.xfer_read_ms == 147u && g_srv.xfer_read_max_ms == 3u &&
                             g_srv.xfer_skip_ms == 0u && g_srv.xfer_precrc_ms == 0u);
-    /* A Range with the CRC unknown: one whole-file CRC pass first (49 reads),
-     * then the skipped prefix (25 reads), then the 100,000 bytes sent. */
+    /* A Range with the CRC unknown: no whole-file CRC pass any more; the
+     * skipped prefix (25 reads, 75 ms) feeds the CRC, then 100,000 bytes. */
     g_srv.q.slot[0].crc_state = WS_CRC_PENDING;
     conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\nRange: bytes=100000-\r\n\r\n");
     k = conn_ops(&g_conn);
     (void)ws_http_serve(&g_srv, &k);
-    chk("timing_range_costs", g_srv.xfer_precrc_ms == 147u && g_srv.xfer_skip_ms == 75u &&
+    chk("timing_range_costs", g_srv.xfer_precrc_ms == 0u && g_srv.xfer_skip_ms == 75u &&
                               g_srv.xfer_bytes == 300000u && g_srv.xfer_reads == 49u + 25u);
     g_srv.tcp_sndbuf = 1048576u;
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
@@ -1726,7 +1818,7 @@ static void run_timing_checks(void) {
                                 contains(g_conn.resp, "\"xfer_read_ms\":222,") &&
                                 contains(g_conn.resp, "\"xfer_reads\":74,") &&
                                 contains(g_conn.resp, "\"xfer_skip_ms\":75,") &&
-                                contains(g_conn.resp, "\"xfer_precrc_ms\":147,") &&
+                                contains(g_conn.resp, "\"xfer_precrc_ms\":0,") &&
                                 contains(g_conn.resp, "\"tcp_sndbuf\":1048576}"));
     /* Widest values still fit the status buffer. */
     g_srv.xfer_bytes = 0xFFFFFFFFFFFFFFFFull;

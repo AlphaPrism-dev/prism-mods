@@ -223,7 +223,8 @@ typedef struct ws_server {
     uint32_t    xfer_reads;          /* fs.read calls while streaming */
     uint32_t    xfer_read_max_ms;    /* slowest single fs.read */
     uint32_t    xfer_skip_ms;        /* reading the prefix a Range skips (no seek) */
-    uint32_t    xfer_precrc_ms;      /* whole-file CRC pass a Range needs first */
+    uint32_t    xfer_precrc_ms;      /* whole-file CRC pass outside a stream (an /ack with a
+                                      * CRC for a file only fetched in bounded ranges) */
     uint32_t    tcp_sndbuf;          /* set by the adapter: SO_SNDBUF the kernel granted */
 } ws_server;
 

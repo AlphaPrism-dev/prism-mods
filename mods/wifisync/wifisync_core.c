@@ -1153,12 +1153,16 @@ static uint32_t now_ms(const ws_server *s) {
     return cb_now(s);
 }
 
-static int skip_bytes(ws_server *s, void *h, uint32_t count) {
+/* Read and drop `count` bytes (Fsys has no qualified seek). When `crc` is
+ * not NULL the dropped bytes go into the running CRC, so a resumed transfer
+ * reads its prefix once, for both the skip and the CRC. */
+static int skip_bytes(ws_server *s, void *h, uint32_t count, uint32_t *crc) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
     while (count) {
         uint32_t want = (count > s->io_cap) ? s->io_cap : count;
         int n = fs_read_(s, h, io, want);
         if (n <= 0) return -1;
+        if (crc) *crc = ws_crc32_update(s, *crc, io, (uint32_t)n);
         count -= (uint32_t)n;
     }
     return 0;
@@ -1211,24 +1215,18 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
          * range_end, so 4294967295 cannot wrap. */
         if (have_end && range_end < total - 1u) end = range_end + 1u;
     }
-    /* Partial/resumed transfers need an upfront full-file CRC; full transfers compute it in one streaming pass. */
-    if (e->crc_state != WS_CRC_KNOWN && (have_range || start != 0u || end != total)) {
-        uint32_t c0 = now_ms(s);
-        int rc = compute_entry_crc(s, e);
-        s->xfer_precrc_ms += now_ms(s) - c0;
-        if (rc != 0) {
-            s->errors++;
-            log_http(s, "serve_crc_fail", seq);
-            return send_error(c, 503, "Service Unavailable", "{\"error\":\"read_failed\"}");
-        }
-    }
     if (fs_open_(s, path, &h) != 0) {
         s->errors++;
         log_http(s, "serve_open_fail", seq);
         return send_error(c, 503, "Service Unavailable", "{\"error\":\"open_failed\"}");
     }
     {
-        uint8_t stream_crc = (!have_range && start == 0u && end == total && e->crc_state != WS_CRC_KNOWN) ? 1u : 0u;
+        /* CRC not known yet: compute it in this same pass, over the skipped
+         * prefix and the streamed bytes, when the stream reaches the end of
+         * the file (a whole file or a resume). X-CRC32 then says pending; a
+         * client reads the CRC from /manifest afterwards, and /ack checks it.
+         * A bounded range that stops earlier leaves the CRC pending. */
+        uint8_t stream_crc = (end == total && e->crc_state != WS_CRC_KNOWN) ? 1u : 0u;
         uint32_t crc_acc = 0xFFFFFFFFu;
         uint32_t t0 = cb_now(s);
         uint32_t read_ms = 0u, crc_ms = 0u, send_ms = 0u;
@@ -1263,7 +1261,7 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
         }
         if (start) {
             uint32_t k0 = now_ms(s);
-            int rc = skip_bytes(s, h, start);
+            int rc = skip_bytes(s, h, start, stream_crc ? &crc_acc : 0);
             s->xfer_skip_ms += now_ms(s) - k0;
             if (rc != 0) {
                 fs_close_(s, h);
@@ -1528,7 +1526,7 @@ static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
     }
     /* Bring the first bytes of the JPEG to the start of the buffer. */
     if (loc.offset >= got) {
-        if (loc.offset > got && skip_bytes(s, h, loc.offset - got) != 0) goto read_failed;
+        if (loc.offset > got && skip_bytes(s, h, loc.offset - got, 0) != 0) goto read_failed;
         buffered = 0;
     } else {
         buffered = got - loc.offset;
@@ -1682,6 +1680,20 @@ static int handle_ack(ws_server *s, ws_conn *c, uint32_t seq, const char *body, 
     }
     if (has_size && want_size != e->size)
         return send_error(c, 409, "Conflict", "{\"error\":\"size_mismatch\"}");
+    /* The CRC is known after any /file stream that reached the end of the
+     * file. A client that only fetched bounded ranges acks before it is:
+     * compute it now (one read of the file) so a mismatch is still caught. */
+    if (has_crc && e->crc_state != WS_CRC_KNOWN) {
+        uint32_t c0 = now_ms(s);
+        int rc = compute_entry_crc(s, e);
+        s->xfer_precrc_ms += now_ms(s) - c0;
+        if (rc != 0) {
+            e->crc_state = WS_CRC_PENDING;
+            s->errors++;
+            log_http(s, "ack_crc_fail", seq);
+            return send_error(c, 503, "Service Unavailable", "{\"error\":\"read_failed\"}");
+        }
+    }
     if (has_crc && e->crc_state == WS_CRC_KNOWN && want_crc != e->crc32)
         return send_error(c, 409, "Conflict", "{\"error\":\"crc_mismatch\"}");
     ws_queue_ack(s, seq);
