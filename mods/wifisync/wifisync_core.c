@@ -1,6 +1,57 @@
 /* WiFiSync camera-side core implementation. Freestanding: no libc, no heap. */
 #include "wifisync_core.h"
 
+/* ---- callbacks, each read once --------------------------------------------
+ * Mod Loader v2 zeroes the mod's state (this ws_server included) at every ON,
+ * also under a worker that outlived the last OFF. Every callback is read once
+ * into a local: the call then goes to the function that was there, or, once
+ * zeroed, fails (fs: -1) or does nothing, instead of reading the pointer a
+ * second time and jumping to address 0. */
+#define WS_ONCE(x) (*(__typeof__(x) volatile *)&(x))
+
+static uint32_t cb_now(const ws_server *s) {
+    uint32_t (*f)(void *) = WS_ONCE(s->plat.now_ms);
+    return f ? f(s->plat.ctx) : 0u;
+}
+
+static void cb_log(const ws_server *s, const char *msg, uint32_t v) {
+    void (*f)(void *, const char *, uint32_t) = WS_ONCE(s->plat.log);
+    if (f) f(s->plat.ctx, msg, v);
+}
+
+/* A zeroed state (live no longer WS_LIVE) always asks to stop: the worker
+ * that runs on it ends its loops instead of waiting on a clock that reads 0. */
+static int cb_stop(const ws_server *s) {
+    int (*f)(void *) = WS_ONCE(s->plat.should_stop);
+    if (WS_ONCE(s->live) != WS_LIVE) return 1;
+    return f ? f(s->plat.ctx) : 0;
+}
+
+static int cb_power(const ws_server *s, uint32_t state) {
+    int (*f)(void *, uint32_t) = WS_ONCE(s->plat.set_power);
+    return f ? f(s->plat.ctx, state) : 0;
+}
+
+static int fs_stat_(const ws_server *s, const char *path, uint32_t *size, uint32_t *mtime) {
+    int (*f)(void *, const char *, uint32_t *, uint32_t *) = WS_ONCE(s->fs.stat);
+    return f ? f(s->fs.ctx, path, size, mtime) : -1;
+}
+
+static int fs_open_(const ws_server *s, const char *path, void **h) {
+    int (*f)(void *, const char *, void **) = WS_ONCE(s->fs.open);
+    return f ? f(s->fs.ctx, path, h) : -1;
+}
+
+static int fs_read_(const ws_server *s, void *h, void *buf, uint32_t len) {
+    int (*f)(void *, void *, void *, uint32_t) = WS_ONCE(s->fs.read);
+    return (f && buf) ? f(s->fs.ctx, h, buf, len) : -1;
+}
+
+static int fs_close_(const ws_server *s, void *h) {
+    int (*f)(void *, void *) = WS_ONCE(s->fs.close);
+    return f ? f(s->fs.ctx, h) : -1;
+}
+
 /* ------------------------------------------------------------------ util */
 
 uint32_t ws_strlen(const char *s) {
@@ -285,7 +336,7 @@ void ws_note_capture(ws_server *s) {
     /* Runs inside the ConPutWriteStill interposition: no I/O, no allocation,
      * one word store for the flag and one for the clock. */
     s->capture_count++;
-    s->last_capture_ms = s->plat.now_ms ? s->plat.now_ms(s->plat.ctx) : 0u;
+    s->last_capture_ms = cb_now(s);
     s->events++;
 }
 
@@ -295,10 +346,10 @@ static int probe_file(ws_server *s, uint32_t index, uint8_t ext,
     uint32_t sz = 0, mt = 0;
     void *h = 0;
     if (ws_build_path(&s->cfg, index, ext, path) != 0) return -1;
-    if (s->fs.stat(s->fs.ctx, path, &sz, &mt) != 0) return 0;
+    if (fs_stat_(s, path, &sz, &mt) != 0) return 0;
     if (sz < ws_min_size_for(s, ext)) return 0;
-    if (s->fs.open(s->fs.ctx, path, &h) != 0) return 0;
-    (void)s->fs.close(s->fs.ctx, h);
+    if (fs_open_(s, path, &h) != 0) return 0;
+    (void)fs_close_(s, h);
     *size = sz;
     *mtime = mt;
     return 1;
@@ -328,12 +379,12 @@ static int smart_pick(ws_server *s, uint32_t index, uint32_t now_ms) {
     if (s->acked_index && index <= s->acked_index) return 0;
     if (build_name_with_prefix(s->cfg.prefix, index, ext, name) != 0) return -1;
     if (ws_queue_push(s, index, ext, name, size, mtime) == 0u) return 0;
-    if (s->plat.log) s->plat.log(s->plat.ctx, "queued", index);
+    cb_log(s, "queued", index);
     return 1;
 }
 
 int ws_scan(ws_server *s) {
-    uint32_t now = s->plat.now_ms ? s->plat.now_ms(s->plat.ctx) : 0u;
+    uint32_t now = cb_now(s);
     uint32_t budget, added = 0;
     uint32_t i, p, stop;
 
@@ -354,7 +405,7 @@ int ws_scan(ws_server *s) {
          * a nearly empty card early instead of walking all 9999 stems. */
         while (s->next_index < s->scan_end && budget--) {
             i = s->next_index;
-            if (s->plat.should_stop && s->plat.should_stop(s->plat.ctx)) break;
+            if (cb_stop(s)) break;
             if (smart_pick(s, i, now) > 0) {
                 added++;
                 s->window_added = 1;
@@ -382,7 +433,7 @@ int ws_scan(ws_server *s) {
                  * the next capture ahead of the steady forward window. */
                 s->next_index -= s->miss_run;
             }
-            if (s->plat.log) s->plat.log(s->plat.ctx, "discovery_done", s->next_index);
+            cb_log(s, "discovery_done", s->next_index);
         }
     } else {
         /* Steady state: probe one bounded window ahead of the last known stem.
@@ -393,7 +444,7 @@ int ws_scan(ws_server *s) {
         stop = p + fwd;
         if (stop > 10000u) stop = 10000u;
         while (p < stop && budget--) {
-            if (s->plat.should_stop && s->plat.should_stop(s->plat.ctx)) break;
+            if (cb_stop(s)) break;
             if (smart_pick(s, p, now) > 0) {
                 added++;
                 s->next_index = p + 1u;
@@ -420,21 +471,22 @@ int ws_scan(ws_server *s) {
 /* --------------------------------------------------------------- CRC step */
 
 static int compute_entry_crc(ws_server *s, ws_entry *e) {
+    uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
     char path[WS_PATH_MAX];
     void *h = 0;
     uint32_t crc = 0xFFFFFFFFu;
     uint32_t left = e->size;
     int n;
     if (ws_build_path(&s->cfg, e->index, e->ext, path) != 0) return -1;
-    if (s->fs.open(s->fs.ctx, path, &h) != 0) return -2;
+    if (fs_open_(s, path, &h) != 0) return -2;
     while (left) {
         uint32_t want = (left > s->io_cap) ? s->io_cap : left;
-        n = s->fs.read(s->fs.ctx, h, s->io, want);
-        if (n <= 0) { s->fs.close(s->fs.ctx, h); return -3; }
-        crc = ws_crc32_update(s, crc, s->io, (uint32_t)n);
+        n = fs_read_(s, h, io, want);
+        if (n <= 0) { fs_close_(s, h); return -3; }
+        crc = ws_crc32_update(s, crc, io, (uint32_t)n);
         left -= (uint32_t)n;
     }
-    s->fs.close(s->fs.ctx, h);
+    fs_close_(s, h);
     e->crc32 = crc ^ 0xFFFFFFFFu;
     e->crc_state = WS_CRC_KNOWN;
     return 0;
@@ -448,9 +500,9 @@ int ws_crc_step(ws_server *s) {
         if (compute_entry_crc(s, e) != 0) {
             e->crc_state = WS_CRC_NONE;
             s->errors++;
-            if (s->plat.log) s->plat.log(s->plat.ctx, "crc_read_failed", seq);
-        } else if (s->plat.log) {
-            s->plat.log(s->plat.ctx, "crc_ready", seq);
+            cb_log(s, "crc_read_failed", seq);
+        } else {
+            cb_log(s, "crc_ready", seq);
         }
         return 1;
     }
@@ -463,19 +515,19 @@ uint32_t ws_power_state(const ws_server *s) { return s->power; }
 
 static void power_apply(ws_server *s, uint32_t state) {
     if (s->power == state) return;
-    if (s->plat.set_power && s->plat.set_power(s->plat.ctx, state) != 0) {
+    if (cb_power(s, state) != 0) {
         s->errors++;
-        if (s->plat.log) s->plat.log(s->plat.ctx, "power_apply_failed", state);
+        cb_log(s, "power_apply_failed", state);
         return;
     }
     s->power = state;
-    s->last_activity_ms = s->plat.now_ms ? s->plat.now_ms(s->plat.ctx) : 0u;
-    if (s->plat.log) s->plat.log(s->plat.ctx, "power_state", state);
+    s->last_activity_ms = cb_now(s);
+    cb_log(s, "power_state", state);
 }
 
 void ws_power_on(ws_server *s) {
     power_apply(s, WS_POWER_ACTIVE);
-    s->last_activity_ms = s->plat.now_ms ? s->plat.now_ms(s->plat.ctx) : 0u;
+    s->last_activity_ms = cb_now(s);
 }
 
 void ws_power_off(ws_server *s) {
@@ -550,7 +602,7 @@ static int send_str(ws_conn *c, const char *s) {
 }
 
 static void log_http(ws_server *s, const char *msg, uint32_t v) {
-    if (s->plat.log) s->plat.log(s->plat.ctx, msg, v);
+    cb_log(s, msg, v);
 }
 
 /* Case-insensitive header lookup in the request head. Returns value start. */
@@ -609,7 +661,7 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_puts(w, ",\"errors\":");
     buf_putu(w, s->errors);
     buf_puts(w, ",\"uptime_ms\":");
-    buf_putu(w, s->plat.now_ms ? (uint32_t)(s->plat.now_ms(s->plat.ctx) - s->start_ms) : 0u);
+    buf_putu(w, (uint32_t)(cb_now(s) - s->start_ms));
     buf_puts(w, ",\"ap_up\":");             /* additive: AP state as the adapter sees it */
     buf_putu(w, s->ap_up);
     buf_puts(w, ",\"ap_rc\":");             /* last ap.sh exit code, 124 = timed out */
@@ -736,9 +788,10 @@ static int send_error(ws_conn *c, uint32_t code, const char *reason, const char 
 }
 
 static int skip_bytes(ws_server *s, void *h, uint32_t count) {
+    uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
     while (count) {
         uint32_t want = (count > s->io_cap) ? s->io_cap : count;
-        int n = s->fs.read(s->fs.ctx, h, s->io, want);
+        int n = fs_read_(s, h, io, want);
         if (n <= 0) return -1;
         count -= (uint32_t)n;
     }
@@ -748,6 +801,7 @@ static int skip_bytes(ws_server *s, void *h, uint32_t count) {
 static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
                       uint8_t have_range, uint32_t range_start, uint32_t range_end,
                       uint8_t have_end) {
+    uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
     int32_t idx = ws_queue_find(s, seq);
     ws_entry *e;
     char path[WS_PATH_MAX];
@@ -764,7 +818,7 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
     }
     if (e->crc_state != WS_CRC_KNOWN) {
         uint32_t sz = 0, mt = 0;
-        if (s->fs.stat(s->fs.ctx, path, &sz, &mt) == 0 && sz >= ws_min_size_for(s, e->ext)) {
+        if (fs_stat_(s, path, &sz, &mt) == 0 && sz >= ws_min_size_for(s, e->ext)) {
             e->size = sz;
             e->mtime = mt;
         }
@@ -793,7 +847,7 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
             return send_error(c, 503, "Service Unavailable", "{\"error\":\"read_failed\"}");
         }
     }
-    if (s->fs.open(s->fs.ctx, path, &h) != 0) {
+    if (fs_open_(s, path, &h) != 0) {
         s->errors++;
         log_http(s, "serve_open_fail", seq);
         return send_error(c, 503, "Service Unavailable", "{\"error\":\"open_failed\"}");
@@ -801,7 +855,7 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
     {
         uint8_t stream_crc = (!have_range && start == 0u && end == total && e->crc_state != WS_CRC_KNOWN) ? 1u : 0u;
         uint32_t crc_acc = 0xFFFFFFFFu;
-        uint32_t t0 = s->plat.now_ms ? s->plat.now_ms(s->plat.ctx) : 0u;
+        uint32_t t0 = cb_now(s);
         uint32_t read_ms = 0u, crc_ms = 0u, send_ms = 0u;
 
         buf_init(&b, head, sizeof(head));
@@ -829,11 +883,11 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
         }
         buf_puts(&b, "Connection: close\r\n\r\n");
         if (b.over || c->send(c->ctx, head, b.len) != 0) {
-            s->fs.close(s->fs.ctx, h);
+            fs_close_(s, h);
             return -1;
         }
         if (start && skip_bytes(s, h, start) != 0) {
-            s->fs.close(s->fs.ctx, h);
+            fs_close_(s, h);
             s->errors++;
             return -1;
         }
@@ -841,40 +895,40 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
             uint32_t left = end - start;
             while (left) {
                 uint32_t want = (left > s->io_cap) ? s->io_cap : left;
-                uint32_t p0 = s->plat.now_ms ? s->plat.now_ms(s->plat.ctx) : 0u;
-                n = s->fs.read(s->fs.ctx, h, s->io, want);
-                if (s->plat.now_ms) {
-                    uint32_t p1 = s->plat.now_ms(s->plat.ctx);
+                uint32_t p0 = cb_now(s);
+                n = fs_read_(s, h, io, want);
+                {
+                    uint32_t p1 = cb_now(s);
                     read_ms += (uint32_t)(p1 - p0);
                     p0 = p1;
                 }
-                if (n <= 0) { s->fs.close(s->fs.ctx, h); s->errors++; return -1; }
-                if (stream_crc) crc_acc = ws_crc32_update(s, crc_acc, s->io, (uint32_t)n);
-                if (s->plat.now_ms) {
-                    uint32_t p1 = s->plat.now_ms(s->plat.ctx);
+                if (n <= 0) { fs_close_(s, h); s->errors++; return -1; }
+                if (stream_crc) crc_acc = ws_crc32_update(s, crc_acc, io, (uint32_t)n);
+                {
+                    uint32_t p1 = cb_now(s);
                     crc_ms += (uint32_t)(p1 - p0);
                     p0 = p1;
                 }
-                if (c->send(c->ctx, s->io, (uint32_t)n) != 0) {
-                    s->fs.close(s->fs.ctx, h);
+                if (c->send(c->ctx, io, (uint32_t)n) != 0) {
+                    fs_close_(s, h);
                     return -1;
                 }
-                if (s->plat.now_ms) {
-                    uint32_t p1 = s->plat.now_ms(s->plat.ctx);
+                {
+                    uint32_t p1 = cb_now(s);
                     send_ms += (uint32_t)(p1 - p0);
                 }
                 s->bytes_sent += (uint32_t)n;
                 left -= (uint32_t)n;
             }
         }
-        s->fs.close(s->fs.ctx, h);
+        fs_close_(s, h);
         if (stream_crc) {
             e->crc32 = crc_acc ^ 0xFFFFFFFFu;
             e->crc_state = WS_CRC_KNOWN;
             s->events++;
         }
         s->files_served++;
-        s->last_activity_ms = s->plat.now_ms ? s->plat.now_ms(s->plat.ctx) : 0u;
+        s->last_activity_ms = cb_now(s);
         log_http(s, "file_served", seq);
         log_http(s, "serve_read_ms", read_ms);
         log_http(s, "serve_crc_ms", crc_ms);
@@ -1004,7 +1058,7 @@ static int wait_event(ws_server *s, ws_conn *c, uint32_t since) {
     while (waited < WS_EVENT_TIMEOUT_MS) {
         int r = c->wait ? c->wait(c->ctx, WS_EVENT_SLICE_MS) : 0;
         if (r < 0) return -1;
-        if (s->plat.should_stop && s->plat.should_stop(s->plat.ctx))
+        if (cb_stop(s))
             return send_error(c, 503, "Service Unavailable", "{\"error\":\"stopping\"}");
         if (c->idle) c->idle(c->ctx);
         waited += WS_EVENT_SLICE_MS;
@@ -1053,7 +1107,7 @@ int ws_http_serve(ws_server *s, ws_conn *c) {
     uint32_t range_start = 0, range_end = 0;
     uint32_t seq = 0;
     const char *content_length;
-#define WS_FAIL(code) do { s->errors++; if (s->plat.log) s->plat.log(s->plat.ctx, "http_fail", (code)); return -1; } while (0)
+#define WS_FAIL(code) do { s->errors++; cb_log(s, "http_fail", (code)); return -1; } while (0)
 
     while (len + 1u < sizeof(req)) {
         n = c->recv(c->ctx, req + len, (uint32_t)(sizeof(req) - 1u - len));
@@ -1320,6 +1374,21 @@ int ws_poll_step(int poll_rc, uint32_t revents) {
     return WS_POLL_BACKOFF;
 }
 
+int ws_on_gate(uint32_t ready, uint32_t worker_running) {
+    if (ready) return WS_ON_ALREADY;
+    if (worker_running) return WS_ON_WORKER_ALIVE;
+    return WS_ON_START;
+}
+
+int ws_comm_is(const char *comm, uint32_t len, const char *name) {
+    uint32_t n = ws_strlen(name), i;
+    if (!n) return 0;
+    if (len == n + 1u && comm[n] == '\n') len = n;
+    if (len != n) return 0;
+    for (i = 0; i < n; i++) if (comm[i] != name[i]) return 0;
+    return 1;
+}
+
 /* ---------------------------------------------------------------- log ring */
 
 void ws_log_push(ws_server *s, uint32_t ms, const char *msg, uint32_t value) {
@@ -1341,6 +1410,7 @@ void ws_init(ws_server *s, const ws_config *cfg, const ws_fs_ops *fs,
     ws_memcpy(&s->plat, plat, sizeof(*plat));
     s->io = io;
     s->io_cap = io_cap;
+    s->live = WS_LIVE;
     s->power = WS_POWER_OFF;
     s->start_ms = plat->now_ms ? plat->now_ms(plat->ctx) : 0u;
     s->last_activity_ms = s->start_ms;

@@ -142,12 +142,14 @@ static uint8_t pattern_byte(uint32_t index, uint32_t pos) {
     return (uint8_t)((index * 131u + pos * 31u + 7u) & 0xFFu);
 }
 
+static uint32_t g_reads, g_zero_at_read;   /* zero the server inside that read (0 = never) */
 static int fs_read(void *ctx, void *handle, void *buf, uint32_t len) {
     fake_file *f = (fake_file *)handle;
     uint8_t *out = (uint8_t *)buf;
     uint32_t i;
     (void)ctx;
     if (!f) return -1;
+    if (++g_reads == g_zero_at_read) ws_memset(&g_srv, 0, sizeof(g_srv));   /* the loader at an ON */
     if (f->pos >= f->size) return 0;
     if (len > f->size - f->pos) len = f->size - f->pos;
     for (i = 0; i < len; i++) out[i] = pattern_byte(f->index, f->pos + i);
@@ -585,6 +587,35 @@ static void run_wait_checks(void) {
                                           ws_poll_step(1, 0x0010u) == WS_POLL_BACKOFF &&
                                           ws_poll_step(1, 0x0020u) == WS_POLL_BACKOFF &&
                                           ws_poll_step(-9, 0) == WS_POLL_BACKOFF);
+    /* ON while the worker of the previous ON is still alive must not start:
+     * ws_init() would zero the ws_server that thread is using. */
+    chk("on_gate_start_when_idle", ws_on_gate(0, 0) == WS_ON_START);
+    chk("on_gate_already_on", ws_on_gate(1, 1) == WS_ON_ALREADY && ws_on_gate(1, 0) == WS_ON_ALREADY);
+    chk("on_gate_refuses_live_worker", ws_on_gate(0, 1) == WS_ON_WORKER_ALIVE);
+    /* The worker names itself "wifisync"; a tid reused by an im.elf thread is not it. */
+    chk("comm_is_worker", ws_comm_is("wifisync\n", 9u, "wifisync") && !ws_comm_is("im.elf\n", 7u, "wifisync") &&
+                          !ws_comm_is("wifisync2\n", 10u, "wifisync"));
+}
+
+/* Mod Loader v2 zeroes the mod's state at every ON, also under a worker that
+ * outlived OFF: on a zeroed server the core fails or stops, never jumps to
+ * address 0 (a crash here kills the suite). */
+static void run_zeroed_state_checks(void) {
+    ws_conn k;
+    reset_all();
+    fake_put(1, WS_EXT_ARW, 900000);
+    ws_scan(&g_srv); g_fs.now += 400u; ws_scan(&g_srv);
+    g_zero_at_read = g_reads + 2u;                      /* in the middle of the stream */
+    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("zeroed_mid_stream_ends_the_call", ws_http_serve(&g_srv, &k) == -1 && g_srv.live == 0u);
+    g_zero_at_read = 0;
+    conn_init(&g_conn, &g_srv, "GET /events?since=0 HTTP/1.1\r\n\r\n");
+    g_conn.wait_limit = 1000;
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("zeroed_events_end_at_once", g_conn.wait_slices <= 1u);
+    chk("zeroed_scan_does_nothing", ws_scan(&g_srv) == 0 && ws_crc_step(&g_srv) == 0);
 }
 
 /* RAM log ring and GET /log. */
@@ -789,6 +820,7 @@ int ws_run_checks(void) {
     run_cfg_checks();
     run_wait_checks();
     run_log_checks();
+    run_zeroed_state_checks();
 
     return (int)g_check_fail;
 }

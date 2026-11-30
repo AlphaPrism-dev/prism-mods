@@ -79,6 +79,7 @@
 #define SYS_poll        168
 #define SYS_mmap2       192
 #define SYS_clock_gettime 263
+#define SYS_prctl       172
 #define SYS_socket      281
 #define SYS_bind        282
 #define SYS_listen      284
@@ -304,6 +305,10 @@ struct ws_mod_state {
     uint32_t   stop_flag;
     uint32_t   worker_running;
     uint32_t   ready;
+    /* Set by ON once it may start. Mod Loader v2 zeroes this whole state at
+     * every ON (load_code), also under a worker that outlived the last OFF:
+     * that worker sees session 0 and ends at its next stop check. */
+    volatile uint32_t session;
     uint32_t   saved_ack;
     uint32_t   ap_up;
     uint32_t   standby_deep;
@@ -398,6 +403,77 @@ static uint32_t find_lib_base(const char *suffix) {
     return found;
 }
 
+/* ---- the worker stack, one mapping for the whole camera session ---------
+ * Mod Loader v2 zeroes this state at every ON, worker_stack included, so a
+ * stack mapped at each ON was never found again (64 KiB of address space per
+ * ON, never unmapped). Its address is kept in a file instead, and the
+ * mapping carries a cookie in its lowest word (the stack grows down from the
+ * top; the deepest worker chain uses about 10 KiB). An ON reuses it only when
+ * no worker is alive (checked before), /proc/self/maps still shows a
+ * read-write mapping over the whole range, and the cookie is there. */
+#define STACK_FILE       "/tmp_bt/wifisync/stack"
+#define WS_STACK_SIZE    (64u * 1024u)
+#define WS_STACK_COOKIE  0x4B545357u   /* "WSTK", xored with the address */
+
+/* 1 when /proc/self/maps has a read-write mapping covering [a, a + len). */
+static int maps_rw_covers(uint32_t a, uint32_t len) {
+    int fd = ml_open("/proc/self/maps", O_RDONLY);
+    char buf[512], line[128];
+    uint32_t lp = 0;
+    int n, i, found = 0;
+    if (fd < 0) return 0;
+    while (!found && (n = ml_read(fd, buf, sizeof(buf))) > 0) {
+        for (i = 0; i < n && !found; i++) {
+            if (buf[i] != '\n') {
+                if (lp + 1u < sizeof(line)) line[lp++] = buf[i];
+                continue;
+            }
+            line[lp] = 0;
+            lp = 0;
+            {
+                uint32_t adv = 0, lo, hi;
+                const char *q = line;
+                lo = parse_hex_u32(q, &adv);
+                if (!adv || q[adv] != '-') continue;
+                q += adv + 1u;
+                hi = parse_hex_u32(q, &adv);
+                if (!adv || q[adv] != ' ') continue;
+                q += adv + 1u;
+                if (q[0] == 'r' && q[1] == 'w' && lo <= a && a + len <= hi && a + len > a) found = 1;
+            }
+        }
+    }
+    ml_close(fd);
+    return found;
+}
+
+static uint32_t worker_stack_get(void) {
+    char b[16];
+    uint32_t n = 0, a = 0, adv = 0;
+    if (read_file(STACK_FILE, b, sizeof(b), &n) == 0) {
+        a = parse_hex_u32(b, &adv);
+        if (adv && a && !(a & 0xFFFu) && maps_rw_covers(a, WS_STACK_SIZE) &&
+            *(volatile const uint32_t *)a == (WS_STACK_COOKIE ^ a)) {
+            platform_log("stack_reused", 0);
+            return a;
+        }
+    }
+    a = ml_mmap(WS_STACK_SIZE);
+    if (a) {
+        char out[12];
+        uint32_t i = 0, v = a;
+        int k;
+        *(volatile uint32_t *)a = WS_STACK_COOKIE ^ a;
+        for (k = 7; k >= 0; k--) {
+            uint32_t d = (v >> (k * 4)) & 0xFu;
+            out[i++] = (char)(d < 10u ? '0' + d : 'a' + d - 10u);
+        }
+        out[i++] = '\n';
+        (void)write_file(STACK_FILE, out, i, 0);
+    }
+    return a;
+}
+
 static uint32_t fnv_file_prefix(const char *path, uint32_t bytes) {
     int fd = ml_open(path, O_RDONLY);
     char buf[256];
@@ -472,10 +548,16 @@ static int fsys_resolve(void) {
     return 0;
 }
 
+/* Each Fsys entry point is read once: Mod Loader v2 zeroes this state at
+ * every ON, also under a worker that outlived OFF; a zeroed entry point then
+ * fails the call instead of being read again and called at address 0. */
+#define WS_ONCE(x) (*(__typeof__(x) volatile *)&(x))
+
 static int wfs_stat(void *ctx, const char *path, uint32_t *size, uint32_t *mtime) {
     uint8_t st[32];
+    fsys_stat_t f = WS_ONCE(WS_STATE->fsys.stat);
     (void)ctx;
-    if (!WS_STATE->fsys.ready || WS_STATE->fsys.stat(path, st) != 0) return -1;
+    if (!f || f(path, st) != 0) return -1;
     *size = (uint32_t)st[0] | ((uint32_t)st[1] << 8) | ((uint32_t)st[2] << 16) |
             ((uint32_t)st[3] << 24);
     *mtime = (uint32_t)st[0x18] | ((uint32_t)st[0x19] << 8) |
@@ -485,23 +567,24 @@ static int wfs_stat(void *ctx, const char *path, uint32_t *size, uint32_t *mtime
 
 static int wfs_open(void *ctx, const char *path, void **handle) {
     uint32_t h = 0;
+    fsys_open_t f = WS_ONCE(WS_STATE->fsys.open);
     (void)ctx;
-    if (!WS_STATE->fsys.ready) return -1;
-    if (WS_STATE->fsys.open(path, &h, 1 /* read-only: bit0 */) != 0) return -2;
+    if (!f) return -1;
+    if (f(path, &h, 1 /* read-only: bit0 */) != 0) return -2;
     *handle = (void *)h;
     return 0;
 }
 
 static int wfs_read(void *ctx, void *handle, void *buf, uint32_t len) {
+    fsys_read_t f = WS_ONCE(WS_STATE->fsys.read);
     (void)ctx;
-    if (!WS_STATE->fsys.ready) return -1;
-    return WS_STATE->fsys.read((int)(uint32_t)handle, buf, (int32_t)len);
+    return f ? f((int)(uint32_t)handle, buf, (int32_t)len) : -1;
 }
 
 static int wfs_close(void *ctx, void *handle) {
+    fsys_close_t f = WS_ONCE(WS_STATE->fsys.close);
     (void)ctx;
-    if (!WS_STATE->fsys.ready) return -1;
-    return WS_STATE->fsys.close((int)(uint32_t)handle);
+    return f ? f((int)(uint32_t)handle) : -1;
 }
 
 /* ---- GPIO (WL_REG_ON) --------------------------------------------------- */
@@ -729,7 +812,7 @@ static int platform_set_power(void *ctx, uint32_t state) {
 
 static int platform_should_stop(void *ctx) {
     (void)ctx;
-    return WS_STATE->stop_flag ? 1 : 0;
+    return (WS_STATE->stop_flag || !WS_STATE->session) ? 1 : 0;
 }
 
 static int is_ascii_digit(char c) { return c >= '0' && c <= '9'; }
@@ -982,11 +1065,48 @@ static uint32_t ap_health_bits(void) {
     return bits;
 }
 
+/* The worker's tid in a file while it runs: Mod Loader v2 zeroes the mod
+ * state at every ON, worker_running included, so a worker that outlived OFF
+ * is only seen from here. 0 removes the file. */
+#define WORKER_MARK "/tmp_bt/wifisync/worker"
+static void worker_mark(uint32_t tid) {
+    char d[12], out[12];
+    uint32_t n = 0, i = 0;
+    if (!tid) { (void)sc3(SYS_unlink, (int)WORKER_MARK, 0, 0); return; }
+    while (tid) { d[n++] = (char)('0' + tid % 10u); tid /= 10u; }
+    while (n) out[i++] = d[--n];
+    out[i++] = '\n';
+    (void)write_file(WORKER_MARK, out, i, 0);
+}
+
+/* That worker is still running: /proc/self/task/<tid>/comm says "wifisync"
+ * (the name it gave itself; a reused tid of an im.elf thread does not). */
+static uint32_t worker_alive(void) {
+    char b[24], path[40], d[12];
+    uint32_t n = 0, tid = 0, i = 0, k = 0, v;
+    const char *s = "/proc/self/task/";
+    if (read_file(WORKER_MARK, b, sizeof(b), &n) != 0 || ws_parse_u32(b, &tid) != 0 || !tid) return 0;
+    while (*s) path[i++] = *s++;
+    for (v = tid; v; v /= 10u) d[k++] = (char)('0' + v % 10u);
+    while (k) path[i++] = d[--k];
+    for (s = "/comm"; *s; ) path[i++] = *s++;
+    path[i] = 0;
+    if (read_file(path, b, sizeof(b), &n) == 0 && ws_comm_is(b, n, "wifisync")) return tid;
+    (void)sc3(SYS_unlink, (int)WORKER_MARK, 0, 0);
+    return 0;
+}
+
 static void ws_worker(void) {
+    /* The listener this thread was started with: it polls, accepts on and
+     * closes this one, whatever WS_STATE->listen_fd holds later. */
+    int lfd = WS_STATE->listen_fd;
+    uint32_t session = WS_STATE->session;
     uint32_t last_health_ms = 0;
     WS_STATE->worker_running = 1;
+    (void)sc3(SYS_prctl, 15 /*PR_SET_NAME*/, (int)"wifisync", 0);   /* this thread only */
+    worker_mark((uint32_t)sc3(224 /*SYS_gettid*/, 0, 0, 0));
     platform_log("worker_start", 0);
-    while (!WS_STATE->stop_flag) {
+    while (!WS_STATE->stop_flag && session && WS_STATE->session == session) {
         uint32_t beat = platform_now();
         WS_STATE->srv.worker_beat_ms = beat - WS_STATE->srv.start_ms;
         if ((uint32_t)(beat - last_health_ms) >= 5000u) {      /* every 5 s, no fork */
@@ -996,14 +1116,14 @@ static void ws_worker(void) {
             WS_STATE->srv.ap_health = h;
         }
         struct pollfd_ p;
-        p.fd = WS_STATE->listen_fd;
+        p.fd = lfd;
         p.events = POLLIN;
         p.revents = 0;
         int pr = sc3(SYS_poll, (int)&p, 1, 200);
         int step = ws_poll_step(pr, (uint32_t)(uint16_t)p.revents);
         if (step == WS_POLL_BACKOFF) delay_ms(100);   /* poll did not wait: do not spin */
         if (step == WS_POLL_ACCEPT) {
-            int fd = sc3(SYS_accept, WS_STATE->listen_fd, 0, 0);
+            int fd = sc3(SYS_accept, lfd, 0, 0);
             if (fd < 0) delay_ms(100);     /* a pending connection accept refuses would spin */
             if (fd >= 0) {
                 ws_conn k;
@@ -1032,8 +1152,9 @@ static void ws_worker(void) {
         }
     }
     platform_log("worker_stop", 0);
-    if (WS_STATE->listen_fd >= 0) ml_close(WS_STATE->listen_fd);
-    WS_STATE->listen_fd = -1;
+    if (lfd >= 0) ml_close(lfd);
+    if (WS_STATE->listen_fd == lfd) WS_STATE->listen_fd = -1;
+    worker_mark(0);
     WS_STATE->worker_running = 0;
 }
 
@@ -1221,10 +1342,29 @@ __attribute__((used)) void ws_on(int on) {
     }
 
     platform_log("mod_on", 0);
-    if (WS_STATE->ready) {
+    switch (ws_on_gate(WS_STATE->ready, WS_STATE->worker_running)) {
+    case WS_ON_ALREADY:
         platform_log("on_already_active", 0);
         return;
+    case WS_ON_WORKER_ALIVE:
+        /* OFF gave up waiting (worker_stop_timeout) and that thread is still
+         * in a socket call or an Fsys read. It uses srv, the listener and the
+         * worker stack: setting them up again under it crashes im.elf. Leave
+         * everything as it is; the next ON press works once it has ended. */
+        platform_log("on_refused_worker", 0);
+        return;
+    default:
+        break;
     }
+    {
+        /* On the camera the loader zeroed worker_running above: ask the file. */
+        uint32_t tid = worker_alive();
+        if (tid) {
+            platform_log("on_refused_worker", tid);
+            return;
+        }
+    }
+    WS_STATE->session = 1;                    /* no older worker: this ON may run */
     if (fsys_resolve() != 0) {
         platform_log("on_refused_fsys", 0);
         return;
@@ -1326,15 +1466,19 @@ __attribute__((used)) void ws_on(int on) {
         return;
     }
     if (!WS_STATE->worker_stack) {
-        WS_STATE->worker_stack = ml_mmap(64u * 1024u);
+        WS_STATE->worker_stack = worker_stack_get();
         if (!WS_STATE->worker_stack) {
             platform_log("stack_mmap_failed", 0);
             WS_STATE->ready = 0;
             return;
         }
     }
-    if (ml_clone(ws_worker, WS_STATE->worker_stack + 64u * 1024u - 8u) < 0) {
+    /* Set here, not only by the thread itself: an OFF and ON pressed before
+     * it has run its first instruction must already see a live worker. */
+    WS_STATE->worker_running = 1;
+    if (ml_clone(ws_worker, WS_STATE->worker_stack + WS_STACK_SIZE - 8u) < 0) {
         platform_log("clone_failed", 0);
+        WS_STATE->worker_running = 0;
         WS_STATE->ready = 0;
         return;
     }
