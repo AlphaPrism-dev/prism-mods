@@ -1039,6 +1039,10 @@ static void run_status_widest_checks(void) {
     g_srv.last_ap_action = "standby";
     for (i = 0; i + 1u < sizeof(g_srv.fw); i++) g_srv.fw[i] = 'F';
     g_srv.fw[i] = 0;
+    /* folder mode: the watched folder at its longest, the sweep bounds */
+    for (i = 0; i + 1u < sizeof(g_srv.cfg.dcim_dir); i++) g_srv.cfg.dcim_dir[i] = 'D';
+    g_srv.cfg.dcim_dir[i] = 0;
+    g_srv.cfg.first_index = g_srv.scan_end = g_srv.present_hi = 0xFFFFFFFFu;
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
     k = conn_ops(&g_conn);
     body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;
