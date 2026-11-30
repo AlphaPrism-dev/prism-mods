@@ -12,9 +12,9 @@
  * - draws a compact translucent pill banner on OSD_A and OSD_B;
  * - Center (ENTER) locks the chosen look and disarms key capture;
  * - MENU and the power lever disarm; the lever also restores Stock (Off) before the guest's own
- *   shutdown handling runs (E9224);
+ *   shutdown handling runs (E9256);
  * - Playback disarms and clears the banner without restoring Stock (the look persists across
- *   playback) and re-arms with the look re-applied on the shooting return (E9244).
+ *   playback) and re-arms with the look re-applied on the shooting return (E9276).
  *
  * The payload is read through `const volatile` pointers: it is `const`, so without the qualifier GCC
  * folds this template's zero initializer and every address becomes 0.
@@ -35,15 +35,15 @@
 #define KEY_LEFT_PRESS  0x15010092u
 #define KEY_LEFT_REL    0x15010091u
 #define KEY_MENU_EVENT  0x15010102u
-/* E9224: in the E0785 media boot the power lever pushed 0x15010012, the only `EventManager::push`
+/* E9256: in the E0785 media boot the power lever pushed 0x15010012, the only `EventManager::push`
  * id exclusive to the lever window across 2,525 pushes; no release id followed it (the lever
  * latches). */
 #define KEY_POWER_OFF   0x15010012u
-/* E9244: the front Playback key pushed 0x150100E2 (press) / 0x150100E1 (release) in all 12
+/* E9276: the front Playback key pushed 0x150100E2 (press) / 0x150100E1 (release) in all 12
  * transition windows of 3 media boots, and the shooting return pushed 0x150702A2, the only
  * app-level (`0x15xxxxxx`) id exclusive to the exit window. Playback entry must keep the look
  * applied, so it disarms without a stock restore; the return re-applies the look. The Mode Dial
- * has no emulator input surface (E9244), so no id exists for it. */
+ * has no emulator input surface (E9276), so no id exists for it. */
 #define KEY_PLAYBACK        0x150100E2u
 #define KEY_PLAYBACK_REL    0x150100E1u
 #define KEY_PLAYBACK_RETURN 0x150702A2u
@@ -543,7 +543,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
     if (s->magic == LIVE_MAGIC && ev) {
         uint32_t id = *(const volatile uint32_t *)((uintptr_t)ev + 4u);
         if (s->armed != LIVE_ARMED) {
-            /* BM-7.4 Playback half (E9244): only a Playback disarm leaves the marker (bit 1 of
+            /* BM-7.4 Playback half (E9276): only a Playback disarm leaves the marker (bit 1 of
              * `armed`), so a return id arriving after MENU/lock/power-off never re-arms. The
              * look survives playback in ISP RAM, so the return re-applies it and redraws the
              * banner; the event is forwarded like the other transition ids. */
@@ -571,9 +571,9 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             log_line("menu_disarm", s->idx);
             return live_original_event_push(mgr, ev, notify);
         }
-        /* BM-7.4 power-off half (E9224): the lever latches one press-only id. Restore stock before
+        /* BM-7.4 power-off half (E9256): the lever latches one press-only id. Restore stock before
          * the guest's shutdown path runs and still forward the event. This restore is defensive:
-         * the power-off -> backup flush ordering is still open (BM-2.2 / E9224). */
+         * the power-off -> backup flush ordering is still open (BM-2.2 / E9256). */
         if (id == KEY_POWER_OFF) {
             s->armed = 0u;
             clear_banner(s);
@@ -581,7 +581,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             log_line("power_off_disarm", s->idx);
             return live_original_event_push(mgr, ev, notify);
         }
-        /* BM-7.4 Playback half (E9244): entering Playback must NOT restore stock - the look stays
+        /* BM-7.4 Playback half (E9276): entering Playback must NOT restore stock - the look stays
          * in ISP RAM across playback and is re-applied on the shooting return - so this disarms
          * into the playback-marked value, clears the banner and forwards the key. Unlike the
          * lever branch above there is no apply_preset(0) call. */

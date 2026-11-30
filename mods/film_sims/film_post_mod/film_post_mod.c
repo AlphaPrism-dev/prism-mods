@@ -1288,7 +1288,7 @@ static void process_still_info(uint8_t *still_info) {
         pool->n_workers = w + 1;
     }
 
-    /* Diagnostic build only (E9240): FP_BASE_Q overrides the first-try quality so a single
+    /* Diagnostic build only (E9272): FP_BASE_Q overrides the first-try quality so a single
      * pass can fit the destination budget. The default build is unchanged. */
 #ifdef FP_BASE_Q
     int base_q = FP_BASE_Q;
@@ -1297,7 +1297,7 @@ static void process_still_info(uint8_t *still_info) {
 #endif
     int q_tries[3] = { base_q, base_q > 78 ? 78 : base_q - 8, 65 };
     size_t new_size = 0u;
-    /* Diagnostic build only (E9239): FP_SINGLE_PASS caps the quality ladder at one try so the
+    /* Diagnostic build only (E9271): FP_SINGLE_PASS caps the quality ladder at one try so the
      * encode fits the ~36 s guest deadline. The default build is unchanged. */
 #ifdef FP_SINGLE_PASS
     for (int t = 0; t < 1; ++t) {

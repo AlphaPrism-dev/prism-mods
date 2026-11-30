@@ -81,7 +81,7 @@ TARGETS = {
         "libmpr_range": (0x07144000, 0x07D6A700),
     },
     "ilce_6400_8257_qemu": {
-        # DIAGNOSTIC / PROBE-CONTROL variant (E9226), not the BM-4.2 enablement fix. The
+        # DIAGNOSTIC / PROBE-CONTROL variant (E9258), not the BM-4.2 enablement fix. The
         # packaged QEMU capture boot under `norandmaps` maps the same 8.2.5.7 libmpr.so at the
         # fixed 0x06D00000-0x07900000 r-xp (0xC00000), so the updater prologues at file
         # offsets 0x89BE9A / 0x89BE1C address as 0x0759BE9A / 0x0759BE1C — 0x444000 below the
@@ -90,7 +90,7 @@ TARGETS = {
         # probe/trace control for the norandmaps boot and must not be installed as an AON
         # target: the same slide would move its words off the prologues. The mod flags
         # (0x24 = RELOC|SUBMENU, no AUTO_ON bit 8) are what kept the camera-layout mod
-        # disabled in E9226.
+        # disabled in E9258.
         "hook_va": 0x0759BE9A,
         "enc_hook_va": 0x0759BE1C,
         "resume_va": 0x0759BEA7,
@@ -726,7 +726,7 @@ class TestUpdaterLibmprPrologues(unittest.TestCase):
         self.assertEqual(hi["hook_va"] - hi["enc_hook_va"], 0x7E)
 
     def test_8257_qemu_vas_are_the_norandmaps_mapping_of_the_same_prologues(self):
-        """E9226: the diagnostic QEMU variant addresses the fixed `norandmaps` capture-boot
+        """E9258: the diagnostic QEMU variant addresses the fixed `norandmaps` capture-boot
         libmpr base 0x06D00000, so its VAs are the updater file offsets seen from that base,
         exactly 0x444000 (the base delta) below the camera-layout pair."""
         data = self.UPDATER.read_bytes()

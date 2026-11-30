@@ -14,9 +14,9 @@ Covered (BM-7.5):
   * `write_table()` straddling a `0x...ff8` page boundary writes all 384 EC bytes across both
     4 KiB pages and leaves their neighbours alone;
   * the OSD banner bases come from the payload (`osd_a_pa` / `osd_b_pa`), not the old constants;
-  * the power lever (`0x15010012`, E9224) disarms the picker, restores the stock tables and clears
+  * the power lever (`0x15010012`, E9256) disarms the picker, restores the stock tables and clears
     the banner, and stays inert while already unarmed;
-  * Playback (`0x150100E2`/`0x150100E1`, E9244) disarms and clears the banner WITHOUT restoring
+  * Playback (`0x150100E2`/`0x150100E1`, E9276) disarms and clears the banner WITHOUT restoring
     stock (the look persists across playback), the release in the pair is forwarded without any
     state change, and the shooting return `0x150702A2` re-arms and re-applies the look only when
     the disarm came from Playback, not from MENU;
@@ -47,11 +47,11 @@ OSD_A_PA = 0x23A80000
 OSD_B_PA = 0x23B16000
 KEY_LEFT_PRESS = 0x15010092  # film_sim_live_template.c
 KEY_ENTER_PRESS = 0x15010052  # film_sim_live_template.c (ENTER lock: swallowed while armed)
-KEY_POWER_OFF = 0x15010012  # film_sim_live_template.c (E9224: lever-exclusive push id)
+KEY_POWER_OFF = 0x15010012  # film_sim_live_template.c (E9256: lever-exclusive push id)
 KEY_MENU_EVENT = 0x15010102  # film_sim_live_template.c
-KEY_PLAYBACK = 0x150100E2  # film_sim_live_template.c (E9244: Playback press)
-KEY_PLAYBACK_REL = 0x150100E1  # film_sim_live_template.c (E9244: Playback release)
-KEY_PLAYBACK_RETURN = 0x150702A2  # film_sim_live_template.c (E9244: shooting-return id)
+KEY_PLAYBACK = 0x150100E2  # film_sim_live_template.c (E9276: Playback press)
+KEY_PLAYBACK_REL = 0x150100E1  # film_sim_live_template.c (E9276: Playback release)
+KEY_PLAYBACK_RETURN = 0x150702A2  # film_sim_live_template.c (E9276: shooting-return id)
 ARMED = 1  # live_state.armed while key capture is on
 DISARMED_BY_PLAYBACK = 2  # live_state.armed bit 1: playback disarm, awaiting the return id
 OSD_SIZE = 0x96000  # one 640x480 RGBA4444 frame, E0044
@@ -465,7 +465,7 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual(self.cc_word(h), 0x1234, "the re-arm did not re-capture the look's word")
 
     def test_power_off_disarms_and_restores_stock(self):
-        # BM-7.4 power-off half (E9224): the lever latches one push-only id. The picker must
+        # BM-7.4 power-off half (E9256): the lever latches one push-only id. The picker must
         # disarm, restore the stock tables and clear the banner; the handler tail-calls
         # live_original_event_push (code inspection; the harness stub cannot distinguish
         # forwarding from swallowing).
@@ -513,7 +513,7 @@ class TestLivePicker(unittest.TestCase):
 
 
     def test_playback_disarms_without_stock_restore(self):
-        # BM-7.4 Playback half (E9244): the Playback press id disarms and clears the banner but
+        # BM-7.4 Playback half (E9276): the Playback press id disarms and clears the banner but
         # must NOT restore stock - the look stays in ISP RAM across playback. `armed` keeps its
         # 48-byte budget by carrying the playback origin in bit 1 (value 2), so the capture flag
         # (bit 0) reads off while the return marker still knows where the disarm came from.
@@ -541,7 +541,7 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual(h.bss, 48, "the state stays inside the loader's 48-byte bss")
 
     def test_playback_return_rearms(self):
-        # E9244: the shooting return (0x150702A2) re-arms and re-applies the current look.
+        # E9276: the shooting return (0x150702A2) re-arms and re-applies the current look.
         h = self.harness()
         h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
         h.live_life(1)
@@ -560,7 +560,7 @@ class TestLivePicker(unittest.TestCase):
         self.assertIn("playback_rearm", "".join(h.log))
 
     def test_playback_release_is_forwarded_while_disarmed(self):
-        # E9244 pairs the press with a release (0x150100E1). Once the press has disarmed into
+        # E9276 pairs the press with a release (0x150100E1). Once the press has disarmed into
         # LIVE_DISARMED_BY_PLAYBACK the release must pass straight through: no re-arm, no table
         # write, no banner or log work - only the tail-call to the original hub, counted at the
         # trampoline's resume address.

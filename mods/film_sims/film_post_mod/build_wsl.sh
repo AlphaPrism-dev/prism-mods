@@ -65,7 +65,7 @@ case "$TARGET" in
         FINAL_COPY="$SCRIPT_DIR/FilmPost_ilce6400_8257.mod"
         ;;
     ilce_6400_8257_qemu)
-        # DIAGNOSTIC / PROBE-CONTROL VARIANT (E9226), not the BM-4.2 enablement fix.
+        # DIAGNOSTIC / PROBE-CONTROL VARIANT (E9258), not the BM-4.2 enablement fix.
         # The packaged QEMU capture boot under `norandmaps` fixes libmpr.so at
         # 0x06D00000-0x07900000 r-xp (0xC00000), so the updater-file prologues at file
         # offsets 0x89BE9A / 0x89BE1C express as VAs 0x0759BE9A / 0x0759BE1C instead of the
@@ -74,7 +74,7 @@ case "$TARGET" in
         # probe addresses for that boot and the wrong loaded-AON target: the RLC1 entry still
         # references 0x07144000, so a loader that slides by (actual - reference) would move
         # these words off the prologues. Use this mod as a prologue/trace control only.
-        # The enablement fix is AUTO_ON on the existing camera-layout mod (E9226 review).
+        # The enablement fix is AUTO_ON on the existing camera-layout mod (E9258 review).
         HOOK_SPEC="0x0759be9a:b0b582b000af044608463a60:fp_hook_write_still"
         HOOK_ENC_SPEC="0x0759be1c:b0b50c46054600af03c9a269:fp_hook_encode_still"
         RELOC_LAYOUT="$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce6400.txt"

@@ -24,7 +24,7 @@ fp_orig_write_still:
     /* libmpr.so ref base 0x075CE000 + offset 0x00871BE6 + 12 + 1 */
     .word 0x07E3FBF3
 #elif defined(TARGET_A6400_8257_QEMU)
-    /* E9226 norandmaps boot: libmpr.so at 0x06D00000, not the 0x07144000 reference base.
+    /* E9258 norandmaps boot: libmpr.so at 0x06D00000, not the 0x07144000 reference base.
      * Here the literal is that boot's VA (0x0759BE9A + 12 + 1), so the mod is a
      * prologue/trace control, not a loadable target under RLC1. */
     .word 0x0759BEA7
@@ -60,7 +60,7 @@ fp_orig_encode_still:
     /* libmpr.so ref base 0x075CE000 + offset 0x00871B68 + 12 + 1 */
     .word 0x07E3FB75
 #elif defined(TARGET_A6400_8257_QEMU)
-    /* E9226 norandmaps boot VA (EncodeStill 0x0759BE1C + 12 + 1); probe control only. */
+    /* E9258 norandmaps boot VA (EncodeStill 0x0759BE1C + 12 + 1); probe control only. */
     .word 0x0759BE29
 #elif defined(TARGET_A6400_8257)
     /* updater libmpr.so ref base 0x07144000 + offset 0x0089BE1C + 12 + 1 */
