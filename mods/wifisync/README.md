@@ -10,8 +10,9 @@
 | **What to send back** | The `/status` JSON, the AP channel, files transferred and time taken, via a [physical test report](../../.github/ISSUE_TEMPLATE/physical-test-report.yml) |
 
 A RAM-only `SMOD v2` mod for the Sony **ILCE-6400** (`CXD90045`, firmware 2.00,
-builds `8.2.5.7` and `8.2.6.0`) and **ILCE-6400A** (firmware 1.01, build `8.2.7.6`;
-one package for all of them, see [Camera profiles](#camera-profiles)) that turns the camera into a 5 GHz Wi-Fi access point and serves newly captured
+builds `8.2.5.7` and `8.2.6.0`), **ILCE-6400A** (firmware 1.01, build `8.2.7.6`),
+**ILCE-6100** and **ILCE-7RM3A** (build `8.2.6.0`; one package for all of them, see
+[Camera profiles](#camera-profiles) for what backs each body) that turns the camera into a 5 GHz Wi-Fi access point and serves newly captured
 photos over an HTTP/1.1 subset on TCP `:8765`, so a phone can fetch them in the
 background without leaving the shooting mode.
 
@@ -89,6 +90,23 @@ says how), and compiled into one table (`wifisync_camera_profiles.h`):
 | `ilce6400-fw200-8260` | ILCE-6400 2.00, `8.2.6.0` | `ilce_6400` | yes (the `8.2.5.7` ranges and GOT words, its own `im.elf`) | a read-only camera dump; every library value equals the one the former `ilce_6400` target pinned |
 | `ilce6400a-fw101-8276` | ILCE-6400A 1.01, `8.2.7.6` | `ilce_6400a` | yes | one owner's read-only dump |
 | `ilce7rm3a-fwunk-8260` | ILCE-7RM3A, menu version unknown, `8.2.6.0` | `ilce_7rm3a` | yes (the `8.2.6.0` `im.elf`, same SHA-256) | one owner's read-only dump; `libInfraFsys.so` is the `8.2.6.0` file, `libmpr.so` its own ([porting guide](../../docs/WIFISYNC_PORTING.md#more-bodies-from-camera-dumps)) |
+
+What backs each body, and whether Mod Loader v2 can load WiFiSync there:
+
+| Body (profile) | This package ran | Mod Loader v2 for the body |
+| --- | --- | --- |
+| ILCE-6400 `8.2.5.7` (`ilce6400-fw200-8257`) | **real camera**: one ILCE-6400, owner's observation without logs (see Status); **emulator** (QEMU `sony-a6400`); offline checks | `ilce_6400` target |
+| ILCE-6400 `8.2.6.0` (`ilce6400-fw200-8260`) | **offline only** (tool, Unicorn on a dump's files); its library values are the ones the former single-build package pinned | `ilce_6400` target |
+| ILCE-6400A 1.01 (`ilce6400a-fw101-8276`) | **emulator** (QEMU `sony-a6400a`); offline checks | `ilce_6400a` target; never run on a physical ILCE-6400A, which needs a debugger session or a service-shell bootstrap that is not qualified yet ([E0679](../../docs/evidence/0679-ilce-6400a-mod-loader-v2-and-mods-port.md)) |
+| ILCE-6100 (`ilce6100-fwunk-8260`) | **offline only**: never emulated (the `sony-a6100` QEMU machine has never booted ILCE-6100 firmware) | `a6100` target; its SD start ran on a physical ILCE-6100 1.00 ([E9104](../../docs/evidence/9104-a6100-photonbin-6mp-port.md)); whether that build fits this dump's firmware (menu version unknown) was not checked |
+| ILCE-7RM3A (`ilce7rm3a-fwunk-8260`) | **offline only**; there is no emulator machine | **none**: no ILCE-7RM3A target, so WiFiSync cannot be loaded on this body today |
+| ILCE-7C, ZV-E10 | no profile: ON is refused (`camera_profile_none`) | |
+
+So on an ILCE-6100 the package can start, and its first ON drives WL_REG_ON (group 9, bit
+18, the values read in the dump's settings), loads `bcmdhd` and writes the capture jump
+into `libmpr.so`, on a body WiFiSync has never run on, not even in an emulator. Make that
+first ON a supervised session ([porting guide](../../docs/WIFISYNC_PORTING.md), Part 1,
+step 7).
 
 A profile holds (field names shared with the per-body profiles of `tools/fw_profiles`, pull
 request #1020, where both describe the same thing):
