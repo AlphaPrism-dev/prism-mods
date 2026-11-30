@@ -23,7 +23,7 @@ separate workstream.
 | `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, 1 hook) | builds reproducibly; packaging checked offline; `8.2.5.7` target built and packaging-checked offline, **not run on a camera** |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; **not yet run on a camera** |
-| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (135 checks, including OFF/ON, progress fields, `/preview`) |
+| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (135 checks, including OFF/ON, progress fields, `/preview`, per-file acks, cfg parsing) |
 | Physical camera validation (Phase 1/2 gates) | **open** — needs one supervised session |
 
 ## Files
@@ -150,6 +150,28 @@ One DCF stem (`DSC0xxxx`) produces at most one transfer:
 A late `.ARW` supersedes an already queued `.JPG` of the same stem; the
 superseded record is skipped by the ack watermark.
 
+## Per-file acknowledgements
+
+`POST /ack/<seq>` acknowledges that one file (same `size` and CRC checks as
+before). The watermark `ack` (every seq at or below it is acknowledged or
+superseded) then moves over the contiguous run of acknowledged records from
+the bottom, so a newer photo acknowledged first no longer passes older ones
+still pending.
+
+* A client that acks in order sees exactly the cumulative behaviour of before:
+  each ack moves the watermark to that seq.
+* A record acked above the watermark leaves `/manifest` and `/file` answers
+  `404` for it; acking it again is a `duplicate` answer.
+* It still holds its ring slot until the watermark passes it: the queue holds
+  1,024 records from the watermark up. `ring_free` in `/status` says how many
+  more the scan can queue. A client that fetches new photos first should keep
+  fetching the oldest pending one too, or new photos wait for room once the
+  ring is full.
+* OFF saves the highest seq acknowledged (not only the watermark), so the next
+  ON never reuses a seq the phone acknowledged, and the highest stem
+  acknowledged as the legacy `acked_index` floor, used only when
+  `delivered.bin` is unusable.
+
 ## Discovery model (no directory API)
 
 The mod reads the card through Sony's **read-only Fsys API** (`Fsys_Open` flag
@@ -178,8 +200,8 @@ directories in v1. Instead it probes `DSC0<index>.ARW`/`.JPG` with `Fsys_Stat`:
 
 ### OFF/ON in one camera session
 
-OFF writes `/tmp_bt/wifisync/state.txt` (the `ack` watermark, so seq numbers
-continue) and `delivered.bin` (one bit per DCF stem the phone acknowledged with
+OFF writes `/tmp_bt/wifisync/state.txt` (the highest seq acknowledged, so seq
+numbers continue after it) and `delivered.bin` (one bit per DCF stem the phone acknowledged with
 `POST /ack`, with a key of the folder and the filename prefix actually used,
 and a CRC-32). `/tmp_bt` is a tmpfs, so both live until the camera powers off.
 
@@ -195,10 +217,9 @@ and a CRC-32). `/tmp_bt` is a tmpfs, so both live until the camera powers off.
   (everything up to the highest acknowledged number) applies: photos may be
   skipped, never sent twice.
 
-`POST /ack/<seq>` answers as before: it moves the watermark to `seq` and passes
-the records below it in the current session. Acknowledging such a passed seq
-afterwards (a duplicate answer) still records that photo as delivered when the
-`size` (and a known CRC) match.
+`POST /ack/<seq>` records that one photo as delivered (see
+[Per-file acknowledgements](#per-file-acknowledgements)); the photos below it
+that the phone has not acknowledged stay queued in the current session too.
 
 Directory enumeration through `Fsys_FindFirst/Next` is the next contract to
 verify; the DTA layout and the third argument are not qualified yet, so v1 does
