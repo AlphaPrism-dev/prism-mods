@@ -46,7 +46,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from tools.research.wifisync_client import WifiSyncClient  # noqa: E402
+from tools.research.wifisync_client import WifiSyncClient, WifiSyncError  # noqa: E402
 
 MOD = ROOT / "mods" / "wifisync"
 OUT = ROOT / "artifacts" / "tests" / "wifisync-host-matrix"
@@ -337,6 +337,9 @@ def main() -> int:
         run_preview(server_exe)
         run_growing(server_exe)
         run_seq_continuity(server_exe)
+        run_big_folder(server_exe, (), "full")
+        run_big_folder(server_exe, ("--list-max", "1024"), "sorted")
+        run_big_folder(server_exe, ("--list-max", "1024", "--list-shuffle", "7"), "shuffled")
         run_cfg(server_exe)
         run_cfg_values(server_exe)
         run_adapter_shim()
@@ -432,6 +435,51 @@ def run_seq_continuity(server_exe: Path) -> None:
               repr(sorted(run2)))
         check("seq_off_on_not_reused", min(run2.values()) > max(run1.values()),
               f"{sorted(run1.values())} then {sorted(run2.values())}")
+    finally:
+        srv.close()
+
+
+def _sync_until(srv: HostServer, client: WifiSyncClient, want: int, timeout: float) -> int:
+    """Download and ack in order, pass after pass, until `want` photos are
+    synced or `timeout` passes; returns how many were synced."""
+    end = time.time() + timeout
+    n = 0
+    while time.time() < end:
+        client.port = srv.port
+        try:
+            client.sync_once(verbose=False)
+        except (OSError, WifiSyncError):
+            time.sleep(0.2)
+        n = sum(len(cam["files"]) for cam in client.state.get("cameras", {}).values())
+        if n >= want:
+            break
+        time.sleep(0.2)
+    return n
+
+
+def run_big_folder(server_exe: Path, list_args: tuple[str, ...], tag: str) -> None:
+    """folder= mode, 3,000 photos in one folder, a client that downloads and
+    acks in order. Every photo must be offered in the end, none skipped for
+    the session, also across OFF/ON: with the whole folder listed, and with
+    a listing that stops after 1,024 names (as the emulator's FindFirst/
+    FindNext did: folder_files 1022), sorted or scrambled."""
+    tmp = Path(tempfile.mkdtemp(prefix=f"wifisync-big-{tag}-"))
+    card, state, out = tmp / "card", tmp / "state", tmp / "out"
+    card.mkdir()
+    state.mkdir()
+    for i in range(1, 3001):
+        (card / f"DSC0{i:04d}.JPG").write_bytes(bytes([i & 0xFF]) * 1200 + i.to_bytes(4, "little"))
+    srv = HostServer(server_exe, card, OUT / f"server-big-{tag}.log", "--camera-cfg",
+                     "--state-dir", str(state), *list_args)
+    try:
+        srv.start()
+        client = WifiSyncClient("127.0.0.1", srv.port, out, tmp / "client.json", timeout=10.0)
+        got = _sync_until(srv, client, 1500, 120.0)
+        check(f"big_{tag}_first_half", got >= 1500, str(got))
+        srv.stop()                                             # OFF
+        srv.start()                                            # ON
+        got = _sync_until(srv, client, 3000, 180.0)
+        check(f"big_{tag}_every_photo_offered", got == 3000, f"{got} of 3000")
     finally:
         srv.close()
 

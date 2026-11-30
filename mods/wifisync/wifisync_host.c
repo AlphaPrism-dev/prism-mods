@@ -283,13 +283,38 @@ static int g_folder_mode;
 
 /* Folder mode lists the card at ON (ws_folder_plan). The host card is one
  * flat directory: it is the configured folder, and there is no other. */
+/* The listing as Sony's FindFirst/FindNext gives it: in name order (a FAT
+ * directory the camera wrote in order), or shuffled (--list-shuffle SEED:
+ * deleted and reused slots), and ending after --list-max entries ("." and
+ * ".." included) when a cap is set (the emulator's listing stopped at 1,024). */
+static unsigned g_list_max, g_list_shuffle;
+static int name_cmp(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+}
 static int host_list_dir(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg) {
+    static char names[12000][64];
+    unsigned n = 0, i;
     DIR *d = opendir(g_root);
     struct dirent *e;
     (void)ctx; (void)dir;
     if (!d) return -1;
-    while ((e = readdir(d)) != 0) each(arg, e->d_name);
+    while (n < 12000u && (e = readdir(d)) != 0) snprintf(names[n++], 64, "%s", e->d_name);
     closedir(d);
+    qsort(names, n, 64, name_cmp);
+    if (g_list_shuffle) {
+        unsigned seed = g_list_shuffle;
+        for (i = n; i > 1u; i--) {
+            unsigned j;
+            char tmp[64];
+            seed = seed * 1103515245u + 12345u;
+            j = (seed >> 8) % i;
+            memcpy(tmp, names[i - 1u], 64);
+            memcpy(names[i - 1u], names[j], 64);
+            memcpy(names[j], tmp, 64);
+        }
+    }
+    if (g_list_max && n > g_list_max) n = g_list_max;
+    for (i = 0; i < n; i++) each(arg, names[i]);
     return 0;
 }
 
@@ -362,6 +387,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--first") && i + 1 < argc) g_cfg.first_index = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--forward") && i + 1 < argc) g_cfg.probe_forward = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--camera-cfg")) camera_cfg();
+        else if (!strcmp(argv[i], "--list-max") && i + 1 < argc) g_list_max = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--list-shuffle") && i + 1 < argc) g_list_shuffle = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-crc-step")) g_no_crc_step = 1;
         else if (!strcmp(argv[i], "--state-dir") && i + 1 < argc) snprintf(g_state_dir, sizeof(g_state_dir), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--cfg") && i + 1 < argc) {
