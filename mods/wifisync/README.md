@@ -298,6 +298,19 @@ stops the `wpa_supplicant` and `dhcpd` it started, through its own pid files,
 and only while `/proc/<pid>/comm` still names that daemon; Sony's daemons are
 never stopped by name.
 
+While the AP should be up (`ACTIVE`, or `STANDBY` with `standby=low`), the
+worker reads `ap_health` every 5 s. Two checks in a row with `wlan0` missing or
+down, `bcmdhd` unloaded or `wpa_supplicant` dead log `ap_lost`, then the worker
+(never the menu thread) recovers: bounded `ap.sh down`, the same cold start as
+ON (WL_REG_ON pulse when the modules are gone), bounded `ap.sh up`, and
+`ap_recover <rc>`. Attempts are spaced 5 s, 15 s, 30 s, then every 60 s until a
+healthy check. A wake from sleep (the boot clock ahead of the monotonic one by
+more than 5 s) logs `wake_detected` and checks at once, without the second
+check or the wait. OFF stops a recovery within one 20 ms step: the `ap.sh`
+group is killed and `ap_stopped` logged. When `bcmdhd` is loaded but not by
+`ap.sh` (Sony's own Wi-Fi holds the chip), the recovery touches nothing and
+logs `ap_recover_busy` (`last_recover_rc` 3, as `ap.sh up` would return).
+
 ## Tests and receipts
 
 ```bash

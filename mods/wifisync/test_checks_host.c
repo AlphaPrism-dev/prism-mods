@@ -89,6 +89,13 @@ static double now_s(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
+/* OFF requested 300 ms after the wait began. */
+static double g_off_at;
+static int off_requested(void *ctx) {
+    (void)ctx;
+    return g_off_at > 0.0 && now_s() >= g_off_at;
+}
+
 /* fork + setpgid + exec of run_ap()'s wrapper around `script`. */
 static pid_t spawn_wrapped(const char *script) {
     char cmd[256];
@@ -127,6 +134,7 @@ static int real_process_checks(void) {
     ops.poll_exit = real_poll;
     ops.kill_group = real_kill;
     ops.sleep_ms = real_sleep;
+    ops.stop = 0;
     ops.now_ms = 0;
 
     /* 1. The race: the handler reaps the script, wait4 gets ECHILD. Without
@@ -163,6 +171,23 @@ static int real_process_checks(void) {
         ok &= gone;
     }
 
+    /* 4. OFF during a recovery: a hung `up` (30 s cap) gives up within a step
+     * of the request and its group is killed. */
+    ops.stop = off_requested;
+    pid = spawn_wrapped("sleep 30 & wait");
+    t0 = now_s();
+    g_off_at = t0 + 0.3;
+    rc = ws_wait_bounded(&ops, (int)pid, 30000u, 20u, &err);
+    took = now_s() - t0;
+    g_off_at = 0.0;
+    ops.stop = 0;
+    printf("%s host_off_stops_hung_recovery (rc=%u, %.2f s)\n",
+           (rc == WS_WAIT_STOPPED && took < 1.0) ? "PASS" : "FAIL", rc, took);
+    ok &= (rc == WS_WAIT_STOPPED && took < 1.0);
+    real_sleep(0, 100u);
+    printf("%s host_off_stopped_group_killed\n", kill(-pid, 0) != 0 ? "PASS" : "FAIL");
+    ok &= (kill(-pid, 0) != 0);
+
     signal(SIGCHLD, SIG_DFL);
     unlink(g_rc_path);
     return ok;
@@ -174,6 +199,6 @@ int main(void) {
     for (i = 0; i < g_check_count; i++)
         printf("%s %s\n", g_checks[i].pass ? "PASS" : "FAIL", g_checks[i].name);
     if (!real_process_checks()) failures++;
-    printf("checks=%u failures=%d\n", g_check_count + 5u, failures);
+    printf("checks=%u failures=%d\n", g_check_count + 7u, failures);
     return failures ? 1 : 0;
 }

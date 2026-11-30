@@ -1059,6 +1059,10 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->last_ap_ms);
     buf_puts(w, ",\"worker_beat_ms\":");
     buf_putu(w, s->worker_beat_ms);
+    buf_puts(w, ",\"ap_recoveries\":");
+    buf_putu(w, s->ap_recoveries);
+    buf_puts(w, ",\"last_recover_rc\":");
+    buf_putu(w, s->last_recover_rc);
     buf_puts(w, ",\"worker_policy\":");        /* additive: 0 = SCHED_OTHER */
     buf_putu(w, s->worker_policy);
     buf_puts(w, ",\"worker_policy_was\":");
@@ -2168,6 +2172,10 @@ uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint
     if (wait_err) *wait_err = 0;
     if (!step_ms) step_ms = 20u;
     for (;;) {
+        if (ops->stop && ops->stop(ops->ctx)) {         /* OFF: give up at once */
+            if (!gone) ops->kill_group(ops->ctx, pid);
+            return WS_WAIT_STOPPED;
+        }
         if (!gone) {
             r = ops->poll_exit(ops->ctx, pid, &status);
             if (r > 0) return exit_code_of(status);
@@ -2208,6 +2216,37 @@ int ws_poll_step(int poll_rc, uint32_t revents) {
     if (poll_rc == 0 || poll_rc == -4 /*EINTR*/) return WS_POLL_IDLE;
     if (poll_rc > 0 && (revents & 1u /*POLLIN*/)) return WS_POLL_ACCEPT;
     return WS_POLL_BACKOFF;
+}
+
+/* ---------------------------------------------------------------- AP watch */
+
+uint32_t ws_ap_backoff_ms(uint32_t attempts_done) {
+    if (attempts_done <= 1u) return 5000u;
+    if (attempts_done == 2u) return 15000u;
+    if (attempts_done == 3u) return 30000u;
+    return 60000u;
+}
+
+void ws_ap_watch_reset(ws_server *s) {
+    s->ap_lost_checks = 0;
+    s->ap_attempts = 0;
+    s->ap_next_try_ms = 0;
+}
+
+uint32_t ws_ap_watch(ws_server *s, uint32_t health, uint32_t now_ms, int woke) {
+    uint32_t out = 0;
+    int gone = ((health & 13u) != 13u) || (health & 16u);
+    if (!gone) {
+        ws_ap_watch_reset(s);
+        return 0;
+    }
+    if (s->ap_lost_checks < 0xFFFFu) s->ap_lost_checks++;
+    if (s->ap_lost_checks < 2u && !woke) return 0;
+    if (s->ap_attempts == 0u) out |= WS_AP_LOST;           /* first recovery of this loss */
+    if (s->ap_attempts && !woke && (int32_t)(now_ms - s->ap_next_try_ms) < 0) return out;
+    s->ap_attempts++;
+    s->ap_next_try_ms = now_ms + ws_ap_backoff_ms(s->ap_attempts);
+    return out | WS_AP_RECOVER;
 }
 
 int ws_on_refused_needs_down(uint32_t ap_rc) {

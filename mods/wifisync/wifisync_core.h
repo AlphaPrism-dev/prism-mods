@@ -215,7 +215,12 @@ typedef struct ws_server {
     uint32_t    standby_deep;        /* effective standby mode (the submenu overrides standby=) */
     uint32_t    weak_passphrase;     /* 1: the AP passphrase is a public one (ws_psk_is_public) */
     uint32_t    ap_health;           /* bits: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded,
-                                      * 8 wpa_supplicant alive */
+                                      * 8 wpa_supplicant alive, 16 operstate down */
+    uint32_t    ap_lost_checks;      /* consecutive health checks that found the AP gone */
+    uint32_t    ap_attempts;         /* recoveries since the AP was last healthy */
+    uint32_t    ap_next_try_ms;      /* earliest platform time of the next recovery */
+    uint32_t    ap_recoveries;       /* recoveries attempted since ON */
+    uint32_t    last_recover_rc;     /* ap_rc of the last recovery's ap.sh up */
     const char *last_ap_action;      /* "up", "down", "standby", "active" or 0 */
     uint32_t    last_ap_ms;          /* uptime ms when that ap.sh call started */
     uint32_t    worker_beat_ms;      /* uptime ms of the worker's last loop pass */
@@ -414,6 +419,7 @@ int ws_psk_is_public(const char *psk);
  * capped: poll the child, and past the cap kill its process group. */
 #define WS_WAIT_TIMED_OUT   124u
 #define WS_WAIT_LOST        125u     /* child reaped elsewhere and no result file: unknown */
+#define WS_WAIT_STOPPED     126u     /* stop() asked to give up (OFF): group killed */
 typedef struct ws_child_ops {
     void *ctx;
     /* waitpid(pid, WNOHANG): > 0 exited (*status set), 0 still running, < 0 -errno.
@@ -425,6 +431,9 @@ typedef struct ws_child_ops {
     /* The exit code the child's wrapper wrote to a file: 1 and *rc when the
      * complete file is there, 0 when not (yet). May be NULL. */
     int  (*read_rc)(void *ctx, uint32_t *rc);
+    /* Non-zero to give up now (OFF while the worker waits): the group is
+     * killed and WS_WAIT_STOPPED returned. May be NULL. */
+    int  (*stop)(void *ctx);
     /* A clock (ms) for the cap. May be NULL: the cap then counts the sleeps
      * asked for, which overruns when a sleep lasts longer than asked. */
     uint32_t (*now_ms)(void *ctx);
@@ -459,6 +468,20 @@ enum ws_poll_step {
                             * poll returns at once, so sleep before the next pass */
 };
 int ws_poll_step(int poll_rc, uint32_t revents);
+
+/* ---- AP watch: detect a lost AP, pace the recoveries ------------------ */
+#define WS_AP_RECOVER  1u      /* run one recovery now */
+#define WS_AP_LOST     2u      /* the AP was just found gone (log ap_lost) */
+/* One health check (bits as in ws_server.ap_health) while the AP should be
+ * up. Gone = wlan0 missing, operstate "down", bcmdhd unloaded or
+ * wpa_supplicant dead; "unknown" or "dormant" operstate is not gone. After 2
+ * gone checks in a row it asks for a recovery, then waits 5 s, 15 s, 30 s and
+ * every 60 s between attempts. woke = 1 (the camera just left sleep) skips the
+ * second check and the wait once. A healthy check resets everything. */
+uint32_t ws_ap_watch(ws_server *s, uint32_t health, uint32_t now_ms, int woke);
+/* The AP is meant to be off (OFF, deep standby): forget a loss in progress. */
+void ws_ap_watch_reset(ws_server *s);
+uint32_t ws_ap_backoff_ms(uint32_t attempts_done);
 
 /* ap.sh `up` exit code when Sony's own Wi-Fi holds the chip (bcmdhd loaded,
  * not by ap.sh): nothing of ours was started. */

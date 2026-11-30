@@ -18,7 +18,7 @@ typedef struct ws_check_result {
     uint32_t pass;
 } ws_check_result;
 
-#define WS_MAX_CHECKS 320u
+#define WS_MAX_CHECKS 448u
 
 ws_check_result g_checks[WS_MAX_CHECKS];
 uint32_t g_check_count;
@@ -404,6 +404,7 @@ static void run_protocol_checks(void) {
         chk("http_status_identity", contains(c.resp, "a6400001"));
         chk("http_status_queue_len", contains(c.resp, "\"queue_len\":1"));
         chk("http_status_no_overflow", c.overflow == 0);
+        chk("http_status_ap_recovery", contains(c.resp, "\"ap_recoveries\":0,\"last_recover_rc\":0}"));
     }
 
     /* Manifest lists the queued ARW only. */
@@ -1180,6 +1181,56 @@ static void fk_sleep(void *ctx, uint32_t ms) {
     if (k->clear_after && k->sleeps >= k->clear_after) k->flag = 0;
 }
 
+static uint32_t g_stop_after;          /* fake stop(): ask to stop after N calls */
+static int fc_stop(void *ctx) {
+    (void)ctx;
+    if (!g_stop_after) return 0;
+    return --g_stop_after == 0u;
+}
+
+/* AP watch: loss after 2 checks, backoff 5/15/30/60 s, reset when healthy,
+ * a wake skips the wait once, a failing recovery stays paced. */
+static void run_ap_watch_checks(void) {
+    uint32_t t = 100000u, n = 0, k;
+    const uint32_t ok = 1u | 2u | 4u | 8u, gone = 1u | 4u;   /* wpa_supplicant dead */
+    reset_all();
+    chk("apw_healthy_nothing", ws_ap_watch(&g_srv, ok, t, 0) == 0u);
+    chk("apw_unknown_operstate_ok", ws_ap_watch(&g_srv, 1u | 4u | 8u, t, 0) == 0u);   /* not "down" */
+    chk("apw_first_gone_waits", ws_ap_watch(&g_srv, gone, t, 0) == 0u);
+    t += 5000u;
+    chk("apw_second_gone_recovers", ws_ap_watch(&g_srv, gone, t, 0) == (WS_AP_LOST | WS_AP_RECOVER));
+    t += 4000u;
+    chk("apw_backoff_5s_holds", ws_ap_watch(&g_srv, gone, t, 0) == 0u);
+    t += 1000u;
+    chk("apw_retry_after_5s", ws_ap_watch(&g_srv, gone, t, 0) == WS_AP_RECOVER);
+    t += 14000u;
+    chk("apw_backoff_15s_holds", ws_ap_watch(&g_srv, gone, t, 0) == 0u);
+    t += 1000u;
+    chk("apw_retry_after_15s", ws_ap_watch(&g_srv, gone, t, 0) == WS_AP_RECOVER);
+    t += 30000u;
+    chk("apw_retry_after_30s", ws_ap_watch(&g_srv, gone, t, 0) == WS_AP_RECOVER);
+    t += 59000u;
+    chk("apw_backoff_60s_holds", ws_ap_watch(&g_srv, gone, t, 0) == 0u);
+    t += 1000u;
+    chk("apw_retry_every_60s", ws_ap_watch(&g_srv, gone, t, 0) == WS_AP_RECOVER);
+    /* Keeps failing for 10 minutes, checked every 5 s: paced, never more. */
+    for (k = 0; k < 120u; k++) {
+        t += 5000u;
+        if (ws_ap_watch(&g_srv, gone, t, 0) & WS_AP_RECOVER) n++;
+    }
+    chk("apw_failing_recovery_paced", n == 10u);
+    chk("apw_down_operstate_is_gone", ws_ap_watch(&g_srv, ok | 16u, t + 60000u, 0) & WS_AP_RECOVER);
+    t += 60000u;
+    chk("apw_healthy_resets", ws_ap_watch(&g_srv, ok, t, 0) == 0u && g_srv.ap_attempts == 0u &&
+                              g_srv.ap_lost_checks == 0u);
+    /* Just woke from sleep with the AP gone: recover at once. */
+    chk("apw_wake_recovers_at_once", ws_ap_watch(&g_srv, gone, t + 100u, 1) == (WS_AP_LOST | WS_AP_RECOVER));
+    /* OFF or deep standby forgets the loss: no backoff carried into the next ON. */
+    ws_ap_watch_reset(&g_srv);
+    chk("apw_reset_forgets_backoff", g_srv.ap_attempts == 0u && g_srv.ap_lost_checks == 0u &&
+                                     ws_ap_watch(&g_srv, gone, t + 200u, 0) == 0u);
+}
+
 static void run_wait_checks(void) {
     fake_child f;
     ws_child_ops ops;
@@ -1188,6 +1239,7 @@ static void run_wait_checks(void) {
     ops.kill_group = fc_kill;
     ops.sleep_ms = fc_sleep;
     ops.read_rc = fc_read_rc;
+    ops.stop = 0;
     ops.now_ms = 0;
     ws_memset(&f, 0, sizeof(f));
     ops.ctx = &f;
@@ -1221,6 +1273,14 @@ static void run_wait_checks(void) {
     f.exit_after = 1; f.reaped_elsewhere = 1;
     chk("wait_echild_no_rc_file_unknown", ws_wait_bounded(&ops, 42, 1000, 20, &err) == WS_WAIT_LOST &&
                                           err == -10 && !f.killed && f.slept_ms <= 1000u);
+    /* OFF during a worker wait: stop() kills the group and returns at once. */
+    ws_memset(&f, 0, sizeof(f));
+    ops.stop = fc_stop;
+    g_stop_after = 3;
+    chk("wait_stop_gives_up_at_once", ws_wait_bounded(&ops, 42, 30000, 20, 0) == WS_WAIT_STOPPED &&
+                                      f.killed && f.slept_ms == 40u);
+    ops.stop = 0;
+    g_stop_after = 0;
 
     /* OFF waits for the worker by the clock: 4 s, not 4000 sleeps of 10 ms. */
     {
@@ -2257,6 +2317,7 @@ int ws_run_checks(void) {
     run_cfg_checks();
     run_status_progress_checks();
     run_wait_checks();
+    run_ap_watch_checks();
     run_log_checks();
     run_client_gone_checks();
     run_req_log_checks();

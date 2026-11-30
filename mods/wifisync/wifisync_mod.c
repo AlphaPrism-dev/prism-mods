@@ -262,14 +262,25 @@ static int ml_clone(void (*fn)(void), uint32_t stack_top) {
 
 /* ---- clock/log ---------------------------------------------------------- */
 
-static uint32_t platform_now(void) {
+static uint32_t clock_ms(int id, int *err) {
     struct timespec_ ts;
-    register int r0 __asm__("r0") = 1;   /* CLOCK_MONOTONIC */
+    register int r0 __asm__("r0") = id;
     register int r1 __asm__("r1") = (int)&ts;
     register int r7 __asm__("r7") = SYS_clock_gettime;
     __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r7) : "memory");
+    if (err) *err = r0;
     if (r0 != 0) return 0;
     return (uint32_t)((uint32_t)ts.tv_sec * 1000u + (uint32_t)(ts.tv_nsec / 1000000));
+}
+
+static uint32_t platform_now(void) { return clock_ms(1 /*CLOCK_MONOTONIC*/, 0); }
+
+/* Time that keeps running while the camera sleeps, unlike CLOCK_MONOTONIC:
+ * CLOCK_BOOTTIME, or CLOCK_REALTIME on a kernel without it. */
+static uint32_t platform_sleep_clock_ms(void) {
+    int err = 0;
+    uint32_t t = clock_ms(7 /*CLOCK_BOOTTIME*/, &err);
+    return err ? clock_ms(0 /*CLOCK_REALTIME*/, 0) : t;
 }
 
 static uint32_t platform_now_cb(void *ctx) { (void)ctx; return platform_now(); }
@@ -362,6 +373,7 @@ struct ws_mod_state {
     uint32_t   last_cap_seen;
     uint32_t   last_cap_event_ms;
     uint32_t   rediscover_pending;
+    uint32_t   worker_tid;
 };
 
 #define WS_STATE ((struct ws_mod_state *)__smod_bss)
@@ -704,14 +716,29 @@ static void child_kill_group(void *ctx, int pid) {
 
 static void child_sleep_ms(void *ctx, uint32_t ms) { (void)ctx; delay_ms(ms); }
 
-#define AP_RC_PATH "/tmp_bt/wifisync/ap.rc"
+/* One result file per action (/tmp_bt/wifisync/ap.<action>.rc), so a call
+ * from the menu thread and one from the worker never share it. */
+static void ap_rc_path(char *out, uint32_t cap, const char *action) {
+    const char *pre = "/tmp_bt/wifisync/ap.", *suf = ".rc";
+    uint32_t i = 0;
+    while (*pre && i + 1u < cap) out[i++] = *pre++;
+    while (*action && i + 1u < cap) out[i++] = *action++;
+    while (*suf && i + 1u < cap) out[i++] = *suf++;
+    out[i] = 0;
+}
+
+/* The worker gives up an ap.sh wait at once when OFF is requested; the menu
+ * thread (ON/OFF themselves) never does. */
+static int child_stop(void *ctx) {
+    (void)ctx;
+    return WS_STATE->stop_flag && sc3(224 /*SYS_gettid*/, 0, 0, 0) == (int)WS_STATE->worker_tid;
+}
 
 /* The wrapper writes "<rc>\n" with a shell builtin; only a complete line counts. */
 static int child_read_rc(void *ctx, uint32_t *rc) {
     char buf[8];
     uint32_t n = 0, v = 0;
-    (void)ctx;
-    if (read_file(AP_RC_PATH, buf, sizeof(buf), &n) != 0 || n < 2u || buf[n - 1u] != '\n') return 0;
+    if (read_file((const char *)ctx, buf, sizeof(buf), &n) != 0 || n < 2u || buf[n - 1u] != '\n') return 0;
     if (ws_parse_u32(buf, &v) != 0 || v > 255u) return 0;
     *rc = v;
     return 1;
@@ -733,16 +760,18 @@ static int run_ap(const char *action) {
     ws_child_ops ops;
     int pid, wait_err = 0;
     uint32_t rc;
-    /* Run ap.sh through a wrapper that leaves its exit code in AP_RC_PATH:
+    char rc_path[48];
+    /* Run ap.sh through a wrapper that leaves its exit code in ap.<action>.rc:
      * im.elf's SIGCHLD handler may reap the child before wait4 sees it.
      * Builtins only (echo, exit): this BusyBox lacks some applets. */
     argv[0] = "/bin/sh";
     argv[1] = "-c";
-    argv[2] = "/bin/sh /tmp_bt/wifisync/ap.sh \"$1\"; r=$?; echo $r > " AP_RC_PATH "; exit $r";
+    argv[2] = "/bin/sh /tmp_bt/wifisync/ap.sh \"$1\"; r=$?; echo $r > /tmp_bt/wifisync/ap.$1.rc; exit $r";
     argv[3] = "sh";
     argv[4] = action;
     argv[5] = 0;
-    (void)sc3(SYS_unlink, (int)AP_RC_PATH, 0, 0);
+    ap_rc_path(rc_path, sizeof(rc_path), action);
+    (void)sc3(SYS_unlink, (int)rc_path, 0, 0);
     envp[0] = env0;
     envp[1] = 0;
     {
@@ -770,14 +799,16 @@ static int run_ap(const char *action) {
         WS_STATE->srv.ap_rc = 255u;
         return -1;
     }
-    ops.ctx = 0;
+    ops.ctx = rc_path;
     ops.poll_exit = child_poll_exit;
     ops.kill_group = child_kill_group;
     ops.sleep_ms = child_sleep_ms;
     ops.read_rc = child_read_rc;
+    ops.stop = child_stop;
     ops.now_ms = platform_now_cb;            /* the cap is time, whatever a sleep lasts */
     rc = ws_wait_bounded(&ops, pid, ap_cap_ms(action), 20u, &wait_err);
     WS_STATE->srv.ap_rc = rc;
+    if (rc == WS_WAIT_STOPPED) platform_log("ap_stopped", 0);
     if (wait_err) platform_log("ap_wait_err", (uint32_t)(-wait_err));   /* 10 = ECHILD */
     if (rc == WS_WAIT_TIMED_OUT) platform_log("ap_timeout", ap_cap_ms(action));
     if (rc == WS_WAIT_LOST) platform_log("ap_rc_unknown", 0);
@@ -820,10 +851,30 @@ static int gpio_power_off_safe(void) {
     return gpio_mode(GPIO_MODE_OUT_LOW);
 }
 
-static int platform_set_power(void *ctx, uint32_t state) {
+/* Cold start: reset pulse only when SDIO modules are unloaded, then ap.sh up.
+ * Returns ap.sh's code, or 254 when the WLAN chip could not be powered. */
+static int ap_cold_start(void) {
     int rc;
+    if (wlan_mods_loaded()) {
+        platform_log("wlan_mods_present", 1);
+        rc = gpio_mode(GPIO_MODE_OUT_HIGH);
+    } else {
+        rc = gpio_mode(GPIO_MODE_OUT_LOW);
+        if (rc == 0) { delay_ms(15); rc = gpio_mode(GPIO_MODE_OUT_HIGH); }
+    }
+    platform_log("wlan_power_on", (uint32_t)(rc == 0));
+    if (rc != 0) return 254;
+    delay_ms(150);
+    rc = run_ap("up");
+    if (rc == 0) WS_STATE->ap_up = 1;
+    WS_STATE->srv.ap_up = WS_STATE->ap_up;
+    return rc;
+}
+
+static int platform_set_power(void *ctx, uint32_t state) {
     (void)ctx;
     if (state == WS_POWER_OFF) {
+        ws_ap_watch_reset(&WS_STATE->srv);     /* the next ON starts the AP at once */
         (void)run_ap("down");
         WS_STATE->ap_up = 0;
         WS_STATE->srv.ap_up = 0;
@@ -832,6 +883,7 @@ static int platform_set_power(void *ctx, uint32_t state) {
     }
     if (state == WS_POWER_STANDBY) {
         if (WS_STATE->standby_deep) {
+            ws_ap_watch_reset(&WS_STATE->srv); /* so does the wake from deep standby */
             (void)run_ap("down");
             WS_STATE->ap_up = 0;
             WS_STATE->srv.ap_up = 0;
@@ -846,21 +898,10 @@ static int platform_set_power(void *ctx, uint32_t state) {
         (void)run_ap("active");
         return 0;
     }
-    /* Cold start: reset pulse only when SDIO modules are unloaded. */
-    if (wlan_mods_loaded()) {
-        platform_log("wlan_mods_present", 1);
-        rc = gpio_mode(GPIO_MODE_OUT_HIGH);
-    } else {
-        rc = gpio_mode(GPIO_MODE_OUT_LOW);
-        if (rc == 0) { delay_ms(15); rc = gpio_mode(GPIO_MODE_OUT_HIGH); }
-    }
-    platform_log("wlan_power_on", (uint32_t)(rc == 0));
-    if (rc != 0) return -1;
-    delay_ms(150);
-    rc = run_ap("up");
-    if (rc == 0) WS_STATE->ap_up = 1;
-    WS_STATE->srv.ap_up = WS_STATE->ap_up;
-    return rc;
+    /* The AP was lost: the worker's paced recovery owns the retries, so a
+     * capture does not restart it outside the backoff. */
+    if (WS_STATE->srv.ap_attempts) return 0;
+    return ap_cold_start();
 }
 
 /* ---------------------------------------------------------------- server */
@@ -1275,12 +1316,47 @@ static uint32_t ap_health_bits(void) {
     if (read_file("/sys/class/net/wlan0/operstate", buf, sizeof(buf), &n) == 0) {
         bits |= 1u;
         if (n >= 2u && buf[0] == 'u' && buf[1] == 'p') bits |= 2u;
+        if (n >= 4u && buf[0] == 'd' && buf[1] == 'o' && buf[2] == 'w' && buf[3] == 'n') bits |= 16u;
     }
     if (module_listed("bcmdhd ")) bits |= 4u;
     if (read_file("/tmp_bt/wifisync/wpa.pid", buf, sizeof(buf), &n) == 0 &&
         ws_parse_u32(buf, &pid) == 0 && pid > 1u && sc3(SYS_kill, (int)pid, 0, 0) == 0)
         bits |= 8u;
     return bits;
+}
+
+/* bcmdhd loaded but not by ap.sh (no owned file): Sony's own Wi-Fi holds the chip. */
+static int sony_wifi_holds_chip(void) {
+    int fd;
+    if (!(WS_STATE->srv.ap_health & 4u)) return 0;
+    fd = ml_open("/tmp_bt/wifisync/owned", O_RDONLY);
+    if (fd < 0) return 1;
+    ml_close(fd);
+    return 0;
+}
+
+/* Bring a lost AP back, from the worker only: bounded down, then the same
+ * cold start as ON (WL_REG_ON pulse when the modules are gone, then up).
+ * Every ap.sh wait gives up at once when OFF is requested. */
+static void ap_recover(void) {
+    int rc;
+    platform_log("ap_recover_start", WS_STATE->srv.ap_attempts);
+    if (sony_wifi_holds_chip()) {
+        rc = 3;                 /* leave it alone: ap.sh up would refuse with 3 too */
+        platform_log("ap_recover_busy", 3);
+    } else {
+        (void)run_ap("down");
+        WS_STATE->ap_up = 0;
+        WS_STATE->srv.ap_up = 0;
+        rc = WS_STATE->stop_flag ? (int)WS_WAIT_STOPPED : ap_cold_start();
+        if (rc == 0) {          /* back at full power: the idle timer takes it to standby */
+            WS_STATE->srv.power = WS_POWER_ACTIVE;
+            WS_STATE->srv.last_activity_ms = platform_now();
+        }
+    }
+    WS_STATE->srv.ap_recoveries++;
+    WS_STATE->srv.last_recover_rc = (uint32_t)rc;
+    platform_log("ap_recover", (uint32_t)rc);
 }
 
 /* The worker's tid in a file while it runs: Mod Loader v2 zeroes the mod
@@ -1319,7 +1395,8 @@ static void ws_worker(void) {
      * closes this one, whatever WS_STATE->listen_fd holds later. */
     int lfd = WS_STATE->listen_fd;
     uint32_t session = WS_STATE->session;
-    uint32_t last_health_ms = 0;
+    uint32_t last_health_ms = 0, last_mono = platform_now(), last_wall = platform_sleep_clock_ms();
+    WS_STATE->worker_tid = (uint32_t)sc3(224 /*SYS_gettid*/, 0, 0, 0);
     WS_STATE->worker_running = 1;
     (void)sc3(SYS_prctl, 15 /*PR_SET_NAME*/, (int)"wifisync", 0);   /* this thread only */
     worker_mark((uint32_t)sc3(224 /*SYS_gettid*/, 0, 0, 0));
@@ -1344,14 +1421,29 @@ static void ws_worker(void) {
         platform_log("worker_sched_now", WS_STATE->srv.worker_policy);
     }
     while (!WS_STATE->stop_flag && session && WS_STATE->session == session) {
-        uint32_t beat = platform_now();
+        uint32_t beat = platform_now(), wall = platform_sleep_clock_ms();
+        int woke = 0;
         WS_STATE->srv.worker_beat_ms = beat - WS_STATE->srv.start_ms;
-        if ((uint32_t)(beat - last_health_ms) >= 5000u) {      /* every 5 s, no fork */
+        /* The sleep clock ran ahead of the monotonic one: the camera slept. */
+        if (last_wall && wall && (int32_t)((wall - last_wall) - (beat - last_mono)) > 5000) {
+            woke = 1;
+            platform_log("wake_detected", (wall - last_wall) - (beat - last_mono));
+        }
+        last_mono = beat;
+        last_wall = wall;
+        if (woke || (uint32_t)(beat - last_health_ms) >= 5000u) {      /* every 5 s, no fork */
             uint32_t h = ap_health_bits();
+            uint32_t power = WS_STATE->srv.power;
             last_health_ms = beat;
             ap_logs_cap();
             if (h != WS_STATE->srv.ap_health) platform_log("ap_health", h);
             WS_STATE->srv.ap_health = h;
+            /* Only while the AP should be up: not in deep standby, not OFF. */
+            if (power == WS_POWER_ACTIVE || (power == WS_POWER_STANDBY && !WS_STATE->standby_deep)) {
+                uint32_t act = ws_ap_watch(&WS_STATE->srv, h, beat, woke);
+                if (act & WS_AP_LOST) platform_log("ap_lost", h);
+                if ((act & WS_AP_RECOVER) && !WS_STATE->stop_flag) ap_recover();
+            }
         }
         struct pollfd_ p;
         p.fd = lfd;
