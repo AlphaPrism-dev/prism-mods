@@ -120,6 +120,10 @@ typedef struct ws_conn {
      * maintenance loop (scan, CRC step, power tick) while a client waits.
      * This keeps the long poll single-threaded and race-free. */
     void (*idle)(void *ctx);
+    /* Optional: non-zero when the peer is gone (a poll that does not wait
+     * sees POLLHUP, POLLERR or POLLRDHUP). Long file loops check it between
+     * reads and stop at once. May be NULL. */
+    int (*gone)(void *ctx);
 } ws_conn;
 
 /* Clock, logging and AP control callbacks supplied by the adapter. */
@@ -215,6 +219,13 @@ typedef struct ws_server {
     const char *last_ap_action;      /* "up", "down", "standby", "active" or 0 */
     uint32_t    last_ap_ms;          /* uptime ms when that ap.sh call started */
     uint32_t    worker_beat_ms;      /* uptime ms of the worker's last loop pass */
+    /* Set by the adapter when the worker starts: the scheduling class it
+     * inherited from the menu thread, and the class it runs in after leaving
+     * it (0 = SCHED_OTHER). */
+    uint32_t    worker_policy_was;
+    uint32_t    worker_prio_was;
+    uint32_t    worker_policy;
+    uint32_t    client_gone;         /* long loops stopped because the client left or OFF came */
     uint32_t    log_head;            /* lines ever pushed; the ring keeps the last WS_LOG_LINES */
     struct {
         uint32_t ms;

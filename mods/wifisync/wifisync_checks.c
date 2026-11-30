@@ -223,9 +223,21 @@ typedef struct fake_conn {
     uint32_t wait_limit;
     int   wait_wakes;
     int   overflow;
+    uint32_t gone_at_read;           /* the client is gone once g_fs.reads reaches it (0 = never) */
 } fake_conn;
 
 static fake_conn g_conn;
+static uint32_t g_stop_at_read;      /* should_stop() once g_fs.reads reaches it (0 = never) */
+
+static int fc_gone(void *ctx) {
+    fake_conn *c = (fake_conn *)ctx;
+    return (c->gone_at_read && g_fs.reads >= c->gone_at_read) ? 1 : 0;
+}
+
+static int fake_should_stop(void *ctx) {
+    (void)ctx;
+    return (g_stop_at_read && g_fs.reads >= g_stop_at_read) ? 1 : 0;
+}
 
 static int fc_recv(void *ctx, void *buf, uint32_t len) {
     fake_conn *c = (fake_conn *)ctx;
@@ -272,6 +284,7 @@ static ws_conn conn_ops(fake_conn *c) {
     k.send = fc_send;
     k.wait = fc_wait;
     k.idle = 0;
+    k.gone = fc_gone;
     return k;
 }
 
@@ -357,6 +370,8 @@ static void reset_all(void) {
     fs.ctx = &g_fs; fs.stat = fs_stat; fs.open = fs_open; fs.read = fs_read; fs.close = fs_close;
     ws_memset(&plat, 0, sizeof(plat));
     plat.ctx = &g_fs; plat.now_ms = now_ms; plat.log = plog; plat.set_power = set_power;
+    plat.should_stop = fake_should_stop;
+    g_stop_at_read = 0;
     plat.yield = fake_yield;
     ws_init(&g_srv, &cfg, &fs, &plat, g_io, sizeof(g_io));
     ws_memcpy(g_srv.fw, "test-1", 7);
@@ -1350,6 +1365,68 @@ static void run_log_checks(void) {
     chk("log_text_plain", contains(g_conn.resp, "Content-Type: text/plain"));
 }
 
+
+/* A client that leaves mid-transfer: every long file loop (stream, Range
+ * skip, CRC pass) stops within one read, sends nothing more and keeps the
+ * queue as it was. 200,000 bytes with a 4 KiB buffer = 49 reads. */
+static void serve_with_gone(const char *req, uint32_t gone_after) {
+    ws_conn k;
+    conn_init(&g_conn, &g_srv, req);
+    g_conn.gone_at_read = g_fs.reads + gone_after;
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+}
+
+static void run_client_gone_checks(void) {
+    uint32_t r0, gone0, sent0;
+    reset_all();
+    fake_put(1, WS_EXT_ARW, 200000);
+    ws_scan(&g_srv);
+    r0 = g_fs.reads;
+    serve_with_gone("GET /file/1 HTTP/1.1\r\n\r\n", 10);
+    chk("gone_mid_stream_stops", g_fs.reads - r0 == 10u && g_srv.client_gone == 1u &&
+                                 g_srv.files_served == 0u && g_srv.q.slot[0].crc_state != WS_CRC_KNOWN);
+    /* Range with the CRC unknown: the stop lands in whichever long loop runs
+     * (the whole-file CRC pass first on builds that still have it). */
+    r0 = g_fs.reads;
+    gone0 = g_srv.client_gone;
+    serve_with_gone("GET /file/1 HTTP/1.1\r\nRange: bytes=150000-\r\n\r\n", 5);
+    chk("gone_range_crc_unknown_stops", g_fs.reads - r0 == 5u && g_srv.client_gone == gone0 + 1u &&
+                                        !contains(g_conn.resp, "503"));
+    /* CRC known: the skip itself stops. */
+    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
+    { ws_conn k = conn_ops(&g_conn); (void)ws_http_serve(&g_srv, &k); }
+    chk("gone_setup_crc_known", g_srv.q.slot[0].crc_state == WS_CRC_KNOWN);
+    r0 = g_fs.reads;
+    gone0 = g_srv.client_gone;
+    sent0 = g_srv.bytes_sent;
+    serve_with_gone("GET /file/1 HTTP/1.1\r\nRange: bytes=150000-\r\n\r\n", 5);
+    chk("gone_mid_skip_stops", g_fs.reads - r0 == 5u && g_srv.client_gone == gone0 + 1u &&
+                               g_srv.bytes_sent == sent0);
+    /* OFF while streaming: should_stop ends the loop the same way. */
+    r0 = g_fs.reads;
+    g_stop_at_read = r0 + 7u;
+    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
+    { ws_conn k = conn_ops(&g_conn); (void)ws_http_serve(&g_srv, &k); }
+    chk("stop_mid_stream_stops", g_fs.reads - r0 == 7u);
+    g_stop_at_read = 0;
+    /* A client that stays gets the whole file. */
+    r0 = g_fs.reads;
+    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
+    { ws_conn k = conn_ops(&g_conn); (void)ws_http_serve(&g_srv, &k); }
+    chk("stay_whole_file", g_fs.reads - r0 >= 49u && resp_content_length(g_conn.resp) == 200000u);
+    /* /status reports the worker's scheduling class and the stops. */
+    g_srv.worker_policy_was = 1u;
+    g_srv.worker_prio_was = 50u;
+    g_srv.worker_policy = 0u;
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    { ws_conn k = conn_ops(&g_conn); (void)ws_http_serve(&g_srv, &k); }
+    chk("status_worker_sched", contains(g_conn.resp, "\"worker_policy\":0,") &&
+                               contains(g_conn.resp, "\"worker_policy_was\":1,") &&
+                               contains(g_conn.resp, "\"worker_prio_was\":50,") &&
+                               contains(g_conn.resp, "\"client_gone\":4"));
+}
+
 /* Folder listing: fake DCIM with named folders holding DSC0<lo..hi>.JPG. */
 typedef struct fake_dcim {
     const char *folder;              /* "A:/DCIM/102MSDCF" holds photos lo..hi */
@@ -2132,6 +2209,7 @@ int ws_run_checks(void) {
     run_status_progress_checks();
     run_wait_checks();
     run_log_checks();
+    run_client_gone_checks();
     run_status_widest_checks();
     run_request_deadline_checks();
     run_zeroed_state_checks();

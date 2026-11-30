@@ -69,6 +69,9 @@
 #define SYS_kill        37
 #define SYS_setpgid     57
 #define SYS_sched_setscheduler 156
+#define SYS_sched_getscheduler 157
+#define SYS_sched_getparam     155
+#define SYS_setpriority 97
 #define SYS_lseek       19
 #define SYS_ioctl       54
 #define SYS_chmod       15
@@ -1157,6 +1160,16 @@ static int sock_send(void *ctx, const void *buf, uint32_t len) {
     return 0;
 }
 
+/* ws_conn.gone: the client hung up (a poll that does not wait). */
+static int sock_gone(void *ctx) {
+    struct pollfd_ p;
+    p.fd = (int)(uint32_t)ctx;
+    p.events = (short)0x2000;          /* POLLRDHUP */
+    p.revents = 0;
+    if (sc3(SYS_poll, (int)&p, 1, 0) <= 0) return 0;
+    return (p.revents & (0x0008 /*POLLERR*/ | 0x0010 /*POLLHUP*/ | 0x0020 /*POLLNVAL*/ | 0x2000)) ? 1 : 0;
+}
+
 static int sock_wait(void *ctx, uint32_t timeout_ms) {
     struct pollfd_ p;
     p.fd = (int)(uint32_t)ctx;
@@ -1293,6 +1306,25 @@ static void ws_worker(void) {
     (void)sc3(SYS_prctl, 15 /*PR_SET_NAME*/, (int)"wifisync", 0);   /* this thread only */
     worker_mark((uint32_t)sc3(224 /*SYS_gettid*/, 0, 0, 0));
     platform_log("worker_start", 0);
+    {
+        /* The worker is cloned from the camera's menu thread and inherits its
+         * scheduling class. A real-time worker doing long Fsys reads can
+         * starve the Wi-Fi driver's threads (bcmdhd SDIO/DPC). Record the
+         * inherited class first, then run as a normal task (SCHED_OTHER,
+         * nice 0), as the ap.sh child already does. */
+        int prm = 0;                                    /* struct sched_param */
+        int pol = sc3(SYS_sched_getscheduler, 0, 0, 0);
+        (void)sc3(SYS_sched_getparam, 0, (int)&prm, 0);
+        WS_STATE->srv.worker_policy_was = (uint32_t)pol;
+        WS_STATE->srv.worker_prio_was = (uint32_t)prm;
+        platform_log("worker_sched", (uint32_t)pol);
+        platform_log("worker_sched_prio", (uint32_t)prm);
+        prm = 0;
+        (void)sc3(SYS_sched_setscheduler, 0, 0 /* SCHED_OTHER */, (int)&prm);
+        (void)sc3(SYS_setpriority, 0 /* PRIO_PROCESS: this thread */, 0, 0);
+        WS_STATE->srv.worker_policy = (uint32_t)sc3(SYS_sched_getscheduler, 0, 0, 0);
+        platform_log("worker_sched_now", WS_STATE->srv.worker_policy);
+    }
     while (!WS_STATE->stop_flag && session && WS_STATE->session == session) {
         uint32_t beat = platform_now();
         WS_STATE->srv.worker_beat_ms = beat - WS_STATE->srv.start_ms;
@@ -1335,6 +1367,7 @@ static void ws_worker(void) {
                 k.send = sock_send;
                 k.wait = sock_wait;
                 k.idle = sock_idle;
+                k.gone = sock_gone;
                 (void)ws_http_serve(&WS_STATE->srv, &k);
                 ml_close(fd);
             }

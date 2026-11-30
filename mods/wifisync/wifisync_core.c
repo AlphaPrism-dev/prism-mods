@@ -788,7 +788,17 @@ static void pace(ws_server *s, uint32_t n) {
     pace_start(s);
 }
 
-static int compute_entry_crc(ws_server *s, ws_entry *e) {
+/* A long file loop stops at once when the client is gone or the adapter
+ * wants to stop (OFF): checked between reads, so it costs at most one read. */
+#define WS_STOPPED (-9)
+static int must_stop(ws_server *s, ws_conn *c) {
+    if (cb_stop(s)) return 1;
+    if (c && c->gone && c->gone(c->ctx)) return 1;
+    return 0;
+}
+
+/* c: the connection the CRC is computed for (its client may leave), or NULL. */
+static int compute_entry_crc(ws_server *s, ws_entry *e, ws_conn *c) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
     char path[WS_PATH_MAX];
     void *h = 0;
@@ -800,6 +810,7 @@ static int compute_entry_crc(ws_server *s, ws_entry *e) {
     pace_start(s);
     while (left) {
         uint32_t want = (left > s->io_cap) ? s->io_cap : left;
+        if (must_stop(s, c)) { fs_close_(s, h); s->client_gone++; return WS_STOPPED; }
         n = fs_read_(s, h, io, want);
         if (n <= 0) { fs_close_(s, h); return -3; }
         crc = ws_crc32_update(s, crc, io, (uint32_t)n);
@@ -817,7 +828,7 @@ int ws_crc_step(ws_server *s) {
     for (seq = s->q.ack + 1u; seq <= s->q.head; seq++) {
         ws_entry *e = &s->q.slot[ws_slot_of(s, seq)];
         if (e->seq != seq || e->done || e->crc_state != WS_CRC_PENDING) continue;
-        if (compute_entry_crc(s, e) != 0) {
+        if (compute_entry_crc(s, e, 0) != 0) {
             e->crc_state = WS_CRC_NONE;
             s->errors++;
             cb_log(s, "crc_read_failed", seq);
@@ -1048,6 +1059,14 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->last_ap_ms);
     buf_puts(w, ",\"worker_beat_ms\":");
     buf_putu(w, s->worker_beat_ms);
+    buf_puts(w, ",\"worker_policy\":");        /* additive: 0 = SCHED_OTHER */
+    buf_putu(w, s->worker_policy);
+    buf_puts(w, ",\"worker_policy_was\":");
+    buf_putu(w, s->worker_policy_was);
+    buf_puts(w, ",\"worker_prio_was\":");
+    buf_putu(w, s->worker_prio_was);
+    buf_puts(w, ",\"client_gone\":");
+    buf_putu(w, s->client_gone);
     /* Additive: acks are per file, so a client may download out of order.
      * acked_ahead records sit above the watermark and still hold ring slots;
      * ring_free is what the scan can queue before the oldest pending record
@@ -1194,11 +1213,13 @@ static uint32_t now_ms(const ws_server *s) {
 /* Read and drop `count` bytes (Fsys has no qualified seek). When `crc` is
  * not NULL the dropped bytes go into the running CRC, so a resumed transfer
  * reads its prefix once, for both the skip and the CRC. */
-static int skip_bytes(ws_server *s, void *h, uint32_t count, uint32_t *crc) {
+static int skip_bytes(ws_server *s, ws_conn *c, void *h, uint32_t count, uint32_t *crc) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
     while (count) {
         uint32_t want = (count > s->io_cap) ? s->io_cap : count;
-        int n = fs_read_(s, h, io, want);
+        int n;
+        if (must_stop(s, c)) { s->client_gone++; return WS_STOPPED; }
+        n = fs_read_(s, h, io, want);
         if (n <= 0) return -1;
         if (crc) *crc = ws_crc32_update(s, *crc, io, (uint32_t)n);
         count -= (uint32_t)n;
@@ -1301,11 +1322,12 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
         }
         if (start) {
             uint32_t k0 = now_ms(s);
-            int rc = skip_bytes(s, h, start, stream_crc ? &crc_acc : 0);
+            int rc = skip_bytes(s, c, h, start, stream_crc ? &crc_acc : 0);
             s->xfer_skip_ms += now_ms(s) - k0;
             if (rc != 0) {
                 fs_close_(s, h);
-                s->errors++;
+                if (rc == WS_STOPPED) log_http(s, "client_gone", seq);
+                else s->errors++;
                 return -1;
             }
         }
@@ -1314,6 +1336,12 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
             while (left) {
                 uint32_t want = (left > s->io_cap) ? s->io_cap : left;
                 uint32_t p0 = cb_now(s);
+                if (must_stop(s, c)) {
+                    fs_close_(s, h);
+                    s->client_gone++;
+                    log_http(s, "client_gone", seq);
+                    return -1;
+                }
                 n = fs_read_(s, h, io, want);
                 {
                     uint32_t p1 = cb_now(s);
@@ -1542,6 +1570,7 @@ static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
         return send_error(c, 500, "Internal Server Error", "{\"error\":\"path\"}");
     size = e->size;
     if (fs_stat_(s, path, &st_size, &st_mtime) == 0) size = st_size;   /* bounds every offset */
+    pace_start(s);
     if (fs_open_(s, path, &h) != 0) {
         s->errors++;
         log_http(s, "preview_open_fail", seq);
@@ -1567,7 +1596,7 @@ static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
     }
     /* Bring the first bytes of the JPEG to the start of the buffer. */
     if (loc.offset >= got) {
-        if (loc.offset > got && skip_bytes(s, h, loc.offset - got, 0) != 0) goto read_failed;
+        if (loc.offset > got && skip_bytes(s, c, h, loc.offset - got, 0) != 0) goto read_failed;
         buffered = 0;
     } else {
         buffered = got - loc.offset;
@@ -1600,6 +1629,7 @@ static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
     }
     left = loc.length - buffered;
     while (left) {
+        if (must_stop(s, c)) { fs_close_(s, h); s->client_gone++; return -1; }
         want = (left > s->io_cap) ? s->io_cap : left;
         n = fs_read_(s, h, io, want);
         if (n <= 0) {                       /* headers are out: only the close can signal it */
@@ -1726,8 +1756,9 @@ static int handle_ack(ws_server *s, ws_conn *c, uint32_t seq, const char *body, 
      * compute it now (one read of the file) so a mismatch is still caught. */
     if (has_crc && e->crc_state != WS_CRC_KNOWN) {
         uint32_t c0 = now_ms(s);
-        int rc = compute_entry_crc(s, e);
+        int rc = compute_entry_crc(s, e, c);
         s->xfer_precrc_ms += now_ms(s) - c0;
+        if (rc == WS_STOPPED) { log_http(s, "client_gone", seq); return -1; }
         if (rc != 0) {
             e->crc_state = WS_CRC_PENDING;
             s->errors++;
