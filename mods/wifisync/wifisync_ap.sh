@@ -30,19 +30,18 @@ ours() {
   read -r comm 2>/dev/null < "$PROC/$pid/comm" || return 1
   [ "$comm" = "$2" ]
 }
-kill_pidfile() {
-  if ours "$1" "$2"; then
-    kill "$pid" 2>/dev/null
-    sleep 1
-    ours "$1" "$2" && kill -9 "$pid" 2>/dev/null
-  fi
-  rm -f "$1"
-}
 # Only the daemons this script started (their pidfiles in $DIR): Sony's own
-# wpa_supplicant and dhcpd are never ours to stop.
+# wpa_supplicant and dhcpd are never ours to stop. SIGTERM to both, one
+# pause for both (it is on the camera's menu thread at OFF), then SIGKILL to
+# any still there.
 stop_user() {
-  kill_pidfile "$DIR/dhcpd.pid" dhcpd
-  kill_pidfile "$DIR/wpa.pid" wpa_supplicant
+  t=0
+  ours "$DIR/dhcpd.pid" dhcpd && { kill "$pid" 2>/dev/null; t=1; }
+  ours "$DIR/wpa.pid" wpa_supplicant && { kill "$pid" 2>/dev/null; t=1; }
+  [ "$t" = 1 ] && sleep 1
+  ours "$DIR/dhcpd.pid" dhcpd && kill -9 "$pid" 2>/dev/null
+  ours "$DIR/wpa.pid" wpa_supplicant && kill -9 "$pid" 2>/dev/null
+  rm -f "$DIR/dhcpd.pid" "$DIR/wpa.pid"
   ifconfig "$IFACE" down 2>/dev/null
 }
 # Sony's own Wi-Fi holds the chip: bcmdhd is loaded and ap.sh did not load it.
