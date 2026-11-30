@@ -802,6 +802,7 @@ static int must_stop(ws_server *s, ws_conn *c) {
 /* c: the connection the CRC is computed for (its client may leave), or NULL. */
 static int compute_entry_crc(ws_server *s, ws_entry *e, ws_conn *c) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
+    uint32_t io_cap = WS_ONCE(s->io_cap);
     char path[WS_PATH_MAX];
     void *h = 0;
     uint32_t crc = 0xFFFFFFFFu;
@@ -811,7 +812,7 @@ static int compute_entry_crc(ws_server *s, ws_entry *e, ws_conn *c) {
     if (fs_open_(s, path, &h) != 0) return -2;
     pace_start(s);
     while (left) {
-        uint32_t want = (left > s->io_cap) ? s->io_cap : left;
+        uint32_t want = (left > io_cap) ? io_cap : left;
         if (must_stop(s, c)) { fs_close_(s, h); s->client_gone++; return WS_STOPPED; }
         n = fs_read_(s, h, io, want);
         if (n <= 0) { fs_close_(s, h); return -3; }
@@ -1233,8 +1234,9 @@ static uint32_t now_ms(const ws_server *s) {
  * reads its prefix once, for both the skip and the CRC. */
 static int skip_bytes(ws_server *s, ws_conn *c, void *h, uint32_t count, uint32_t *crc) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
+    uint32_t io_cap = WS_ONCE(s->io_cap);
     while (count) {
-        uint32_t want = (count > s->io_cap) ? s->io_cap : count;
+        uint32_t want = (count > io_cap) ? io_cap : count;
         int n;
         if (must_stop(s, c)) { s->client_gone++; return WS_STOPPED; }
         n = fs_read_(s, h, io, want);
@@ -1250,6 +1252,7 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
                       uint8_t have_range, uint32_t range_start, uint32_t range_end,
                       uint8_t have_end) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
+    uint32_t io_cap = WS_ONCE(s->io_cap);
     int32_t idx = ws_queue_find(s, seq);
     ws_entry *e;
     char path[WS_PATH_MAX];
@@ -1352,7 +1355,7 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
         {
             uint32_t left = end - start;
             while (left) {
-                uint32_t want = (left > s->io_cap) ? s->io_cap : left;
+                uint32_t want = (left > io_cap) ? io_cap : left;
                 uint32_t p0 = cb_now(s);
                 if (must_stop(s, c)) {
                     fs_close_(s, h);
@@ -1571,6 +1574,7 @@ static int send_preview_error(ws_conn *c, int rc) {
  * pass, so every refusal is a clean JSON error. */
 static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
+    uint32_t io_cap = WS_ONCE(s->io_cap);
     int32_t idx = ws_queue_find(s, seq);
     ws_entry *e;
     char path[WS_PATH_MAX];
@@ -1595,7 +1599,7 @@ static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
         return send_error(c, 503, "Service Unavailable", "{\"error\":\"open_failed\"}");
     }
     want = size;
-    if (want > s->io_cap) want = s->io_cap;
+    if (want > io_cap) want = io_cap;
     if (want > WS_PREVIEW_HEAD) want = WS_PREVIEW_HEAD;
     while (got < want) {
         n = fs_read_(s, h, io + got, want - got);
@@ -1622,7 +1626,7 @@ static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
         for (i = 0; i < buffered; i++) io[i] = io[loc.offset + i];   /* moves down: no overlap hazard */
     }
     while (buffered < 2u) {                 /* loc.length >= WS_PREVIEW_MIN */
-        uint32_t room = s->io_cap - buffered;
+        uint32_t room = io_cap - buffered;
         if (room > loc.length - buffered) room = loc.length - buffered;
         n = fs_read_(s, h, io + buffered, room);
         if (n <= 0) goto read_failed;
@@ -1648,7 +1652,7 @@ static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
     left = loc.length - buffered;
     while (left) {
         if (must_stop(s, c)) { fs_close_(s, h); s->client_gone++; return -1; }
-        want = (left > s->io_cap) ? s->io_cap : left;
+        want = (left > io_cap) ? io_cap : left;
         n = fs_read_(s, h, io, want);
         if (n <= 0) {                       /* headers are out: only the close can signal it */
             fs_close_(s, h);
