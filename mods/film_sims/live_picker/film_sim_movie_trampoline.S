@@ -4,7 +4,10 @@
  *   70b5        push {r4, r5, r6, lr}
  *   0546        mov  r5, r0
  *   0c46        mov  r4, r1
- *   44f5a4fa    bl   0x63ad4418        (PC-relative: -0x144548)
+ *   44f5a4fa    bl   0x63ad4418        (PC-relative: -0x2bbab8 from PC 0x63d8fed0; the raw
+ *                                            imm10:imm11:0 field 0x144548 is not the offset --
+ *                                            I1/I2 sign extension is applied as in
+ *                                            build_movie_macos.sh's decoder)
  *   2846        mov  r0, r5
  * and the resume at +12 is `mov r1, r4`.
  *
