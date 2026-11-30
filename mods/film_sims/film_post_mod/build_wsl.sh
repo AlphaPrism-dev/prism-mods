@@ -5,6 +5,9 @@ set -euo pipefail
 #
 # Usage:
 #   bash mods/film_sims/film_post_mod/build_wsl.sh [out_dir] [--target ilce_6400|ilce_6400a|ilce_6400_8257|ilce_6400_8257_qemu]
+# Without the WSL arm-linux-gnueabi toolchain (macOS), build_macos.sh produces the same ilce_6400_8257 /
+# ilce_6400_8257_qemu mods with Homebrew llvm@22 + lld@22 (same sources and pack arguments; a clang build,
+# so not byte-identical to this gcc build; reproducible against its own earlier builds, E9277).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"

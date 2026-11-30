@@ -24,9 +24,11 @@
 /* ILCE-6400 retail updater 8.2.5.7 (`av-cam.bin` 90d515cf...): every address below belongs to that
  * image. Movie record 31 S-Log3 EC at 0x03e3c9d8 was read from the packaged image ([0x1500, 0x2100,
  * 0x29c0, 0x3040, ...]); 0x0442d8b8 / 0x04490025 are the 8.2.5.7 CC tuning and RefAdr[0] words.
- * B8 (`COLOR_PA`) is mapped on 8.2.5.7 at 0x0442e8f8 (E0802), but this build still carries no
- * COLOR_PA because make_data.py pins the captured 8.2.6.0 tables (see README) and the color swap
- * stays compiled out rather than mixing data from two builds. */
+ * B8 (`COLOR_PA`) is mapped on 8.2.5.7 at 0x0442e8f8 (E0802). make_data.py --target a6400_8257
+ * proves GAMMA_STOCK against the packaged 8.2.5.7 image (the record-31 stock EC is byte-identical
+ * to the 8.2.6.0 one, E9277 correction of the earlier "tables differ" note), but this build still
+ * carries no COLOR_PA: the color swap stays compiled out until an on-guest 8.2.5.7 swap is
+ * recorded. */
 #define GAMMA_PA     0x03e3c9d8u
 #define CC_TUNING_PA 0x0442d8b8u
 #define REFADR0_PA   0x04490025u
