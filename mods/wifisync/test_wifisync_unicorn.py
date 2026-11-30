@@ -16,9 +16,10 @@ Three receipts in one run:
    (computed from sizeof(struct ws_mod_state), code + bss within the loader's
    1 MiB), the camera profile table compiled into the mod byte for byte equal
    to `tools/research/wifisync_camera_header.py`'s, one capture trampoline per
-   profile (replaying the 12 bytes, its literal word, its RLC1 resume word
-   = libmpr reference base + offset + 0x0D, the only relocated words), submenu
-   table (3 items), and the Thumb lifecycle entries.
+   profile (replaying the 12 bytes, loading the literal word through its
+   address = libmpr reference base + offset + 0x10C, its resume word = that
+   base + offset + 0x0D; these two RLC1 words per profile are the only
+   relocated ones), submenu table (3 items), and the Thumb lifecycle entries.
 
 3. **Camera profiles against firmware files.** For each profile whose files
    are at hand (`--firmware-dir DIR`, repeatable, or `WIFISYNC_FIRMWARE_DIRS`:
@@ -29,8 +30,10 @@ Three receipts in one run:
    from the libraries' size and first-4 KiB hash, `camera_code_check()` must
    accept its Fsys entries and capture site (original or our jump) and refuse
    a changed byte, and `hook_ranges_match()` must accept its im.elf section and
-   refuse a changed byte in each range. An im.elf with no profile of its own
-   reports which section the mod would use.
+   refuse a changed byte in each range. The start of that libmpr.so's
+   ConPutWriteStill then runs twice, as it is and through the mod's jump and
+   trampoline: both must reach `+0x0E` with the same registers and stack. An
+   im.elf with no profile of its own reports which section the mod would use.
 
 A profile whose files are not given is skipped, which fails the run unless
 `--allow-skip` is given; a profile that records no file hash is only noted.
@@ -295,27 +298,27 @@ def elf_bytes_at(addr: int, n: int) -> bytes:
 
 def trampolines(count: int) -> list[dict]:
     """Each capture trampoline of the mod, found through ws_capture_hooks: its address and
-    the two words its ldr r1 / ldr.w pc read."""
+    the two words its ldr r1 / ldr.w pc read (ldr r1, [pc]; ldr r1, [r1]; ldr.w pc, [pc])."""
     table = symbol("ws_capture_hooks")
     offs = struct.unpack("<%dI" % count, elf_bytes_at(table, 4 * count))
     out = []
     for i, off in enumerate(offs):
         entry = (table + off) & 0xFFFFFFFF
-        code = elf_bytes_at(entry & ~1, 0x1C)
-        lit_ins, pc_ins = struct.unpack_from("<H", code, 0x16)[0], code[0x18:0x1C]
+        code = elf_bytes_at(entry & ~1, 0x1E)
+        lit_ins, deref, pc_ins = struct.unpack_from("<H", code, 0x16)[0], code[0x18:0x1A], code[0x1A:0x1E]
         lit_at = ((entry & ~1) + 0x16 + 4 & ~3) + (lit_ins & 0xFF) * 4
         pc_imm = struct.unpack_from("<H", pc_ins, 2)[0] & 0xFFF
-        pc_at = ((entry & ~1) + 0x18 + 4 & ~3) + pc_imm
+        pc_at = ((entry & ~1) + 0x1A + 4 & ~3) + pc_imm
         out.append({"entry": entry, "sym": symbol(f"ws_capture_hook_{i}"), "code": code,
-                    "lit_ins": lit_ins, "pc_ins": pc_ins, "lit_at": lit_at, "pc_at": pc_at,
-                    "lit": struct.unpack("<I", elf_bytes_at(lit_at, 4))[0],
+                    "lit_ins": lit_ins, "deref": deref, "pc_ins": pc_ins, "lit_at": lit_at, "pc_at": pc_at,
+                    "lit_addr": struct.unpack("<I", elf_bytes_at(lit_at, 4))[0],
                     "resume": struct.unpack("<I", elf_bytes_at(pc_at, 4))[0]})
     return out
 
 
 def verify_mod() -> None:
     from tools.research.wifisync_camera_header import (
-        CON_PUT_REPLAY, load_profiles, mpr_reference, resume_word, table_bytes)
+        CON_PUT_REPLAY, literal_address, load_profiles, mpr_reference, resume_word, table_bytes)
 
     mod_path = BUILD / "WiFiSync.mod"
     check("mod_exists", mod_path.is_file(), str(mod_path))
@@ -347,23 +350,26 @@ def verify_mod() -> None:
     lib_name = blob[reloc_off + 8 + 8:reloc_off + 8 + 32].split(b"\0", 1)[0].decode()
     check("rlc1_one_library_libmpr", rlc_magic == 0x31434C52 and nlib == 1 and lib_name == "libmpr.so",
           f"{nlib} {lib_name}")
-    check("rlc1_one_word_per_profile", nrel == len(vals) and len(pack.get("reloc_words", [])) == len(vals),
+    check("rlc1_two_words_per_profile", nrel == 2 * len(vals) and len(pack.get("reloc_words", [])) == nrel,
           f"{nrel} words for {len(vals)} profiles")
     for i, (v, t) in enumerate(zip(vals, tr)):
         pid = v["id"]
         check(f"trampoline_{pid}:symbol", t["entry"] | 1 == t["sym"] | 1, f"{t['entry']:#x} {t['sym']:#x}")
         check(f"trampoline_{pid}:replays_the_12_bytes", t["code"][0x0C:0x16] == CON_PUT_REPLAY[:10]
-              and t["lit_ins"] >> 8 == 0x49, t["code"].hex())
+              and t["lit_ins"] >> 8 == 0x49 and t["deref"] == b"\x09\x68", t["code"].hex())
         check(f"trampoline_{pid}:ldr_pc_resume", t["pc_ins"][:2] == b"\xdf\xf8" and t["pc_ins"][3] == 0xF0,
               t["pc_ins"].hex())
-        check(f"trampoline_{pid}:literal_word", t["lit"] == v["literal"], f"{t['lit']:#x} != {v['literal']:#x}")
+        check(f"trampoline_{pid}:literal_address_is_site_plus_0x10c",
+              t["lit_addr"] == literal_address(v, ref_lo) == ref_lo + v["capture"][0] + 0x10C
+              and code[t["lit_at"]:t["lit_at"] + 4] == struct.pack("<I", t["lit_addr"]), hex(t["lit_addr"]))
         check(f"trampoline_{pid}:resume_is_site_plus_0x0d", t["resume"] == resume_word(v, ref_lo)
               and code[t["pc_at"]:t["pc_at"] + 4] == struct.pack("<I", ref_lo + v["capture"][0] + 0x0D),
               hex(t["resume"]))
         check(f"trampoline_{pid}:resume_relocated", t["pc_at"] in [w & 0xFFFFFF for w in rel]
               and ref_lo <= t["resume"] < ref_hi, hex(t["pc_at"]))
-        check(f"trampoline_{pid}:literal_not_relocated", t["lit_at"] not in [w & 0xFFFFFF for w in rel])
-    check_profiles_against_firmware(vals)
+        check(f"trampoline_{pid}:literal_address_relocated", t["lit_at"] in [w & 0xFFFFFF for w in rel]
+              and ref_lo <= t["lit_addr"] < ref_hi, hex(t["lit_at"]))
+    check_profiles_against_firmware(vals, list(rel), ref_lo)
     # Mod Loader v2's only size bound on an SMOD v2 file is code + bss <= 1 MiB
     # (tools/native_camera/mlv2/core.c, parse_mod; checked above), and the
     # phone's installer applies the same bound. The 64 KiB of MLV2_CORE_MAX
@@ -433,6 +439,74 @@ def run_mod_fn(name: str, args: list[int], data: list[tuple[int, bytes]]) -> int
     return uc.reg_read(UC_ARM_REG_R0)
 
 
+def relative_reloc_at(lib: bytes, va: int) -> bool:
+    """True when the library's dynamic relocations hold an R_ARM_RELATIVE for the word at va."""
+    phoff, = struct.unpack_from("<I", lib, 0x1C)
+    phentsize, phnum = struct.unpack_from("<HH", lib, 0x2A)
+    phdrs = [struct.unpack_from("<8I", lib, phoff + i * phentsize) for i in range(phnum)]
+
+    def off(addr: int) -> int:
+        return next(addr - p[2] + p[1] for p in phdrs if p[0] == 1 and p[2] <= addr < p[2] + p[4])
+
+    dyn = {}
+    for p in phdrs:
+        if p[0] == 2:
+            for tag, val in struct.iter_unpack("<II", lib[p[1]:p[1] + (p[4] & ~7)]):
+                if tag == 0:
+                    break
+                dyn.setdefault(tag, val)
+    if 17 not in dyn or 18 not in dyn:                  # DT_REL, DT_RELSZ
+        return False
+    table = off(dyn[17])
+    return any(r_off == va and r_info & 0xFF == 23      # R_ARM_RELATIVE
+               for r_off, r_info in struct.iter_unpack("<II", lib[table:table + (dyn[18] & ~7)]))
+
+
+def capture_entry_state(mpr: bytes, site: int, tramp: int | None, rel: list[int], ref_lo: int) -> dict:
+    """Registers and stack when ConPutWriteStill reaches +0x0E (the call after the 12 replaced
+    bytes and "mov r8, r5"), through its own first bytes (tramp None) or through the mod's jump
+    and that trampoline. libmpr.so's two pages are mapped at MPR_BASE as the dynamic linker
+    leaves them (the literal word plus the load base when it carries R_ARM_RELATIVE), the mod at
+    MOD_BASE with its RLC1 words moved to MPR_BASE. The mod's state (the bss the loader puts
+    after the code) is zero, so ws_hook_note() returns at once."""
+    from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R12
+    from tools.research.wifisync_camera_header import LITERAL_FROM_HOOK
+    assert UC_ARM_REG_R12 == UC_ARM_REG_R0 + 12        # r0..r12 are consecutive ids
+    uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+    segs = mod_segments()
+    page = site & ~0xFFF
+    bss = MOD_BASE + symbol("__smod_bss")
+    regions = [(MOD_BASE + v, MOD_BASE + v + m) for v, _, m in segs]
+    regions += [(bss, bss + struct_bss_bytes()), (MPR_BASE + page, MPR_BASE + page + 0x2000),
+                (0x40800000, 0x40900000), (0x40A00000, 0x40A01000)]
+    map_pages(uc, regions)
+    for v, blob, _ in segs:
+        uc.mem_write(MOD_BASE + v, blob)
+    for w in rel:                                       # what Mod Loader v2's reloc_apply does
+        at = MOD_BASE + (w & 0xFFFFFF)
+        word, = struct.unpack("<I", uc.mem_read(at, 4))
+        uc.mem_write(at, struct.pack("<I", (word + MPR_BASE - ref_lo) & 0xFFFFFFFF))
+    img = bytearray(mpr[page:page + 0x2000])
+    lit = site + LITERAL_FROM_HOOK
+    raw, = struct.unpack_from("<I", img, lit - page)
+    if relative_reloc_at(mpr, lit):
+        struct.pack_into("<I", img, lit - page, (raw + MPR_BASE) & 0xFFFFFFFF)
+    if tramp is not None:
+        img[site - page:site - page + 12] = b"\xdf\xf8\x04\xf0\x00\xbf\x00\xbf" + struct.pack("<I", tramp)
+    uc.mem_write(MPR_BASE + page, bytes(img))
+    for i in range(13):                                 # r0..r12, each its own value
+        uc.reg_write(UC_ARM_REG_R0 + i, 0x40A00100 + 0x10 * i)
+    uc.reg_write(UC_ARM_REG_SP, 0x408FF000)
+    uc.reg_write(UC_ARM_REG_LR, STOP | 1)
+    uc.emu_start((MPR_BASE + site) | 1, MPR_BASE + site + 0x0E, 0, 1000)
+    sp = uc.reg_read(UC_ARM_REG_SP)
+    state = {f"r{i}": uc.reg_read(UC_ARM_REG_R0 + i) for i in range(13)}
+    state.update(sp=sp, lr=uc.reg_read(UC_ARM_REG_LR), pc=uc.reg_read(UC_ARM_REG_PC),
+                 stack=bytes(uc.mem_read(sp, 0x408FF000 - sp)).hex(),
+                 literal=(raw + MPR_BASE) & 0xFFFFFFFF if relative_reloc_at(mpr, lit) else raw)
+    return state
+
+
 def im_loads_of(data: bytes) -> list[tuple[int, bytes, int]]:
     phoff, = struct.unpack_from("<I", data, 0x1C)
     phentsize, phnum = struct.unpack_from("<HH", data, 0x2A)
@@ -462,9 +536,10 @@ def firmware_dirs() -> list[Path]:
     return dirs
 
 
-def check_profiles_against_firmware(vals: list[dict]) -> None:
+def check_profiles_against_firmware(vals: list[dict], rel: list[int], ref_lo: int) -> None:
     """Each camera profile against its firmware files, when given, through the tool and the
-    mod's own code in Unicorn."""
+    mod's own code in Unicorn. `rel` is the package's RLC1 word list, `ref_lo` libmpr.so's
+    reference base."""
     from tools.research.wifisync_camera_header import PROFILE_BYTES
     from tools.wifisync_hook_profile import Image, firmware_files, verify, verify_camera
 
@@ -534,6 +609,13 @@ def check_profiles_against_firmware(vals: list[dict]) -> None:
             check(f"profile_{pid}:mod_refuses_a_changed_byte_in_each_fsys_entry", all(refused), str(refused))
             lit_at = site + 0x10C
             check(f"profile_{pid}:literal_is_the_file_word", struct.unpack_from("<I", mpr, lit_at)[0] == v["literal"])
+            native = capture_entry_state(mpr, site, None, rel, ref_lo)
+            hooked = capture_entry_state(mpr, site, tramp, rel, ref_lo)
+            check(f"profile_{pid}:original_code_loads_the_literal", native["pc"] == MPR_BASE + site + 0x0E
+                  and native["r1"] == native["literal"], f"pc {native['pc']:#x} r1 {native['r1']:#x}")
+            check(f"profile_{pid}:trampoline_arrives_as_the_original_code", hooked == native,
+                  ", ".join(f"{k} {native[k]:#x} != {hooked[k]:#x}" if isinstance(native[k], int)
+                            else f"{k} differs" for k in native if native[k] != hooked[k]))
         if not sec:
             note(f"profile_{pid}_suspend", "no suspend-hook section")
             continue
