@@ -755,6 +755,31 @@ int ws_run_checks(void) {
     chk("growth_updates_size", g_srv.q.head == 1u && g_srv.q.slot[0].size == 400000u);
     chk("growth_resets_crc", g_srv.q.slot[0].crc_state == WS_CRC_PENDING);
 
+    /* A photo served while the camera was still writing it is not acked with
+     * the size it was served at: the ack reads the size on the card again. */
+    reset_all();
+    fake_put(70, WS_EXT_ARW, 300000);
+    ws_scan(&g_srv);
+    {
+        ws_conn k;
+        conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
+        k = conn_ops(&g_conn);
+        (void)ws_http_serve(&g_srv, &k);
+        fake_lookup(70, WS_EXT_ARW)->size = 400000;      /* still being written */
+        conn_init(&g_conn, &g_srv,
+                  "POST /ack/1 HTTP/1.1\r\nContent-Length: 15\r\n\r\n{\"size\":300000}");
+        k = conn_ops(&g_conn);
+        chk("ack_refused_file_grew", ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, " 409 ") &&
+                                     contains(g_conn.resp, "file_changed") && g_srv.q.ack == 0u);
+        chk("ack_refused_takes_new_size", g_srv.q.slot[0].size == 400000u &&
+                                          g_srv.q.slot[0].crc_state == WS_CRC_PENDING);
+        conn_init(&g_conn, &g_srv,
+                  "POST /ack/1 HTTP/1.1\r\nContent-Length: 15\r\n\r\n{\"size\":400000}");
+        k = conn_ops(&g_conn);
+        chk("ack_settled_size_ok", ws_http_serve(&g_srv, &k) == 0 &&
+                                   contains(g_conn.resp, "\"acked\":true") && g_srv.q.ack == 1u);
+    }
+
     /* ---- HTTP ---- */
     reset_all();
     fake_put(1, WS_EXT_JPG, 5000);

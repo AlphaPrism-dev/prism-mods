@@ -299,6 +299,7 @@ def main() -> int:
         check("repeat_scan_no_duplicates", m["files"] == [], repr(m["files"]))
 
         log.flush()
+        run_growing(server_exe)
         run_cfg(server_exe)
         run_cfg_values(server_exe)
         _write_receipt(tmp, port, proc, state)
@@ -386,6 +387,41 @@ def run_cfg(server_exe: Path) -> None:
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
+
+
+def run_growing(server_exe: Path) -> None:
+    """A photo fetched while the camera is still writing it: the copy the
+    client checked is complete for the size it was served, so its size and
+    CRC agree, but the file has grown since. The ack must be refused and the
+    next /file must send the whole photo."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-grow-"))
+    card = tmp / "card"
+    card.mkdir()
+    photo = make_photo(card, 1, "JPG", 6000)
+    port = free_port()
+    with open(OUT / "server-grow.log", "w", encoding="utf-8") as log:
+        proc = subprocess.Popen([str(server_exe), "--root", str(card), "--port", str(port),
+                                 "--duration", "30"], stdout=log, stderr=subprocess.STDOUT)
+        try:
+            check("grow_server_up", bool(wait_until(lambda: _probe(port), timeout=10)))
+            check("grow_queued", bool(wait_until(
+                lambda: json.loads(_get(port, "/manifest?since=0")[2]).get("files"), timeout=10)))
+            status, _, first = _get(port, "/file/1")
+            check("grow_first_copy", status == 200 and first == photo.read_bytes(), str(status))
+            with open(photo, "ab") as fh:          # the camera is still writing
+                fh.write(bytes((i * 7) & 0xFF for i in range(4000)))
+            code, body = _post_ack(port, 1, {"size": len(first),
+                                             "crc32": format(zlib.crc32(first) & 0xFFFFFFFF, "08x")})
+            check("grow_ack_of_short_copy_409", code == 409, f"{code} {body!r}")
+            status, _, full = _get(port, "/file/1")
+            check("grow_refetch_whole_photo", status == 200 and full == photo.read_bytes(),
+                  f"{status} {len(full)}")
+            code, body = _post_ack(port, 1, {"size": len(full),
+                                             "crc32": format(zlib.crc32(full) & 0xFFFFFFFF, "08x")})
+            check("grow_ack_of_whole_photo", code == 200, f"{code} {body!r}")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
 
 
 def _get(port: int, path: str, method: str = "GET") -> tuple[int, dict, bytes]:
