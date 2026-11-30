@@ -159,8 +159,8 @@ static void ml_exit(int code) { (void)sc3(SYS_exit, code, 0, 0); for (;;) {} }
 static int ml_mkdir(const char *path) { return sc3(SYS_mkdir, (int)path, 0755, 0); }
 
 static uint32_t ml_mmap(uint32_t len) {
-    int r = sc6(SYS_mmap2, 0, (int)((len + 0xFFFu) & ~0xFFFu), 7 /*RWX*/, 0x22 /*ANON|PRIV*/,
-                -1, 0);
+    int r = sc6(SYS_mmap2, 0, (int)((len + 0xFFFu) & ~0xFFFu), 3 /*RW: a stack, never code*/,
+                0x22 /*ANON|PRIV*/, -1, 0);
     return (r < 0) ? 0u : (uint32_t)r;
 }
 
