@@ -94,13 +94,25 @@ static uint32_t g_ff_entries, g_ff_pos, g_ff_nexts, g_ff_next_ms, g_ff_next_hook
 static void (*g_ff_on_next)(void);
 static void *g_ff_buf;
 static char g_ff_name[16];
+/* Optional: a pattern containing g_ff_empty lists only "." and ".." (a
+ * folder with no photo), and with g_ff_dcim set the A:/DCIM walk lists g_ff_dcim
+ * DCF folders, 100MSDCF then 102MSDCF (the rest repeat 100MSDCF). */
+static const char *g_ff_empty;
+static uint32_t g_ff_dcim, g_ff_in_dcim, g_ff_in_empty;
 static void ff_set(void *fi) {
-    snprintf(g_ff_name, sizeof(g_ff_name), "DSC%05u.JPG", (unsigned)(g_ff_pos % 10000u));
+    if (g_ff_in_empty)
+        snprintf(g_ff_name, sizeof(g_ff_name), "%s", g_ff_pos == 1u ? "." : "..");
+    else if (g_ff_in_dcim)
+        snprintf(g_ff_name, sizeof(g_ff_name), "%s", g_ff_pos == 2u ? "102MSDCF" : "100MSDCF");
+    else
+        snprintf(g_ff_name, sizeof(g_ff_name), "DSC%05u.JPG", (unsigned)(g_ff_pos % 10000u));
     *(const char **)fi = g_ff_name;
 }
 static int ff_first(const char *pat, uint32_t attr, void *fi) {
-    (void)pat; (void)attr;
+    (void)attr;
     if (!g_ff_entries) return -1;
+    g_ff_in_empty = g_ff_empty && strstr(pat, g_ff_empty);
+    g_ff_in_dcim = g_ff_dcim && !strcmp(pat, "A:/DCIM/*");
     g_ff_buf = fi;
     g_ff_pos = 1;
     memset(fi, 0, 2088);                         /* as Sony's Fsys_FindFirst */
@@ -115,7 +127,7 @@ static int ff_next(void *fi) {
         g_ff_on_next = 0;
         f();
     }
-    if (fi != g_ff_buf || ++g_ff_pos > g_ff_entries) return -1;
+    if (fi != g_ff_buf || ++g_ff_pos > (g_ff_in_empty ? 2u : g_ff_in_dcim ? g_ff_dcim : g_ff_entries)) return -1;
     ff_set(fi);
     return 0;
 }
@@ -165,6 +177,8 @@ static void fresh(void) {
     g_ff_file = 0;
     g_ff_on_read = 0;
     g_ff_entries = g_ff_pos = g_ff_nexts = g_ff_next_ms = g_ff_next_hook = g_ff_stat_ms = 0;
+    g_ff_empty = 0;
+    g_ff_dcim = g_ff_in_dcim = g_ff_in_empty = 0;
     g_ff_on_next = 0;
     g_ff_buf = 0;
     memset(__smod_bss, 0, sizeof(struct ws_mod_state));
@@ -781,6 +795,48 @@ static void t_listing_retries(void) {
                                          WS_STATE->srv.listing_abandoned == 1u && shim_log_has("folder_files"));
 }
 
+/* ---- the worker's listing falls back like ON's; a cut A:/DCIM walk counts */
+static void t_relist_fallback(void) {
+    uint8_t rec[WS_DELIVERED_REC];
+    uint32_t files = 0, deadline;
+    ws_dir_ops dops;
+    shim_file *f;
+    fresh();
+    server_up();
+    /* The record of the newest folder, stem 7 delivered. */
+    snprintf(WS_STATE->srv.cfg.dcim_dir, sizeof(WS_STATE->srv.cfg.dcim_dir), "A:/DCIM/102MSDCF");
+    WS_STATE->srv.delivered[0] = 0x80u;
+    f = shim_file_put("/tmp_bt/wifisync/delivered.bin", "");
+    f->len = ws_delivered_save(&WS_STATE->srv, rec, sizeof(rec));
+    memcpy(f->data, rec, f->len);
+    ws_delivered_clear(&WS_STATE->srv);
+    snprintf(WS_STATE->srv.cfg.dcim_dir, sizeof(WS_STATE->srv.cfg.dcim_dir), "A:/DCIM/100MSDCF");
+    /* folder=100MSDCF holds no photo; ON's listing was cut. */
+    g_ff_entries = 50;
+    g_ff_empty = "100MSDCF";
+    g_ff_dcim = 2;
+    WS_STATE->relist_left = 1;
+    WS_STATE->relist_at = g_sh.now_ms;
+    WS_STATE->srv.last_scan_ms = g_sh.now_ms;
+    maintenance();
+    chk("worker_listing_falls_back_to_newest_folder",
+        !strcmp(WS_STATE->srv.cfg.dcim_dir, "A:/DCIM/102MSDCF") && WS_STATE->srv.present_hi == 50u &&
+        WS_STATE->srv.next_index == 0u && ws_delivered_test(&WS_STATE->srv, 7u) &&
+        !ws_delivered_test(&WS_STATE->srv, 8u) && shim_log_has("folder_fallback:102MSDCF"));
+    /* The configured folder is empty and the A:/DCIM walk is cut (cap). */
+    fresh();
+    server_up();
+    snprintf(WS_STATE->srv.cfg.dcim_dir, sizeof(WS_STATE->srv.cfg.dcim_dir), "A:/DCIM/100MSDCF");
+    g_ff_entries = 50;
+    g_ff_empty = "100MSDCF";
+    g_ff_dcim = 13000;
+    deadline = g_sh.now_ms + 60000u;
+    dops.ctx = &deadline;
+    dops.list = fsys_list_dir;
+    dops.newest_folder = fsys_newest_folder;
+    chk("dcim_walk_cut_is_a_cut_listing", ws_folder_plan(&WS_STATE->srv, &dops, &files) == WS_PLAN_NO_LISTING);
+}
+
 /* ---- no busy stretch of ours outlasts WS_YIELD_MS by much --------------- */
 static uint32_t busy_end(void) {
     uint32_t tail = g_sh.now_ms - g_sh.busy_from;
@@ -1079,6 +1135,7 @@ int shim_run_all(void) {
     t_listings();
     t_listing_retries();
     t_busy_bounded();
+    t_relist_fallback();
     t_off_without_hook();
     t_stack_reused();
     t_hook_unavailable();

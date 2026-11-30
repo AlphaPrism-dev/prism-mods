@@ -333,7 +333,8 @@ typedef struct ws_dir_ops {
      * 1 when the listing was abandoned part way (OFF, or its time bound):
      * then nothing of it is used. */
     int (*list)(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg);
-    /* "A:/DCIM/<highest-named DCF folder>" into out; 0, or < 0 when none. May be NULL. */
+    /* "A:/DCIM/<highest-named DCF folder>" into out; 0, < 0 when none, 1 when
+     * its walk was cut (the plan is then a cut listing). May be NULL. */
     int (*newest_folder)(void *ctx, char *out, uint32_t cap);
 } ws_dir_ops;
 #define WS_PLAN_FOLDER     0   /* the configured folder holds photos */

@@ -1222,7 +1222,8 @@ static int parse_dcf_media(const char *name, uint32_t *idx_out) {
  * abandoned, never used in part. */
 #define WS_LIST_STEPS     12000u     /* entries looked at, at most (a DCF folder holds 9,999) */
 #define WS_LIST_BUDGET_MS 3000u      /* all the listing work of one ON, on the menu thread */
-#define WS_LIST_WORKER_MS 15000u     /* one listing on the worker (it serves nothing meanwhile) */
+#define WS_LIST_WORKER_MS 8000u      /* one listing on the worker, which serves nothing meanwhile:
+                                      * under the app's 10 s read timeout */
 #define WS_WALK_DONE      0
 #define WS_WALK_FAILED    (-1)       /* FindFirst refused: no such folder, no entry point */
 #define WS_WALK_ABANDONED 1          /* stopped part way: OFF, a suspend, the deadline, the cap */
@@ -1344,9 +1345,11 @@ static int fsys_newest_folder(void *ctx, char *out, uint32_t cap) {
     char best[24];
     const char *pre = "A:/DCIM/";
     uint32_t i = 0, j = 0;
+    int rc;
     best[0] = 0;
-    if (fsys_walk("A:/DCIM/*", WS_LIST_STEPS, *(const uint32_t *)ctx, newest_each, best) != WS_WALK_DONE) return -1;
-    if (!best[0]) return -1;
+    rc = fsys_walk("A:/DCIM/*", WS_LIST_STEPS, *(const uint32_t *)ctx, newest_each, best);
+    if (rc == WS_WALK_ABANDONED) return 1;   /* cut: counted and tried again like a folder walk */
+    if (rc != WS_WALK_DONE || !best[0]) return -1;
     while (pre[i] && i + 1u < cap) { out[i] = pre[i]; i++; }
     while (best[j] && i + 1u < cap) out[i++] = best[j++];
     out[i] = 0;
@@ -1397,16 +1400,18 @@ static void plan_folder(void) {
 }
 
 /* Folder mode, on the worker: ON's listing was cut (its 3 s bound, a busy
- * card). List the folder again with the worker's budget; once listed, the
- * first sweep starts again over what the listing found (photos already
+ * card). List again with the worker's budget, falling back to the newest
+ * DCF folder like ON when the configured one holds no photo; once listed,
+ * the first sweep starts again over what the listing found (photos already
  * queued or delivered are only passed over). Three tries, 30 s apart. */
 static void relist_folder(void) {
     ws_dir_ops dops;
-    uint32_t files = 0, deadline = platform_now() + WS_LIST_WORKER_MS;
+    uint32_t files = 0, n = 0, deadline = platform_now() + WS_LIST_WORKER_MS;
     int plan;
+    char msg[48];
     dops.ctx = &deadline;
     dops.list = fsys_list_dir;
-    dops.newest_folder = 0;                   /* the folder of this ON only */
+    dops.newest_folder = fsys_newest_folder;
     WS_STATE->relist_left--;
     plan = ws_folder_plan(&WS_STATE->srv, &dops, &files);
     if (plan == WS_PLAN_NO_LISTING) {
@@ -1416,7 +1421,18 @@ static void relist_folder(void) {
         return;
     }
     WS_STATE->relist_left = 0;
-    if (plan == WS_PLAN_FOLDER) WS_STATE->srv.next_index = 0;   /* a first sweep again */
+    if (plan == WS_PLAN_FALLBACK) {
+        /* The delivered record is keyed by folder: ON's restore took it for
+         * the configured one. Read it again for this folder (between two
+         * requests: the streaming buffer is free). */
+        folder_msg(msg, sizeof(msg), "folder_fallback", WS_STATE->srv.cfg.dcim_dir);
+        platform_log(msg, files);
+        ws_delivered_clear(&WS_STATE->srv);
+        if (read_file("/tmp_bt/wifisync/delivered.bin", (char *)WS_STATE->io,
+                      WS_DELIVERED_REC + 2u, &n) == 0)
+            (void)ws_delivered_load(&WS_STATE->srv, WS_STATE->io, n);
+    }
+    if (plan <= WS_PLAN_FALLBACK) WS_STATE->srv.next_index = 0;   /* a first sweep again */
     platform_log("folder_files", files);
 }
 

@@ -488,8 +488,9 @@ int ws_folder_plan(ws_server *s, const ws_dir_ops *ops, uint32_t *files) {
     if (rc > 0) goto abandoned;
     if (!a.n) {
         /* Empty or missing: the camera writes elsewhere (e.g. 102MSDCF after 100). */
-        if (!ops->newest_folder || ops->newest_folder(ops->ctx, dir, sizeof(dir)) != 0)
-            return (rc < 0) ? WS_PLAN_NO_LISTING : WS_PLAN_NO_PHOTO;
+        int nf = ops->newest_folder ? ops->newest_folder(ops->ctx, dir, sizeof(dir)) : -1;
+        if (nf > 0) goto abandoned;          /* the A:/DCIM walk was cut */
+        if (nf != 0) return (rc < 0) ? WS_PLAN_NO_LISTING : WS_PLAN_NO_PHOTO;
         if (ws_streq(dir, s->cfg.dcim_dir)) return WS_PLAN_NO_PHOTO;
         ws_memcpy(s->cfg.dcim_dir, dir, sizeof(s->cfg.dcim_dir));
         s->cfg.dcim_dir[sizeof(s->cfg.dcim_dir) - 1u] = 0;
