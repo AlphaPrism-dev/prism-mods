@@ -17,9 +17,19 @@ _CONVERTER_ROOT = Path(__file__).resolve().parents[2] / "apps/lut-converter"
 if str(_CONVERTER_ROOT) not in sys.path:
     sys.path.insert(0, str(_CONVERTER_ROOT))
 
+from lut_core.aces_fuji import (  # noqa: E402
+    FujiLogSpace,
+    FujiSpaceError,
+    bridge_cube,
+    detect_fuji_space,
+    gamut_matrix,
+    load_fuji_cube,
+    kelvin_map_gains,
+)
 from lut_core.color import delta_e76, display_rgb_to_lab  # noqa: E402
 from lut_core.cube import Cube, load_cube  # noqa: E402
 from lut_core.decompose import decompose  # noqa: E402
+from lut_core.interp import trilinear  # noqa: E402
 from lut_core.model import apply_ycc, simulate_8bit  # noqa: E402
 from lut_core.pack import pack_refadr  # noqa: E402
 from lut_profiles.a6400 import a6400_profile  # noqa: E402
@@ -261,3 +271,245 @@ def fit_cube_file_to_isp(
         name=name or cube.title or cube_path.stem,
         edge_compression=edge_compression,
     )
+
+
+# ---------------------------------------------------------------------------
+# Fujifilm 3-space -> ACES -> Sony S-Log3 bridge (M1)
+# ---------------------------------------------------------------------------
+
+def fit_fuji_cube_to_isp(
+    cube: Cube,
+    stock: dict[str, list[int]],
+    target: str = "S-Gamut3.Cine",
+    ev: float = 0.0,
+    source: FujiLogSpace | None = None,
+    kelvin_body: str | None = None,
+    text: str | None = None,
+    name: str | None = None,
+) -> FittedISPTables:
+    """Detect a Fujifilm .cube, re-base it onto S-Log3, then fit the ISP tables.
+
+    Detection and the bridge live in ``lut_core.aces_fuji``; this function is
+    the film-sims entry point.  The returned report keeps the detected space,
+    EV variant and the exact stage matrices so a packed look is auditable.
+    """
+    bridged = bridge_cube(cube, target=target, ev=ev, source=source,
+                          kelvin_body=kelvin_body, text=text)
+    fitted = fit_cube_to_isp(
+        bridged.cube,
+        stock,
+        name=name or cube.title or "Fujifilm LUT",
+    )
+    report = dict(fitted.report)
+    report["fuji_bridge"] = bridged.report
+    report["fuji_bridge"]["effective_matrix"] = bridged.bridge.matrix().tolist()
+    report["fuji_bridge"]["source_report"] = "scene-referred; no cam_to_srgb (E0682)"
+    return FittedISPTables(
+        name=fitted.name,
+        ec_sim=fitted.ec_sim,
+        fc_sim=fitted.fc_sim,
+        a0_sim=fitted.a0_sim,
+        a1_sim=fitted.a1_sim,
+        b2_sim=fitted.b2_sim,
+        refadr_bytes=fitted.refadr_bytes,
+        report=report,
+    )
+
+
+def fit_fuji_cube_file_to_isp(
+    cube_path: Path,
+    stock: dict[str, list[int]],
+    target: str = "S-Gamut3.Cine",
+    ev: float = 0.0,
+    source_key: str | None = None,
+    kelvin_body: str | None = None,
+) -> FittedISPTables:
+    """Load a Fujifilm .cube from disk and fit the bridged Sony S-Log3 look."""
+    cube, space = load_fuji_cube(cube_path, override=source_key)
+    return fit_fuji_cube_to_isp(
+        cube,
+        stock,
+        target=target,
+        ev=ev,
+        source=space,
+        kelvin_body=kelvin_body,
+        name=cube.title or cube_path.stem,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Paired Sony Stock Standard(scene) -> Calibrated Fuji(scene) solver
+#
+# Algorithm after shenmintao/V-Log-Alchemy
+# `Tools/fit_panasonic_forward_pairs.py` (HEAD e51ba9a23458, Apache-2.0):
+# a global forward-pair matrix plus a smooth 9^3 residual lattice with the
+# neutral axis pinned.  This is NOT a .dcp/.xmp exporter; desktop per-sensor
+# profiles (TingfengLuo `Linear.dcp` / abpy look tables) are a separate path.
+#
+# E0682 constraint: every input here is scene-referred.  The solver never
+# applies `cam_to_srgb` and never composes `STOCK_A0`; the display/still chain
+# applies `cam_to_srgb` exactly once and then consumes the relative matrix
+# returned by `as_relative_still_matrix()`.  Passing display-referred data in
+# would double the stock green boost, so callers must supply scene pairs.
+# ---------------------------------------------------------------------------
+
+PAIRED_SOLVER_LICENSE = "Apache-2.0"
+PAIRED_SOLVER_SOURCE = (
+    "shenmintao/V-Log-Alchemy Tools/fit_panasonic_forward_pairs.py "
+    "HEAD e51ba9a23458 (Apache-2.0)"
+)
+PAIRED_E0682_RULE = (
+    "scene-referred only: cam_to_srgb is applied once by the still chain and "
+    "must never run here or in the returned relative matrix (E0682)"
+)
+
+
+@dataclass(frozen=True)
+class RelativeStillMatrix:
+    """Q10 relative look matrix for the E0682 still chain.
+
+    `cam_to_srgb` is the chain's base matrix; this relative matrix is applied
+    after it once.  It is deliberately a wrapper so no caller can silently
+    pre-multiply `STOCK_A0` and double the stock green boost (E0682).
+    """
+
+    q10: tuple[int, ...]
+    provenance: str = PAIRED_E0682_RULE
+
+
+@dataclass(frozen=True)
+class PairedSolve:
+    matrix: np.ndarray
+    lattice: np.ndarray
+    report: dict
+
+    def matrix_q10(self) -> list[int]:
+        return _row_sum_q10(self.matrix)
+
+    def as_relative_still_matrix(self) -> RelativeStillMatrix:
+        """Return the single-use relative matrix for the E0682 still path."""
+        return RelativeStillMatrix(tuple(self.matrix_q10()))
+
+    def render(self, sony_scene):
+        """Apply the solved forward pair to scene-referred Sony RGB."""
+        rgb = np.asarray(sony_scene, dtype=np.float64)
+        base = rgb @ self.matrix.T
+        n = self.lattice.shape[0]
+        coords = np.clip(rgb, 0.0, 1.0) * (n - 1)
+        return np.clip(base + trilinear(self.lattice, coords), 0.0, 1.0)
+
+
+def _row_sum_q10(matrix: np.ndarray) -> list[int]:
+    out = [int(round(float(v) * 1024.0)) for v in np.asarray(matrix).reshape(-1)]
+    for r in range(3):
+        out[r * 3 + r] -= sum(out[r * 3:r * 3 + 3]) - 1024
+    return out
+
+
+def _fit_forward_matrix(src: np.ndarray, dst: np.ndarray, weights: np.ndarray,
+                        ridge: float) -> np.ndarray:
+    a = src.T @ (weights[:, None] * src) + ridge * np.eye(3)
+    b = src.T @ (weights[:, None] * dst) + ridge * np.eye(3)
+    matrix = np.linalg.solve(a, b).T
+    for r in range(3):
+        matrix[r, r] += 1.0 - float(matrix[r].sum())
+    return matrix
+
+
+def _pin_neutral_axis(lattice: np.ndarray) -> None:
+    """Zero each neutral group's per-channel mean, as V-Log-Alchemy does.
+
+    This keeps interpolated greys neutral while retaining the chroma
+    differences of the surrounding control nodes.
+    """
+    n = lattice.shape[0]
+    for k in range(n - 1):
+        groups = (
+            ((k, k, k),),
+            ((k + 1, k, k), (k, k + 1, k), (k, k, k + 1)),
+            ((k + 1, k + 1, k), (k + 1, k, k + 1), (k, k + 1, k + 1)),
+        )
+        for group in groups:
+            idx = tuple(np.array(group).T)
+            mean = lattice[idx].mean(axis=0)
+            lattice[idx] -= mean
+
+
+def solve_paired_stock_to_fuji(
+    sony_scene,
+    fuji_scene,
+    weights=None,
+    *,
+    grid: int = 9,
+    ridge: float = 1e-3,
+    smooth_passes: int = 2,
+) -> PairedSolve:
+    """Fit ``Sony Stock Standard(scene) -> Calibrated Fuji(scene)``.
+
+    The returned matrix is relative and scene-referred; see
+    ``PAIRED_E0682_RULE``.  A light smoothing of the binned residual lattice
+    follows V-Log-Alchemy's regularized forward-pair idea without copying its
+    CG implementation.
+    """
+    src = np.asarray(sony_scene, dtype=np.float64)
+    dst = np.asarray(fuji_scene, dtype=np.float64)
+    if src.shape != dst.shape or src.ndim != 2 or src.shape[1] != 3:
+        raise ValueError("paired samples must both be (N, 3) arrays")
+    if len(src) < 4:
+        raise ValueError("at least four paired scene samples are required")
+    if grid < 3:
+        raise ValueError("grid must be at least 3")
+    w = np.ones(len(src)) if weights is None else np.asarray(weights, dtype=np.float64)
+    if w.shape != (len(src),) or np.any(w <= 0):
+        raise ValueError("weights must be positive and match the sample count")
+    w = w / w.sum()
+
+    matrix = _fit_forward_matrix(src, dst, w, ridge)
+    residual = dst - src @ matrix.T
+    lattice = np.zeros((grid, grid, grid, 3), dtype=np.float64)
+    counts = np.zeros((grid, grid, grid, 1), dtype=np.float64)
+    idx = np.clip(np.rint(np.clip(src, 0.0, 1.0) * (grid - 1)), 0, grid - 1).astype(np.int64)
+    for (i, j, k), value, weight in zip(idx, residual, w):
+        lattice[i, j, k] += value * weight
+        counts[i, j, k] += weight
+    nonzero = counts[..., 0] > 0
+    lattice[nonzero] /= counts[nonzero]
+    for _ in range(max(0, smooth_passes)):
+        lattice = _smooth3(lattice)
+    _pin_neutral_axis(lattice)
+
+    estimate = src @ matrix.T + trilinear(lattice, np.clip(src, 0, 1) * (grid - 1))
+    rmse = float(np.sqrt(np.mean((estimate - dst) ** 2)))
+    neutral = np.allclose(src[:, 0], src[:, 1]) and np.allclose(src[:, 1], src[:, 2])
+    neutral_rmse = float(np.sqrt(np.mean((estimate[neutral] - dst[neutral]) ** 2))) if neutral else None
+    report = {
+        "license": PAIRED_SOLVER_LICENSE,
+        "algorithm_source": PAIRED_SOLVER_SOURCE,
+        "e0682_rule": PAIRED_E0682_RULE,
+        "samples": int(len(src)),
+        "grid": int(grid),
+        "ridge": float(ridge),
+        "rmse_scene": rmse,
+        "neutral_rmse": neutral_rmse,
+        "matrix_rows_sum": np.asarray(matrix).sum(axis=1).tolist(),
+        "matrix": np.asarray(matrix).tolist(),
+        "matrix_q10": _row_sum_q10(matrix),
+        "desktop_profile_export": "separate .dcp/.xmp path; not produced here",
+    }
+    return PairedSolve(np.asarray(matrix), lattice, report)
+
+
+def _smooth3(lattice: np.ndarray) -> np.ndarray:
+    kernel = np.array([1.0, 2.0, 1.0]) / 4.0
+    out = lattice
+    for axis in range(3):
+        pad = [(0, 0)] * 4
+        pad[axis] = (1, 1)
+        padded = np.pad(out, pad, mode="edge")
+        acc = np.zeros_like(out)
+        for tap in range(3):
+            sl = [slice(None)] * 4
+            sl[axis] = slice(tap, tap + out.shape[axis])
+            acc += kernel[tap] * padded[tuple(sl)]
+        out = acc
+    return out
