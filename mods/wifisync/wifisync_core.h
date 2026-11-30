@@ -280,6 +280,14 @@ enum ws_poll_step {
 };
 int ws_poll_step(int poll_rc, uint32_t revents);
 
+/* ap.sh `up` exit code when Sony's own Wi-Fi holds the chip (bcmdhd loaded,
+ * not by ap.sh): nothing of ours was started. */
+#define WS_AP_SONY_BUSY     3u
+/* After an ON that could not bring the AP up: 1 when the adapter must undo
+ * its own partial bring-up with `ap.sh down`, 0 when ap.sh refused because
+ * Sony's Wi-Fi holds the chip (a `down` would touch Sony's daemons). */
+int ws_on_refused_needs_down(uint32_t ap_rc);
+
 /* What the adapter's ON may do, from its own flags. The worker can outlive
  * the bounded OFF wait (a socket timeout is longer, a slow client keeps a
  * send going), and it works on the same ws_server, listener and stack that

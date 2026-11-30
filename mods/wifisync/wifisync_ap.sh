@@ -6,6 +6,7 @@ CFG=$DIR/wifisync.cfg
 IFACE=wlan0
 LOG=$DIR/ap.log
 STATE=$DIR/ap.state
+PROC=/proc
 IP=192.168.122.1
 say() { echo "[wifisync] $*" >> "$LOG"; }
 val() {
@@ -20,28 +21,56 @@ ins_if() {
   loaded "$1" && return 0
   insmod "$2" $3 2>>"$LOG"
 }
-kill_pidfile() {
-  [ -f "$1" ] || return 0
+# The pid in our pidfile, only while it is still that daemon ($2): a daemon
+# that died on its own leaves its pidfile, and the pid may be reused.
+ours() {
+  [ -f "$1" ] || return 1
   pid=$(cat "$1" 2>/dev/null)
-  [ -n "$pid" ] && kill "$pid" 2>/dev/null
-  sleep 1
-  [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
-  rm -f "$1"
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  read -r comm 2>/dev/null < "$PROC/$pid/comm" || return 1
+  [ "$comm" = "$2" ]
 }
+# Only the daemons this script started (their pidfiles in $DIR): Sony's own
+# wpa_supplicant and dhcpd are never ours to stop. SIGTERM to both, one
+# pause for both (it is on the camera's menu thread at OFF), then SIGKILL to
+# any still there.
 stop_user() {
-  kill_pidfile "$DIR/dhcpd.pid"
-  kill_pidfile "$DIR/wpa.pid"
-  for p in /proc/[0-9]*; do
-    [ -r "$p/comm" ] || continue
-    read -r comm < "$p/comm" 2>/dev/null || continue
-    case "$comm" in
-      wpa_supplicant|dhcpd) kill "${p#/proc/}" 2>/dev/null ;;
-    esac
-  done
+  t=0
+  ours "$DIR/dhcpd.pid" dhcpd && { kill "$pid" 2>/dev/null; t=1; }
+  ours "$DIR/wpa.pid" wpa_supplicant && { kill "$pid" 2>/dev/null; t=1; }
+  [ "$t" = 1 ] && sleep 1
+  ours "$DIR/dhcpd.pid" dhcpd && kill -9 "$pid" 2>/dev/null
+  ours "$DIR/wpa.pid" wpa_supplicant && kill -9 "$pid" 2>/dev/null
+  rm -f "$DIR/dhcpd.pid" "$DIR/wpa.pid"
   ifconfig "$IFACE" down 2>/dev/null
+}
+# Sony's own Wi-Fi holds the chip: bcmdhd is loaded and ap.sh did not load it.
+sony_holds_chip() { loaded bcmdhd && [ ! -f "$DIR/owned" ]; }
+# Run "$@" until it succeeds or about $1 ms have passed, $2 ms apart. Without
+# usleep in this BusyBox each pause is a whole second and counts as one, so
+# the waits of `up` stay inside the mod's 30 s cap either way.
+retry_ms() {
+  left=$1; step=$2; shift 2
+  while :; do
+    "$@" && return 0
+    [ "$left" -gt 0 ] || return 1
+    if usleep $((step * 1000)) 2>/dev/null; then
+      left=$((left - step))
+    else
+      sleep 1; left=$((left - 1000))
+    fi
+  done
+}
+wlan_present() { [ -d /sys/class/net/$IFACE ]; }
+ap_completed() {
+  wpa_cli -p "$DIR/ctrl" -i "$IFACE" status 2>/dev/null | grep -q 'wpa_state=COMPLETED'
 }
 down() {
   say down
+  if sony_holds_chip; then
+    say "down skipped: Sony WiFi holds the chip"
+    return 0
+  fi
   stop_user
   if [ -f "$DIR/owned" ]; then
     for m in bcmdhd mmcioWrapper mmc_core cfg80211 compat wlanIrq; do
@@ -62,7 +91,7 @@ up() {
   allow_2g=$(val allow_2g) || allow_2g=0
   case "$chan" in 36|40|44|48) ;; *) say "bad_channel $chan"; return 1 ;; esac
   case "$width" in 20|40|80) ;; *) width=80 ;; esac
-  if loaded bcmdhd && [ ! -f "$DIR/owned" ]; then
+  if sony_holds_chip; then
     say "busy Sony WiFi ON"
     return 3
   fi
@@ -74,11 +103,7 @@ up() {
     ins_if mmc_core /usr/kmod/mmc_core.ko "" || return 1
     ins_if mmcioWrapper /usr/kmod/mmcioWrapper.ko "" || return 1
     ins_if bcmdhd /usr/kmod/bcmdhd.ko "firmware_path=/usr/wlan/bcm/bcm4339.bin nvram_path=/usr/share/network/nvram/$nvram op_mode=2" || return 1
-    i=0
-    while [ ! -d /sys/class/net/$IFACE ] && [ "$i" -lt 30 ]; do
-      usleep 100000 2>/dev/null || sleep 1; i=$((i+1))
-    done
-    [ -d /sys/class/net/$IFACE ] || { say wlan0_missing; return 1; }
+    retry_ms 3000 100 wlan_present || { say wlan0_missing; return 1; }
   fi
   stop_user
   ifconfig "$IFACE" "$IP" netmask 255.255.255.0 up
@@ -122,11 +147,9 @@ up() {
   } > "$DIR/wpa.conf"
   chmod 600 "$DIR/wpa.conf"
   wpa_supplicant -B -Dnl80211 -i "$IFACE" -c "$DIR/wpa.conf" -P "$DIR/wpa.pid" -f "$DIR/wpa.log"
-  i=0
-  while [ "$i" -lt 25 ]; do
-    wpa_cli -p "$DIR/ctrl" -i "$IFACE" status 2>/dev/null | grep -q 'wpa_state=COMPLETED' && break
-    usleep 200000 2>/dev/null || sleep 1; i=$((i+1))
-  done
+  retry_ms 5000 200 ap_completed || say ap_not_completed
+  # No AP without our wpa_supplicant: never report success then.
+  ours "$DIR/wpa.pid" wpa_supplicant || { say wpa_not_running; return 5; }
   ifconfig "$IFACE" "$IP" netmask 255.255.255.0 up
   {
     echo 'default-lease-time 600;'
@@ -147,8 +170,8 @@ up() {
 case "${1:-status}" in
   up) up ;;
   down) down ;;
-  standby) wl -i "$IFACE" pm 2 2>>"$LOG"; echo 'state=STANDBY' > "$STATE" ;;
-  active) wl -i "$IFACE" pm 0 2>>"$LOG"; echo 'state=ACTIVE' > "$STATE" ;;
+  standby) wl -i "$IFACE" pm 2 2>>"$LOG" && echo 'state=STANDBY' > "$STATE" ;;
+  active) wl -i "$IFACE" pm 0 2>>"$LOG" && echo 'state=ACTIVE' > "$STATE" ;;
   status) cat "$STATE" 2>/dev/null || echo 'state=OFF' ;;
   *) echo 'usage: ap.sh up|down|standby|active|status' >&2; exit 2 ;;
 esac

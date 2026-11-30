@@ -587,6 +587,10 @@ static void run_wait_checks(void) {
                                           ws_poll_step(1, 0x0010u) == WS_POLL_BACKOFF &&
                                           ws_poll_step(1, 0x0020u) == WS_POLL_BACKOFF &&
                                           ws_poll_step(-9, 0) == WS_POLL_BACKOFF);
+    /* A refused ON never runs `down` when Sony's own Wi-Fi holds the chip. */
+    chk("on_refused_sony_busy_no_down", !ws_on_refused_needs_down(WS_AP_SONY_BUSY));
+    chk("on_refused_own_failure_downs", ws_on_refused_needs_down(1u) && ws_on_refused_needs_down(4u) &&
+                                        ws_on_refused_needs_down(WS_WAIT_TIMED_OUT));
     /* ON while the worker of the previous ON is still alive must not start:
      * ws_init() would zero the ws_server that thread is using. */
     chk("on_gate_start_when_idle", ws_on_gate(0, 0) == WS_ON_START);

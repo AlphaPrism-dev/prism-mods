@@ -19,7 +19,7 @@ separate workstream.
 
 | Item | State |
 | --- | --- |
-| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (114 checks), Cortex-A5 Unicorn-tested |
+| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (116 checks), Cortex-A5 Unicorn-tested |
 | `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, 1 hook) | builds reproducibly; packaging checked offline; `8.2.5.7` target built and packaging-checked offline, **not run on a camera** |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; **not yet run on a camera** |
@@ -40,7 +40,7 @@ separate workstream.
 | `wifisync_host.c` | x86-64 reference server (same core, real sockets/files); `--cfg` parses a `wifisync.cfg` like the mod, `--print-cfg` prints the result and exits. |
 | `test_wifisync_host.py` | Protocol matrix over TCP (discovery, Smart rule, resume, ack, events, burst). |
 | `test_wifisync_unicorn.py` | Runs the core on Cortex-A5 Thumb in Unicorn + strict `.mod` packaging checks. |
-| `test_checks_host.c`, `wifisync_checks.c` | 109 portable assertions shared by both runners; `test_checks_host.c` adds 5 host-only checks with real processes. |
+| `test_checks_host.c`, `wifisync_checks.c` | 111 portable assertions shared by both runners; `test_checks_host.c` adds 5 host-only checks with real processes. |
 
 ## Build
 
@@ -163,6 +163,14 @@ so the worker also names itself `wifisync` and keeps its tid in
 state was zeroed (session 0) leaves its loop at the next check.
 
 Every `ap.sh` call is capped: `up` 30 s, `down` 10 s, `standby`/`active` 4 s.
+Inside `up`, the waits for `wlan0` (3 s) and for the AP (5 s) are bounded by
+time: without `usleep` in the camera's BusyBox they pause in whole seconds
+and count each one as a second (8 pauses at most, not 30 + 25).
+`up` returns 5 (`wpa_not_running` in `ap.log`) when the `wpa_supplicant` it
+started is not running at the end: no AP, no success. Whether the AP reached
+`wpa_state=COMPLETED` within 5 s is only logged (`ap_not_completed`), because
+that state has not been seen on a camera yet. `standby` and `active` return
+`wl`'s exit code.
 The caps count 20 ms sleeps, so on a slow kernel tick the wall time can be
 longer; they still bound the wait. Past the cap the script's process group is
 killed, `ap_timeout` is logged and `ap_rc` reads 124; `wpa_supplicant -B` and
@@ -172,10 +180,17 @@ blocked in the Wi-Fi driver (`ifconfig`, `wl`, `rmmod` on a wedged chip) used
 to freeze the camera at OFF; now the menu thread does not wait for it without bound. A new
 capture or a request forces `ACTIVE`.
 
+When Sony's own Wi-Fi holds the chip (`bcmdhd` loaded, not by `ap.sh`: no
+`/tmp_bt/wifisync/owned`), `up` refuses with 3 and ON logs `on_refused_ap 3`
+without calling `down`; `down` itself does nothing in that state. `ap.sh` only
+stops the `wpa_supplicant` and `dhcpd` it started, through its own pid files,
+and only while `/proc/<pid>/comm` still names that daemon; Sony's daemons are
+never stopped by name.
+
 ## Tests and receipts
 
 ```bash
-# 114 core checks on x86-64 (109 shared assertions + 5 host-only process checks; real files/sockets in the matrix below)
+# 116 core checks on x86-64 (111 shared assertions + 5 host-only process checks; real files/sockets in the matrix below)
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   gcc -std=c11 -Wall -Wextra -Werror -O2 -Imods/wifisync \
   -o artifacts/tests/wifisync/host/wifisync_checks \
@@ -186,7 +201,7 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
 # end-to-end protocol matrix (88 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/test_wifisync_host.py"
 
-# Cortex-A5 Thumb + packaging (132 checks for 8.2.5.7; 130 + 2 skips without the live libmpr.so) -> artifacts/tests/wifisync-unicorn/receipt.json
+# Cortex-A5 Thumb + packaging (134 checks for 8.2.5.7; 132 + 2 skips without the live libmpr.so) -> artifacts/tests/wifisync-unicorn/receipt.json
 .\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build --no-build
 # same for the 8.2.5.7 target -> artifacts/tests/wifisync-unicorn/receipt-ilce_6400_8257.json
 .\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build-8257 --no-build --target ilce_6400_8257
