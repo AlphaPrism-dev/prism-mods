@@ -44,3 +44,17 @@ must be checked for this exact build before any RAM-only trial.
 `DcvSoft.mod` (DCV Soft 50%): verification, method and limits in its [external receipt](../../docs/evidence/external-dcv-soft-retail-200/README.md).
 `SLog3Ext.mod` (S-Log3 Ext): verification, method and limits in its [external receipt](../../docs/evidence/external-slog3-ext-retail-200/README.md).
 Emulator and Unicorn only; not tested on a camera.
+
+## Same file or port
+
+A mod built for the captured `8.2.6.0` build needs no `8.2.5.7` package when every place it
+touches is the same in both builds. For a relocatable SMOD v2 file that means: each hook finds
+its original bytes at the same library offset, and each relocated word (a call target, a resume
+address) lands in the same code, with PLT calls and GOT reads bound to the same symbols. Mod
+Loader v2 checks the first point on the camera (a mismatch shows ERR and patches nothing); it
+does not check the second. `tools/research/check_mod_across_builds.py` checks both offline on
+the two firmware images.
+
+- Same file: `RearLcd60fps.mod` (`mods/rear_lcd_60fps/`, table in its README).
+- Ported here: `OpenGate32.mod` and `OpenGateSensor.mod` (`av-cam.bin` and `libmpr.so` moved).
+- Ported in the release: `MenuTouchFull.mod` (`mlv2-layout-build-5`; its `libObj.so` hooks moved by `+0x78`).
