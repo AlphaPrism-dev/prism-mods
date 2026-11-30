@@ -200,6 +200,11 @@ uint32_t ws_queue_pending(const ws_server *s);
 uint32_t ws_queue_next_pending(const ws_server *s);             /* seq or 0 */
 /* Advance the watermark; only a contiguous prefix of acknowledgements moves it. */
 void ws_queue_ack(ws_server *s, uint32_t seq);
+/* The value the adapters save for OFF/ON ("ack=" in state.txt), which the
+ * next ON restores as both watermark and head: the highest seq ever assigned
+ * (head), so the next ON never hands out again a seq a client saw in a
+ * manifest, acknowledged or not (a reused seq could name another photo). */
+uint32_t ws_seq_floor(const ws_server *s);
 
 /* ---- capture hook and scanning ---------------------------------------- */
 /* Called from the ConPutWriteStill interposition: O(1), no I/O, no locks. */

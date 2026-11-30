@@ -65,6 +65,7 @@
 #define SYS_open        5
 #define SYS_close       6
 #define SYS_unlink      10
+#define SYS_rename      38
 #define SYS_kill        37
 #define SYS_setpgid     57
 #define SYS_sched_setscheduler 156
@@ -1030,7 +1031,9 @@ static int sock_wait(void *ctx, uint32_t timeout_ms) {
 
 static void sock_idle(void *ctx) { (void)ctx; maintenance(); }
 
-static void save_state(uint32_t ack, uint32_t acked_index) {
+/* from_worker: the worker writes state.txt.w, the menu thread state.txt.m;
+ * each is renamed over state.txt, so the file is whole or not written. */
+static void save_state(uint32_t ack, uint32_t acked_index, int from_worker) {
     char line[64];
     uint32_t i = 0;
     char d[12];
@@ -1050,7 +1053,13 @@ static void save_state(uint32_t ack, uint32_t acked_index) {
     while (v) { d[n++] = (char)('0' + (v % 10u)); v /= 10u; }
     while (n) line[i++] = d[--n];
     line[i++] = '\n';
-    (void)write_file("/tmp_bt/wifisync/state.txt", line, i, 0);
+    {
+        /* After an OFF that gave up waiting for the worker, both threads
+         * can save: each writes its own temporary and renames it. */
+        const char *tmp = from_worker ? "/tmp_bt/wifisync/state.txt.w" : "/tmp_bt/wifisync/state.txt.m";
+        if (write_file(tmp, line, i, 0) == 0)
+            (void)sc3(SYS_rename, (int)tmp, (int)"/tmp_bt/wifisync/state.txt", 0);
+    }
 }
 
 /* AP health without forking: wlan0 present and up, bcmdhd loaded,
@@ -1174,8 +1183,8 @@ static void ws_worker(void) {
             }
         }
         maintenance();
-        if (WS_STATE->srv.q.ack != WS_STATE->saved_ack) {
-            save_state(WS_STATE->srv.q.ack, WS_STATE->srv.acked_index);
+        if (!WS_STATE->stop_flag && WS_STATE->srv.q.ack != WS_STATE->saved_ack) {
+            save_state(ws_seq_floor(&WS_STATE->srv), WS_STATE->srv.acked_index, 1);
             WS_STATE->saved_ack = WS_STATE->srv.q.ack;
         }
     }
@@ -1362,7 +1371,7 @@ __attribute__((used)) void ws_on(int on) {
             platform_log("worker_stop_timeout", 4000u);
         if (WS_STATE->ready) {
             ws_power_off(&WS_STATE->srv);      /* AP down + WL_REG_ON low */
-            save_state(WS_STATE->srv.q.ack, WS_STATE->srv.acked_index);
+            save_state(ws_seq_floor(&WS_STATE->srv), WS_STATE->srv.acked_index, 0);
         }
         WS_STATE->ready = 0;
         platform_log("mod_off", 0);
