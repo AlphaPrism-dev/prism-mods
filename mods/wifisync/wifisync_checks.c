@@ -1348,6 +1348,8 @@ static void run_status_widest_checks(void) {
     g_srv.xfer_bytes = (uint64_t)0xFFFFFFFFu << 10;  /* xfer_kib 4294967295 */
     g_srv.xfer_read_ms = g_srv.xfer_crc_ms = g_srv.xfer_send_ms = g_srv.xfer_reads = 0xFFFFFFFFu;
     g_srv.xfer_read_max_ms = g_srv.xfer_skip_ms = g_srv.xfer_precrc_ms = g_srv.tcp_sndbuf = 0xFFFFFFFFu;
+    /* worker scheduling and client_gone */
+    g_srv.worker_policy = g_srv.worker_policy_was = g_srv.worker_prio_was = g_srv.client_gone = 0xFFFFFFFFu;
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
     k = conn_ops(&g_conn);
     body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;
