@@ -3,7 +3,8 @@
  * At ON the mod (capture_hook_install in wifisync_mod.c) replaces the first 12
  * bytes of MprMonCtrl::ConPutWriteStill in the running libmpr.so (the offset
  * of the camera profile it selected: +0x008791A4 in 8.2.5.7, +0x00869D24 in
- * 8.2.6.0, +0x00869F18 in the ILCE-6400A 8.2.7.6; same 12 bytes in all three)
+ * 8.2.6.0 (ILCE-6400 and ILCE-6100), +0x00869F18 in the ILCE-6400A 8.2.7.6,
+ * +0x0084AA04 in the ILCE-7RM3A; the same 12 bytes in all five)
  * with a 12-byte Thumb jump to that profile's trampoline, and puts them back
  * at OFF.
  *
@@ -19,7 +20,7 @@
  * (+0..+b) and resumes at +0x0C.
  *
  * The PC-relative load is replayed as a load through the word's address:
- * r1 gets the word at +0x10C as the running libmpr.so holds it. In the three
+ * r1 gets the word at +0x10C as the running libmpr.so holds it. In the five
  * libmpr.so files (DT_TEXTREL) that word carries R_ARM_RELATIVE: the dynamic
  * linker added the load base to it, and it points at a log string that the
  * callee reads when the MprMonCtrl byte at [this+8] is non-zero. The

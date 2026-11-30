@@ -1,4 +1,5 @@
-/* WiFiSync: 5 GHz background .JPG/.ARW transfer for Sony ILCE-6400 and ILCE-6400A im.elf.
+/* WiFiSync: 5 GHz background .JPG/.ARW transfer in Sony's im.elf. One package for every
+ * camera profile: ILCE-6400 (8.2.5.7, 8.2.6.0), ILCE-6400A, ILCE-6100, ILCE-7RM3A.
  *
  * SMOD v2 mod (RAM-only). Responsibilities:
  *   - one ON/OFF row in the MLV2 Mods tab plus a SMNU submenu for the AP
@@ -39,8 +40,9 @@
 #define LIBFSYS_PATH "/usr/lib/libInfraFsys.so"
 /* The root file system's version file, e.g. "38111_03.2019052701": the digits
  * before "_" name the body (38111 ILCE-6400, 38115 ILCE-6100, 38117
- * ILCE-6400A). Two bodies can share library fingerprints (the ILCE-6100 and
- * ILCE-6400 8.2.6.0 do), so a profile is used only on its own body. */
+ * ILCE-6400A, 37161 ILCE-7RM3A). Two bodies can share library fingerprints
+ * (the ILCE-6100 and ILCE-6400 8.2.6.0 do), so a profile is used only on its
+ * own body. */
 #define VERSION_PATH "/version.txt"
 
 /* The capture trampolines of wifisync_hook.S, one per profile, in table order:
@@ -778,7 +780,7 @@ static void flush_all_cpus(uint32_t beg, uint32_t end) {
 static void delay_ms(uint32_t ms);
 
 /* "bx lr; nop" as one word: a thread entering ConPutWriteStill returns to its
- * caller at once. Harmless there, read in the three libmpr.so builds:
+ * caller at once. Harmless there, read in the five profiles' libmpr.so files:
  * ConPutWriteStill only prints a write-still callback to Sony's monitor
  * console (it prints nothing while the console is off), it has one caller
  * (one BL in libmpr.so, no other module imports it, no pointer to it), and
