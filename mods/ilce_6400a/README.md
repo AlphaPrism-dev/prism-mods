@@ -28,6 +28,12 @@ See **[E0679](../../docs/evidence/0679-ilce-6400a-mod-loader-v2-and-mods-port.md
 
 ## Rebuild From Source (WSL)
 
+Toolchain: `gcc-arm-linux-gnueabi`, `binutils-arm-linux-gnueabi` and `libc6-dev-armel-cross`
+(the CI installs the same three). `mlv2_guard_arm` is a static glibc binary, so without
+`libc6-dev-armel-cross` step 1 stops at `mlv2_guard.c:26` (`dirent.h: No such file or directory`),
+for every target. The SMOD v2 mods themselves build with the first two packages only
+([E2765](../../docs/evidence/2765-ilce-6400a-emulator-from-a-raw-dump-and-mlv2-build-prerequisite.md)).
+
 ```bash
 # 1. Build Mod Loader v2 (shim @ 0x05d76800, core.bin with nested submenu support, mlv2.req, mlv2_guard_arm)
 bash tools/native_camera/mlv2/build_wsl.sh artifacts/tests/mlv2-ilce6400a-build-3 --target ilce_6400a
