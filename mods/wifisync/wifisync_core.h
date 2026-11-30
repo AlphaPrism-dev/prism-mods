@@ -200,6 +200,12 @@ typedef struct ws_server {
     uint8_t     pad2[2];
     uint32_t    boot_id;
     char        fw[24];              /* firmware/kernel identity string */
+    /* The camera this package was built for, set by the adapter (empty on
+     * the host): build target, Sony CE Linux build, model, menu firmware. */
+    char        target[16];
+    char        build[8];
+    char        model[12];
+    char        firmware[8];
     uint32_t    watch_index;         /* during the first sweep: next stem above the listed
                                       * range, probed every tick for new captures (0 = off) */
     uint32_t    present_hi;          /* highest stem the folder listing found (0 = no listing) */

@@ -42,6 +42,21 @@
 #define FSY_FINDFIRST_OFF   0x00019478u
 #define FSY_FINDNEXT_OFF    0x00019634u
 
+/* What /status reports of the camera this package is for: all fixed at
+ * build time. ON runs only once fsys_resolve() has found that build's
+ * libraries (length and first 4 KiB hash), so "build" is checked on the
+ * body; "model" and "firmware" (the menu version, 2.00 for both builds) are
+ * not read from the camera. */
+#define WS_MODEL_NAME       "ILCE-6400"
+#define WS_MENU_FIRMWARE    "2.00"
+#ifdef TARGET_ILCE6400_8257
+#define WS_TARGET_NAME      "ilce_6400_8257"
+#define WS_SONY_BUILD       "8.2.5.7"
+#else
+#define WS_TARGET_NAME      "ilce_6400"
+#define WS_SONY_BUILD       "8.2.6.0"
+#endif
+
 #ifdef TARGET_ILCE6400_8257
 /* Pinned identities of the public-updater ILCE-6400 2.00 libraries (Sony CE Linux 8.2.5.7). */
 #define LIBMPR_LEN          12740352u
@@ -2319,6 +2334,10 @@ __attribute__((used)) void ws_on(int on) {
     plat.yield = platform_yield;
     ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
     WS_STATE->srv.standby_deep = WS_STATE->standby_deep;
+    copy_val(WS_STATE->srv.target, sizeof(WS_STATE->srv.target), WS_TARGET_NAME, sizeof(WS_TARGET_NAME) - 1u);
+    copy_val(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), WS_SONY_BUILD, sizeof(WS_SONY_BUILD) - 1u);
+    copy_val(WS_STATE->srv.model, sizeof(WS_STATE->srv.model), WS_MODEL_NAME, sizeof(WS_MODEL_NAME) - 1u);
+    copy_val(WS_STATE->srv.firmware, sizeof(WS_STATE->srv.firmware), WS_MENU_FIRMWARE, sizeof(WS_MENU_FIRMWARE) - 1u);
     WS_STATE->srv.suspend_unavail = WS_STATE->hook_unavail;
     if (WS_STATE->hook_unavail) platform_log("suspend_hook_unavailable", 0);
     platform_log("standby_cfg", standby_cfg);

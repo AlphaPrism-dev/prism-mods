@@ -1583,6 +1583,10 @@ static void run_status_widest_checks(void) {
     g_srv.cfg.dcim_dir[i] = 0;
     for (i = 0; i + 1u < sizeof(g_srv.fw); i++) g_srv.fw[i] = 'F';
     g_srv.fw[i] = 0;
+    for (i = 0; i + 1u < sizeof(g_srv.target); i++) g_srv.target[i] = 'T';
+    for (i = 0; i + 1u < sizeof(g_srv.build); i++) g_srv.build[i] = 'B';
+    for (i = 0; i + 1u < sizeof(g_srv.model); i++) g_srv.model[i] = 'M';
+    for (i = 0; i + 1u < sizeof(g_srv.firmware); i++) g_srv.firmware[i] = 'V';
     g_srv.suspend_hook = 0;                              /* the longest suspend_protection */
     g_srv.suspend_unavail = 1;
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
@@ -1591,6 +1595,10 @@ static void run_status_widest_checks(void) {
     chk("status_widest_served", body != 0xFFFFFFFFu && contains(g_conn.resp, "\"bytes_pending\":4398046510080,") &&
                                 contains(g_conn.resp, "\"last_presuspend_rc\":4294967295}"));
     chk("status_widest_has_margin", body != 0xFFFFFFFFu && body + WS_STATUS_MARGIN <= WS_STATUS_MAX);
+    chk("status_widest_has_identity", contains(g_conn.resp, "\"target\":\"TTTTTTTTTTTTTTT\",") &&
+                                      contains(g_conn.resp, "\"firmware\":\"VVVVVVV\",") &&
+                                      contains(g_conn.resp, "\"suspend_protection\":\"unavailable for this firmware build\""));
+    WS_DBG("status_widest_body=%u\n", (unsigned)body);
 }
 
 /* RAM log ring and GET /log. */

@@ -726,6 +726,9 @@ static void t_hook_unavailable(void) {
         shim_log_has("suspend_hook_unavailable") && shim_log_has("mod_active") && !shim_log_has("on_refused_hook") &&
         WS_STATE->ready == 1u && WS_STATE->srv.suspend_hook == 0u && WS_STATE->srv.suspend_unavail == 1u &&
         shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0);
+    chk("status_identity_set_at_on", !strcmp(WS_STATE->srv.model, "ILCE-6400") &&
+                                     !strcmp(WS_STATE->srv.firmware, "2.00") && WS_STATE->srv.build[0] == '8' &&
+                                     !strncmp(WS_STATE->srv.target, "ilce_6400", 9));
     /* The AP is up with our driver; the camera sleeps a minute: at wake the
      * chip is dead, our daemon gets SIGKILL, nothing is spawned, no ioctl. */
     shim_file_put("/tmp_bt/wifisync/owned", "");
