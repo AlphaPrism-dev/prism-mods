@@ -330,7 +330,9 @@ and a reboot). So the mod never issues an ioctl to a chip that may be dead:
   `insmod` or `rmmod`. A real loss keeps logging, so it is still seen.
 * Then `up`, `down`, `standby` and `active` are refused (122). The worker
   sends SIGKILL to wpa_supplicant and dhcpd by pidfile (no fork; SIGTERM
-  would make wpa_supplicant deinit through the driver), then starts one
+  would make wpa_supplicant deinit through the driver; only while
+  `/proc/<pid>/comm` still names the daemon, else `pidfile_stale` is logged:
+  a pid left by a daemon that died may have been reused), then starts one
   background `ap.sh unload` (rmmod of our modules only, no `ifconfig`, no
   `wl`) and does not wait for it. When its process group is gone and the
   modules with it, the AP is cold-started as at ON. A failed unload is retried

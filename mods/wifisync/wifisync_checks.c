@@ -1413,6 +1413,14 @@ static void run_dead_chip_checks(void) {
     }
     chk("wake_dead_unload_then_cold", (r & WS_DR_COLD) && ioctl_ok == 0u && g_fw.kills == 1u &&
                                       g_fw.spawns == 1u && ws_ap_gate(&g_srv, "up", &o) == 0u);
+    /* SIGKILL by pidfile only when the pid still names the daemon. */
+    chk("comm_exact_with_newline", ws_comm_is("wpa_supplicant\n", 15u, "wpa_supplicant") &&
+                                   ws_comm_is("dhcpd\n", 6u, "dhcpd") && ws_comm_is("dhcpd", 5u, "dhcpd"));
+    chk("comm_other_task_refused", !ws_comm_is("im.elf\n", 7u, "wpa_supplicant") &&
+                                   !ws_comm_is("dhcpd2\n", 7u, "dhcpd") && !ws_comm_is("dhcp\n", 5u, "dhcpd") &&
+                                   !ws_comm_is("wpa_supplican\n", 14u, "wpa_supplicant"));
+    chk("comm_empty_refused", !ws_comm_is("", 0u, "dhcpd") && !ws_comm_is("\n", 1u, "dhcpd") &&
+                              !ws_comm_is("dhcpd\n", 6u, ""));
     /* Kernel log: newest SDIO failure stamp; the cut first line is ignored. */
     chk("kmsg_newest_sdio_fail", ws_kmsg_sdio_fail_ms(kmsg, ws_strlen(kmsg)) == 212931u);
     chk("kmsg_none", ws_kmsg_sdio_fail_ms("x\n<6>[ 1.000000] mmc0: ok\n", 26u) == 0u);

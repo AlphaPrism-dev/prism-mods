@@ -908,20 +908,39 @@ static int ap_owns_modules(void) {
     return wlan_mods_loaded();
 }
 
+/* /proc/<pid>/comm is `name`: the pid still belongs to the daemon that wrote
+ * the pidfile. */
+static int pid_is(uint32_t pid, const char *name) {
+    char path[32], comm[20], d[10];
+    const char *pre = "/proc/", *suf = "/comm";
+    uint32_t i = 0, n = 0;
+    int k = 0;
+    while (*pre) path[i++] = *pre++;
+    do { d[k++] = (char)('0' + pid % 10u); pid /= 10u; } while (pid);
+    while (k) path[i++] = d[--k];
+    while (*suf) path[i++] = *suf++;
+    path[i] = 0;
+    return read_file(path, comm, sizeof(comm), &n) == 0 && ws_comm_is(comm, n, name);
+}
+
 /* SIGKILL, not SIGTERM: a terminating wpa_supplicant would deinit the AP
- * through the driver, which is what must not happen on a dead chip. */
-static void kill_pidfile_now(const char *path) {
+ * through the driver, which is what must not happen on a dead chip. Only when
+ * the pid is still that daemon: a pidfile left by one that died may name a pid
+ * reused since, and kill() on a thread id of im.elf would kill the camera. */
+static void kill_pidfile_now(const char *path, const char *name) {
     char buf[16];
     uint32_t n = 0, pid = 0;
-    if (read_file(path, buf, sizeof(buf), &n) == 0 && ws_parse_u32(buf, &pid) == 0 && pid > 1u)
-        (void)sc3(SYS_kill, (int)pid, 9 /*SIGKILL*/, 0);
+    if (read_file(path, buf, sizeof(buf), &n) == 0 && ws_parse_u32(buf, &pid) == 0 && pid > 1u) {
+        if (pid_is(pid, name)) (void)sc3(SYS_kill, (int)pid, 9 /*SIGKILL*/, 0);
+        else platform_log("pidfile_stale", pid);
+    }
     (void)sc3(SYS_unlink, (int)path, 0, 0);
 }
 
 static void kill_daemons_cb(void *ctx) {
     (void)ctx;
-    kill_pidfile_now("/tmp_bt/wifisync/wpa.pid");
-    kill_pidfile_now("/tmp_bt/wifisync/dhcpd.pid");
+    kill_pidfile_now("/tmp_bt/wifisync/wpa.pid", "wpa_supplicant");
+    kill_pidfile_now("/tmp_bt/wifisync/dhcpd.pid", "dhcpd");
 }
 
 /* Background "ap.sh unload": not waited for, the worker polls its group. */
