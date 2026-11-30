@@ -149,6 +149,8 @@ up() {
   chmod 600 "$DIR/wpa.conf"
   wpa_supplicant -B -Dnl80211 -i "$IFACE" -c "$DIR/wpa.conf" -P "$DIR/wpa.pid" -f "$DIR/wpa.log"
   retry_ms 5000 200 ap_completed || say ap_not_completed
+  # No AP without our wpa_supplicant: never report success then.
+  ours "$DIR/wpa.pid" wpa_supplicant || { say wpa_not_running; return 5; }
   ifconfig "$IFACE" "$IP" netmask 255.255.255.0 up
   {
     echo 'default-lease-time 600;'
@@ -169,8 +171,8 @@ up() {
 case "${1:-status}" in
   up) up ;;
   down) down ;;
-  standby) wl -i "$IFACE" pm 2 2>>"$LOG"; echo 'state=STANDBY' > "$STATE" ;;
-  active) wl -i "$IFACE" pm 0 2>>"$LOG"; echo 'state=ACTIVE' > "$STATE" ;;
+  standby) wl -i "$IFACE" pm 2 2>>"$LOG" && echo 'state=STANDBY' > "$STATE" ;;
+  active) wl -i "$IFACE" pm 0 2>>"$LOG" && echo 'state=ACTIVE' > "$STATE" ;;
   status) cat "$STATE" 2>/dev/null || echo 'state=OFF' ;;
   *) echo 'usage: ap.sh up|down|standby|active|status' >&2; exit 2 ;;
 esac

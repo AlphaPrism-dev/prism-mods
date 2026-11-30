@@ -166,6 +166,11 @@ Every `ap.sh` call is capped: `up` 30 s, `down` 10 s, `standby`/`active` 4 s.
 Inside `up`, the waits for `wlan0` (3 s) and for the AP (5 s) are bounded by
 time: without `usleep` in the camera's BusyBox they pause in whole seconds
 and count each one as a second (8 pauses at most, not 30 + 25).
+`up` returns 5 (`wpa_not_running` in `ap.log`) when the `wpa_supplicant` it
+started is not running at the end: no AP, no success. Whether the AP reached
+`wpa_state=COMPLETED` within 5 s is only logged (`ap_not_completed`), because
+that state has not been seen on a camera yet. `standby` and `active` return
+`wl`'s exit code.
 The caps count 20 ms sleeps, so on a slow kernel tick the wall time can be
 longer; they still bound the wait. Past the cap the script's process group is
 killed, `ap_timeout` is logged and `ap_rc` reads 124; `wpa_supplicant -B` and
