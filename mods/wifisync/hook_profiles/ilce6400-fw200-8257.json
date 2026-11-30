@@ -78,5 +78,15 @@
     "PLT stubs are decoded (add ip, pc, #a; add ip, ip, #b; ldr pc, [ip, #c]!, optional Thumb veneer bx pc; nop): the GOT word they jump through must be the R_ARM_JUMP_SLOT of the same symbol in .rel.plt.",
     "Callers of the suspend function: Thumb BL and ARM BLX at every offset, words equal to its address with the Thumb bit. The upm message of each direct call is the literal compared (LDR rA, =M; CMP rB, rA) closest before it.",
     "Each range the mod checks is hashed with 32-bit FNV-1a, the hash the mod computes at ON. The profile holds addresses, lengths and hashes only, never firmware bytes."
+  ],
+  "also_seen_on": [
+    {
+      "id": "ilce6400-fw200-8260",
+      "label": "ILCE-6400 FW 2.00, Sony CE Linux 8.2.6.0 (read-only camera dump)",
+      "target": "ilce_6400",
+      "im_elf_size": 21820,
+      "log_id": 2877222145,
+      "note": "Another im.elf (SHA-256 starting ab7eed01) with the same suspend writer, path, PLT stubs and GOT words as this profile: the four ranges have the addresses, lengths and FNV-1a hashes above, recomputed offline with tools/wifisync_hook_profile.py from a read-only ILCE-6400 2.00 dump. Not run on a camera with that build."
+    }
   ]
 }
