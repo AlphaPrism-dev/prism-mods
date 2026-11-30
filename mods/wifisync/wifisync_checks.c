@@ -1078,6 +1078,17 @@ static void run_status_widest_checks(void) {
     for (i = 0; i + 1u < sizeof(g_srv.cfg.dcim_dir); i++) g_srv.cfg.dcim_dir[i] = 'D';
     g_srv.cfg.dcim_dir[i] = 0;
     g_srv.cfg.first_index = g_srv.scan_end = g_srv.present_hi = 0xFFFFFFFFu;
+    /* progress fields: every ring record ready at 4 GiB - 1 (queue_ready 1024,
+     * bytes_pending 13 digits). head stays below 4294967295: the ring
+     * loops run up to head, and seq would wrap past it. */
+    g_srv.q.head = 0xFFFFFFFEu;
+    g_srv.q.ack = g_srv.q.head - WS_QUEUE_CAP;
+    for (i = 1; i <= WS_QUEUE_CAP; i++) {
+        ws_entry *e = &g_srv.q.slot[(g_srv.q.ack + i - 1u) % WS_QUEUE_CAP];
+        e->seq = g_srv.q.ack + i;
+        e->ready = 1;
+        e->size = 0xFFFFFFFFu;
+    }
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
     k = conn_ops(&g_conn);
     body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;
