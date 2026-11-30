@@ -11,7 +11,7 @@ build as firmware 2.00, like the captured `8.2.6.0` build that `mods/open_gate/`
 | `OpenGate32.mod` | `Open Gate 3:2` | `9,780` | `dd06fa2671da5d7b1c4693f9d18e4b12a659aeee40b514f54a26f33b46af2de4` |
 | `OpenGateSensor.mod` | `Open Gate Sensor` | `6,672` | `ae4d498b4f628db50e9a1478136d8a1d97393ca4a2f25f8928391509fbd57ee6` |
 | `BitrateBoost.mod` | `Bitrate Boost` | `4,488` | `04813cd26ed7a47d0accc7cf33eebdc0f3aa94f84514aa7982723cbacb5573a8` |
-| `MovieNR.mod` | `Movie NR` | `3,880` | `c559e9be40163bab5789b786ecd1af6c0dbf3dcb377f8630bb92a6aa1909c433` |
+| `MovieNR.mod` | `Movie NR` | `4,564` | `bbb0f391a3e147fd64d645087e163b4c317429cab3f8c5ee4524d465c0936f92` |
 | `DcvSoft.mod` | `DCV Soft 50%` | `1,968` | `ac736c0454ed57fd0ea1c41a5d8176d2efdf0620ad43bd77cf163ea0cc9ed50f` |
 | `SLog3Ext.mod` | `S-Log3 Ext` | `1,456` | `dcb3656d7b3ad3774c94ccdc357ceb10a8ccce050765cf47f0844c775f9d2900` |
 | `ModsTabLook.mod` | `Mods Tab Look` | `2,000` | `72c981e1b1749b9364166278f919c2a81c96cc26fe7b2d45de0b3af397894f34` |
