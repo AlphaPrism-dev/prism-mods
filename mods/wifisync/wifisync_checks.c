@@ -1587,6 +1587,7 @@ static void run_status_widest_checks(void) {
     for (i = 0; i + 1u < sizeof(g_srv.build); i++) g_srv.build[i] = 'B';
     for (i = 0; i + 1u < sizeof(g_srv.model); i++) g_srv.model[i] = 'M';
     for (i = 0; i + 1u < sizeof(g_srv.firmware); i++) g_srv.firmware[i] = 'V';
+    for (i = 0; i + 1u < sizeof(g_srv.profile); i++) g_srv.profile[i] = 'P';
     g_srv.suspend_hook = 0;                              /* the longest suspend_protection */
     g_srv.suspend_unavail = 1;
     g_srv.listing_abandoned = 0xFFFFFFFFu;
@@ -1598,6 +1599,7 @@ static void run_status_widest_checks(void) {
     chk("status_widest_has_margin", body != 0xFFFFFFFFu && body + WS_STATUS_MARGIN <= WS_STATUS_MAX);
     chk("status_widest_has_identity", contains(g_conn.resp, "\"target\":\"TTTTTTTTTTTTTTT\",") &&
                                       contains(g_conn.resp, "\"firmware\":\"VVVVVVV\",") &&
+                                      contains(g_conn.resp, "\"camera_profile\":\"PPPPPPPPPPPPPPPPPPPPPPP\",") &&
                                       contains(g_conn.resp, "\"suspend_protection\":\"unavailable for this firmware build\""));
     WS_DBG("status_widest_body=%u\n", (unsigned)body);
 }

@@ -1,0 +1,91 @@
+{
+  "schema": "wifisync-camera-profile/1",
+  "id": "ilce6400-fw200-8260",
+  "label": "ILCE-6400 FW 2.00, Sony CE Linux 8.2.6.0 (live camera capture)",
+  "status": {
+    "target": "ilce_6400",
+    "model": "ILCE-6400",
+    "firmware": "2.00",
+    "build": "8.2.6.0"
+  },
+  "camera_id": "0xa6c5b626",
+  "libraries": {
+    "libmpr.so": {
+      "size": 12665872,
+      "sha256": null,
+      "fnv1a32_first_4096": "0x409f7b77"
+    },
+    "libInfraFsys.so": {
+      "size": 411504,
+      "sha256": null,
+      "fnv1a32_first_4096": "0xe1c5b626"
+    }
+  },
+  "capture_hook": {
+    "symbol": "_ZNK10MprMonCtrl16ConPutWriteStillEPN5MprIf13Cb_WriteStillE",
+    "found_by": "pinned in wifisync_mod.c before camera profiles (TARGET ilce_6400)",
+    "offset": "0x00869d24",
+    "len": 12,
+    "fnv1a32": "0x955cb16f",
+    "literal_word": "0x00b1b624"
+  },
+  "fsys": {
+    "open": {
+      "symbol": "Fsys_Open",
+      "found_by": "pinned in wifisync_mod.c before camera profiles (TARGET ilce_6400)",
+      "offset": "0x0001bf84",
+      "len": 6,
+      "fnv1a32": "0x7a7ee8e5"
+    },
+    "read": {
+      "symbol": "Fsys_Read",
+      "found_by": "pinned in wifisync_mod.c before camera profiles (TARGET ilce_6400)",
+      "offset": "0x00018588",
+      "len": 6,
+      "fnv1a32": "0x99be8b36"
+    },
+    "close": {
+      "symbol": "Fsys_Close",
+      "found_by": "pinned in wifisync_mod.c before camera profiles (TARGET ilce_6400)",
+      "offset": "0x00018388",
+      "len": 8,
+      "fnv1a32": "0xc97c947e"
+    },
+    "stat": {
+      "symbol": "Fsys_Stat",
+      "found_by": "pinned in wifisync_mod.c before camera profiles (TARGET ilce_6400)",
+      "offset": "0x0001a544",
+      "len": 6,
+      "fnv1a32": "0x536e3b2c"
+    },
+    "find_first": {
+      "symbol": "Fsys_FindFirst",
+      "found_by": "pinned in wifisync_mod.c before camera profiles (TARGET ilce_6400)",
+      "offset": "0x00019478",
+      "len": 6,
+      "fnv1a32": "0xebef8ecc"
+    },
+    "find_next": {
+      "symbol": "Fsys_FindNext",
+      "found_by": "pinned in wifisync_mod.c before camera profiles (TARGET ilce_6400)",
+      "offset": "0x00019634",
+      "len": 6,
+      "fnv1a32": "0x3713bc6a"
+    }
+  },
+  "suspend_hook": null,
+  "notes": [
+    "The 8.2.6.0 files are not in this repository: every value here is the one wifisync_mod.c and wifisync_hook.S pinned for TARGET ilce_6400 (live ILCE-6400 2.00 libraries, E0261 capture), unchanged; the Fsys offsets and identity bytes were the same constants as 8.2.5.7. Run 'tools/wifisync_hook_profile.py verify' on an 8.2.6.0 firmware folder to check them.",
+    "No im.elf of 8.2.6.0 has been analysed: no suspend-hook section. The mod tries the other profiles' sections on this body and runs without the suspend hook when none matches."
+  ],
+  "tool": {
+    "name": "tools/wifisync_hook_profile.py",
+    "version": 2
+  },
+  "method": [
+    "libmpr.so and libInfraFsys.so: file size and 32-bit FNV-1a of the first 4096 bytes, the fingerprint the mod reads from /usr/lib at ON. The first profile with both fingerprints is used; with none, ON is refused.",
+    "MprMonCtrl::ConPutWriteStill: the exported .dynsym symbol, else the 12 replayed bytes as a pattern with byte 10 (the ldr offset) wild, unique match only. Its 12 bytes must be the ones the trampoline replays; literal_word is the raw file word its 'ldr r1, [pc, #imm]' reads, which the trampoline loads in its place.",
+    "Fsys_Open, Fsys_Read, Fsys_Close, Fsys_Stat, Fsys_FindFirst, Fsys_FindNext: exported .dynsym symbols, else their identity bytes as a pattern, unique match only. len and fnv1a32 cover the bytes the mod hashes at each entry before calling it.",
+    "Offsets are from the library's load base (first PT_LOAD at 0). The profile holds sizes, offsets, one pointer-sized literal and hashes, never code bytes."
+  ]
+}

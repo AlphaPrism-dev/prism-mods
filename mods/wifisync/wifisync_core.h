@@ -208,12 +208,14 @@ typedef struct ws_server {
                                       * saw with a .JPG alone is then looked up as .ARW too */
     uint32_t    boot_id;
     char        fw[24];              /* firmware/kernel identity string */
-    /* The camera this package was built for, set by the adapter (empty on
-     * the host): build target, Sony CE Linux build, model, menu firmware. */
+    /* The camera this ON runs on, from the camera profile the adapter chose
+     * (empty on the host): build target, Sony CE Linux build, model, menu
+     * firmware, and the profile's id (camera_profiles/<id>.json). */
     char        target[16];
     char        build[8];
     char        model[12];
     char        firmware[8];
+    char        profile[24];
     uint32_t    watch_index;         /* during the first sweep: next stem above the listed
                                       * range, probed every tick for new captures (0 = off) */
     uint32_t    present_hi;          /* highest stem the folder listing found (0 = no listing) */

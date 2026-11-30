@@ -1179,6 +1179,8 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_puts(w, s->model);
     buf_puts(w, "\",\"firmware\":\"");
     buf_puts(w, s->firmware);
+    buf_puts(w, "\",\"camera_profile\":\"");   /* additive: camera_profiles/<id>.json in use */
+    buf_puts(w, s->profile);
     buf_puts(w, "\",\"queue_len\":");
     buf_putu(w, ws_queue_pending(s));
     buf_puts(w, ",\"queue_head\":");
