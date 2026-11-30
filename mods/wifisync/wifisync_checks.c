@@ -2523,6 +2523,23 @@ int ws_run_checks(void) {
     chk("power_capture_active", ws_power_state(&g_srv) == WS_POWER_ACTIVE);
     ws_power_off(&g_srv);
     chk("power_off", ws_power_state(&g_srv) == WS_POWER_OFF);
+    /* The idle rule waits while photos are still looked for on the card:
+     * an empty queue during the first sweep is not an idle camera. */
+    reset_all();
+    ws_power_on(&g_srv);
+    g_srv.discovering = 1;
+    g_fs.now += 46000u;
+    ws_power_tick(&g_srv, g_fs.now);
+    chk("power_no_standby_while_discovering", ws_power_state(&g_srv) == WS_POWER_ACTIVE);
+    g_srv.discovering = 0;
+    g_srv.refused_index = 7u;
+    g_fs.now += 46000u;
+    ws_power_tick(&g_srv, g_fs.now);
+    chk("power_no_standby_while_backfilling", ws_power_state(&g_srv) == WS_POWER_ACTIVE);
+    g_srv.refused_index = 0;
+    g_fs.now += 46000u;
+    ws_power_tick(&g_srv, g_fs.now);
+    chk("power_standby_once_discovery_done", ws_power_state(&g_srv) == WS_POWER_STANDBY);
 
     /* ---- cursor/discovery ---- */
     reset_all();

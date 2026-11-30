@@ -967,8 +967,10 @@ void ws_power_tick(ws_server *s, uint32_t now_ms) {
     uint32_t idle_ms = (uint32_t)(s->cfg.idle_sec ? s->cfg.idle_sec : 45u) * 1000u;
     if (s->power == WS_POWER_OFF) return;
     /* A capture or any queued file keeps the AP ACTIVE at full TX rate. */
+    /* Nor while photos are still being looked for on the card (the first
+     * sweep, the refused backfill, the check of a big listing). */
     if ((s->last_capture_ms && (uint32_t)(now_ms - s->last_capture_ms) < 5000u) ||
-        count_ready(s) > 0u) {
+        count_ready(s) > 0u || s->discovering || s->refused_index || s->verify_index) {
         power_apply(s, WS_POWER_ACTIVE);
         s->last_activity_ms = now_ms;
         return;
