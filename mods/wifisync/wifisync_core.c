@@ -676,10 +676,20 @@ static int smart_pick(ws_server *s, uint32_t index) {
  * at the next scan (after the first stem), so its reach does not shrink
  * with slow lookups. A found
  * photo (queued or known) moves the mark and the window with it; a full
- * ring stops at that stem, the mark never passes it. Returns the probes. */
+ * ring stops at that stem, the mark never passes it. Returns the probes.
+ *
+ * The mark only passes a stem that was looked up in the same scan. When the
+ * part of a pass that goes on from an earlier scan finds a photo, the stems
+ * between the mark and that part were looked up a scan or more ago, and
+ * photos land in stem order: one may be there now. They are looked up again
+ * at once, whatever the slice says (probe_forward - 2 stems at most), before
+ * the mark passes them. Not at a later scan: the phone may have fetched and
+ * acknowledged the photo found first by then, and the acked_index floor
+ * would hide the ones below it for the session. */
 static uint32_t window_scan(ws_server *s, uint32_t *mark, uint32_t floor, uint32_t *added) {
     uint32_t fwd = s->cfg.probe_forward ? s->cfg.probe_forward : 64u;
-    uint32_t now = cb_now(s), used = 0, p, len;
+    uint32_t now = cb_now(s), used = 0, p, len, q;
+    uint32_t resumed = 0;           /* where this scan went on with an older pass (0: it did not) */
     int r;
     if (!s->window_pending &&
         (s->capture_count != s->window_cap || (uint32_t)(now - s->window_ms) >= WS_WINDOW_NET_MS)) {
@@ -697,13 +707,31 @@ static uint32_t window_scan(ws_server *s, uint32_t *mark, uint32_t floor, uint32
         if (r == PICK_NO_ROOM) return used;
         if (r == PICK_QUEUED || r == PICK_KNOWN) {
             if (r == PICK_QUEUED) (*added)++;
+            for (q = *mark + 1u; resumed && q < resumed; q++) {
+                if (cb_stop(s)) return used;        /* the pass goes on from here again */
+                r = smart_pick_in(s, q, floor);
+                if (r == PICK_QUEUED) (*added)++;
+                if (r == PICK_NO_ROOM) {
+                    /* The ring took the photo found first and has no room
+                     * for this one: the mark waits on it, as on any stem a
+                     * full ring refuses. */
+                    *mark = q;
+                    s->window_pos = 0;
+                    return used;
+                }
+            }
+            resumed = 0;
             *mark = p + 1u;
             p = *mark;
             if (s->window_pending) s->window_pos = 0;
             continue;
         }
-        if (p == *mark && s->window_pending && s->window_pos > 1u) p = *mark + s->window_pos;
-        else p++;
+        if (p == *mark && s->window_pending && s->window_pos > 1u) {
+            p = *mark + s->window_pos;
+            resumed = p;
+        } else {
+            p++;
+        }
         if (s->window_pending) s->window_pos = p - *mark;
     }
     if (s->window_pending && (p >= *mark + len || p >= 10000u)) {

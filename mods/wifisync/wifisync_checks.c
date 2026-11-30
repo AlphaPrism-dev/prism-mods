@@ -1932,6 +1932,59 @@ static void run_listed_lookup_checks(void) {
 }
 
 
+/* The new-capture window: a whole pass that takes more than one scan. */
+static void run_window_pass_checks(void) {
+    uint32_t k;
+
+    /* 16 ms a lookup: five stems fit in the slice, the pass of eight goes on
+     * at the next scan. Numbers 301 and 302 were never used; shots 303 and
+     * 306 land between the two scans. The second scan goes on from 306 and
+     * finds it: the mark must not pass 303, looked up one scan earlier. No
+     * capture was notified (the net started the pass), so nothing else would
+     * find 303 again. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    g_srv.next_index = 301;
+    g_srv.scan_end = 301;
+    g_srv.discovering = 0;
+    g_fs.pace_stat_ms = 16;
+    ws_scan(&g_srv);
+    chk("window_pass_cut_by_slice", g_srv.window_pending == 1u && g_srv.window_pos == 5u && g_srv.q.head == 0u);
+    fake_put(303, WS_EXT_JPG, 3000);
+    fake_put(306, WS_EXT_JPG, 3000);
+    for (k = 0; k < 6u; k++) {
+        g_fs.now += 1000u;
+        ws_scan(&g_srv);
+    }
+    chk("window_resumed_pass_skips_no_photo", queued_entry(303) != 0 && queued_entry(306) != 0 &&
+                                              g_srv.next_index == 307u);
+
+    /* The same when the phone acknowledges the later photo at once (the
+     * floor then hides the earlier one from the resync behind the mark). */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    g_srv.cfg.probe_back = 8;
+    g_srv.next_index = 301;
+    g_srv.scan_end = 301;
+    g_srv.discovering = 0;
+    g_fs.pace_stat_ms = 16;
+    ws_note_capture(&g_srv);
+    g_fs.now += 400u;
+    ws_scan(&g_srv);
+    fake_put(303, WS_EXT_JPG, 3000);
+    fake_put(306, WS_EXT_JPG, 3000);
+    for (k = 0; k < 6u; k++) {
+        g_fs.now += 1000u;
+        ws_scan(&g_srv);
+        ack_in_order(g_srv.q.head);
+    }
+    chk("window_resumed_pass_skips_no_photo_acked", ws_delivered_test(&g_srv, 303) && ws_delivered_test(&g_srv, 306));
+
+    g_fs.pace_stat_ms = 0;
+}
+
 /* ---- per-file acknowledgements ---------------------------------------- */
 
 static void http(const char *req) {
@@ -2738,6 +2791,7 @@ int ws_run_checks(void) {
     run_folder_plan_checks();
     run_scan_share_checks();
     run_listed_lookup_checks();
+    run_window_pass_checks();
     run_cfg_checks();
     run_status_progress_checks();
     run_wait_checks();
