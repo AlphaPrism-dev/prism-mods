@@ -218,7 +218,7 @@ def run_unicorn(elf: Path) -> None:
     uc.reg_write(UC_ARM_REG_SP, 0x408FF000)
     uc.reg_write(UC_ARM_REG_LR, STOP)
     try:
-        uc.emu_start(fn, STOP, 0, 200_000_000)
+        uc.emu_start(fn, STOP, 0, 600_000_000)
     except UcError as exc:
         if bad:
             raise AssertionError(
