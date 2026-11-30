@@ -338,8 +338,13 @@ typedef int  (*fsys_findfirst_t)(const char *pattern, uint32_t attr_mask, void *
 typedef int  (*fsys_findnext_t)(void *find_info);
 
 /* Every writable byte lives in the SMOD v2 bss region mapped after the code,
- * so the mod file stays small and the loader's --bss budget is explicit. */
-extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
+ * so the mod file stays small and the loader's --bss budget is explicit.
+ * Declared as words: the region starts at code_size bytes into a page-aligned
+ * mapping, and Mod Loader v2 refuses a code_size that is not a multiple of 4,
+ * so it is word-aligned. As bytes, the compiler read and wrote every field
+ * byte by byte, and a word shared with another thread (a pgid, a stamp)
+ * could be seen half written. */
+extern uint32_t __smod_bss[] __attribute__((visibility("hidden")));
 
 struct ws_mod_state {
     uint32_t   magic;
