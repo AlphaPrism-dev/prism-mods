@@ -1,0 +1,1472 @@
+/* WiFiSync adapter host shim: tests that execute wifisync_mod.c itself.
+ *
+ * The portable checks and Unicorn run wifisync_core.c, and the host matrix
+ * uses wifisync_host.c; until this file nothing executed the adapter. Here
+ * wifisync_mod.c is compiled for the host with -DWS_ADAPTER_SHIM (its raw
+ * syscalls go to test_adapter_shim_sys.c) and its own functions are called:
+ * run_ap() and its wrapper, the worker loop, sock_send, OFF, ON, the AP
+ * health check. Linux only (pointers must fit the adapter's 32-bit ints).
+ *
+ * Build (tests/test_wifisync_adapter_shim.py does this):
+ *   python3 -m tools.research.wifisync_embed --out OUT/wifisync_ap_script.h
+ *   gcc -std=gnu11 -O1 -no-pie -fno-pie -IOUT -Imods/wifisync \
+ *       -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast -Wno-unused-function \
+ *       mods/wifisync/test_adapter_shim.c mods/wifisync/test_adapter_shim_sys.c \
+ *       mods/wifisync/wifisync_core.c -lpthread -o OUT/adapter_shim
+ */
+#define WS_ADAPTER_SHIM 1
+#include <stdio.h>
+#include <string.h>
+
+#include "test_adapter_shim.h"
+
+/* im.elf's suspend function, PLT stubs, path and GOT words: the shim's own
+ * copies (same bytes as on the camera), so suspend_hook_install() can run.
+ * The mod reads them through a profile table of the shim's (WS_HOOK_PROFILES):
+ * [0] a decoy whose function hash is wrong, [1] the 8.2.5.7 profile of the
+ * generated header with its addresses moved onto these copies. */
+#include "wifisync_hook_profiles.h"
+static uint8_t  shim_im_fn[0x5C];
+static uint8_t  shim_open_plt[12], shim_close_plt[12];
+static char     shim_power_path[17];
+static uint32_t shim_got[2] __attribute__((aligned(4)));
+static ws_hook_profile shim_profiles[2];
+#define WS_AP_LOG_MAX   4096u
+#define WS_HOOK_PROFILES shim_profiles
+#define SHIM_8257_LOG_ID 0x866729EBu   /* hook_profiles/ilce6400-fw200-8257.json */
+
+#include "wifisync_mod.c"
+
+/* The SMOD v2 bss the loader maps after the code. */
+__typeof__(__smod_bss[0]) __smod_bss[(sizeof(struct ws_mod_state) + 64u) / sizeof(__smod_bss[0])]
+    __attribute__((aligned(16)));
+
+static const char k_im_fn[0x5C] =
+    "\xb0\xb5\x41\xf2\x01\x01\x00\xaf\x05\x46\x11\x48\xff\xf7\x42\xed"
+    "\x04\x1e\x19\xdb\x01\x2d\x05\xd1\x01\xf0\xdc\xfa\x20\x46\x0d\x49"
+    "\x04\x22\x0a\xe0\x01\xf0\xf4\xfa\x10\xb1\x01\xf0\xd3\xfa\x06\xe0"
+    "\x01\xf0\xd0\xfa\x08\x49\x20\x46\x03\x22\xff\xf7\xbe\xed\x20\x46"
+    "\xff\xf7\x04\xee\x00\x20\xb0\xbd\x4f\xf0\xff\x30\xb0\xbd\x00\xbf"
+    "\x5e\xbf\x00\x00\x6f\xbf\x00\x00\x74\xbf\x00\x00";
+#define GOT_PLT0 0x00008E58u   /* what a lazy JUMP_SLOT holds before its first call */
+
+static int g_checks, g_fail;
+
+static void chk(const char *name, int cond) {
+    g_checks++;
+    if (!cond) g_fail++;
+    printf("%s %s\n", cond ? "PASS" : "FAIL", name);
+}
+
+/* ---- fake Sony Fsys: no SD file (the adapter's ON reads none it needs) --- */
+static int  g_ff_file;                 /* 1: Fsys_Open works and Fsys_Read gives bytes */
+static void (*g_ff_on_read)(void);     /* called once, inside the first Fsys_Read */
+static int ff_open(const char *path, uint32_t *handle, int flags) {
+    (void)path; (void)flags;
+    if (!g_ff_file) return -1;
+    *handle = 77u;
+    return 0;
+}
+static int ff_read(int h, void *buf, int32_t len) {
+    (void)h;
+    if (!g_ff_file) return -1;
+    if (g_ff_on_read) {
+        void (*f)(void) = g_ff_on_read;
+        g_ff_on_read = 0;
+        f();
+    }
+    memset(buf, 0x5A, (size_t)len);
+    return len;
+}
+static int ff_close(int h) { (void)h; return 0; }
+static uint32_t g_ff_stats;   /* Fsys_Stat calls: the card scan at work */
+static uint32_t g_ff_stat_ms;  /* clock each Fsys_Stat of a missing name costs */
+/* Optional: stems 1..g_ff_photos have a 200,000-byte .JPG (a found name costs
+ * g_ff_hit_ms); every other name is missing. */
+static uint32_t g_ff_photos, g_ff_hit_ms;
+static int ff_stat_hit(const char *path, void *st) {
+    const char *b = strrchr(path, '/');
+    uint32_t n = 0, i;
+    b = b ? b + 1 : path;
+    if (!g_ff_photos || strlen(b) != 12u || strcmp(b + 8, ".JPG")) return 0;
+    for (i = 4; i < 8u; i++) n = n * 10u + (uint32_t)(b[i] - '0');
+    if (n < 1u || n > g_ff_photos) return 0;
+    memset(st, 0, 32);
+    ((uint8_t *)st)[0] = 0x40; ((uint8_t *)st)[1] = 0x0D; ((uint8_t *)st)[2] = 0x03;   /* 200,000 */
+    ((uint8_t *)st)[0x18] = 1;
+    return 1;
+}
+static int ff_stat(const char *path, void *st) {
+    g_ff_stats++;
+    if (ff_stat_hit(path, st)) {
+        g_sh.now_ms += g_ff_hit_ms;
+        return 0;
+    }
+    g_sh.now_ms += g_ff_stat_ms;
+    return -1;
+}
+/* A fake card listing: g_ff_entries entries named DSC0nnnn.JPG (from stem 1),
+ * each FindNext costing g_ff_next_ms of clock; g_ff_on_next runs once at the
+ * g_ff_next_hook-th FindNext. The find buffer used is recorded. */
+static uint32_t g_ff_entries, g_ff_pos, g_ff_nexts, g_ff_next_ms, g_ff_next_hook;
+static void (*g_ff_on_next)(void);
+static void *g_ff_buf;
+static char g_ff_name[16];
+/* Optional: a pattern containing g_ff_empty lists only "." and ".." (a
+ * folder with no photo), and with g_ff_dcim set the A:/DCIM walk lists g_ff_dcim
+ * DCF folders, 100MSDCF then 102MSDCF (the rest repeat 100MSDCF). */
+static const char *g_ff_empty;
+static uint32_t g_ff_dcim, g_ff_in_dcim, g_ff_in_empty;
+static void ff_set(void *fi) {
+    if (g_ff_in_empty)
+        snprintf(g_ff_name, sizeof(g_ff_name), "%s", g_ff_pos == 1u ? "." : "..");
+    else if (g_ff_in_dcim)
+        snprintf(g_ff_name, sizeof(g_ff_name), "%s", g_ff_pos == 2u ? "102MSDCF" : "100MSDCF");
+    else
+        snprintf(g_ff_name, sizeof(g_ff_name), "DSC%05u.JPG", (unsigned)(g_ff_pos % 10000u));
+    *(const char **)fi = g_ff_name;
+}
+static int ff_first(const char *pat, uint32_t attr, void *fi) {
+    (void)attr;
+    if (!g_ff_entries) return -1;
+    g_ff_in_empty = g_ff_empty && strstr(pat, g_ff_empty);
+    g_ff_in_dcim = g_ff_dcim && !strcmp(pat, "A:/DCIM/*");
+    g_ff_buf = fi;
+    g_ff_pos = 1;
+    memset(fi, 0, 2088);                         /* as Sony's Fsys_FindFirst */
+    ff_set(fi);
+    return 0;
+}
+static int ff_next(void *fi) {
+    g_ff_nexts++;
+    g_sh.now_ms += g_ff_next_ms;
+    if (g_ff_on_next && g_ff_nexts == g_ff_next_hook) {
+        void (*f)(void) = g_ff_on_next;
+        g_ff_on_next = 0;
+        f();
+    }
+    if (fi != g_ff_buf || ++g_ff_pos > (g_ff_in_empty ? 2u : g_ff_in_dcim ? g_ff_dcim : g_ff_entries)) return -1;
+    ff_set(fi);
+    return 0;
+}
+
+/* The 8.2.5.7 profile of the generated header, moved onto the shim's copies. */
+static int g_profile_8257_found;
+static void shim_profiles_set(void) {
+    uint32_t i;
+    const uint32_t at[WS_HOOK_RANGES] = {
+        (uint32_t)(uintptr_t)shim_im_fn, (uint32_t)(uintptr_t)shim_power_path,
+        (uint32_t)(uintptr_t)shim_open_plt, (uint32_t)(uintptr_t)shim_close_plt };
+    memset(shim_profiles, 0, sizeof(shim_profiles));
+    g_profile_8257_found = 0;
+    for (i = 0; i < sizeof(ws_hook_profiles) / sizeof(ws_hook_profiles[0]); i++)
+        if ((ws_hook_profiles[i].id_lo | ws_hook_profiles[i].id_hi << 16) == SHIM_8257_LOG_ID) {
+            shim_profiles[1] = ws_hook_profiles[i];
+            g_profile_8257_found = 1;
+        }
+    for (i = 0; i < WS_HOOK_RANGES; i++) shim_profiles[1].range[i].addr = at[i];
+    shim_profiles[1].open_got = (uint32_t)(uintptr_t)&shim_got[0];
+    shim_profiles[1].close_got = (uint32_t)(uintptr_t)&shim_got[1];
+    shim_profiles[0] = shim_profiles[1];
+    shim_profiles[0].range[WS_HOOK_FN].fnv_lo ^= 1u;      /* another build's function */
+}
+
+/* /proc/self/maps: one read-write line over the shim's im.elf copies, then `extra`. */
+static void shim_maps_put(const char *extra) {
+    char maps[256];
+    uintptr_t lo = (uintptr_t)shim_im_fn, hi = (uintptr_t)shim_im_fn + sizeof(shim_im_fn);
+    const uintptr_t a[4] = { (uintptr_t)shim_open_plt, (uintptr_t)shim_close_plt,
+                             (uintptr_t)shim_power_path, (uintptr_t)shim_got };
+    const size_t n[4] = { sizeof(shim_open_plt), sizeof(shim_close_plt), sizeof(shim_power_path),
+                          sizeof(shim_got) };
+    int i;
+    for (i = 0; i < 4; i++) {
+        if (a[i] < lo) lo = a[i];
+        if (a[i] + n[i] > hi) hi = a[i] + n[i];
+    }
+    snprintf(maps, sizeof(maps), "%08x-%08x rw-p 00000000 00:00 0\n%s",
+             (unsigned)(lo & ~(uintptr_t)0xFFF), (unsigned)((hi + 0xFFF) & ~(uintptr_t)0xFFF), extra);
+    shim_file_put("/proc/self/maps", maps);
+}
+
+/* A loaded mod: zeroed state, the magic, Fsys resolved, im.elf as on the camera. */
+static void fresh(void) {
+    shim_reset();
+    g_ff_file = 0;
+    g_ff_on_read = 0;
+    g_ff_entries = g_ff_pos = g_ff_nexts = g_ff_next_ms = g_ff_next_hook = g_ff_stat_ms = 0;
+    g_ff_photos = g_ff_hit_ms = 0;
+    g_ff_empty = 0;
+    g_ff_dcim = g_ff_in_dcim = g_ff_in_empty = 0;
+    g_ff_on_next = 0;
+    g_ff_buf = 0;
+    memset(__smod_bss, 0, sizeof(struct ws_mod_state));
+    WS_STATE->magic = WS_BSS_MAGIC;
+    WS_STATE->fsys.open = ff_open;
+    WS_STATE->fsys.read = ff_read;
+    WS_STATE->fsys.close = ff_close;
+    WS_STATE->fsys.stat = ff_stat;
+    WS_STATE->fsys.find_first = ff_first;
+    WS_STATE->fsys.find_next = ff_next;
+    WS_STATE->fsys.ready = 1;
+    WS_STATE->listen_fd = -1;
+    WS_STATE->session = 1;                       /* as ON sets it once it may run */
+    memcpy(shim_im_fn, k_im_fn, sizeof(shim_im_fn));
+    memcpy(shim_open_plt, "\x00\xc6\x8f\xe2\x0b\xca\x8c\xe2\xac\xfd\xbc\xe5", 12);
+    memcpy(shim_close_plt, "\x00\xc6\x8f\xe2\x0b\xca\x8c\xe2\x80\xfc\xbc\xe5", 12);
+    memcpy(shim_power_path, "/sys/power/state", 17);
+    shim_got[0] = shim_got[1] = GOT_PLT0;
+    shim_profiles_set();
+    shim_maps_put("");
+}
+
+/* ws_server set up as ON does, for the paths that need it (worker loop). */
+static void server_up(void) {
+    ws_config cfg;
+    ws_fs_ops fs;
+    ws_platform plat;
+    cfg_defaults(&cfg);
+    fs.ctx = 0; fs.stat = wfs_stat; fs.open = wfs_open; fs.read = wfs_read; fs.close = wfs_close;
+    plat.ctx = 0; plat.now_ms = platform_now_cb; plat.log = platform_log_cb;
+    plat.set_power = platform_set_power; plat.should_stop = platform_should_stop;
+    plat.yield = platform_yield;
+    ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
+}
+
+static int call_index(int nr, int from) {
+    uint32_t i;
+    for (i = (uint32_t)from; i < g_sh.ncalls && i < SHIM_CALLS; i++) if (g_sh.calls[i].nr == nr) return (int)i;
+    return -1;
+}
+
+/* ---- run_ap: the ap.sh wrapper, bounded waits, the child side --------- */
+static void t_run_ap(void) {
+    int rc, s, g, e;
+    fresh();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 2;
+    g_sh.next_child.rc = 3;
+    rc = run_ap("up");
+    chk("run_ap_returns_ap_sh_code", rc == 3 && WS_STATE->srv.ap_rc == 3u);
+    chk("run_ap_logs_call_before_fork", shim_log_has("ap_call_up") &&
+                                        call_index(5, 0) < call_index(2, 0));
+
+    /* im.elf's SIGCHLD handler reaped the child: the wrapper's file has the code. */
+    fresh();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    g_sh.next_child.rc = 0;
+    g_sh.next_child.reaped_elsewhere = 1;
+    rc = run_ap("up");
+    chk("run_ap_code_from_file_when_reaped_elsewhere", rc == 0 && shim_log_has("ap_wait_err"));
+
+    /* A hung call: its group is killed at the cap (4 s for standby). */
+    fresh();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "standby");
+    rc = run_ap("standby");
+    chk("run_ap_hung_call_killed_at_cap", rc == (int)WS_WAIT_TIMED_OUT && g_sh.children[0].killed &&
+                                          g_sh.slept_ms >= 4000u && g_sh.slept_ms <= 4300u &&
+                                          shim_log_has("ap_timeout"));
+
+    /* The child: out of the real-time class, its own group, then the wrapper
+     * that leaves the exit code in ap.<action>.rc. */
+    fresh();
+    g_sh.fork_child_once = 1;
+    if (!setjmp(g_sh.exit_jmp)) (void)run_ap("up");
+    s = call_index(156, 0);
+    g = call_index(57, 0);
+    e = call_index(11, 0);
+    chk("run_ap_child_leaves_rt_then_groups_then_execs", s >= 0 && g > s && e > g &&
+                                                          g_sh.calls[s].b == 0 && g_sh.calls[g].a == 0 &&
+                                                          g_sh.exit_code == 127);
+    chk("run_ap_child_wrapper_writes_rc", !strcmp(g_sh.exec_path, "/bin/sh") &&
+                                          strstr(g_sh.exec_cmd, "/tmp_bt/wifisync/ap.sh \"$1\"") &&
+                                          strstr(g_sh.exec_cmd, "echo $r > /tmp_bt/wifisync/ap.$1.rc") &&
+                                          strstr(g_sh.exec_cmd, "exit $r"));
+}
+
+/* ---- sock_send: a send that makes no progress ends the call ------------ */
+static void t_sock_send(void) {
+    fresh();
+    g_sh.send_script[0] = 0;
+    g_sh.send_script_n = 1;
+    chk("sock_send_zero_byte_send_fails_once", sock_send((void *)(uintptr_t)7u, "abcdef", 6u) == -1 &&
+                                               g_sh.sends == 1u);
+    fresh();
+    g_sh.send_script[0] = 2;
+    g_sh.send_script[1] = 4;
+    g_sh.send_script_n = 2;
+    chk("sock_send_partial_sends_complete", sock_send((void *)(uintptr_t)7u, "abcdef", 6u) == 0 &&
+                                            g_sh.sends == 2u && g_sh.sent_bytes == 6u);
+}
+
+/* ---- the worker loop: a poll or accept that did not wait is followed by a
+ * pause, never by another poll at once (it runs among im.elf's threads). */
+static uint32_t g_stop_after_polls;
+static void stop_after_polls(void) {
+    if (g_sh.polls >= g_stop_after_polls) WS_STATE->stop_flag = 1;
+}
+static void t_worker_pauses(void) {
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_script[0] = SHIM_POLL_ERR;
+    g_sh.poll_script[1] = SHIM_POLL_ERR;
+    g_sh.poll_script[2] = SHIM_POLL_READY;        /* accept refuses (EMFILE) */
+    g_sh.poll_script[3] = SHIM_POLL_TIMEOUT;
+    g_sh.poll_script_n = 4;
+    g_sh.accept_rc = -24;
+    g_stop_after_polls = 4;
+    g_sh.on_poll = stop_after_polls;
+    ws_worker();
+    /* Two error polls and one refused accept: one 100 ms pause after each,
+     * the timeout poll waited by itself; four polls in all, no spin. */
+    chk("worker_pauses_after_polls_that_did_not_wait", g_sh.polls == 4u && g_sh.sleeps_100ms == 3u &&
+                                                        g_sh.accepts == 1u);
+    chk("worker_leaves_rt_class", call_index(156, 0) >= 0 && WS_STATE->srv.worker_policy == 0u);
+    chk("worker_closes_its_listener", shim_called_with(6, 50) && WS_STATE->worker_running == 0u);
+}
+
+/* ---- the worker's last act is removing its file: ON is refused while the
+ * file names it, so nothing it writes can land in a state set up again. */
+static uint32_t g_running_at_unmark, g_listen_at_unmark;
+static void see_unmark(int nr, int a) {
+    if (nr == 10 && !strcmp((const char *)(uintptr_t)(uint32_t)a, WORKER_MARK)) {
+        g_running_at_unmark = WS_STATE->worker_running;
+        g_listen_at_unmark = (uint32_t)WS_STATE->listen_fd;
+    }
+}
+static void t_worker_exit_order(void) {
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 1;
+    g_sh.on_poll = stop_after_polls;
+    g_running_at_unmark = 99u;
+    g_listen_at_unmark = 99u;
+    g_sh.on_call = see_unmark;
+    ws_worker();
+    chk("worker_removes_its_file_last", g_running_at_unmark == 0u && g_listen_at_unmark == (uint32_t)-1 &&
+                                        shim_file_get(WORKER_MARK) == 0);
+}
+
+/* ---- OFF waits for the worker by the clock, 4 s ------------------------ */
+static void t_off_wait(void) {
+    fresh();
+    WS_STATE->worker_running = 1;
+    ws_on(0);
+    chk("off_waits_4s_by_clock", g_sh.slept_ms >= 4000u && g_sh.slept_ms <= 4100u &&
+                                 shim_log_has("worker_stop_timeout") && shim_log_has("mod_off"));
+}
+
+/* ---- AP health, without a fork --------------------------------------- */
+static void t_health(void) {
+    fresh();
+    shim_file_put("/sys/class/net/wlan0/operstate", "up\n");
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\nbcmdhd 1 0 - Live 0x0\n");
+    shim_file_put("/tmp_bt/wifisync/wpa.pid", "321\n");
+    g_sh.group_alive[0] = 321;
+    chk("health_all_up", ap_health_bits() == 15u && shim_called(2) == 0);
+    shim_file_put("/sys/class/net/wlan0/operstate", "down\n");
+    shim_file_del("/tmp_bt/wifisync/wpa.pid");
+    chk("health_down_no_wpa", ap_health_bits() == (1u | 4u | 16u));
+    shim_file_del("/sys/class/net/wlan0/operstate");
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\n");
+    chk("health_nothing", ap_health_bits() == 0u);
+}
+
+/* ---- ON while the worker of the previous ON is still alive ------------ */
+static void t_on_worker_alive(void) {
+    fresh();
+    WS_STATE->worker_running = 1;                 /* OFF gave up waiting for it */
+    ws_on(1);
+    chk("on_refused_while_old_worker_alive", shim_log_has("on_refused_worker") &&
+                                             shim_called(281) == 0 && g_sh.clones == 0u &&
+                                             WS_STATE->worker_running == 1u);
+}
+
+/* ---- ON refused because Sony's own Wi-Fi holds the chip: no `down` ---- */
+static void on_with_up_rc(int rc) {
+    fresh();
+    shim_file_put("/proc/modules", "bcmdhd 1 0 - Live 0x0\n");
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    g_sh.next_child.rc = rc;
+    ws_on(1);
+}
+static void t_on_refused_sony(void) {
+    on_with_up_rc(3);
+    chk("on_refused_sony_busy_no_down", shim_log_has("on_refused_ap") && shim_log_has("ap_call_up") &&
+                                        !shim_log_has("ap_call_down") && g_sh.nchildren == 1u);
+    on_with_up_rc(1);
+    chk("on_refused_own_failure_downs", shim_log_has("on_refused_ap") && shim_log_has("ap_call_down"));
+}
+
+/* ---- our driver left loaded with nothing watching it: no daemon stays,
+ * and the next ON waits for the modules to be gone ---------------------- */
+static int killed9(int pid) {
+    uint32_t i;
+    for (i = 0; i < g_sh.ncalls && i < SHIM_CALLS; i++)
+        if (g_sh.calls[i].nr == 37 && g_sh.calls[i].a == pid && g_sh.calls[i].b == 9) return 1;
+    return 0;
+}
+static void ap_is_up(const char *modules) {
+    fresh();
+    server_up();
+    WS_STATE->ready = 1;
+    WS_STATE->srv.power = WS_POWER_ACTIVE;
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    shim_file_put("/proc/modules", modules);
+    shim_file_put("/tmp_bt/wifisync/wpa.pid", "321\n");
+    shim_file_put("/proc/321/comm", "wpa_supplicant\n");
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+}
+static void t_modules_left(void) {
+    ap_is_up("cfg80211 1 0 - Live 0x0\nbcmdhd 1 0 - Live 0x0\n");
+    g_sh.next_child.polls_to_exit = 0;           /* "ap.sh down" hangs: cut at its 10 s cap */
+    ws_on(0);
+    chk("off_modules_left_kills_daemons_and_marks",
+        shim_log_has("ap_timeout") && shim_log_has("modules_left_loaded") && killed9(321) &&
+        shim_file_get(AP_CHIP_DEAD_MARK) != 0 && shim_file_get("/tmp_bt/wifisync/wpa.pid") == 0);
+    ws_on(1);                                    /* the same camera session, modules still there */
+    chk("on_refused_while_modules_left", shim_log_has("on_refused_chip_dead") && shim_called(281) == 0);
+
+    ap_is_up("cfg80211 1 0 - Live 0x0\n");      /* "ap.sh down" unloaded the driver */
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(0);
+    chk("off_clean_leaves_no_mark", shim_log_has("ap_call_down") && !shim_log_has("modules_left_loaded") &&
+                                   !killed9(321) && shim_file_get(AP_CHIP_DEAD_MARK) == 0);
+
+    /* An ON whose "up" failed and whose "down" did not unload the driver: the same. */
+    fresh();
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    shim_file_put("/proc/modules", "bcmdhd 1 0 - Live 0x0\n");
+    shim_file_put("/tmp_bt/wifisync/wpa.pid", "321\n");
+    shim_file_put("/proc/321/comm", "wpa_supplicant\n");
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    g_sh.next_child.rc = 5;                      /* wpa_not_running */
+    ws_on(1);
+    chk("on_refused_ap_modules_left_marks", shim_log_has("on_refused_ap") && shim_log_has("modules_left_loaded") &&
+                                            killed9(321) && shim_file_get(AP_CHIP_DEAD_MARK) != 0);
+}
+
+/* ---- an ON that cannot start its worker leaves no AP and no bound port -- */
+static int socks_open(void) {
+    uint32_t i;
+    int n = 0;
+    for (i = 0; i < SHIM_FDS; i++) if (g_sh.fds[i].used && g_sh.fds[i].kind == SHIM_FD_SOCK) n++;
+    return n;
+}
+static void on_with_ap_up(void) {
+    fresh();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;           /* ap.sh up succeeds, and the down after it */
+}
+static void t_on_no_worker(void) {
+    on_with_ap_up();
+    g_sh.clone_rc = -12;
+    ws_on(1);
+    chk("on_clone_failed_takes_ap_down", shim_log_has("clone_failed") && shim_log_has("ap_call_down") &&
+                                         socks_open() == 0 && WS_STATE->listen_fd == -1 &&
+                                         WS_STATE->ready == 0u && WS_STATE->worker_running == 0u &&
+                                         WS_STATE->srv.power == WS_POWER_OFF);
+    on_with_ap_up();
+    g_sh.mmap_area = 0;
+    ws_on(1);
+    chk("on_stack_failed_takes_ap_down", shim_log_has("stack_mmap_failed") && shim_log_has("ap_call_down") &&
+                                         socks_open() == 0 && WS_STATE->listen_fd == -1 &&
+                                         WS_STATE->ready == 0u && g_sh.clones == 0u);
+}
+
+/* ---- the suspend hook: GOT words read back after the install ---------- */
+static uint32_t g_linker_word;
+static void linker_resolves_open(void) {
+    if (g_sh.dmbs == 2u) shim_got[0] = g_linker_word;   /* between the store and the read-back */
+}
+static void t_got_readback(void) {
+    fresh();
+    WS_STATE->ready = 1;
+    suspend_hook_install();
+    chk("got_hook_installed", shim_got[0] == (uint32_t)(uintptr_t)im_open_hook &&
+                              shim_got[1] == (uint32_t)(uintptr_t)im_close_hook &&
+                              WS_STATE->srv.suspend_hook == 1u && shim_log_has("got_open"));
+    chk("hook_profile_8257_in_generated_table", g_profile_8257_found);
+    chk("hook_profile_first_match_wins", WS_STATE->hook_profile == 2u && shim_log_has("hook_profile"));
+    {
+        /* The suspend open is recognised by the profile's path address (the
+         * same text elsewhere is another open). Not ready: no teardown here. */
+        static char other[17] = "/sys/power/state";
+        int fd;
+        WS_STATE->ready = 0;
+        shim_file_put("/sys/power/state", "");
+        fd = im_open_hook(other, 0, 0);
+        chk("hook_open_other_path_untouched", fd >= 0 && WS_STATE->susp_fd == 0u);
+        (void)im_close_hook(fd);
+        fd = im_open_hook(shim_power_path, 0, 0);
+        chk("hook_open_profile_path_tracked", fd >= 0 && WS_STATE->susp_fd == (uint32_t)fd + 1u);
+        (void)im_close_hook(fd);
+        chk("hook_close_marks_resume", WS_STATE->susp_fd == 0u);
+        WS_STATE->ready = 1;
+    }
+    suspend_hook_remove();
+    chk("got_hook_removed", shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0);
+    fresh();
+    WS_STATE->ready = 1;
+    g_linker_word = 0x40123457u;                       /* libc's open, resolved by im.elf */
+    g_sh.on_dmb = linker_resolves_open;
+    suspend_hook_install();
+    chk("got_overwritten_hook_not_claimed", WS_STATE->srv.suspend_hook == 0u &&
+                                            shim_log_has("suspend_hook_refused") &&
+                                            shim_got[0] == g_linker_word && shim_got[1] == GOT_PLT0);
+}
+
+/* ---- ON refused while a call of ours from before OFF is alive ---------- */
+static void t_on_pending(void) {
+    fresh();
+    shim_file_put("/tmp_bt/wifisync/pending", "4242\n");
+    g_sh.group_alive[0] = 4242;
+    ws_on(1);
+    chk("on_refused_pending_group_alive", shim_log_has("on_refused_pending") && shim_called(281) == 0 &&
+                                          shim_file_get("/tmp_bt/wifisync/pending") != 0);
+    fresh();
+    shim_file_put("/tmp_bt/wifisync/pending", "4242\n");
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;           /* ap.sh up succeeds */
+    ws_on(1);
+    chk("on_pending_gone_starts", !shim_log_has("on_refused_pending") && shim_called(281) == 1 &&
+                                 shim_file_get("/tmp_bt/wifisync/pending") == 0);
+}
+
+/* ---- the loader zeroed worker_running: ON asks the worker's file -------- */
+static void t_on_worker_file(void) {
+    fresh();
+    shim_file_put("/tmp_bt/wifisync/worker", "2000\n");
+    shim_file_put("/proc/self/task/2000/comm", "wifisync\n");
+    ws_on(1);
+    chk("on_refused_worker_from_file", shim_log_has("on_refused_worker") && shim_called(281) == 0);
+    fresh();
+    shim_file_put("/tmp_bt/wifisync/worker", "2000\n");
+    shim_file_put("/proc/self/task/2000/comm", "im.elf\n");    /* tid reused by im.elf */
+    ws_on(1);
+    chk("on_worker_file_stale_removed", !shim_log_has("on_refused_worker") &&
+                                        shim_file_get("/tmp_bt/wifisync/worker") == 0);
+}
+
+/* ---- the loader zeroes the state before ON can refuse: the old worker
+ * gets back what it calls through, and ends ------------------------------ */
+static void loader_zeroes_then_on(void) {
+    memset(__smod_bss, 0, sizeof(struct ws_mod_state));     /* Mod Loader v2 load_code() */
+    ws_on(1);
+}
+static void t_old_worker_survives_next_on(void) {
+    fresh();
+    server_up();
+    shim_file_put(WORKER_MARK, "2000\n");
+    shim_file_put("/proc/self/task/2000/comm", "wifisync\n");
+    loader_zeroes_then_on();
+    chk("refused_on_gives_old_worker_its_callbacks",
+        shim_log_has("on_refused_worker") && shim_called(281) == 0 &&
+        WS_STATE->srv.fs.stat == wfs_stat && WS_STATE->srv.fs.open == wfs_open &&
+        WS_STATE->srv.fs.read == wfs_read && WS_STATE->srv.fs.close == wfs_close &&
+        WS_STATE->srv.io == WS_STATE->io && WS_STATE->srv.io_cap == sizeof(WS_STATE->io) &&
+        WS_STATE->srv.plat.should_stop == platform_should_stop &&
+        WS_STATE->srv.plat.now_ms == platform_now_cb &&
+        WS_STATE->session == 0u && platform_should_stop(0) == 1);
+
+    /* The same with the old worker inside a /file transfer, in Fsys_Read,
+     * when ON is pressed: it comes back to a zeroed ws_server. */
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    (void)ws_queue_push(&WS_STATE->srv, 1, WS_EXT_JPG, "DSC00001.JPG", 600000u, 0);
+    g_ff_file = 1;
+    g_ff_on_read = loader_zeroes_then_on;
+    shim_file_put("/proc/self/task/1000/comm", "wifisync\n");   /* the worker (tid 1000) names itself */
+    g_sh.accept_rc = 60;
+    g_sh.recv_len = (uint32_t)snprintf(g_sh.recv_data, sizeof(g_sh.recv_data), "GET /file/1 HTTP/1.1\r\n\r\n");
+    g_sh.poll_script[0] = SHIM_POLL_READY;       /* the listener */
+    g_sh.poll_script[1] = SHIM_POLL_READY;       /* the request head */
+    g_sh.poll_script[2] = SHIM_POLL_READY;       /* room for the answer's head */
+    g_sh.poll_script_n = 3;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;       /* the client has not hung up */
+    ws_worker();
+    chk("old_worker_in_a_transfer_survives_next_on",
+        shim_log_has("on_refused_worker") && g_sh.accepts == 1u && g_sh.sends == 1u &&
+        shim_called_with(6, 60) && shim_called_with(6, 50) && shim_file_get(WORKER_MARK) == 0);
+}
+
+/* ---- zeroed state (session 0) stops the worker and the long loops ------- */
+static void t_session(void) {
+    fresh();
+    chk("session_set_runs", platform_should_stop(0) == 0);
+    WS_STATE->session = 0;
+    chk("session_zeroed_stops", platform_should_stop(0) == 1);
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    WS_STATE->session = 0;                       /* the loader zeroed it under this worker */
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    ws_worker();
+    chk("session_zeroed_worker_leaves_at_once", g_sh.polls == 0u && shim_called_with(6, 50) &&
+                                                shim_file_get("/tmp_bt/wifisync/worker") == 0);
+}
+
+/* ---- each ON has a session of its own: an older worker never adopts it -- */
+static uint32_t on_session_at(uint32_t now) {
+    fresh();
+    WS_STATE->session = 0;                       /* as the loader leaves it */
+    g_sh.now_ms = now;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;           /* ap.sh up succeeds */
+    ws_on(1);
+    return WS_STATE->session;
+}
+static void next_on_after_first_poll(void) {
+    if (g_sh.polls >= 1u) WS_STATE->session = 0x777u;
+}
+static void t_session_per_on(void) {
+    uint32_t a = on_session_at(100000u), b = on_session_at(160000u);
+    chk("on_session_is_its_own", a != 0u && b != 0u && a != b);
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    WS_STATE->session = 0x555u;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_sh.on_poll = next_on_after_first_poll;     /* a later ON set the state up again */
+    ws_worker();
+    chk("worker_of_an_older_on_leaves", g_sh.polls == 1u && shim_called_with(6, 50));
+}
+
+/* ---- once a stop is asked the worker leaves the card alone -------------- */
+static uint32_t scan_stats(uint32_t suspending) {
+    fresh();
+    server_up();
+    WS_STATE->srv.next_index = 10;               /* first sweep with a watch window, */
+    WS_STATE->srv.scan_end = 100;                /* which does not look at should_stop */
+    WS_STATE->srv.discovering = 1;
+    WS_STATE->srv.watch_index = 200;
+    WS_STATE->srv.suspending = suspending;
+    g_ff_stats = 0;
+    maintenance();
+    return g_ff_stats;
+}
+static void t_no_scan_when_stopping(void) {
+    chk("maintenance_scans_the_card", scan_stats(0) > 0u);
+    chk("no_card_scan_while_suspending", scan_stats(1) == 0u);
+    fresh();
+    server_up();
+    memset(__smod_bss, 0, sizeof(struct ws_mod_state));   /* the loader's load_code() */
+    g_ff_stats = 0;
+    maintenance();                               /* fs.stat is 0 here: a scan would jump to it */
+    chk("no_card_scan_on_a_zeroed_state", g_ff_stats == 0u);
+}
+
+/* ---- sockets: never blocked past one 200 ms slice when OFF comes -------- */
+static void stop_after_3_polls(void) {
+    if (g_sh.polls >= 3u) WS_STATE->stop_flag = 1;
+}
+static void t_sock_stop(void) {
+    fresh();
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_sh.on_poll = stop_after_3_polls;
+    chk("sock_send_stops_at_off", sock_send((void *)(uintptr_t)7u, "abc", 3u) == -1 && g_sh.sends == 0u &&
+                                  g_sh.polls == 3u);
+    fresh();
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    chk("sock_recv_gives_up_after_5s", sock_recv((void *)(uintptr_t)7u, g_sh.recv_data, 8u) == -1 &&
+                                       g_sh.recvs == 0u && g_sh.now_ms - 100000u >= 5000u &&
+                                       g_sh.now_ms - 100000u <= 5400u);
+    fresh();
+    chk("sock_send_does_not_block", sock_send((void *)(uintptr_t)7u, "abc", 3u) == 0 &&
+                                    (g_sh.send_flags & 0x40) && (g_sh.send_flags & 0x4000));
+}
+
+/* ---- state files: whole or not at all, one temporary per thread -------- */
+static void t_state_atomic(void) {
+    fresh();
+    server_up();
+    WS_STATE->worker_tid = 2000;
+    g_sh.tid = 1000;                             /* the menu thread (OFF) */
+    save_state(7, 3);
+    chk("state_saved_by_rename_menu", shim_file_get("/tmp_bt/wifisync/state.txt") != 0 &&
+                                      shim_file_get("/tmp_bt/wifisync/state.txt.m") == 0 &&
+                                      shim_file_get("/tmp_bt/wifisync/delivered.bin") != 0 &&
+                                      shim_called(38) == 2);
+    g_sh.tid = 2000;                             /* the worker */
+    save_state(8, 3);
+    chk("state_saved_by_rename_worker", shim_file_get("/tmp_bt/wifisync/state.txt.w") == 0 &&
+                                        !strncmp(shim_file_get("/tmp_bt/wifisync/state.txt")->data, "ack=8\n", 6) &&
+                                        shim_called(38) == 4);
+}
+
+/* ---- the worker stack is not executable ------------------------------- */
+static void t_stack_prot(void) {
+    fresh();
+    (void)ml_mmap(64u * 1024u);
+    chk("worker_stack_rw_not_rwx", g_sh.mmap_prot == 3);
+}
+
+/* ---- the submenu re-reads the cfg on the menu thread: folder mode stays -- */
+static void t_cfg_keeps_folder_mode(void) {
+    fresh();
+    WS_STATE->custom_folder = 1;                 /* set by ON, read by the worker */
+    ws_cfg(1);
+    chk("cfg_reread_keeps_folder_mode", WS_STATE->custom_folder == 1u && shim_log_has("cfg_changed"));
+}
+
+/* ---- the loader zeroes the state under a worker, and no ON restores it:
+ * the worker's calls fail or stop, it never jumps to address 0 ---------- */
+static void loader_zeroes_only(void) {
+    memset(__smod_bss, 0, sizeof(struct ws_mod_state));     /* load_code(), before any ON code */
+}
+static void t_zeroed_without_restore(void) {
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    (void)ws_queue_push(&WS_STATE->srv, 1, WS_EXT_JPG, "DSC00001.JPG", 600000u, 0);
+    g_ff_file = 1;
+    g_ff_on_read = loader_zeroes_only;
+    g_sh.accept_rc = 60;
+    g_sh.recv_len = (uint32_t)snprintf(g_sh.recv_data, sizeof(g_sh.recv_data), "GET /file/1 HTTP/1.1\r\n\r\n");
+    g_sh.poll_script[0] = SHIM_POLL_READY;       /* the listener */
+    g_sh.poll_script[1] = SHIM_POLL_READY;       /* the request head */
+    g_sh.poll_script[2] = SHIM_POLL_READY;       /* room for the answer's head */
+    g_sh.poll_script_n = 3;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    ws_worker();
+    chk("zeroed_under_worker_no_restore_survives", g_sh.accepts == 1u && shim_called_with(6, 60) &&
+                                                   shim_called_with(6, 50) && g_sh.polls <= 4u);
+}
+
+/* ---- card listings: on the thread's stack, stoppable, bounded ---------- */
+static void stop_now(void) { WS_STATE->stop_flag = 1; }
+static void t_listings(void) {
+    ws_config cfg;
+    uint32_t max_idx = 77u;
+    uint8_t *lo = (uint8_t *)__smod_bss, *hi = lo + sizeof(struct ws_mod_state);
+    fresh();
+    cfg_defaults(&cfg);
+    g_ff_entries = 40;
+    chk("listing_done", discover_dcim_dir(&cfg, &max_idx, g_sh.now_ms + 3000u) == 0 && max_idx == 40u);
+    chk("listing_buffer_not_in_state", g_ff_buf != 0 && ((uint8_t *)g_ff_buf + 2088 <= lo || (uint8_t *)g_ff_buf >= hi));
+    /* OFF (or a suspend) during a listing on the worker: abandoned, nothing applied. */
+    fresh();
+    cfg_defaults(&cfg);
+    memcpy(cfg.prefix, "XXXX", 5);
+    max_idx = 77u;
+    g_ff_entries = 9000;
+    g_ff_next_hook = 100;
+    g_ff_on_next = stop_now;
+    chk("listing_stops_at_off_without_partial_result",
+        discover_dcim_dir(&cfg, &max_idx, g_sh.now_ms + 3000u) == 1 && g_ff_nexts <= 101u &&
+        max_idx == 0u && !strcmp(cfg.prefix, "XXXX"));
+    /* A huge folder on the menu thread at ON: bounded by the clock. */
+    fresh();
+    cfg_defaults(&cfg);
+    g_ff_entries = 12000;
+    g_ff_next_ms = 1;
+    chk("listing_bounded_by_its_deadline",
+        discover_dcim_dir(&cfg, &max_idx, g_sh.now_ms + 3000u) == 1 && g_ff_nexts <= 3001u);
+}
+
+/* ---- a cut listing is counted, said in GET /log, and tried again ------- */
+static int ring_has(const char *msg) {
+    uint32_t i;
+    for (i = 0; i < WS_LOG_LINES; i++)
+        if (!strcmp(WS_STATE->srv.log_ring[i].msg, msg)) return 1;
+    return 0;
+}
+static void t_listing_retries(void) {
+    ws_config cfg;
+    uint32_t max_idx = 77u;
+    /* A listing that reaches its step cap is not a whole one. */
+    fresh();
+    cfg_defaults(&cfg);
+    g_ff_entries = 13000;
+    chk("listing_capped_is_abandoned", discover_dcim_dir(&cfg, &max_idx, g_sh.now_ms + 3000u) == 1 &&
+                                       max_idx == 0u);
+    /* Default mode: ON's listing cut by its 3 s bound; ws_init then resets
+     * the log ring, so the line is pushed after it. */
+    fresh();
+    g_ff_entries = 12000;
+    g_ff_next_ms = 1;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("on_listing_cut_in_log_and_status", ring_has("dcim_listing_abandoned") &&
+                                            WS_STATE->srv.listing_abandoned == 1u && shim_log_has("mod_active"));
+    /* Folder mode: ON's listing cut (5 s for 100 entries); the worker lists
+     * again with its own budget and sweeps what it found. */
+    fresh();
+    server_up();
+    g_ff_entries = 100;
+    g_ff_next_ms = 50;
+    plan_folder();
+    chk("folder_listing_cut_at_on", WS_STATE->srv.listing_abandoned == 1u && WS_STATE->srv.present_hi == 0u &&
+                                    WS_STATE->relist_left == 3u);
+    WS_STATE->srv.next_index = 1234u;            /* the blind sweep went on meanwhile */
+    WS_STATE->srv.last_scan_ms = g_sh.now_ms;    /* no card scan in this pass */
+    maintenance();
+    chk("worker_lists_the_folder_again", WS_STATE->relist_left == 0u && WS_STATE->srv.present_hi == 100u &&
+                                         WS_STATE->srv.next_index == 0u && WS_STATE->srv.cfg.first_index == 1u &&
+                                         WS_STATE->srv.listing_abandoned == 1u && shim_log_has("folder_files"));
+}
+
+/* ---- background discovery: CPU duty bounded, nothing while the ring is full */
+static void t_scan_duty(void) {
+    uint32_t files = 0, deadline, t0, waited0, i;
+    ws_dir_ops dops;
+    /* Folder mode, 3,000 listed stems, 30 ms per Fsys_Stat (what a lookup
+     * in a 3,000-entry FAT folder can cost under emulation), 120 s of the
+     * worker's loop with no phone. */
+    fresh();
+    server_up();
+    WS_STATE->srv.cfg.scan_budget = 32u;
+    g_ff_entries = 3000;
+    deadline = g_sh.now_ms + 60000u;
+    dops.ctx = &deadline;
+    dops.list = fsys_list_dir;
+    dops.newest_folder = 0;
+    (void)ws_folder_plan(&WS_STATE->srv, &dops, &files);
+    g_ff_stat_ms = 30;
+    g_ff_stats = 0;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 600;
+    g_sh.on_poll = stop_after_polls;
+    t0 = g_sh.now_ms;
+    waited0 = g_sh.slept_ms + g_sh.polled_ms;
+    ws_worker();
+    {
+        uint32_t total = g_sh.now_ms - t0, waited = g_sh.slept_ms + g_sh.polled_ms - waited0;
+        printf("sweep duty %u ms busy of %u ms, %u stats\n", total - waited, total, g_ff_stats);
+        chk("sweep_duty_under_20_percent", g_ff_stats > 100u && (total - waited) * 5u <= total);
+        /* At 30 ms a lookup the new-capture window (stems 3001 and up, none
+         * there) used the whole slice of every scan: the sweep stayed on
+         * stem 1 for the 120 s. It now has its share: a stem a scan at least. */
+        printf("sweep at stem %u after %u ms\n", (unsigned)WS_STATE->srv.next_index, total);
+        chk("sweep_advances_with_slow_lookups", WS_STATE->srv.discovering == 1u &&
+                                                WS_STATE->srv.next_index >= 100u);
+    }
+    /* The same past the first sweep, with room in the ring: the backfill
+     * behind the forward window advances too. */
+    fresh();
+    server_up();
+    WS_STATE->srv.cfg.scan_budget = 32u;
+    WS_STATE->srv.next_index = 3001u;
+    WS_STATE->srv.scan_end = 3001u;
+    WS_STATE->srv.discovering = 0;
+    WS_STATE->srv.refused_index = 1u;
+    g_ff_stat_ms = 30;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 100;
+    g_sh.on_poll = stop_after_polls;
+    ws_worker();
+    chk("backfill_advances_with_slow_lookups", WS_STATE->srv.refused_index >= 10u &&
+                                               WS_STATE->srv.next_index == 3001u);
+    /* Past the first sweep, the ring full and nobody downloading: no Fsys
+     * call at all (the window and the backfill each probed a stem a tick,
+     * and the backfill walked on over stems it found missing). */
+    fresh();
+    server_up();
+    WS_STATE->srv.cfg.scan_budget = 32u;
+    WS_STATE->srv.next_index = 3001u;
+    WS_STATE->srv.scan_end = 3001u;
+    WS_STATE->srv.discovering = 0;
+    WS_STATE->srv.refused_index = 1u;
+    for (i = 1; i <= WS_QUEUE_CAP; i++) {
+        char name[WS_NAME_MAX];
+        (void)ws_build_name(i, WS_EXT_JPG, name);
+        (void)ws_queue_push(&WS_STATE->srv, i, WS_EXT_JPG, name, 100000u, 1u);
+    }
+    g_ff_stat_ms = 30;
+    g_ff_stats = 0;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 100;
+    g_sh.on_poll = stop_after_polls;
+    ws_worker();
+    chk("full_ring_no_card_work", WS_STATE->srv.q.head - WS_STATE->srv.q.ack == WS_QUEUE_CAP && g_ff_stats == 0u);
+}
+
+/* ---- a 3,000-photo folder at realistic lookup costs: progress and CPU --- */
+static uint32_t g_head_at_poll25, g_next_at_poll25;
+static void note_progress_then_stop(void) {
+    if (g_sh.polls == 25u) {
+        g_head_at_poll25 = WS_STATE->srv.q.head;
+        g_next_at_poll25 = WS_STATE->srv.next_index;
+    }
+    stop_after_polls();
+}
+/* One worker run: the whole folder listed (3,000 .JPG), a missing name `miss`
+ * ms and a found one miss/2 to look up, no phone, 600 polls (about 2 min). */
+static void big_folder_run(uint32_t miss, uint32_t *head5, uint32_t *next5, uint32_t *head,
+                           uint32_t *busy_pct) {
+    uint32_t files = 0, deadline, t0, waited0, total;
+    ws_dir_ops dops;
+    fresh();
+    server_up();
+    WS_STATE->custom_folder = 1;
+    WS_STATE->srv.cfg.scan_budget = 32u;
+    WS_STATE->srv.cfg.probe_forward = 8u;
+    g_ff_entries = 3000;
+    deadline = g_sh.now_ms + 60000u;
+    dops.ctx = &deadline;
+    dops.list = fsys_list_dir;
+    dops.newest_folder = 0;
+    (void)ws_folder_plan(&WS_STATE->srv, &dops, &files);
+    g_ff_file = 1;
+    g_ff_photos = 3000;
+    g_ff_stat_ms = miss;
+    g_ff_hit_ms = miss / 2u;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_head_at_poll25 = g_next_at_poll25 = 0;
+    g_stop_after_polls = 600;
+    g_sh.on_poll = note_progress_then_stop;
+    t0 = g_sh.now_ms;
+    waited0 = g_sh.slept_ms + g_sh.polled_ms;
+    ws_worker();
+    total = g_sh.now_ms - t0;
+    *head5 = g_head_at_poll25;
+    *next5 = g_next_at_poll25;
+    *head = WS_STATE->srv.q.head;
+    *busy_pct = (total - (g_sh.slept_ms + g_sh.polled_ms - waited0)) * 100u / total;
+    g_ff_file = 0;
+    printf("big folder %u ms a lookup: %u queued (next %u) after 25 polls, %u after %u ms, busy %u%%\n",
+           miss, *head5, *next5, *head, total, *busy_pct);
+}
+static void t_big_folder_costs(void) {
+    /* Expected: queued within the first 25 polls (about 5 s) and after the
+     * 600 (about 2 min); the CPU share stays at 20% or less. */
+    static const uint32_t cost[3] = { 2u, 10u, 30u }, at5[3] = { 100u, 50u, 15u },
+                          at120[3] = { 1024u, 1024u, 450u };
+    uint32_t k, head5, next5, head, busy, t0, stats;
+    char name[64];
+    for (k = 0; k < 3u; k++) {
+        big_folder_run(cost[k], &head5, &next5, &head, &busy);
+        snprintf(name, sizeof(name), "big_folder_%ums_queued_within_seconds", cost[k]);
+        chk(name, head5 >= at5[k] && next5 > at5[k]);
+        snprintf(name, sizeof(name), "big_folder_%ums_ring_fills", cost[k]);
+        chk(name, head >= at120[k]);
+        snprintf(name, sizeof(name), "big_folder_%ums_cpu_under_20_percent", cost[k]);
+        chk(name, busy <= 20u);
+    }
+    /* Steady state, nothing new on the card: the new-capture window looks up
+     * its first stem each second and its whole width every 5 s (it looked up
+     * all 8 stems, 16 lookups, every second). */
+    fresh();
+    server_up();
+    WS_STATE->srv.cfg.probe_forward = 8u;
+    WS_STATE->srv.next_index = 3001u;
+    WS_STATE->srv.scan_end = 3001u;
+    WS_STATE->srv.discovering = 0;
+    g_ff_stat_ms = 1;
+    g_ff_stats = 0;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 150;
+    g_sh.on_poll = stop_after_polls;
+    t0 = g_sh.now_ms;
+    ws_worker();
+    stats = g_ff_stats * 1000u / (g_sh.now_ms - t0);
+    printf("steady state: %u lookups a second\n", stats);
+    chk("steady_window_few_lookups", stats <= 6u);
+}
+
+/* ---- the worker's listing falls back like ON's; a cut A:/DCIM walk counts */
+static void t_relist_fallback(void) {
+    uint8_t rec[WS_DELIVERED_REC];
+    uint32_t files = 0, deadline;
+    ws_dir_ops dops;
+    shim_file *f;
+    fresh();
+    server_up();
+    /* The record of the newest folder, stem 7 delivered. */
+    snprintf(WS_STATE->srv.cfg.dcim_dir, sizeof(WS_STATE->srv.cfg.dcim_dir), "A:/DCIM/102MSDCF");
+    WS_STATE->srv.delivered[0] = 0x80u;
+    f = shim_file_put("/tmp_bt/wifisync/delivered.bin", "");
+    f->len = ws_delivered_save(&WS_STATE->srv, rec, sizeof(rec));
+    memcpy(f->data, rec, f->len);
+    ws_delivered_clear(&WS_STATE->srv);
+    snprintf(WS_STATE->srv.cfg.dcim_dir, sizeof(WS_STATE->srv.cfg.dcim_dir), "A:/DCIM/100MSDCF");
+    /* folder=100MSDCF holds no photo; ON's listing was cut. */
+    g_ff_entries = 50;
+    g_ff_empty = "100MSDCF";
+    g_ff_dcim = 2;
+    WS_STATE->relist_left = 1;
+    WS_STATE->relist_at = g_sh.now_ms;
+    WS_STATE->srv.last_scan_ms = g_sh.now_ms;
+    maintenance();
+    chk("worker_listing_falls_back_to_newest_folder",
+        !strcmp(WS_STATE->srv.cfg.dcim_dir, "A:/DCIM/102MSDCF") && WS_STATE->srv.present_hi == 50u &&
+        WS_STATE->srv.next_index == 0u && ws_delivered_test(&WS_STATE->srv, 7u) &&
+        !ws_delivered_test(&WS_STATE->srv, 8u) && shim_log_has("folder_fallback"));
+    /* The same, but the listing of the newest folder is cut in its turn
+     * (9,000 entries at 1 ms, the worker's 8 s): the folder is switched all
+     * the same, so its record is read and its sweep starts from the first
+     * stem; the worker lists again later. */
+    fresh();
+    server_up();
+    snprintf(WS_STATE->srv.cfg.dcim_dir, sizeof(WS_STATE->srv.cfg.dcim_dir), "A:/DCIM/102MSDCF");
+    WS_STATE->srv.delivered[0] = 0x80u;
+    f = shim_file_put("/tmp_bt/wifisync/delivered.bin", "");
+    f->len = ws_delivered_save(&WS_STATE->srv, rec, sizeof(rec));
+    memcpy(f->data, rec, f->len);
+    ws_delivered_clear(&WS_STATE->srv);
+    WS_STATE->srv.delivered[1] = 0x01u;          /* stem 8, of the configured folder's record */
+    snprintf(WS_STATE->srv.cfg.dcim_dir, sizeof(WS_STATE->srv.cfg.dcim_dir), "A:/DCIM/100MSDCF");
+    g_ff_entries = 9000;
+    g_ff_next_ms = 1;
+    g_ff_empty = "100MSDCF";
+    g_ff_dcim = 2;
+    WS_STATE->relist_left = 2;
+    WS_STATE->relist_at = g_sh.now_ms;
+    WS_STATE->srv.next_index = 300u;             /* the blind sweep of the configured folder */
+    WS_STATE->srv.last_scan_ms = g_sh.now_ms;
+    maintenance();
+    chk("worker_listing_cut_after_the_switch_reads_that_record",
+        !strcmp(WS_STATE->srv.cfg.dcim_dir, "A:/DCIM/102MSDCF") && WS_STATE->srv.present_hi == 0u &&
+        WS_STATE->relist_left == 1u && WS_STATE->srv.listing_abandoned == 1u &&
+        WS_STATE->srv.next_index == 0u && ws_delivered_test(&WS_STATE->srv, 7u) &&
+        !ws_delivered_test(&WS_STATE->srv, 8u));
+    /* A photo of the configured folder is queued (the blind sweep found
+     * it) and a later listing of that folder names none: no fallback, the
+     * queued record still names a file of 100MSDCF. */
+    fresh();
+    server_up();
+    snprintf(WS_STATE->srv.cfg.dcim_dir, sizeof(WS_STATE->srv.cfg.dcim_dir), "A:/DCIM/100MSDCF");
+    (void)ws_queue_push(&WS_STATE->srv, 12u, WS_EXT_JPG, "DSC00012.JPG", 100000u, 1u);
+    g_ff_entries = 50;
+    g_ff_empty = "100MSDCF";
+    g_ff_dcim = 2;
+    WS_STATE->relist_left = 1;
+    WS_STATE->relist_at = g_sh.now_ms;
+    WS_STATE->srv.last_scan_ms = g_sh.now_ms;
+    maintenance();
+    chk("worker_listing_keeps_the_folder_of_queued_photos",
+        !strcmp(WS_STATE->srv.cfg.dcim_dir, "A:/DCIM/100MSDCF") && !shim_log_has("folder_fallback") &&
+        ws_queue_pending(&WS_STATE->srv) == 1u);
+    /* The configured folder is empty and the A:/DCIM walk is cut (cap). */
+    fresh();
+    server_up();
+    snprintf(WS_STATE->srv.cfg.dcim_dir, sizeof(WS_STATE->srv.cfg.dcim_dir), "A:/DCIM/100MSDCF");
+    g_ff_entries = 50;
+    g_ff_empty = "100MSDCF";
+    g_ff_dcim = 13000;
+    deadline = g_sh.now_ms + 60000u;
+    dops.ctx = &deadline;
+    dops.list = fsys_list_dir;
+    dops.newest_folder = fsys_newest_folder;
+    chk("dcim_walk_cut_is_a_cut_listing", ws_folder_plan(&WS_STATE->srv, &dops, &files) == WS_PLAN_NO_LISTING);
+}
+
+/* ---- no busy stretch of ours outlasts WS_YIELD_MS by much --------------- */
+static uint32_t busy_end(void) {
+    uint32_t tail = g_sh.now_ms - g_sh.busy_from;
+    return tail > g_sh.max_busy_ms ? tail : g_sh.max_busy_ms;
+}
+static void t_busy_bounded(void) {
+    ws_config cfg;
+    uint32_t max_idx = 0, files = 0, deadline;
+    ws_dir_ops dops;
+    /* A 3,000-photo folder at 1 ms per FindNext, as at ON on the menu thread:
+     * 3 s of walking without a sleep before this change. */
+    fresh();
+    cfg_defaults(&cfg);
+    g_ff_entries = 3000;
+    g_ff_next_ms = 1;
+    g_sh.busy_from = g_sh.now_ms;
+    g_sh.max_busy_ms = 0;
+    {
+        int rc = discover_dcim_dir(&cfg, &max_idx, g_sh.now_ms + 60000u);
+        chk("listing_sleeps_every_50ms", rc == 0 && max_idx == 3000u && busy_end() <= WS_YIELD_MS + 1u);
+    }
+    /* The worker's folder listing (15 s budget) the same. */
+    fresh();
+    server_up();
+    g_ff_entries = 3000;
+    g_ff_next_ms = 1;
+    deadline = g_sh.now_ms + WS_LIST_WORKER_MS;
+    dops.ctx = &deadline;
+    dops.list = fsys_list_dir;
+    dops.newest_folder = 0;
+    g_sh.busy_from = g_sh.now_ms;
+    g_sh.max_busy_ms = 0;
+    chk("worker_listing_sleeps_every_50ms", ws_folder_plan(&WS_STATE->srv, &dops, &files) == WS_PLAN_FOLDER &&
+                                            files == 3000u && busy_end() <= WS_YIELD_MS + 1u);
+    /* The first sweep of that folder, 5 ms per Fsys_Stat: the core's pace. */
+    WS_STATE->srv.cfg.scan_budget = 32u;
+    g_ff_stat_ms = 5;
+    g_ff_stats = 0;
+    g_sh.busy_from = g_sh.now_ms;
+    g_sh.max_busy_ms = 0;
+    (void)ws_scan(&WS_STATE->srv);
+    chk("sweep_sleeps_every_50ms", g_ff_stats >= 20u && busy_end() <= WS_YIELD_MS + 10u);
+}
+
+/* ---- without the hook: OFF after a possible sleep, no deep standby ------ */
+static void degraded_on(void) {
+    fresh();
+    shim_im_fn[4] ^= 0xFFu;                      /* not the im.elf the hook was made for */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\nbcmdhd 1 0 - Live 0x0\n");
+    shim_file_put("/tmp_bt/wifisync/wpa.pid", "321\n");
+    shim_file_put("/proc/321/comm", "wpa_supplicant\n");
+    WS_STATE->worker_running = 0;                /* the worker has ended */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+    g_sh.next_child.polls_to_exit = 1;
+}
+static void t_off_without_hook(void) {
+    uint32_t children;
+    degraded_on();
+    ws_on(0);
+    chk("off_without_hook_no_sleep_runs_down", shim_log_has("ap_call_down") &&
+                                               !shim_log_has("off_no_chip_commands"));
+    degraded_on();
+    children = g_sh.nchildren;
+    g_sh.boot_extra_ms += 60000u;                /* the camera slept a minute */
+    ws_on(0);
+    chk("off_without_hook_after_sleep_kills_only",
+        shim_log_has("off_no_chip_commands") && WS_STATE->srv.chip_dead_why == WS_DEAD_WAKE &&
+        !shim_log_has("ap_call_down") && killed9(321) && g_sh.nchildren == children &&
+        shim_file_get(AP_CHIP_DEAD_MARK) != 0);
+    degraded_on();
+    g_sh.now_ms += WS_SLEEP_MIN_MS + 1000u;      /* the worker has not looked for 11 s */
+    ws_on(0);
+    chk("off_without_hook_unseen_kills_only", WS_STATE->srv.chip_dead_why == WS_DEAD_UNSEEN &&
+                                              !shim_log_has("ap_call_down") && killed9(321));
+    /* 12 s inside one long send, pausing every second as the file loops do:
+     * the worker still looked, OFF runs ap.sh down. */
+    degraded_on();
+    {
+        uint32_t k;
+        for (k = 0; k < 12u; k++) {
+            g_sh.now_ms += 1000u;
+            platform_yield(0);
+        }
+    }
+    ws_on(0);
+    chk("off_without_hook_after_long_send_runs_down", shim_log_has("ap_call_down") &&
+                                                      !shim_log_has("off_no_chip_commands"));
+    /* The date set back an hour: not a sleep, not a stale look. */
+    degraded_on();
+    g_sh.real_extra_ms -= 3600000u;
+    ws_on(0);
+    chk("off_without_hook_date_set_back_runs_down", shim_log_has("ap_call_down") &&
+                                                    !shim_log_has("off_no_chip_commands"));
+    g_sh.real_extra_ms = 0;
+    /* 12 s of ap.sh waits on the worker (a recovery): the worker looked. */
+    degraded_on();
+    WS_STATE->worker_tid = (uint32_t)g_sh.tid;
+    {
+        uint32_t k;
+        for (k = 0; k < 12u; k++) child_sleep_ms(0, 1000u);
+    }
+    ws_on(0);
+    chk("off_without_hook_after_recovery_runs_down", shim_log_has("ap_call_down") &&
+                                                     !shim_log_has("off_no_chip_commands"));
+    /* A sleep only the real-time clock shows: OFF still kills only. */
+    degraded_on();
+    g_sh.real_extra_ms += 60000u;
+    ws_on(0);
+    chk("off_without_hook_realtime_sleep_kills_only", shim_log_has("off_no_chip_commands") &&
+                                                      !shim_log_has("ap_call_down"));
+    g_sh.real_extra_ms = 0;
+    /* standby=deep (the submenu) is never used without the hook. */
+    fresh();
+    shim_im_fn[4] ^= 0xFFu;
+    WS_STATE->cfg[0] = 1;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("no_deep_standby_without_hook", WS_STATE->standby_deep == 0u &&
+                                        shim_log_has("standby_deep_refused_no_hook"));
+    fresh();
+    WS_STATE->cfg[0] = 1;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("deep_standby_with_hook", WS_STATE->standby_deep == 1u);
+    /* With the hook none of the OFF rule applies (the hook tears the AP down
+     * before a sleep): after a minute's sleep on the clocks and an hour
+     * without a look of the worker, OFF still runs ap.sh down, which unloads
+     * the modules. Nothing is marked dead and no restart is asked. */
+    fresh();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    WS_STATE->worker_running = 0;                /* the worker has ended */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+    g_sh.next_child.polls_to_exit = 1;
+    g_sh.boot_extra_ms += 60000u;
+    g_sh.now_ms += 3600000u;
+    ws_on(0);
+    chk("off_with_hook_runs_down_whatever_the_clocks",
+        WS_STATE->hook_unavail == 0u && shim_log_has("suspend_hook") && shim_log_has("ap_call_down") &&
+        !shim_log_has("off_no_chip_commands") && WS_STATE->srv.chip_dead == 0u &&
+        shim_file_get(AP_CHIP_DEAD_MARK) == 0);
+}
+
+/* ---- one worker stack for the session, found again after the loader's memset */
+static void loader_reload_keep_files(void) {
+    memset(__smod_bss, 0, sizeof(struct ws_mod_state));     /* load_code() at the next ON */
+    WS_STATE->magic = WS_BSS_MAGIC;              /* and the Fsys lookup the shim cannot do */
+    WS_STATE->fsys.open = ff_open;  WS_STATE->fsys.read = ff_read;
+    WS_STATE->fsys.close = ff_close; WS_STATE->fsys.stat = ff_stat;
+    WS_STATE->fsys.find_first = ff_first; WS_STATE->fsys.find_next = ff_next;
+    WS_STATE->fsys.ready = 1;
+}
+static void t_stack_reused(void) {
+    char maps[96];
+    int mmaps_first;
+    fresh();
+    snprintf(maps, sizeof(maps), "%08x-%08x rw-p 00000000 00:00 0\n",
+             (unsigned)(uintptr_t)g_sh.mmap_area, (unsigned)(uintptr_t)g_sh.mmap_area + 0x10000u);
+    shim_maps_put(maps);
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    mmaps_first = shim_called(192);
+    chk("stack_mapped_once_at_first_on", mmaps_first == 1 && shim_log_has("mod_active") &&
+                                          shim_file_get("/tmp_bt/wifisync/stack") != 0);
+    /* OFF, the worker ended, then ON: the loader zeroed worker_stack. */
+    WS_STATE->worker_running = 0;
+    ws_on(0);
+    loader_reload_keep_files();
+    ws_on(1);
+    chk("stack_reused_at_next_on", shim_called(192) == mmaps_first && shim_log_has("stack_reused") &&
+                                   WS_STATE->worker_stack == (uint32_t)(uintptr_t)g_sh.mmap_area);
+    /* The mapping is gone (or the cookie is not ours): a new one. */
+    WS_STATE->worker_running = 0;
+    ws_on(0);
+    loader_reload_keep_files();
+    *(volatile uint32_t *)g_sh.mmap_area = 0;
+    ws_on(1);
+    chk("stack_not_reused_without_cookie", shim_called(192) == mmaps_first + 1);
+}
+
+/* ---- another im.elf: ON runs without the suspend hook ------------------ */
+static void camera_sleeps_at_first_poll(void) {
+    if (g_sh.polls == 1u) g_sh.boot_extra_ms += 60000u;   /* a minute asleep */
+    stop_after_polls();
+}
+static void realtime_jumps_at_first_poll(void) {
+    if (g_sh.polls == 1u) g_sh.real_extra_ms += 60000u;   /* only the real-time clock shows it */
+    stop_after_polls();
+}
+static void t_hook_unavailable(void) {
+    uint32_t children;
+    fresh();
+    shim_im_fn[4] ^= 0xFFu;                      /* not the im.elf the hook was made for */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("on_without_hook_when_im_elf_differs",
+        shim_log_has("suspend_hook_unavailable") && shim_log_has("mod_active") && !shim_log_has("on_refused_hook") &&
+        WS_STATE->ready == 1u && WS_STATE->srv.suspend_hook == 0u && WS_STATE->srv.suspend_unavail == 1u &&
+        shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0);
+    chk("status_identity_set_at_on", !strcmp(WS_STATE->srv.model, "ILCE-6400") &&
+                                     !strcmp(WS_STATE->srv.firmware, "2.00") && WS_STATE->srv.build[0] == '8' &&
+                                     !strncmp(WS_STATE->srv.target, "ilce_6400", 9));
+    /* The AP is up with our driver; the camera sleeps a minute: at wake the
+     * chip is dead, our daemon gets SIGKILL, nothing is spawned, no ioctl. */
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\nbcmdhd 1 0 - Live 0x0\n");
+    shim_file_put("/tmp_bt/wifisync/wpa.pid", "321\n");
+    shim_file_put("/proc/321/comm", "wpa_supplicant\n");
+    children = g_sh.nchildren;
+    g_sh.ncalls = 0;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 3;
+    g_sh.on_poll = camera_sleeps_at_first_poll;
+    ws_worker();
+    chk("wake_without_hook_kills_daemons_spawns_nothing",
+        shim_log_has("wake_detected") && WS_STATE->srv.chip_dead == 1u &&
+        WS_STATE->srv.chip_dead_why == WS_DEAD_WAKE && killed9(321) && WS_STATE->srv.restart_needed == 1u &&
+        g_sh.nchildren == children && shim_called(54) == 0 && shim_called(2) == 0);
+    /* The same sleep seen only by the real-time clock (on the one sleep
+     * logged with a mod the sleep clock showed nothing). */
+    fresh();
+    shim_im_fn[4] ^= 0xFFu;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\nbcmdhd 1 0 - Live 0x0\n");
+    shim_file_put("/tmp_bt/wifisync/wpa.pid", "321\n");
+    shim_file_put("/proc/321/comm", "wpa_supplicant\n");
+    g_sh.ncalls = 0;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 3;
+    g_sh.on_poll = realtime_jumps_at_first_poll;
+    ws_worker();
+    chk("wake_without_hook_seen_by_realtime_clock", shim_log_has("wake_detected") &&
+                                                    WS_STATE->srv.chip_dead_why == WS_DEAD_WAKE && killed9(321));
+}
+
+/* ---- with the hook the real-time clock is no sleep sign ------------------
+ * 0369194e made it one without the hook. With the hook (the 8.2.5.7 body)
+ * the date set forward a minute while the worker runs is no wake: nothing is
+ * killed, the chip is not marked dead, and OFF runs ap.sh down. */
+static void t_hook_ignores_realtime(void) {
+    fresh();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\nbcmdhd 1 0 - Live 0x0\n");
+    shim_file_put("/tmp_bt/wifisync/wpa.pid", "321\n");
+    shim_file_put("/proc/321/comm", "wpa_supplicant\n");
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 3;
+    g_sh.on_poll = realtime_jumps_at_first_poll;
+    g_sh.tid = 2000;                             /* the worker */
+    ws_worker();
+    g_sh.tid = 1000;                             /* the menu thread (OFF) */
+    chk("hook_realtime_jump_is_no_wake", WS_STATE->hook_unavail == 0u && WS_STATE->srv.suspend_hook == 1u &&
+                                         !shim_log_has("wake_detected") && WS_STATE->srv.chip_dead == 0u &&
+                                         !killed9(321));
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+    g_sh.next_child.polls_to_exit = 1;
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\n");   /* what ap.sh down leaves */
+    ws_on(0);
+    chk("hook_realtime_jump_off_runs_down", shim_log_has("ap_call_down") && !shim_log_has("off_no_chip_commands") &&
+                                            WS_STATE->srv.chip_dead == 0u && shim_file_get(AP_CHIP_DEAD_MARK) == 0);
+    g_sh.real_extra_ms = 0;
+}
+
+/* ---- without the hook a sleep may go unseen: no `wl pm` on that chip ---- */
+static uint32_t pm_children(int hook) {
+    uint32_t before;
+    fresh();
+    if (!hook) shim_im_fn[4] ^= 0xFFu;           /* another im.elf */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    before = g_sh.nchildren;
+    /* Idle, then a capture: on a body without the hook the camera may have
+     * slept in between with neither the clocks nor the kernel log saying so. */
+    (void)platform_set_power(0, WS_POWER_STANDBY);
+    (void)platform_set_power(0, WS_POWER_ACTIVE);
+    return WS_STATE->ap_up == 1u ? g_sh.nchildren - before : 99u;
+}
+static void t_no_pm_without_hook(void) {
+    chk("standby_and_active_spawn_nothing_without_hook", pm_children(0) == 0u &&
+                                                         !shim_log_has("ap_call_standby") &&
+                                                         !shim_log_has("ap_call_active"));
+    chk("standby_and_active_run_with_hook", pm_children(1) == 2u && shim_log_has("ap_call_standby") &&
+                                            shim_log_has("ap_call_active"));
+}
+
+/* ---- the suspend hook lost at install: ON undone ----------------------- */
+static void linker_takes_open_once(void) {
+    if (shim_got[0] == (uint32_t)(uintptr_t)im_open_hook) {
+        shim_got[0] = 0x40123457u;               /* im.elf's lazy binding, at that instant */
+        g_sh.on_dmb = 0;
+    }
+}
+static void t_hook_lost(void) {
+    fresh();
+    shim_file_put("/proc/self/maps", "00001000-00002000 r-xp 00000000 00:00 0\n");   /* copies unmapped */
+    chk("hook_refused_when_ranges_unmapped", suspend_hook_check() == 1u && WS_STATE->hook_profile == 0u);
+    fresh();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    g_sh.on_dmb = linker_takes_open_once;
+    ws_on(1);
+    chk("on_hook_lost_at_install_undone", shim_log_has("on_refused_hook") && !shim_log_has("mod_active") &&
+                                          shim_log_has("ap_call_down") && shim_log_has("mod_off") &&
+                                          WS_STATE->ready == 0u && WS_STATE->srv.suspend_hook == 0u);
+}
+
+/* ---- the AP's logs on the 1 MiB tmpfs are emptied past their cap ------- */
+static void t_ap_logs_capped(void) {
+    static char big[5000];
+    fresh();
+    server_up();
+    memset(big, 'x', sizeof(big) - 1u);
+    shim_file_put("/tmp_bt/wifisync/ap.log", big);
+    shim_file_put("/tmp_bt/wifisync/wpa.log", "assoc\n");
+    WS_STATE->listen_fd = 50;
+    g_stop_after_polls = 1;
+    g_sh.on_poll = stop_after_polls;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    ws_worker();
+    chk("ap_log_emptied_past_cap", shim_file_get("/tmp_bt/wifisync/ap.log")->len < 100u &&
+                                   shim_file_get("/tmp_bt/wifisync/wpa.log")->len == 6u);
+}
+
+/* ---- the cfg ap.sh reads is replaced whole, never rewritten in place ---- */
+static void t_cfg_written_whole(void) {
+    shim_file *f;
+    fresh();
+    shim_file_put("/tmp_bt/wifisync/wifisync.cfg", "ssid=Old\npsk=old-own-passphrase\n");
+    ws_cfg(1);
+    f = shim_file_get("/tmp_bt/wifisync/wifisync.cfg");
+    chk("ap_cfg_replaced_by_rename", shim_called(38) == 1 && f != 0 && f->len > 0u &&
+                                     shim_file_get("/tmp_bt/wifisync/wifisync.cfg.m") == 0);
+}
+
+/* ---- the libraries are identified before im.elf's text is read -------- */
+static void t_hook_check_after_libraries(void) {
+    fresh();
+    WS_STATE->fsys.ready = 0;                    /* another build: fsys_resolve() refuses */
+    shim_im_fn[4] ^= 0xFFu;
+    ws_on(1);
+    chk("on_refused_fsys_before_reading_im_elf", shim_log_has("on_refused_fsys") &&
+                                                 !shim_log_has("on_refused_hook") &&
+                                                 !shim_log_has("suspend_hook_unavailable"));
+}
+
+int shim_run_all(void) {
+    t_run_ap();
+    t_sock_send();
+    t_worker_pauses();
+    t_worker_exit_order();
+    t_off_wait();
+    t_health();
+    t_on_worker_alive();
+    t_on_refused_sony();
+    t_modules_left();
+    t_on_no_worker();
+    t_got_readback();
+    t_on_pending();
+    t_on_worker_file();
+    t_old_worker_survives_next_on();
+    t_session();
+    t_session_per_on();
+    t_no_scan_when_stopping();
+    t_sock_stop();
+    t_state_atomic();
+    t_stack_prot();
+    t_cfg_keeps_folder_mode();
+    t_zeroed_without_restore();
+    t_listings();
+    t_listing_retries();
+    t_busy_bounded();
+    t_scan_duty();
+    t_big_folder_costs();
+    t_relist_fallback();
+    t_off_without_hook();
+    t_stack_reused();
+    t_hook_unavailable();
+    t_hook_ignores_realtime();
+    t_no_pm_without_hook();
+    t_hook_lost();
+    t_ap_logs_capped();
+    t_cfg_written_whole();
+    t_hook_check_after_libraries();
+    printf("checks=%d failures=%d\n", g_checks, g_fail);
+    return g_fail;
+}

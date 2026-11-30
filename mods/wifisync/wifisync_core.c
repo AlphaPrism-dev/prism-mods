@@ -27,14 +27,14 @@ static int cb_stop(const ws_server *s) {
     return f ? f(s->plat.ctx) : 0;
 }
 
-static int cb_power(const ws_server *s, uint32_t state) {
-    int (*f)(void *, uint32_t) = WS_ONCE(s->plat.set_power);
-    return f ? f(s->plat.ctx, state) : 0;
-}
-
 static void cb_yield(const ws_server *s) {
     void (*f)(void *) = WS_ONCE(s->plat.yield);
     if (f) f(s->plat.ctx);
+}
+
+static int cb_power(const ws_server *s, uint32_t state) {
+    int (*f)(void *, uint32_t) = WS_ONCE(s->plat.set_power);
+    return f ? f(s->plat.ctx, state) : 0;
 }
 
 static int fs_stat_(const ws_server *s, const char *path, uint32_t *size, uint32_t *mtime) {
@@ -404,6 +404,7 @@ int ws_restore(ws_server *s, uint32_t saved_ack, uint32_t saved_acked_index,
                const uint8_t *rec, uint32_t rec_len, int folder_mode, uint32_t disc_max_idx) {
     int applied;
     s->acked_index = saved_acked_index;
+    if (saved_ack > WS_SEQ_RESTORE_MAX) saved_ack = 0u;
     if (saved_ack > 0u) {
         s->q.ack = saved_ack;               /* seq numbering continues after it */
         s->q.head = saved_ack;
@@ -452,7 +453,7 @@ static int dcf_name(const char *name, uint32_t *index, char prefix[5]) {
 
 typedef struct plan_acc {
     ws_server *s;
-    uint32_t n, lo, hi;
+    uint32_t n, lo, hi, seen, arw;
     char prefix[5];
 } plan_acc;
 
@@ -460,8 +461,13 @@ static void plan_each(void *arg, const char *name) {
     plan_acc *a = (plan_acc *)arg;
     uint32_t idx;
     char pfx[5];
+    a->seen++;
     if (!dcf_name(name, &idx, pfx)) return;
     a->s->present[idx >> 3] = (uint8_t)(a->s->present[idx >> 3] | (1u << (idx & 7u)));
+    if ((name[9] & ~0x20) == 'A') {
+        a->s->present_arw[idx >> 3] = (uint8_t)(a->s->present_arw[idx >> 3] | (1u << (idx & 7u)));
+        a->arw++;
+    }
     a->n++;
     if (!a->lo || idx < a->lo) a->lo = idx;
     if (idx >= a->hi) {
@@ -474,6 +480,7 @@ static int plan_list(ws_server *s, const ws_dir_ops *ops, plan_acc *a) {
     ws_memset(a, 0, sizeof(*a));
     a->s = s;
     ws_memset(s->present, 0, WS_DELIVERED_BYTES);
+    ws_memset(s->present_arw, 0, WS_DELIVERED_BYTES);
     return ops->list(ops->ctx, s->cfg.dcim_dir, plan_each, a);
 }
 
@@ -483,14 +490,17 @@ int ws_folder_plan(ws_server *s, const ws_dir_ops *ops, uint32_t *files) {
     char dir[WS_PATH_MAX];
     *files = 0;
     rc = plan_list(s, ops, &a);
+    if (rc > 0) goto abandoned;
     if (!a.n) {
         /* Empty or missing: the camera writes elsewhere (e.g. 102MSDCF after 100). */
-        if (!ops->newest_folder || ops->newest_folder(ops->ctx, dir, sizeof(dir)) != 0)
-            return (rc < 0) ? WS_PLAN_NO_LISTING : WS_PLAN_NO_PHOTO;
+        int nf = ops->newest_folder ? ops->newest_folder(ops->ctx, dir, sizeof(dir)) : -1;
+        if (nf > 0) goto abandoned;          /* the A:/DCIM walk was cut */
+        if (nf != 0) return (rc < 0) ? WS_PLAN_NO_LISTING : WS_PLAN_NO_PHOTO;
         if (ws_streq(dir, s->cfg.dcim_dir)) return WS_PLAN_NO_PHOTO;
         ws_memcpy(s->cfg.dcim_dir, dir, sizeof(s->cfg.dcim_dir));
         s->cfg.dcim_dir[sizeof(s->cfg.dcim_dir) - 1u] = 0;
         rc = plan_list(s, ops, &a);
+        if (rc > 0) goto abandoned;
         if (!a.n) return WS_PLAN_NO_PHOTO;
         plan = WS_PLAN_FALLBACK;
     }
@@ -499,9 +509,17 @@ int ws_folder_plan(ws_server *s, const ws_dir_ops *ops, uint32_t *files) {
     s->cfg.first_index = a.lo;
     s->cfg.discover_span = a.hi - a.lo + 1u;
     s->present_hi = a.hi;
+    s->listed_arw = a.arw ? 1u : 0u;
     s->watch_index = (a.hi < 9999u) ? a.hi + 1u : 0u;
+    s->verify_index = (a.seen >= WS_LIST_VERIFY_MIN) ? 1u : 0u;
     *files = a.n;
     return plan;
+abandoned:
+    /* A listing cut part way says nothing about the stems it did not reach:
+     * keep none of it (the blind, capped sweep then applies). */
+    ws_memset(s->present, 0, WS_DELIVERED_BYTES);
+    ws_memset(s->present_arw, 0, WS_DELIVERED_BYTES);
+    return WS_PLAN_NO_LISTING;
 }
 
 /* Watermark: pass every record at the bottom that needs nothing more, i.e.
@@ -546,11 +564,8 @@ uint32_t ws_saved_floor(const ws_server *s) {
 }
 
 uint32_t ws_saved_ack(const ws_server *s) {
-    return (s->acked_seq_hi > s->q.ack) ? s->acked_seq_hi : s->q.ack;
-}
-
-uint32_t ws_seq_floor(const ws_server *s) {
-    return (s->q.head > s->q.ack) ? s->q.head : s->q.ack;
+    uint32_t v = (s->acked_seq_hi > s->q.ack) ? s->acked_seq_hi : s->q.ack;
+    return (s->q.head > v) ? s->q.head : v;
 }
 
 /* ------------------------------------------------------- capture + scan */
@@ -587,17 +602,46 @@ static int probe_file(ws_server *s, uint32_t index, uint8_t ext,
 
 /* Smart Single-Best: for one stem, .ARW wins whenever both exist; a lone .JPG
  * is sent as .JPG; a lone .ARW is sent as .ARW. Returns PICK_* or -1.
- * use_floor 0 skips the acked_index floor (the delivered bitmap still
- * applies): for the backfill walk, see ws_scan. */
-static int smart_pick_in(ws_server *s, uint32_t index, int use_floor) {
+ * Stems up to `floor` count as known (0: no floor; the delivered bitmap
+ * applies in every case): see ws_scan for which floor each walk uses. */
+static int smart_pick_in(ws_server *s, uint32_t index, uint32_t floor) {
     uint32_t arw_size = 0, arw_mtime = 0, jpg_size = 0, jpg_mtime = 0;
     int has_arw, has_jpg;
+    /* Below the highest listed stem: what the listing says applies. */
+    int below = s->present_hi && index < s->present_hi && index < WS_DELIVERED_BYTES * 8u;
     char name[WS_NAME_MAX];
     uint32_t size, mtime;
     uint8_t ext;
     pace(s, 0);                     /* a sweep is many Fsys calls: pause like a file loop */
-    has_arw = probe_file(s, index, WS_EXT_ARW, &arw_size, &arw_mtime);
-    has_jpg = probe_file(s, index, WS_EXT_JPG, &jpg_size, &jpg_mtime);
+    if (below && (index <= floor || ws_delivered_test(s, index))) {
+        /* Below the highest listed stem (the highest may still be being
+         * written) a photo the floor or the delivered bitmap already covers
+         * costs no lookup. */
+        return PICK_KNOWN;
+    }
+    if (below && !listed_absent(s, index)) {
+        /* The listing named this stem: only the extension it saw is looked
+         * up (.ARW when one was listed, as the Smart rule sends it, else
+         * .JPG). A lookup of a missing name searches the whole directory.
+         * Two limits, so the listing never hides a RAW file:
+         * - a stem the listing did not name gets both lookups: the check of
+         *   a big listing and the resync behind the mark exist for photos
+         *   the listing does not know, whatever their extension;
+         * - in a folder where the listing named a .ARW (the camera writes
+         *   RAW there), a stem seen with its .JPG alone is looked up as
+         *   .ARW too: a listing that ended early, or whose entries are not
+         *   in stem order, can name one file of a pair and not the other. */
+        has_arw = (s->listed_arw || ((s->present_arw[index >> 3] >> (index & 7u)) & 1u))
+                  ? probe_file(s, index, WS_EXT_ARW, &arw_size, &arw_mtime) : 0;
+        has_jpg = has_arw ? 0 : probe_file(s, index, WS_EXT_JPG, &jpg_size, &jpg_mtime);
+    } else {
+        has_arw = probe_file(s, index, WS_EXT_ARW, &arw_size, &arw_mtime);
+        has_jpg = probe_file(s, index, WS_EXT_JPG, &jpg_size, &jpg_mtime);
+    }
+    /* One scan works WS_SCAN_SLICE_MS at most, then waits for the next
+     * (once a second on the camera): Fsys lookups in a big folder cost CPU.
+     * Each part of a scan has its own bound: see scan_walk_part(). */
+    if ((int32_t)(cb_now(s) - s->scan_until) >= 0) s->scan_left = 0;
     if (has_arw < 0 || has_jpg < 0) return -1;
     if (!has_arw && !has_jpg) return PICK_MISSING;
     if (has_arw) {
@@ -605,7 +649,7 @@ static int smart_pick_in(ws_server *s, uint32_t index, int use_floor) {
     } else {
         ext = WS_EXT_JPG; size = jpg_size; mtime = jpg_mtime;
     }
-    if ((use_floor && s->acked_index && index <= s->acked_index) || ws_delivered_test(s, index))
+    if (index <= floor || ws_delivered_test(s, index))
         return PICK_KNOWN;
     if (build_name_with_prefix(s->cfg.prefix, index, ext, name) != 0) return -1;
     if (ws_queue_push(s, index, ext, name, size, mtime) != 0u) {
@@ -617,13 +661,107 @@ static int smart_pick_in(ws_server *s, uint32_t index, int use_floor) {
 }
 
 static int smart_pick(ws_server *s, uint32_t index) {
-    return smart_pick_in(s, index, 1);
+    return smart_pick_in(s, index, s->acked_index);
+}
+
+/* The new-capture window ahead of *mark (watch_index above the listed range
+ * in the first sweep, next_index after it): probe_forward stems, so a shot
+ * behind a short run of missing numbers is still found. A stem that does
+ * not exist costs a search of the whole directory, and the window used to
+ * look up its probe_forward stems at every scan (16 missing-file lookups a
+ * second in steady state, all of the slice with slow lookups). Now it looks
+ * up its first stem at every scan (where the next shot lands), and its whole
+ * width only after a capture the hook reported or every WS_WINDOW_NET_MS as
+ * a net. A whole pass cut by the scan's bound goes on from where it stopped
+ * at the next scan (after the first stem), so its reach does not shrink
+ * with slow lookups. A found
+ * photo (queued or known) moves the mark and the window with it; a full
+ * ring stops at that stem, the mark never passes it. Returns the probes.
+ *
+ * The mark only passes a stem that was looked up in the same scan. When the
+ * part of a pass that goes on from an earlier scan finds a photo, the stems
+ * between the mark and that part were looked up a scan or more ago, and
+ * photos land in stem order: one may be there now. They are looked up again
+ * at once, whatever the slice says (probe_forward - 2 stems at most), before
+ * the mark passes them. Not at a later scan: the phone may have fetched and
+ * acknowledged the photo found first by then, and the acked_index floor
+ * would hide the ones below it for the session. */
+static uint32_t window_scan(ws_server *s, uint32_t *mark, uint32_t floor, uint32_t *added) {
+    uint32_t fwd = s->cfg.probe_forward ? s->cfg.probe_forward : 64u;
+    uint32_t now = cb_now(s), used = 0, p, len, q;
+    uint32_t resumed = 0;           /* where this scan went on with an older pass (0: it did not) */
+    int r;
+    if (!s->window_pending &&
+        (s->capture_count != s->window_cap || (uint32_t)(now - s->window_ms) >= WS_WINDOW_NET_MS)) {
+        s->window_pending = 1;
+        s->window_pos = 0;
+        s->window_cap = s->capture_count;
+    }
+    len = s->window_pending ? fwd : 1u;
+    p = *mark;                      /* the first stem at every scan, then the pass's next */
+    while (p < *mark + len && p < 10000u && s->scan_left) {
+        s->scan_left--;
+        used++;
+        if (cb_stop(s)) return used;
+        r = smart_pick_in(s, p, floor);
+        if (r == PICK_NO_ROOM) return used;
+        if (r == PICK_QUEUED || r == PICK_KNOWN) {
+            if (r == PICK_QUEUED) (*added)++;
+            for (q = *mark + 1u; resumed && q < resumed; q++) {
+                if (cb_stop(s)) return used;        /* the pass goes on from here again */
+                r = smart_pick_in(s, q, floor);
+                if (r == PICK_QUEUED) (*added)++;
+                if (r == PICK_NO_ROOM) {
+                    /* The ring took the photo found first and has no room
+                     * for this one: the mark waits on it, as on any stem a
+                     * full ring refuses. */
+                    *mark = q;
+                    s->window_pos = 0;
+                    return used;
+                }
+            }
+            resumed = 0;
+            *mark = p + 1u;
+            p = *mark;
+            if (s->window_pending) s->window_pos = 0;
+            continue;
+        }
+        if (p == *mark && s->window_pending && s->window_pos > 1u) {
+            p = *mark + s->window_pos;
+            resumed = p;
+        } else {
+            p++;
+        }
+        if (s->window_pending) s->window_pos = p - *mark;
+    }
+    if (s->window_pending && (p >= *mark + len || p >= 10000u)) {
+        s->window_pending = 0;
+        s->window_ms = now;
+    }
+    return used;
+}
+
+/* One scan is two parts: the new-capture window first, then the walk behind
+ * it (the first sweep; in steady state the backfill and the listing check).
+ * The window looks up stems that do not exist yet, the dearest lookup in a
+ * big folder. With the whole slice to itself it used all of it at 10 ms a
+ * lookup (8 stems, 2 lookups each), at every scan, and the walk never made a
+ * probe: no photo of the folder was offered, the backfill never moved. So
+ * when a walk waits, the window stops WS_SCAN_WALK_MS before the end of the
+ * slice (ws_scan sets that bound), and the walk, started here, gets what is
+ * left of the slice that began at t0, WS_SCAN_WALK_MS at least. `probes`:
+ * the stem budget the window left. */
+static void scan_walk_part(ws_server *s, uint32_t t0, uint32_t probes) {
+    uint32_t end = t0 + WS_SCAN_SLICE_MS, least = cb_now(s) + WS_SCAN_WALK_MS;
+    if ((int32_t)(least - end) > 0) end = least;
+    s->scan_until = end;
+    s->scan_left = probes;
 }
 
 int ws_scan(ws_server *s) {
     uint32_t now = cb_now(s);
-    uint32_t budget, added = 0;
-    uint32_t i, p, stop;
+    uint32_t added = 0, budget, used = 0;
+    uint32_t i;
     int r;
 
     if (s->next_index == 0u) {
@@ -635,6 +773,10 @@ int ws_scan(ws_server *s) {
         s->miss_run = 0;
         s->refused_index = 0;
         s->last_scan_ms = 0;
+        if (!s->floor_set) {
+            s->sweep_floor = s->acked_index;
+            s->floor_set = 1;
+        }
     }
     /* Burst quiet window: while the camera is writing, the SD card keeps its
      * full bandwidth and a half-written file is never enqueued. Nothing is
@@ -644,7 +786,18 @@ int ws_scan(ws_server *s) {
         s->last_scan_ms = now;
         return 0;
     }
+    /* A full ring takes nothing: past the first sweep (which still has to
+     * find where the card's run ends), no card work until acks free room. */
+    if (!s->discovering && ws_queue_pending(s) >= WS_QUEUE_CAP) {
+        s->last_scan_ms = now;
+        return 0;
+    }
     budget = s->cfg.scan_budget ? s->cfg.scan_budget : 128u;
+    /* The window's part: the whole slice, less the walk's share when a walk
+     * waits behind it. */
+    s->scan_left = budget;
+    s->scan_until = now + WS_SCAN_SLICE_MS;
+    if (s->discovering || s->refused_index || s->verify_index) s->scan_until -= WS_SCAN_WALK_MS;
     pace_start(s);
 
     if (s->discovering) {
@@ -653,33 +806,35 @@ int ws_scan(ws_server *s) {
          * a nearly empty card early instead of walking all 9999 stems. A photo
          * already delivered, or refused for lack of queue room, belongs to the
          * run like one that is queued now. */
-        if (s->watch_index) {
-            /* New captures land above the listed range: probe it every tick,
-             * so a new shot never waits for the backfill sweep. */
-            uint32_t fwd = s->cfg.probe_forward ? s->cfg.probe_forward : 64u;
-            uint32_t wstop = s->watch_index + fwd;
-            if (wstop > 10000u) wstop = 10000u;
-            for (p = s->watch_index; p < wstop && budget; p++) {
-                budget--;
-                r = smart_pick(s, p);
-                if (r == PICK_NO_ROOM) break;
-                if (r == PICK_QUEUED || r == PICK_KNOWN) {
-                    if (r == PICK_QUEUED) added++;
-                    s->watch_index = p + 1u;
-                    wstop = s->watch_index + fwd;
-                    if (wstop > 10000u) wstop = 10000u;
-                }
-            }
-        }
-        while (s->next_index < s->scan_end && budget) {
+        /* New captures land above the listed range: watched at every
+         * tick, so a new shot never waits for the sweep. */
+        if (s->watch_index) used = window_scan(s, &s->watch_index, s->sweep_floor, &added);
+        scan_walk_part(s, now, budget - used);
+        while (s->next_index < s->scan_end && s->scan_left) {
             i = s->next_index;
             if (listed_absent(s, i)) {          /* the listing says no photo: no Fsys call */
                 s->next_index++;
                 continue;
             }
-            budget--;
+            s->scan_left--;
             if (cb_stop(s)) break;
-            r = smart_pick(s, i);
+            /* The floor of this ON, not the live one: the phone acks the
+             * window's photos above the sweep while it runs, and a floor
+             * raised past stems not reached yet would skip them for the
+             * session (the delivered bitmap names what was acked). */
+            r = smart_pick_in(s, i, s->sweep_floor);
+            if (r == PICK_NO_ROOM && s->present_hi) {
+                /* The ring is full and a listing says where the photos
+                 * are: the rest of the range is the backfill's (from here,
+                 * as acks free room; the window watches above it), with no
+                 * probe now. Without a listing the sweep goes on probing
+                 * (time-sliced) to find where the run ends. */
+                if (!s->refused_index) s->refused_index = i;
+                s->next_index = s->scan_end;
+                s->window_added = 1;
+                s->miss_run = 0;
+                break;
+            }
             if (r == PICK_QUEUED || r == PICK_KNOWN || r == PICK_NO_ROOM) {
                 if (r == PICK_QUEUED) added++;
                 if (r == PICK_NO_ROOM && !s->refused_index) s->refused_index = i;
@@ -717,23 +872,7 @@ int ws_scan(ws_server *s) {
          * Misses do not move the high-water mark, so the window does not run
          * away while the camera is idle; a delivered photo moves it like a
          * queued one, so the window never stalls on photos already sent. */
-        uint32_t fwd = s->cfg.probe_forward ? s->cfg.probe_forward : 64u;
-        p = s->next_index;
-        stop = p + fwd;
-        if (stop > 10000u) stop = 10000u;
-        while (p < stop && budget) {
-            budget--;
-            if (cb_stop(s)) break;
-            r = smart_pick(s, p);
-            if (r == PICK_NO_ROOM) break;       /* the mark must not pass it */
-            if (r == PICK_QUEUED || r == PICK_KNOWN) {
-                if (r == PICK_QUEUED) added++;
-                s->next_index = p + 1u;
-                stop = s->next_index + fwd;
-                if (stop > 10000u) stop = 10000u;
-            }
-            p++;
-        }
+        used = window_scan(s, &s->next_index, s->acked_index, &added);
         /* Resync behind the high-water mark around a fresh capture, so a
          * numbering reset or a re-inserted card is still caught. */
         if (added == 0u && s->cfg.probe_back && s->next_index > 1u &&
@@ -749,12 +888,17 @@ int ws_scan(ws_server *s) {
          * appears, after the window has offered any new capture the free
          * slot; a missing stem (a deleted shot) only advances the walk, so no
          * gap can stall it. */
-        while (s->refused_index && budget) {
+        scan_walk_part(s, now, budget - used);
+        while (s->refused_index && s->scan_left) {
             if (s->refused_index >= s->next_index) {
                 s->refused_index = 0;
                 break;
             }
-            budget--;
+            if (listed_absent(s, s->refused_index)) {   /* no photo there: no Fsys call */
+                s->refused_index++;
+                continue;
+            }
+            s->scan_left--;
             /* A refused stem passed the acked_index floor when the sweep
              * refused it. Acks since then raise that floor (an in-order
              * client that acks a newer capture passes it), and the floor
@@ -764,6 +908,24 @@ int ws_scan(ws_server *s) {
             if (r == PICK_NO_ROOM) break;
             if (r == PICK_QUEUED) added++;
             s->refused_index++;
+        }
+        /* A big listing is checked once it has served: each stem up to its
+         * highest that it did not name is probed, last, so a listing that
+         * ended early never hides a photo for good. */
+        while (s->verify_index && !s->refused_index && s->scan_left) {
+            i = s->verify_index;
+            if (i > s->present_hi) {
+                s->verify_index = 0;
+                cb_log(s, "listing_verified", i - 1u);
+                break;
+            }
+            if (listed_absent(s, i)) {
+                s->scan_left--;
+                r = smart_pick_in(s, i, s->sweep_floor);
+                if (r == PICK_NO_ROOM) break;
+                if (r == PICK_QUEUED) added++;
+            }
+            s->verify_index = i + 1u;
         }
     }
     s->last_scan_ms = now;
@@ -800,6 +962,7 @@ static int must_stop(ws_server *s, ws_conn *c) {
 /* c: the connection the CRC is computed for (its client may leave), or NULL. */
 static int compute_entry_crc(ws_server *s, ws_entry *e, ws_conn *c) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
+    uint32_t io_cap = WS_ONCE(s->io_cap);
     char path[WS_PATH_MAX];
     void *h = 0;
     uint32_t crc = 0xFFFFFFFFu;
@@ -809,7 +972,7 @@ static int compute_entry_crc(ws_server *s, ws_entry *e, ws_conn *c) {
     if (fs_open_(s, path, &h) != 0) return -2;
     pace_start(s);
     while (left) {
-        uint32_t want = (left > s->io_cap) ? s->io_cap : left;
+        uint32_t want = (left > io_cap) ? io_cap : left;
         if (must_stop(s, c)) { fs_close_(s, h); s->client_gone++; return WS_STOPPED; }
         n = fs_read_(s, h, io, want);
         if (n <= 0) { fs_close_(s, h); return -3; }
@@ -880,8 +1043,13 @@ void ws_power_tick(ws_server *s, uint32_t now_ms) {
     uint32_t idle_ms = (uint32_t)(s->cfg.idle_sec ? s->cfg.idle_sec : 45u) * 1000u;
     if (s->power == WS_POWER_OFF) return;
     /* A capture or any queued file keeps the AP ACTIVE at full TX rate. */
+    /* Nor while photos are still being looked for on the card (the first
+     * sweep, the refused backfill). Not the check of a big listing: it is a
+     * net behind everything else, it can take an hour over a folder with
+     * many unused numbers (two lookups for each), and a photo it finds is
+     * queued, which brings the AP back like any other. */
     if ((s->last_capture_ms && (uint32_t)(now_ms - s->last_capture_ms) < 5000u) ||
-        count_ready(s) > 0u) {
+        count_ready(s) > 0u || s->discovering || s->refused_index) {
         power_apply(s, WS_POWER_ACTIVE);
         s->last_activity_ms = now_ms;
         return;
@@ -1003,6 +1171,14 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_puthex8(w, s->cfg.camera_id);
     buf_puts(w, "\",\"fw\":\"");
     buf_puts(w, s->fw);
+    buf_puts(w, "\",\"target\":\"");     /* additive: the package's build target */
+    buf_puts(w, s->target);
+    buf_puts(w, "\",\"build\":\"");
+    buf_puts(w, s->build);
+    buf_puts(w, "\",\"model\":\"");
+    buf_puts(w, s->model);
+    buf_puts(w, "\",\"firmware\":\"");
+    buf_puts(w, s->firmware);
     buf_puts(w, "\",\"queue_len\":");
     buf_putu(w, ws_queue_pending(s));
     buf_puts(w, ",\"queue_head\":");
@@ -1029,6 +1205,8 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->scan_end);
     buf_puts(w, ",\"listed_hi\":");
     buf_putu(w, s->present_hi);
+    buf_puts(w, ",\"listing_abandoned\":");    /* additive: listings cut short this ON */
+    buf_putu(w, s->listing_abandoned);
     buf_puts(w, ",\"files_served\":");
     buf_putu(w, s->files_served);
     buf_puts(w, ",\"errors\":");
@@ -1095,6 +1273,25 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->xfer_precrc_ms);
     buf_puts(w, ",\"tcp_sndbuf\":");
     buf_putu(w, s->tcp_sndbuf);
+    buf_puts(w, ",\"ap_recoveries\":");
+    buf_putu(w, s->ap_recoveries);
+    buf_puts(w, ",\"last_recover_rc\":");
+    buf_putu(w, s->last_recover_rc);
+    buf_puts(w, ",\"chip_dead\":");
+    buf_putu(w, s->chip_dead ? s->chip_dead_why : 0u);
+    buf_puts(w, ",\"restart_needed\":");
+    buf_putu(w, s->restart_needed);
+    buf_puts(w, ",\"wakes\":");
+    buf_putu(w, s->wakes);
+    buf_puts(w, ",\"suspend_hook\":");
+    buf_putu(w, s->suspend_hook);
+    buf_puts(w, ",\"suspend_protection\":\"");
+    buf_puts(w, s->suspend_hook ? "hook" :
+                s->suspend_unavail ? "unavailable for this firmware build" : "none");
+    buf_puts(w, "\",\"presuspends\":");
+    buf_putu(w, s->presuspends);
+    buf_puts(w, ",\"last_presuspend_rc\":");
+    buf_putu(w, s->last_presuspend_rc);
     buf_puts(w, "}");
     if (w->over) return -1;
     if (send_str(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ") != 0)
@@ -1215,8 +1412,9 @@ static uint32_t now_ms(const ws_server *s) {
  * reads its prefix once, for both the skip and the CRC. */
 static int skip_bytes(ws_server *s, ws_conn *c, void *h, uint32_t count, uint32_t *crc) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
+    uint32_t io_cap = WS_ONCE(s->io_cap);
     while (count) {
-        uint32_t want = (count > s->io_cap) ? s->io_cap : count;
+        uint32_t want = (count > io_cap) ? io_cap : count;
         int n;
         if (must_stop(s, c)) { s->client_gone++; return WS_STOPPED; }
         n = fs_read_(s, h, io, want);
@@ -1232,6 +1430,7 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
                       uint8_t have_range, uint32_t range_start, uint32_t range_end,
                       uint8_t have_end) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
+    uint32_t io_cap = WS_ONCE(s->io_cap);
     int32_t idx = ws_queue_find(s, seq);
     ws_entry *e;
     char path[WS_PATH_MAX];
@@ -1334,7 +1533,7 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
         {
             uint32_t left = end - start;
             while (left) {
-                uint32_t want = (left > s->io_cap) ? s->io_cap : left;
+                uint32_t want = (left > io_cap) ? io_cap : left;
                 uint32_t p0 = cb_now(s);
                 if (must_stop(s, c)) {
                     fs_close_(s, h);
@@ -1553,6 +1752,7 @@ static int send_preview_error(ws_conn *c, int rc) {
  * pass, so every refusal is a clean JSON error. */
 static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
+    uint32_t io_cap = WS_ONCE(s->io_cap);
     int32_t idx = ws_queue_find(s, seq);
     ws_entry *e;
     char path[WS_PATH_MAX];
@@ -1577,7 +1777,7 @@ static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
         return send_error(c, 503, "Service Unavailable", "{\"error\":\"open_failed\"}");
     }
     want = size;
-    if (want > s->io_cap) want = s->io_cap;
+    if (want > io_cap) want = io_cap;
     if (want > WS_PREVIEW_HEAD) want = WS_PREVIEW_HEAD;
     while (got < want) {
         n = fs_read_(s, h, io + got, want - got);
@@ -1604,7 +1804,7 @@ static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
         for (i = 0; i < buffered; i++) io[i] = io[loc.offset + i];   /* moves down: no overlap hazard */
     }
     while (buffered < 2u) {                 /* loc.length >= WS_PREVIEW_MIN */
-        uint32_t room = s->io_cap - buffered;
+        uint32_t room = io_cap - buffered;
         if (room > loc.length - buffered) room = loc.length - buffered;
         n = fs_read_(s, h, io + buffered, room);
         if (n <= 0) goto read_failed;
@@ -1630,7 +1830,7 @@ static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
     left = loc.length - buffered;
     while (left) {
         if (must_stop(s, c)) { fs_close_(s, h); s->client_gone++; return -1; }
-        want = (left > s->io_cap) ? s->io_cap : left;
+        want = (left > io_cap) ? io_cap : left;
         n = fs_read_(s, h, io, want);
         if (n <= 0) {                       /* headers are out: only the close can signal it */
             fs_close_(s, h);
@@ -1665,7 +1865,7 @@ static int entry_resync(ws_server *s, ws_entry *e) {
     char path[WS_PATH_MAX];
     uint32_t sz = 0, mt = 0;
     if (ws_build_path(&s->cfg, e->index, e->ext, path) != 0) return 0;
-    if (fs_stat_(s, path, &sz, &mt) != 0 || sz == e->size) return 0;   /* read once (state zeroed at ON) */
+    if (fs_stat_(s, path, &sz, &mt) != 0 || sz == e->size) return 0;
     e->size = sz;
     e->mtime = mt;
     e->crc_state = WS_CRC_PENDING;
@@ -1897,15 +2097,6 @@ static void log_req_end(ws_server *s, int rc, uint32_t ms) {
 
 static int http_serve_one(ws_server *s, ws_conn *c);
 
-static uint32_t req_now(const ws_server *s) {
-    return cb_now(s);                   /* read once: the state can be zeroed under us */
-}
-
-/* OFF asks the worker to stop. */
-static int req_stop(ws_server *s) {
-    return cb_stop(s);                  /* also true once the state was zeroed */
-}
-
 int ws_http_serve(ws_server *s, ws_conn *c) {
     uint32_t t0 = cb_now(s);
     int rc = http_serve_one(s, c);
@@ -1931,11 +2122,11 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
 #define WS_FAIL(code) do { s->errors++; cb_log(s, "http_fail", (code)); return -1; } while (0)
     /* One client must not hold the single worker: the head (and an /ack
      * body) come within WS_REQ_DEADLINE_MS in all, and OFF ends the wait. */
-    uint32_t t0 = req_now(s);
+    uint32_t t0 = now_ms(s);
 
     while (len + 1u < sizeof(req)) {
-        if (req_stop(s)) WS_FAIL(4);
-        if ((uint32_t)(req_now(s) - t0) >= WS_REQ_DEADLINE_MS) WS_FAIL(5);
+        if (must_stop(s, 0)) WS_FAIL(4);
+        if ((uint32_t)(now_ms(s) - t0) >= WS_REQ_DEADLINE_MS) WS_FAIL(5);
         n = c->recv(c->ctx, req + len, (uint32_t)(sizeof(req) - 1u - len));
         if (n <= 0) WS_FAIL(1);
         len += (uint32_t)n;
@@ -2034,7 +2225,7 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
                 take = (prebody_len < want) ? prebody_len : want;
                 if (take) { ws_memcpy(body, prebody, take); blen = take; }
                 while (blen < want) {
-                    if (req_stop(s) || (uint32_t)(req_now(s) - t0) >= WS_REQ_DEADLINE_MS) break;
+                    if (must_stop(s, 0) || (uint32_t)(now_ms(s) - t0) >= WS_REQ_DEADLINE_MS) break;
                     n = c->recv(c->ctx, body + blen, want - blen);
                     if (n <= 0) break;
                     blen += (uint32_t)n;
@@ -2168,6 +2359,10 @@ uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint
     if (wait_err) *wait_err = 0;
     if (!step_ms) step_ms = 20u;
     for (;;) {
+        if (ops->stop && ops->stop(ops->ctx)) {         /* OFF: give up at once */
+            if (!gone) ops->kill_group(ops->ctx, pid);
+            return WS_WAIT_STOPPED;
+        }
         if (!gone) {
             r = ops->poll_exit(ops->ctx, pid, &status);
             if (r > 0) return exit_code_of(status);
@@ -2177,7 +2372,10 @@ uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint
             }
         }
         if (gone && ops->read_rc && ops->read_rc(ops->ctx, &rc)) return rc & 0xFFu;
+        /* The clock decides when there is one; the count of sleeps asked for
+         * is a backstop at four times the cap, should that clock stand still. */
         if ((ops->now_ms ? (uint32_t)(ops->now_ms(ops->ctx) - t0) : waited) >= cap_ms) break;
+        if (ops->now_ms && waited / 4u >= cap_ms) break;
         ops->sleep_ms(ops->ctx, step_ms);
         waited += step_ms;
     }
@@ -2210,14 +2408,156 @@ int ws_poll_step(int poll_rc, uint32_t revents) {
     return WS_POLL_BACKOFF;
 }
 
-int ws_on_refused_needs_down(uint32_t ap_rc) {
-    return ap_rc != WS_AP_SONY_BUSY;
-}
-
 int ws_on_gate(uint32_t ready, uint32_t worker_running) {
     if (ready) return WS_ON_ALREADY;
     if (worker_running) return WS_ON_WORKER_ALIVE;
     return WS_ON_START;
+}
+
+int ws_on_refused_needs_down(uint32_t ap_rc) {
+    return ap_rc != WS_AP_SONY_BUSY;
+}
+
+/* ---------------------------------------------------------------- AP watch */
+
+uint32_t ws_ap_backoff_ms(uint32_t attempts_done) {
+    if (attempts_done <= 1u) return 5000u;
+    if (attempts_done == 2u) return 15000u;
+    if (attempts_done == 3u) return 30000u;
+    return 60000u;
+}
+
+void ws_ap_watch_reset(ws_server *s) {
+    s->ap_lost_checks = 0;
+    s->ap_attempts = 0;
+    s->ap_next_try_ms = 0;
+}
+
+uint32_t ws_ap_watch(ws_server *s, uint32_t health, uint32_t now_ms, int woke) {
+    uint32_t out = 0;
+    int gone = ((health & 13u) != 13u) || (health & 16u);
+    if (!gone) {
+        ws_ap_watch_reset(s);
+        return 0;
+    }
+    if (s->ap_lost_checks < 0xFFFFu) s->ap_lost_checks++;
+    if (s->ap_lost_checks < 2u && !woke) return 0;
+    if (s->ap_attempts == 0u) out |= WS_AP_LOST;           /* first recovery of this loss */
+    if (s->ap_attempts && !woke && (int32_t)(now_ms - s->ap_next_try_ms) < 0) return out;
+    s->ap_attempts++;
+    s->ap_next_try_ms = now_ms + ws_ap_backoff_ms(s->ap_attempts);
+    return out | WS_AP_RECOVER;
+}
+
+/* -------------------------------------------------------------- dead chip */
+
+void ws_child_track(ws_server *s, uint32_t pgid) {
+    uint32_t i;
+    if (!pgid) return;
+    for (i = 0; i < WS_PEND_MAX; i++) if (s->pend_pgid[i] == pgid) return;
+    for (i = 0; i < WS_PEND_MAX; i++) {
+        if (!s->pend_pgid[i]) { s->pend_pgid[i] = pgid; return; }
+    }
+    /* Full: every slot holds a live group, so spawning is refused anyway. */
+}
+
+uint32_t ws_child_busy(ws_server *s, const ws_wlan_ops *ops) {
+    uint32_t i, n = 0;
+    for (i = 0; i < WS_PEND_MAX; i++) {
+        if (!s->pend_pgid[i]) continue;
+        if (ops->group_alive(ops->ctx, (int)s->pend_pgid[i])) n++;
+        else s->pend_pgid[i] = 0;
+    }
+    return n;
+}
+
+uint32_t ws_child_wait_gone(ws_server *s, const ws_wlan_ops *ops, uint32_t timeout_ms,
+                            uint32_t step_ms, const ws_clock_ops *clk) {
+    uint32_t t0 = clk->now_ms(clk->ctx), n;
+    if (!step_ms) step_ms = 20u;
+    while ((n = ws_child_busy(s, ops)) != 0u) {
+        if ((uint32_t)(clk->now_ms(clk->ctx) - t0) >= timeout_ms) break;
+        clk->sleep_ms(clk->ctx, step_ms);
+    }
+    return n;
+}
+
+uint32_t ws_pend_format(const uint32_t *pgids, uint32_t n, char *out, uint32_t cap) {
+    uint32_t i, o = 0;
+    for (i = 0; i < n; i++) {
+        char d[10];
+        uint32_t v = pgids[i], k = 0;
+        if (!v) continue;
+        while (v) { d[k++] = (char)('0' + v % 10u); v /= 10u; }
+        if (o + k + 1u > cap) return 0;
+        while (k) out[o++] = d[--k];
+        out[o++] = '\n';
+    }
+    return o;
+}
+
+uint32_t ws_pend_parse(const char *buf, uint32_t len, uint32_t *out, uint32_t max) {
+    uint32_t i = 0, n = 0;
+    while (i < len && n < max) {
+        uint32_t v = 0, digits = 0, ok = 1;
+        while (i < len && buf[i] != '\n') {
+            char c = buf[i++];
+            if (c < '0' || c > '9' || digits >= 9u) ok = 0;
+            else { v = v * 10u + (uint32_t)(c - '0'); digits++; }
+        }
+        i++;                                    /* the newline */
+        if (ok && digits && v) out[n++] = v;
+    }
+    return n;
+}
+
+uint32_t ws_ap_gate(ws_server *s, const char *action, const ws_wlan_ops *ops) {
+    if (ws_child_busy(s, ops)) return WS_AP_BUSY;
+    if (s->chip_dead) return WS_AP_REFUSED;
+    if (s->suspending && !ws_streq(action, "suspend")) return WS_AP_REFUSED;
+    return 0;
+}
+
+uint32_t ws_on_wake(ws_server *s, int ours_loaded) {
+    s->wakes++;
+    s->suspending = 0;
+    if (s->presuspend_done || !ours_loaded) {
+        s->presuspend_done = 0;
+        return WS_WAKE_COLD;
+    }
+    (void)ws_chip_mark_dead(s, WS_DEAD_WAKE);
+    return WS_WAKE_DEAD;
+}
+
+int ws_chip_mark_dead(ws_server *s, uint32_t why) {
+    if (s->chip_dead) return 0;
+    s->chip_dead = 1;
+    s->chip_dead_why = why;
+    s->daemons_killed = 0;
+    s->restart_needed = 0;
+    s->ap_up = 0;
+    return 1;
+}
+
+uint32_t ws_dead_restart_step(ws_server *s, uint32_t now_ms, const ws_wlan_ops *ops) {
+    uint32_t out = 0;
+    (void)now_ms;
+    if (!s->chip_dead) return 0;
+    if (!s->daemons_killed) {           /* before anything: they would ioctl the dead chip */
+        ops->kill_daemons(ops->ctx);
+        s->daemons_killed = 1;
+        out |= WS_DR_KILLED;
+    }
+    if (!ops->modules_loaded(ops->ctx)) {
+        s->chip_dead = 0;
+        s->restart_needed = 0;
+        return out | WS_DR_COLD;
+    }
+    if (!s->restart_needed) {           /* no rmmod: it would block on the driver's lock */
+        s->restart_needed = 1;
+        out |= WS_DR_RESTART;
+    }
+    return out;
 }
 
 int ws_comm_is(const char *comm, uint32_t len, const char *name) {
@@ -2229,13 +2569,72 @@ int ws_comm_is(const char *comm, uint32_t len, const char *name) {
     return 1;
 }
 
+static int has_at(const char *p, const char *end, const char *lit) {
+    while (*lit) {
+        if (p >= end || *p != *lit) return 0;
+        p++;
+        lit++;
+    }
+    return 1;
+}
+
+/* "[  212.873688]" at p -> 212873 ms; 0 when p does not hold a stamp. */
+static uint32_t kmsg_stamp_ms(const char *p, const char *end) {
+    uint32_t sec = 0, ms = 0, frac = 0;
+    if (p >= end || *p != '[') return 0;
+    p++;
+    while (p < end && *p == ' ') p++;
+    if (p >= end || *p < '0' || *p > '9') return 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        if (sec > 400000000u) return 0;
+        sec = sec * 10u + (uint32_t)(*p++ - '0');
+    }
+    if (p >= end || *p != '.') return 0;
+    p++;
+    while (p < end && *p >= '0' && *p <= '9') {
+        if (frac < 3u) ms = ms * 10u + (uint32_t)(*p - '0');
+        frac++;
+        p++;
+    }
+    if (frac < 3u || p >= end || *p != ']' || sec > 4000000u) return 0;
+    return sec * 1000u + ms;
+}
+
+uint32_t ws_kmsg_sdio_fail_ms(const char *buf, uint32_t len) {
+    uint32_t i, start = 0, newest = 0;
+    int whole = 0;          /* the first line may be cut: only lines after a '\n' */
+    for (i = 0; i <= len; i++) {
+        const char *q, *stamp, *eol;
+        int mmcio = 0, failed = 0;
+        if (i < len && buf[i] != '\n') continue;
+        q = buf + start;
+        eol = buf + i;
+        start = i + 1u;
+        if (!whole) { whole = 1; continue; }
+        if (q < eol && *q == '<') {                 /* "<3>" priority prefix */
+            while (q < eol && *q != '>') q++;
+            if (q < eol) q++;
+        }
+        stamp = q;
+        for (; q < eol && !failed; q++) {
+            if (!mmcio) mmcio = has_at(q, eol, "mmcio_");
+            else failed = has_at(q, eol, "failed");
+        }
+        if (failed) {
+            uint32_t ms = kmsg_stamp_ms(stamp, eol);
+            if (ms > newest) newest = ms;
+        }
+    }
+    return newest;
+}
+
 /* ---------------------------------------------------------------- log ring */
 
 void ws_log_push(ws_server *s, uint32_t ms, const char *msg, uint32_t value) {
-    /* Two threads push (the menu thread at ON/OFF, the worker): each claims
-     * its own line with one atomic add, so they never write the same line.
-     * A reader may see a line being written: /log can show it half done,
-     * the ring stays consistent. */
+    /* Two threads push (the menu thread at ON/OFF and the suspend hook, the
+     * worker): each claims its own line with one atomic add, so they never
+     * write the same line. A reader may see a line being written: /log can
+     * show it half done, the ring stays consistent. */
     uint32_t slot = __atomic_fetch_add(&s->log_head, 1u, __ATOMIC_RELAXED) % WS_LOG_LINES, i = 0;
     s->log_ring[slot].ms = ms;
     s->log_ring[slot].value = value;

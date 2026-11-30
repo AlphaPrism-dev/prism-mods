@@ -18,14 +18,14 @@ typedef struct ws_check_result {
     uint32_t pass;
 } ws_check_result;
 
-#define WS_MAX_CHECKS 320u
+#define WS_MAX_CHECKS 448u
 
 ws_check_result g_checks[WS_MAX_CHECKS];
 uint32_t g_check_count;
 uint32_t g_check_fail;
 
 static void chk(const char *name, int cond) {
-    if (g_check_count >= WS_MAX_CHECKS) return;
+    if (g_check_count >= WS_MAX_CHECKS) { g_check_fail++; return; }   /* never drop one silently */
     g_checks[g_check_count].name = name;
     g_checks[g_check_count].pass = cond ? 1u : 0u;
     g_check_count++;
@@ -53,11 +53,11 @@ typedef struct fake_fs {
     uint32_t  power_calls;
     uint32_t  last_power;
     uint32_t  log_lines;
+    uint32_t  read_cost_ms;          /* clock advance per fs_read call (transfer timing) */
     uint32_t  reads;                 /* fs_read calls, to count the passes over a file */
     uint32_t  pace_read_ms;          /* clock advance per fs_read (worker pacing checks) */
     uint32_t  pace_stat_ms;          /* clock advance per fs_stat */
     uint32_t  yields;                /* ws_platform.yield calls */
-    uint32_t  read_cost_ms;          /* clock advance per fs_read call (transfer timing) */
 } fake_fs;
 
 static fake_fs g_fs;
@@ -166,20 +166,21 @@ static uint8_t pattern_byte(uint32_t index, uint32_t pos) {
     return (uint8_t)((index * 131u + pos * 31u + 7u) & 0xFFu);
 }
 
-static uint32_t g_reads, g_zero_at_read;   /* zero the server inside that read (0 = never) */
+static uint32_t g_zero_at_read;   /* zero the whole server inside that fs.read (0 = never) */
 static int fs_read(void *ctx, void *handle, void *buf, uint32_t len) {
     fake_file *f = (fake_file *)handle;
     uint8_t *out = (uint8_t *)buf;
     uint32_t i;
     (void)ctx;
     if (!f) return -1;
-    g_fs.reads++;
-    g_fs.now += g_fs.pace_read_ms;
     g_fs.now += g_fs.read_cost_ms;
+    g_fs.reads++;
+    if (g_zero_at_read && g_fs.reads == g_zero_at_read)
+        ws_memset(&g_srv, 0, sizeof(g_srv));     /* Mod Loader v2 load_code() at an ON */
+    g_fs.now += g_fs.pace_read_ms;
     if (g_read_fail_at && f->pos >= g_read_fail_at) return -1;
     if (g_read_eof_at && f->pos >= g_read_eof_at) return 0;
     if (g_read_eof_at && len > g_read_eof_at - f->pos) len = g_read_eof_at - f->pos;
-    if (++g_reads == g_zero_at_read) ws_memset(&g_srv, 0, sizeof(g_srv));   /* the loader at an ON */
     if (f->pos >= f->size) return 0;
     if (len > f->size - f->pos) len = f->size - f->pos;
     if (g_read_chunk && len > g_read_chunk) len = g_read_chunk;
@@ -404,6 +405,11 @@ static void run_protocol_checks(void) {
         chk("http_status_identity", contains(c.resp, "a6400001"));
         chk("http_status_queue_len", contains(c.resp, "\"queue_len\":1"));
         chk("http_status_no_overflow", c.overflow == 0);
+        chk("http_status_ap_recovery", contains(c.resp, "\"ap_recoveries\":0,\"last_recover_rc\":0,"));
+        chk("http_status_dead_chip", contains(c.resp, "\"chip_dead\":0,\"restart_needed\":0,\"wakes\":0,"));
+        chk("http_status_suspend", contains(c.resp, "\"suspend_hook\":0,\"suspend_protection\":\"none\","
+                                                   "\"presuspends\":0,"
+                                                   "\"last_presuspend_rc\":0}"));
     }
 
     /* Manifest lists the queued ARW only. */
@@ -1168,6 +1174,7 @@ static void fc_kill(void *ctx, int pid) { (void)pid; ((fake_child *)ctx)->killed
 static void fc_sleep(void *ctx, uint32_t ms) { ((fake_child *)ctx)->slept_ms += ms; }
 /* A clock on which every sleep lasts half as long again as asked. */
 static uint32_t fc_slow_now(void *ctx) { return ((fake_child *)ctx)->slept_ms * 3u / 2u; }
+static uint32_t fc_still_now(void *ctx) { (void)ctx; return 12345u; }   /* a clock that stands still */
 
 /* A clock that moves 10 ms per 1 ms sleep request (HZ=100 rounding). */
 typedef struct fake_clock { uint32_t now, sleeps, clear_after; volatile uint32_t flag; } fake_clock;
@@ -1180,6 +1187,227 @@ static void fk_sleep(void *ctx, uint32_t ms) {
     if (k->clear_after && k->sleeps >= k->clear_after) k->flag = 0;
 }
 
+static uint32_t g_stop_after;          /* fake stop(): ask to stop after N calls */
+static int fc_stop(void *ctx) {
+    (void)ctx;
+    if (!g_stop_after) return 0;
+    return --g_stop_after == 0u;
+}
+
+/* AP watch: loss after 2 checks, backoff 5/15/30/60 s, reset when healthy,
+ * a wake skips the wait once, a failing recovery stays paced. */
+static void run_ap_watch_checks(void) {
+    uint32_t t = 100000u, n = 0, k;
+    const uint32_t ok = 1u | 2u | 4u | 8u, gone = 1u | 4u;   /* wpa_supplicant dead */
+    reset_all();
+    chk("apw_healthy_nothing", ws_ap_watch(&g_srv, ok, t, 0) == 0u);
+    chk("apw_unknown_operstate_ok", ws_ap_watch(&g_srv, 1u | 4u | 8u, t, 0) == 0u);   /* not "down" */
+    chk("apw_first_gone_waits", ws_ap_watch(&g_srv, gone, t, 0) == 0u);
+    t += 5000u;
+    chk("apw_second_gone_recovers", ws_ap_watch(&g_srv, gone, t, 0) == (WS_AP_LOST | WS_AP_RECOVER));
+    t += 4000u;
+    chk("apw_backoff_5s_holds", ws_ap_watch(&g_srv, gone, t, 0) == 0u);
+    t += 1000u;
+    chk("apw_retry_after_5s", ws_ap_watch(&g_srv, gone, t, 0) == WS_AP_RECOVER);
+    t += 14000u;
+    chk("apw_backoff_15s_holds", ws_ap_watch(&g_srv, gone, t, 0) == 0u);
+    t += 1000u;
+    chk("apw_retry_after_15s", ws_ap_watch(&g_srv, gone, t, 0) == WS_AP_RECOVER);
+    t += 30000u;
+    chk("apw_retry_after_30s", ws_ap_watch(&g_srv, gone, t, 0) == WS_AP_RECOVER);
+    t += 59000u;
+    chk("apw_backoff_60s_holds", ws_ap_watch(&g_srv, gone, t, 0) == 0u);
+    t += 1000u;
+    chk("apw_retry_every_60s", ws_ap_watch(&g_srv, gone, t, 0) == WS_AP_RECOVER);
+    /* Keeps failing for 10 minutes, checked every 5 s: paced, never more. */
+    for (k = 0; k < 120u; k++) {
+        t += 5000u;
+        if (ws_ap_watch(&g_srv, gone, t, 0) & WS_AP_RECOVER) n++;
+    }
+    chk("apw_failing_recovery_paced", n == 10u);
+    chk("apw_down_operstate_is_gone", ws_ap_watch(&g_srv, ok | 16u, t + 60000u, 0) & WS_AP_RECOVER);
+    t += 60000u;
+    chk("apw_healthy_resets", ws_ap_watch(&g_srv, ok, t, 0) == 0u && g_srv.ap_attempts == 0u &&
+                              g_srv.ap_lost_checks == 0u);
+    /* Just woke from sleep with the AP gone: recover at once. */
+    chk("apw_wake_recovers_at_once", ws_ap_watch(&g_srv, gone, t + 100u, 1) == (WS_AP_LOST | WS_AP_RECOVER));
+    /* OFF or deep standby forgets the loss: no backoff carried into the next ON. */
+    ws_ap_watch_reset(&g_srv);
+    chk("apw_reset_forgets_backoff", g_srv.ap_attempts == 0u && g_srv.ap_lost_checks == 0u &&
+                                     ws_ap_watch(&g_srv, gone, t + 200u, 0) == 0u);
+}
+
+/* A fake WLAN side for the dead-chip pass: modules, daemons, our groups. */
+typedef struct fake_wlan {
+    int loaded;                     /* bcmdhd/mmcioWrapper in /proc/modules */
+    uint32_t kills;
+    uint32_t alive[8];              /* live process groups */
+} fake_wlan;
+static fake_wlan g_fw;
+static int fw_loaded(void *ctx) { return ((fake_wlan *)ctx)->loaded; }
+static void fw_kill(void *ctx) { ((fake_wlan *)ctx)->kills++; }
+static int fw_alive(void *ctx, int pgid) {
+    fake_wlan *w = (fake_wlan *)ctx;
+    uint32_t i;
+    for (i = 0; i < 8u; i++) if (w->alive[i] == (uint32_t)pgid) return 1;
+    return 0;
+}
+static void fw_finish(uint32_t pgid) {     /* that group exits */
+    uint32_t i;
+    for (i = 0; i < 8u; i++) if (g_fw.alive[i] == pgid) g_fw.alive[i] = 0;
+}
+
+/* A clock whose sleeps let a killed group finish its kernel call and go. */
+typedef struct fake_settle { uint32_t now, sleeps, gone_after, pgid; } fake_settle;
+static uint32_t fst_now(void *ctx) { return ((fake_settle *)ctx)->now; }
+static void fst_sleep(void *ctx, uint32_t ms) {
+    fake_settle *k = (fake_settle *)ctx;
+    k->now += ms;
+    k->sleeps++;
+    if (k->gone_after && k->sleeps == k->gone_after) fw_finish(k->pgid);
+}
+
+/* Dead chip: SIGKILL first, then nothing that reaches the driver (no rmmod:
+ * it takes the dead bus's lock too) until the camera restarts; a cold start
+ * only when the modules are already gone. */
+static void run_dead_chip_checks(void) {
+    ws_wlan_ops o;
+    uint32_t t = 300000u, r, i, ioctl_ok = 0;
+    const char *ioctl_actions[6] = { "up", "down", "standby", "active", "suspend", "unload" };
+    const char *kmsg =
+        "ignored partial line mmcio_read_ioreg failed!\n"
+        "<6>[  150.000100] usb 1-1: new device\n"
+        "<3>[  212.873688] request_cmd52 mmcio_write_ioreg failed!\n"
+        "<3>[  212.931535] request_cmd52 mmcio_read_ioreg failed!\n"
+        "<6>[  213.000000] mmcio_ok line without the word\n";
+    reset_all();
+    ws_memset(&g_fw, 0, sizeof(g_fw));
+    g_fw.loaded = 1;
+    o.ctx = &g_fw;
+    o.modules_loaded = fw_loaded;
+    o.kill_daemons = fw_kill;
+    o.group_alive = fw_alive;
+    g_srv.ap_up = 1;
+    chk("dead_gate_open_when_alive", ws_ap_gate(&g_srv, "up", &o) == 0u);
+    chk("dead_step_idle_when_alive", ws_dead_restart_step(&g_srv, t, &o) == 0u && g_fw.kills == 0u);
+    /* The camera woke with the driver loaded. */
+    chk("dead_mark_once", ws_chip_mark_dead(&g_srv, WS_DEAD_WAKE) == 1 && g_srv.ap_up == 0u &&
+                          ws_chip_mark_dead(&g_srv, WS_DEAD_KMSG) == 0 && g_srv.chip_dead_why == WS_DEAD_WAKE);
+    for (i = 0; i < 6u; i++) ioctl_ok |= (ws_ap_gate(&g_srv, ioctl_actions[i], &o) != WS_AP_REFUSED);
+    chk("dead_every_action_refused", ioctl_ok == 0u);
+    r = ws_dead_restart_step(&g_srv, t, &o);
+    chk("dead_first_step_kills_then_stays", r == (WS_DR_KILLED | WS_DR_RESTART) && g_fw.kills == 1u &&
+                                            g_srv.chip_dead && g_srv.restart_needed == 1u);
+    /* However long it waits: nothing more, no retry. */
+    r = 0;
+    for (i = 1; i < 200u; i++) r |= ws_dead_restart_step(&g_srv, t + i * 1000u, &o);
+    chk("dead_stays_off_until_restart", r == 0u && g_fw.kills == 1u && g_srv.chip_dead &&
+                                        g_srv.restart_needed == 1u);
+    /* The modules went away some other way: cold start, the gate opens again. */
+    g_fw.loaded = 0;
+    r = ws_dead_restart_step(&g_srv, t + 300000u, &o);
+    chk("dead_modules_gone_cold_start", r == WS_DR_COLD && !g_srv.chip_dead && !g_srv.restart_needed);
+    chk("dead_gate_open_after_cold", ws_ap_gate(&g_srv, "up", &o) == 0u);
+    /* The tracked groups go to a file at OFF (the loader zeroes the mod's
+     * state at every ON) and come back from it. */
+    {
+        uint32_t pg[WS_PEND_MAX] = { 0, 4242u, 0, 17u }, back[WS_PEND_MAX];
+        char txt[32];
+        uint32_t n = ws_pend_format(pg, WS_PEND_MAX, txt, sizeof(txt));
+        chk("pend_format", n == 8u && ws_memcmp(txt, "4242\n17\n", 8u) == 0);
+        chk("pend_round_trip", ws_pend_parse(txt, n, back, WS_PEND_MAX) == 2u &&
+                               back[0] == 4242u && back[1] == 17u);
+        chk("pend_none_empty", ws_pend_format(back, 0u, txt, sizeof(txt)) == 0u);
+        chk("pend_too_small_none", ws_pend_format(pg, WS_PEND_MAX, txt, 6u) == 0u);
+        chk("pend_parse_skips_junk", ws_pend_parse("x1\n0\n12a\n9999999999\n33", 22u, back, 4u) == 1u &&
+                                     back[0] == 33u);
+        chk("pend_parse_bounded", ws_pend_parse("1\n2\n3\n", 6u, back, 2u) == 2u && back[1] == 2u);
+    }
+    /* A timed-out call of ours still alive blocks the next one. */
+    g_fw.loaded = 1;
+    g_fw.alive[0] = 555u;
+    ws_child_track(&g_srv, 555u);
+    chk("dead_tracked_group_busy", ws_child_busy(&g_srv, &o) == 1u && ws_ap_gate(&g_srv, "up", &o) == WS_AP_BUSY);
+    g_fw.alive[0] = 0;
+    /* Modules already gone when found dead: cold start at once. */
+    reset_all();
+    ws_memset(&g_fw, 0, sizeof(g_fw));
+    (void)ws_chip_mark_dead(&g_srv, WS_DEAD_KMSG);
+    chk("dead_no_modules_cold_at_once", ws_dead_restart_step(&g_srv, t, &o) == (WS_DR_KILLED | WS_DR_COLD) &&
+                                        !g_srv.restart_needed);
+    /* A call that was cut (OFF, suspend) got SIGKILL, but its insmod finishes
+     * in the kernel first: the teardown before a suspend and OFF wait for the
+     * group by the clock instead of being refused at once. */
+    {
+        fake_settle k;
+        ws_clock_ops clk;
+        reset_all();
+        ws_memset(&g_fw, 0, sizeof(g_fw));
+        ws_memset(&k, 0, sizeof(k));
+        clk.ctx = &k; clk.now_ms = fst_now; clk.sleep_ms = fst_sleep;
+        chk("settle_nothing_tracked_no_wait", ws_child_wait_gone(&g_srv, &o, 3000u, 20u, &clk) == 0u &&
+                                              k.sleeps == 0u);
+        g_fw.alive[0] = 777u;
+        ws_child_track(&g_srv, 777u);
+        k.gone_after = 5; k.pgid = 777u;
+        chk("settle_waits_for_killed_group", ws_ap_gate(&g_srv, "down", &o) == WS_AP_BUSY &&
+                                             ws_child_wait_gone(&g_srv, &o, 3000u, 20u, &clk) == 0u &&
+                                             k.sleeps == 5u && k.now == 100u &&
+                                             ws_ap_gate(&g_srv, "down", &o) == 0u);
+        /* A group stuck in the kernel: bounded by the clock, still refused after. */
+        ws_memset(&k, 0, sizeof(k));
+        g_fw.alive[0] = 778u;
+        ws_child_track(&g_srv, 778u);
+        chk("settle_stuck_group_bounded", ws_child_wait_gone(&g_srv, &o, 3000u, 20u, &clk) == 1u &&
+                                          k.now == 3000u && k.sleeps == 150u &&
+                                          ws_ap_gate(&g_srv, "down", &o) == WS_AP_BUSY);
+        chk("settle_no_budget_no_sleep", ws_child_wait_gone(&g_srv, &o, 0u, 20u, &clk) == 1u &&
+                                         k.sleeps == 150u);
+    }
+    /* Camera suspend. While suspending only "ap.sh suspend" may run. */
+    reset_all();
+    ws_memset(&g_fw, 0, sizeof(g_fw));
+    g_fw.loaded = 1;
+    g_srv.suspending = 1;
+    chk("susp_gate_only_suspend", ws_ap_gate(&g_srv, "up", &o) == WS_AP_REFUSED &&
+                                  ws_ap_gate(&g_srv, "standby", &o) == WS_AP_REFUSED &&
+                                  ws_ap_gate(&g_srv, "unload", &o) == WS_AP_REFUSED &&
+                                  ws_ap_gate(&g_srv, "suspend", &o) == 0u);
+    /* Torn down before the suspend: the wake cold-starts. */
+    g_srv.presuspend_done = 1;
+    chk("wake_after_teardown_cold", ws_on_wake(&g_srv, 0) == WS_WAKE_COLD && !g_srv.presuspend_done &&
+                                    !g_srv.suspending && !g_srv.chip_dead && g_srv.wakes == 1u);
+    chk("wake_nothing_loaded_cold", ws_on_wake(&g_srv, 0) == WS_WAKE_COLD && g_srv.wakes == 2u);
+    /* Our driver stayed loaded across the suspend: the chip lost power. No
+     * wl, no ifconfig, no rmmod (not even "suspend") until the camera restarts. */
+    g_srv.suspending = 1;
+    chk("wake_driver_loaded_dead", ws_on_wake(&g_srv, 1) == WS_WAKE_DEAD && g_srv.chip_dead &&
+                                   g_srv.chip_dead_why == WS_DEAD_WAKE && !g_srv.suspending);
+    ioctl_ok = 0;
+    for (i = 0; i < 4u; i++) ioctl_ok |= (ws_ap_gate(&g_srv, ioctl_actions[i], &o) != WS_AP_REFUSED);
+    ioctl_ok |= (ws_ap_gate(&g_srv, "suspend", &o) != WS_AP_REFUSED);
+    chk("wake_dead_no_ioctl", ioctl_ok == 0u);
+    r = 0;
+    for (i = 0; i < 120u; i++) r |= ws_dead_restart_step(&g_srv, t + i * 1000u, &o);
+    chk("wake_dead_stays_off", r == (WS_DR_KILLED | WS_DR_RESTART) && g_fw.kills == 1u &&
+                               g_srv.chip_dead && g_srv.restart_needed == 1u &&
+                               ws_ap_gate(&g_srv, "up", &o) == WS_AP_REFUSED);
+    /* SIGKILL by pidfile only when the pid still names the daemon. */
+    chk("comm_exact_with_newline", ws_comm_is("wpa_supplicant\n", 15u, "wpa_supplicant") &&
+                                   ws_comm_is("dhcpd\n", 6u, "dhcpd") && ws_comm_is("dhcpd", 5u, "dhcpd"));
+    chk("comm_other_task_refused", !ws_comm_is("im.elf\n", 7u, "wpa_supplicant") &&
+                                   !ws_comm_is("dhcpd2\n", 7u, "dhcpd") && !ws_comm_is("dhcp\n", 5u, "dhcpd") &&
+                                   !ws_comm_is("wpa_supplican\n", 14u, "wpa_supplicant"));
+    chk("comm_empty_refused", !ws_comm_is("", 0u, "dhcpd") && !ws_comm_is("\n", 1u, "dhcpd") &&
+                              !ws_comm_is("dhcpd\n", 6u, ""));
+    /* Kernel log: newest SDIO failure stamp; the cut first line is ignored. */
+    chk("kmsg_newest_sdio_fail", ws_kmsg_sdio_fail_ms(kmsg, ws_strlen(kmsg)) == 212931u);
+    chk("kmsg_none", ws_kmsg_sdio_fail_ms("x\n<6>[ 1.000000] mmc0: ok\n", 26u) == 0u);
+    chk("kmsg_first_line_cut", ws_kmsg_sdio_fail_ms("[ 9.000000] mmcio_x failed\n", 27u) == 0u);
+    chk("kmsg_no_stamp", ws_kmsg_sdio_fail_ms("x\nmmcio_x failed\n", 17u) == 0u);
+    chk("kmsg_empty", ws_kmsg_sdio_fail_ms("", 0u) == 0u);
+}
+
 static void run_wait_checks(void) {
     fake_child f;
     ws_child_ops ops;
@@ -1188,6 +1416,7 @@ static void run_wait_checks(void) {
     ops.kill_group = fc_kill;
     ops.sleep_ms = fc_sleep;
     ops.read_rc = fc_read_rc;
+    ops.stop = 0;
     ops.now_ms = 0;
     ws_memset(&f, 0, sizeof(f));
     ops.ctx = &f;
@@ -1207,6 +1436,10 @@ static void run_wait_checks(void) {
     ops.now_ms = fc_slow_now;
     chk("wait_cap_by_clock_not_sleeps", ws_wait_bounded(&ops, 42, 1000, 20, 0) == WS_WAIT_TIMED_OUT &&
                                         fc_slow_now(&f) <= 1000u + 30u * 11u);
+    ws_memset(&f, 0, sizeof(f));
+    ops.now_ms = fc_still_now;
+    chk("wait_backstop_when_clock_stands_still", ws_wait_bounded(&ops, 42, 1000, 20, 0) == WS_WAIT_TIMED_OUT &&
+                                                 f.killed && f.slept_ms <= 4u * 1000u + 20u * 11u);
     ops.now_ms = 0;
     /* im.elf reaped our child (ECHILD): the result file gives the code. */
     ws_memset(&f, 0, sizeof(f));
@@ -1221,6 +1454,14 @@ static void run_wait_checks(void) {
     f.exit_after = 1; f.reaped_elsewhere = 1;
     chk("wait_echild_no_rc_file_unknown", ws_wait_bounded(&ops, 42, 1000, 20, &err) == WS_WAIT_LOST &&
                                           err == -10 && !f.killed && f.slept_ms <= 1000u);
+    /* OFF during a worker wait: stop() kills the group and returns at once. */
+    ws_memset(&f, 0, sizeof(f));
+    ops.stop = fc_stop;
+    g_stop_after = 3;
+    chk("wait_stop_gives_up_at_once", ws_wait_bounded(&ops, 42, 30000, 20, 0) == WS_WAIT_STOPPED &&
+                                      f.killed && f.slept_ms == 40u);
+    ops.stop = 0;
+    g_stop_after = 0;
 
     /* OFF waits for the worker by the clock: 4 s, not 4000 sleeps of 10 ms. */
     {
@@ -1243,39 +1484,15 @@ static void run_wait_checks(void) {
                                           ws_poll_step(1, 0x0010u) == WS_POLL_BACKOFF &&
                                           ws_poll_step(1, 0x0020u) == WS_POLL_BACKOFF &&
                                           ws_poll_step(-9, 0) == WS_POLL_BACKOFF);
-    /* A refused ON never runs `down` when Sony's own Wi-Fi holds the chip. */
-    chk("on_refused_sony_busy_no_down", !ws_on_refused_needs_down(WS_AP_SONY_BUSY));
-    chk("on_refused_own_failure_downs", ws_on_refused_needs_down(1u) && ws_on_refused_needs_down(4u) &&
-                                        ws_on_refused_needs_down(WS_WAIT_TIMED_OUT));
     /* ON while the worker of the previous ON is still alive must not start:
      * ws_init() would zero the ws_server that thread is using. */
     chk("on_gate_start_when_idle", ws_on_gate(0, 0) == WS_ON_START);
     chk("on_gate_already_on", ws_on_gate(1, 1) == WS_ON_ALREADY && ws_on_gate(1, 0) == WS_ON_ALREADY);
     chk("on_gate_refuses_live_worker", ws_on_gate(0, 1) == WS_ON_WORKER_ALIVE);
-    /* The worker names itself "wifisync"; a tid reused by an im.elf thread is not it. */
-    chk("comm_is_worker", ws_comm_is("wifisync\n", 9u, "wifisync") && !ws_comm_is("im.elf\n", 7u, "wifisync") &&
-                          !ws_comm_is("wifisync2\n", 10u, "wifisync"));
-}
-
-/* Mod Loader v2 zeroes the mod's state at every ON, also under a worker that
- * outlived OFF: on a zeroed server the core fails or stops, never jumps to
- * address 0 (a crash here kills the suite). */
-static void run_zeroed_state_checks(void) {
-    ws_conn k;
-    reset_all();
-    fake_put(1, WS_EXT_ARW, 900000);
-    ws_scan(&g_srv); g_fs.now += 400u; ws_scan(&g_srv);
-    g_zero_at_read = g_reads + 2u;                      /* in the middle of the stream */
-    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
-    k = conn_ops(&g_conn);
-    chk("zeroed_mid_stream_ends_the_call", ws_http_serve(&g_srv, &k) == -1 && g_srv.live == 0u);
-    g_zero_at_read = 0;
-    conn_init(&g_conn, &g_srv, "GET /events?since=0 HTTP/1.1\r\n\r\n");
-    g_conn.wait_limit = 1000;
-    k = conn_ops(&g_conn);
-    (void)ws_http_serve(&g_srv, &k);
-    chk("zeroed_events_end_at_once", g_conn.wait_slices <= 1u);
-    chk("zeroed_scan_does_nothing", ws_scan(&g_srv) == 0 && ws_crc_step(&g_srv) == 0);
+    /* A refused ON never runs `down` when Sony's own Wi-Fi holds the chip. */
+    chk("on_refused_sony_busy_no_down", !ws_on_refused_needs_down(WS_AP_SONY_BUSY));
+    chk("on_refused_own_failure_downs", ws_on_refused_needs_down(1u) && ws_on_refused_needs_down(4u) &&
+                                        ws_on_refused_needs_down(WS_WAIT_TIMED_OUT));
 }
 
 /* A client that sends its request one byte a second must not hold the
@@ -1289,7 +1506,6 @@ static int trickle_recv(void *ctx, void *buf, uint32_t len) {
     *(char *)buf = 'G';
     return 1;
 }
-static int stop_now(void *ctx) { (void)ctx; return 1; }
 static void run_request_deadline_checks(void) {
     ws_conn k;
     reset_all();
@@ -1301,60 +1517,89 @@ static void run_request_deadline_checks(void) {
     chk("request_head_deadline", ws_http_serve(&g_srv, &k) == -1 &&
                                  g_trickle_recvs == WS_REQ_DEADLINE_MS / 1000u);
     g_trickle_recvs = 0;
-    g_srv.plat.should_stop = stop_now;      /* OFF */
+    g_fs.reads = 1;
+    g_stop_at_read = 1;                     /* OFF: should_stop() is true */
     chk("request_head_stops_at_off", ws_http_serve(&g_srv, &k) == -1 && g_trickle_recvs == 0u);
-    g_srv.plat.should_stop = 0;
+    g_stop_at_read = 0;
 }
 
-/* /status with every field at its widest: every counter at 4294967295, the
- * longest fw string and action, a full ring. It must be served, with
- * WS_STATUS_MARGIN bytes to spare for new fields. */
+/* Mod Loader v2 zeroes the mod's state at every ON, also under a worker that
+ * outlived OFF. On a zeroed server every callback is 0: the core must fail
+ * its call or stop, never jump to address 0, and never wait on a clock that
+ * reads 0. A crash here kills the suite. */
+static void run_zeroed_state_checks(void) {
+    ws_conn k;
+    reset_all();
+    fake_put(1, WS_EXT_ARW, 900000);
+    ws_scan(&g_srv); g_fs.now += 400u; ws_scan(&g_srv);
+    g_zero_at_read = g_fs.reads + 2u;               /* in the middle of the stream */
+    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("zeroed_mid_stream_ends_the_call", ws_http_serve(&g_srv, &k) == -1 && g_srv.live == 0u);
+    g_zero_at_read = 0;
+    /* A request that arrives on the zeroed state is dropped at once (a long
+     * poll would otherwise hold the worker 20 s on a clock that reads 0). */
+    conn_init(&g_conn, &g_srv, "GET /events?since=0 HTTP/1.1\r\n\r\n");
+    g_conn.wait_limit = 1000;
+    k = conn_ops(&g_conn);
+    chk("zeroed_request_dropped_at_once", ws_http_serve(&g_srv, &k) == -1 && g_conn.wait_slices == 0u &&
+                                          g_conn.resp_len == 0u);
+    chk("zeroed_scan_does_nothing", ws_scan(&g_srv) == 0 && ws_crc_step(&g_srv) == 0);
+}
+
+/* /status with every field at its widest: a full ring of 4 GiB files,
+ * every counter at 4294967295, the longest folder, fw string and action.
+ * It must be served, with WS_STATUS_MARGIN bytes to spare for new fields. */
 static void run_status_widest_checks(void) {
     ws_conn k;
     uint32_t i, body;
     reset_all();
-    g_srv.q.ack = 0xFFFFFFFFu - WS_QUEUE_CAP;
-    g_srv.q.head = 0xFFFFFFFFu;
+    for (i = 1; i <= WS_QUEUE_CAP; i++) {
+        char name[WS_NAME_MAX];
+        (void)ws_build_name(i, WS_EXT_ARW, name);
+        (void)ws_queue_push(&g_srv, i, WS_EXT_ARW, name, 0xFFFFFFFFu, 1);
+    }
     g_srv.cfg.camera_id = 0xFFFFFFFFu;
     g_srv.power = 0xFFFFFFFFu;
     g_srv.cfg.channel = g_srv.cfg.width = g_srv.discovering = 0xFFu;
-    g_srv.capture_count = g_srv.next_index = g_srv.errors = g_srv.files_served = 0xFFFFFFFFu;
+    g_srv.capture_count = g_srv.next_index = 0xFFFFFFFFu;
+    g_srv.cfg.first_index = g_srv.scan_end = g_srv.present_hi = 0xFFFFFFFFu;
+    g_srv.files_served = g_srv.errors = g_srv.previews_served = 0xFFFFFFFFu;
     g_srv.start_ms = g_fs.now + 1u;                     /* uptime 4294967295 */
-    g_srv.ap_up = g_srv.ap_rc = g_srv.standby_deep = g_srv.ap_health = 0xFFFFFFFFu;
-    g_srv.last_ap_ms = g_srv.worker_beat_ms = 0xFFFFFFFFu;
+    g_srv.ap_up = g_srv.ap_rc = g_srv.standby_deep = g_srv.weak_passphrase = 0xFFFFFFFFu;
+    g_srv.ap_health = g_srv.last_ap_ms = g_srv.worker_beat_ms = 0xFFFFFFFFu;
+    g_srv.worker_policy = g_srv.worker_policy_was = g_srv.worker_prio_was = 0xFFFFFFFFu;
+    g_srv.client_gone = 0xFFFFFFFFu;
+    g_srv.xfer_bytes = 0xFFFFFFFFFFFFFFFFull;
+    g_srv.xfer_read_ms = g_srv.xfer_crc_ms = g_srv.xfer_send_ms = 0xFFFFFFFFu;
+    g_srv.xfer_reads = g_srv.xfer_read_max_ms = g_srv.xfer_skip_ms = 0xFFFFFFFFu;
+    g_srv.xfer_precrc_ms = g_srv.tcp_sndbuf = 0xFFFFFFFFu;
+    g_srv.ap_recoveries = g_srv.last_recover_rc = 0xFFFFFFFFu;
+    g_srv.chip_dead = 1;
+    g_srv.chip_dead_why = g_srv.restart_needed = g_srv.wakes = 0xFFFFFFFFu;
+    g_srv.suspend_hook = g_srv.presuspends = g_srv.last_presuspend_rc = 0xFFFFFFFFu;
     g_srv.last_ap_action = "standby";
-    for (i = 0; i + 1u < sizeof(g_srv.fw); i++) g_srv.fw[i] = 'F';
-    g_srv.fw[i] = 0;
-    /* folder mode: the watched folder at its longest, the sweep bounds */
     for (i = 0; i + 1u < sizeof(g_srv.cfg.dcim_dir); i++) g_srv.cfg.dcim_dir[i] = 'D';
     g_srv.cfg.dcim_dir[i] = 0;
-    g_srv.cfg.first_index = g_srv.scan_end = g_srv.present_hi = 0xFFFFFFFFu;
-    /* progress fields: every ring record ready at 4 GiB - 1 (queue_ready 1024,
-     * bytes_pending 13 digits). head stays below 4294967295: the ring
-     * loops run up to head, and seq would wrap past it. */
-    g_srv.q.head = 0xFFFFFFFEu;
-    g_srv.q.ack = g_srv.q.head - WS_QUEUE_CAP;
-    for (i = 1; i <= WS_QUEUE_CAP; i++) {
-        ws_entry *e = &g_srv.q.slot[(g_srv.q.ack + i - 1u) % WS_QUEUE_CAP];
-        e->seq = g_srv.q.ack + i;
-        e->ready = 1;
-        e->size = 0xFFFFFFFFu;
-    }
-    g_srv.previews_served = 0xFFFFFFFFu;            /* /preview */
-    /* per-file acks: 24 records acked above the watermark (acked_ahead 2
-     * digits; queue_ready stays at 4 digits with the 1000 still pending) */
-    for (i = 1; i <= 24u; i++) g_srv.q.slot[(g_srv.q.ack + i - 1u) % WS_QUEUE_CAP].done = 1;
-    /* transfer timing counters */
-    g_srv.xfer_bytes = (uint64_t)0xFFFFFFFFu << 10;  /* xfer_kib 4294967295 */
-    g_srv.xfer_read_ms = g_srv.xfer_crc_ms = g_srv.xfer_send_ms = g_srv.xfer_reads = 0xFFFFFFFFu;
-    g_srv.xfer_read_max_ms = g_srv.xfer_skip_ms = g_srv.xfer_precrc_ms = g_srv.tcp_sndbuf = 0xFFFFFFFFu;
-    /* worker scheduling and client_gone */
-    g_srv.worker_policy = g_srv.worker_policy_was = g_srv.worker_prio_was = g_srv.client_gone = 0xFFFFFFFFu;
+    for (i = 0; i + 1u < sizeof(g_srv.fw); i++) g_srv.fw[i] = 'F';
+    g_srv.fw[i] = 0;
+    for (i = 0; i + 1u < sizeof(g_srv.target); i++) g_srv.target[i] = 'T';
+    for (i = 0; i + 1u < sizeof(g_srv.build); i++) g_srv.build[i] = 'B';
+    for (i = 0; i + 1u < sizeof(g_srv.model); i++) g_srv.model[i] = 'M';
+    for (i = 0; i + 1u < sizeof(g_srv.firmware); i++) g_srv.firmware[i] = 'V';
+    g_srv.suspend_hook = 0;                              /* the longest suspend_protection */
+    g_srv.suspend_unavail = 1;
+    g_srv.listing_abandoned = 0xFFFFFFFFu;
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
     k = conn_ops(&g_conn);
     body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;
-    chk("status_widest_served", body != 0xFFFFFFFFu && contains(g_conn.resp, "\"worker_beat_ms\":4294967295"));
+    chk("status_widest_served", body != 0xFFFFFFFFu && contains(g_conn.resp, "\"bytes_pending\":4398046510080,") &&
+                                contains(g_conn.resp, "\"last_presuspend_rc\":4294967295}"));
     chk("status_widest_has_margin", body != 0xFFFFFFFFu && body + WS_STATUS_MARGIN <= WS_STATUS_MAX);
+    chk("status_widest_has_identity", contains(g_conn.resp, "\"target\":\"TTTTTTTTTTTTTTT\",") &&
+                                      contains(g_conn.resp, "\"firmware\":\"VVVVVVV\",") &&
+                                      contains(g_conn.resp, "\"suspend_protection\":\"unavailable for this firmware build\""));
+    WS_DBG("status_widest_body=%u\n", (unsigned)body);
 }
 
 /* RAM log ring and GET /log. */
@@ -1376,104 +1621,6 @@ static void run_log_checks(void) {
     chk("log_oldest_first", body && ws_strneq(body, "1009 evt 9\n", 11));
     chk("log_message_truncated", body && contains(body, "2000 a_message_longer_than_t 7\n"));
     chk("log_text_plain", contains(g_conn.resp, "Content-Type: text/plain"));
-}
-
-
-/* A client that leaves mid-transfer: every long file loop (stream, Range
- * skip, CRC pass) stops within one read, sends nothing more and keeps the
- * queue as it was. 200,000 bytes with a 4 KiB buffer = 49 reads. */
-static void serve_with_gone(const char *req, uint32_t gone_after) {
-    ws_conn k;
-    conn_init(&g_conn, &g_srv, req);
-    g_conn.gone_at_read = g_fs.reads + gone_after;
-    k = conn_ops(&g_conn);
-    (void)ws_http_serve(&g_srv, &k);
-}
-
-static void run_client_gone_checks(void) {
-    uint32_t r0, gone0, sent0;
-    reset_all();
-    fake_put(1, WS_EXT_ARW, 200000);
-    ws_scan(&g_srv);
-    r0 = g_fs.reads;
-    serve_with_gone("GET /file/1 HTTP/1.1\r\n\r\n", 10);
-    chk("gone_mid_stream_stops", g_fs.reads - r0 == 10u && g_srv.client_gone == 1u &&
-                                 g_srv.files_served == 0u && g_srv.q.slot[0].crc_state != WS_CRC_KNOWN);
-    /* Range with the CRC unknown: the stop lands in whichever long loop runs
-     * (the whole-file CRC pass first on builds that still have it). */
-    r0 = g_fs.reads;
-    gone0 = g_srv.client_gone;
-    serve_with_gone("GET /file/1 HTTP/1.1\r\nRange: bytes=150000-\r\n\r\n", 5);
-    chk("gone_range_crc_unknown_stops", g_fs.reads - r0 == 5u && g_srv.client_gone == gone0 + 1u &&
-                                        !contains(g_conn.resp, "503"));
-    /* CRC known: the skip itself stops. */
-    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
-    { ws_conn k = conn_ops(&g_conn); (void)ws_http_serve(&g_srv, &k); }
-    chk("gone_setup_crc_known", g_srv.q.slot[0].crc_state == WS_CRC_KNOWN);
-    r0 = g_fs.reads;
-    gone0 = g_srv.client_gone;
-    sent0 = g_srv.bytes_sent;
-    serve_with_gone("GET /file/1 HTTP/1.1\r\nRange: bytes=150000-\r\n\r\n", 5);
-    chk("gone_mid_skip_stops", g_fs.reads - r0 == 5u && g_srv.client_gone == gone0 + 1u &&
-                               g_srv.bytes_sent == sent0);
-    /* OFF while streaming: should_stop ends the loop the same way. */
-    r0 = g_fs.reads;
-    g_stop_at_read = r0 + 7u;
-    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
-    { ws_conn k = conn_ops(&g_conn); (void)ws_http_serve(&g_srv, &k); }
-    chk("stop_mid_stream_stops", g_fs.reads - r0 == 7u);
-    g_stop_at_read = 0;
-    /* A client that stays gets the whole file. */
-    r0 = g_fs.reads;
-    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
-    { ws_conn k = conn_ops(&g_conn); (void)ws_http_serve(&g_srv, &k); }
-    chk("stay_whole_file", g_fs.reads - r0 >= 49u && resp_content_length(g_conn.resp) == 200000u);
-    /* /status reports the worker's scheduling class and the stops. */
-    g_srv.worker_policy_was = 1u;
-    g_srv.worker_prio_was = 50u;
-    g_srv.worker_policy = 0u;
-    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
-    { ws_conn k = conn_ops(&g_conn); (void)ws_http_serve(&g_srv, &k); }
-    chk("status_worker_sched", contains(g_conn.resp, "\"worker_policy\":0,") &&
-                               contains(g_conn.resp, "\"worker_policy_was\":1,") &&
-                               contains(g_conn.resp, "\"worker_prio_was\":50,") &&
-                               contains(g_conn.resp, "\"client_gone\":4"));
-}
-
-
-/* Was "msg value" among the last CAP_LINES log lines? */
-static int logged(const char *msg, uint32_t value) {
-    uint32_t k;
-    for (k = 0; k < CAP_LINES && k < g_cap_n; k++)
-        if (ws_streq(g_cap[k].msg, msg) && g_cap[k].value == value) return 1;
-    return 0;
-}
-
-static void run_req_log_checks(void) {
-    ws_conn k;
-    reset_all();
-    fake_put(1, WS_EXT_JPG, 40000);
-    ws_scan(&g_srv);
-    g_cap_n = 0;
-    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
-    k = conn_ops(&g_conn);
-    (void)ws_http_serve(&g_srv, &k);
-    chk("req_log_status", logged("req status 0", 0) && logged("req_end 0", 0));
-    g_cap_n = 0;
-    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\nRange: bytes=1234-\r\n\r\n");
-    k = conn_ops(&g_conn);
-    (void)ws_http_serve(&g_srv, &k);
-    chk("req_log_file_range", logged("req file 1", 1234u) && logged("req_end 0", 0));
-    g_cap_n = 0;
-    conn_init(&g_conn, &g_srv, "POST /ack/4294967295 HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
-    k = conn_ops(&g_conn);
-    (void)ws_http_serve(&g_srv, &k);
-    chk("req_log_widest_fits", logged("req ack 4294967295", 0));
-    g_cap_n = 0;
-    conn_init(&g_conn, &g_srv, "nonsense\r\n\r\n");
-    k = conn_ops(&g_conn);
-    (void)ws_http_serve(&g_srv, &k);
-    chk("req_log_end_always", logged("req_end 0", 0));
 }
 
 /* Folder listing: fake DCIM with named folders holding DSC0<lo..hi>.JPG. */
@@ -1581,27 +1728,537 @@ static void run_folder_plan_checks(void) {
     g_range_lo = g_range_hi = 0;
 }
 
+/* Slow lookups: at 10 ms a stat the 8-stem new-capture window alone is 160 ms,
+ * more than the 150 ms slice of one scan. It must leave the walk behind it
+ * its share (WS_SCAN_WALK_MS), at every scan. */
+static void run_scan_share_checks(void) {
+    ws_dir_ops ops;
+    uint32_t files, t0, seq, found = 0, before;
+    ops.ctx = 0; ops.list = fd_list; ops.newest_folder = fd_newest;
 
-/* More than the queue holds, then a new capture: the backfill walk lags
- * behind the acks (it does when more than about 2,048 photos are pending),
- * and an in-order ack of the new capture raises acked_index above the
- * refused stems. They must still be queued. */
-static void run_ring_skip_checks(void) {
-    uint32_t seq, k;
+    /* First sweep of a listed folder (JPG only: 2 stats, 20 ms a stem). */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;              /* the camera's folder-mode values */
+    g_srv.cfg.probe_forward = 8;
+    ws_memset(&g_dcim, 0, sizeof(g_dcim));
+    g_dcim.folder = "A:/DCIM/100MSDCF"; g_dcim.lo = 1; g_dcim.hi = 300;
+    g_range_lo = 1; g_range_hi = 300;
+    (void)ws_folder_plan(&g_srv, &ops, &files);
+    g_fs.pace_stat_ms = 10;
+    g_srv.next_index = 0;
+    t0 = g_fs.now;
+    ws_scan(&g_srv);
+    chk("share_sweep_advances_behind_slow_window", g_srv.discovering == 1u && g_srv.next_index > 1u &&
+                                                   g_srv.q.head > 0u && g_srv.q.slot[0].index == 1u &&
+                                                   g_fs.now - t0 <= WS_SCAN_SLICE_MS + 20u);
+    /* A capture is still offered first, and the sweep goes on in the same scan. */
+    before = g_srv.next_index;
+    g_range_hi = 301;
+    g_fs.now += 1000u;
+    ws_scan(&g_srv);
+    for (seq = 1; seq <= g_srv.q.head; seq++)
+        if (g_srv.q.slot[seq - 1u].index == 301u) found = 1;
+    chk("share_capture_first_and_sweep_goes_on", found && g_srv.watch_index == 302u && g_srv.next_index > before);
+
+    /* Steady state: the backfill behind the forward window. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    g_range_lo = 1; g_range_hi = 300;
+    g_srv.next_index = 301;
+    g_srv.scan_end = 301;
+    g_srv.discovering = 0;
+    g_srv.refused_index = 1;
+    g_fs.pace_stat_ms = 10;
+    t0 = g_fs.now;
+    ws_scan(&g_srv);
+    chk("share_backfill_advances_behind_slow_window", g_srv.refused_index > 1u && g_srv.q.head > 0u &&
+                                                      g_srv.next_index == 301u &&
+                                                      g_fs.now - t0 <= WS_SCAN_SLICE_MS + 20u);
+    /* Nothing behind the window: it keeps the whole slice (its 8 stems, 16
+     * stats; 5 stems if it stopped 50 ms early). */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    g_srv.next_index = 301;
+    g_srv.scan_end = 301;
+    g_srv.discovering = 0;
+    g_fs.pace_stat_ms = 10;
+    before = g_fs.stats;
+    ws_scan(&g_srv);
+    chk("share_window_whole_slice_when_nothing_waits", g_fs.stats - before == 16u);
+    g_fs.pace_stat_ms = 0;
+    g_range_lo = g_range_hi = 0;
+}
+
+/* A listing that names only part of the folder (it ended early, or its
+ * entries are not in stem order): DSC0<stem>.ARW for the stems of g_part
+ * (.JPG for a stem with PART_JPG), then junk names up to WS_LIST_VERIFY_MIN
+ * entries, so the listing is one that gets checked. */
+#define PART_JPG 0x8000u
+static const uint16_t *g_part;
+static uint32_t g_part_n;
+static int part_list(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg) {
+    uint32_t i;
+    char name[WS_NAME_MAX];
+    (void)ctx; (void)dir;
+    for (i = 0; i < g_part_n; i++)
+        if (ws_build_name(g_part[i] & 0x7FFFu, (g_part[i] & PART_JPG) ? WS_EXT_JPG : WS_EXT_ARW, name) == 0)
+            each(arg, name);
+    for (i = g_part_n; i < WS_LIST_VERIFY_MIN; i++) each(arg, "NOTADCF.TXT");
+    return 0;
+}
+
+static const ws_entry *queued_entry(uint32_t stem) {
+    uint32_t seq;
+    for (seq = g_srv.q.ack + 1u; seq <= g_srv.q.head; seq++) {
+        const ws_entry *e = &g_srv.q.slot[(seq - 1u) % WS_QUEUE_CAP];
+        if (e->seq == seq && e->ready && e->index == stem) return e;
+    }
+    return 0;
+}
+
+/* What the listing did not name is still looked up under both extensions. */
+static void run_listed_lookup_checks(void) {
+    static const uint16_t named[3] = { 1u, 2u, 20u };
+    static const uint16_t named_jpg[3] = { 1u | PART_JPG, 2u | PART_JPG, 20u | PART_JPG };
+    static const uint16_t named_split[3] = { 1u, 2u | PART_JPG, 20u };
+    ws_dir_ops ops;
+    uint32_t files = 0, k, stats0;
+    const ws_entry *e;
+
+    /* RAW photos 1, 2, 10, 11 (with its .JPG) and 20; the listing names 1, 2
+     * and 20 only. The check of the listing must offer 10 and 11 as .ARW. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    g_srv.cfg.discover_miss_limit = 512;
+    fake_put(1, WS_EXT_ARW, 200000);
+    fake_put(2, WS_EXT_ARW, 200000);
+    fake_put(10, WS_EXT_ARW, 200000);
+    fake_put(11, WS_EXT_ARW, 200000);
+    fake_put(11, WS_EXT_JPG, 3000);
+    fake_put(20, WS_EXT_ARW, 200000);
+    g_part = named; g_part_n = 3;
+    ops.ctx = 0; ops.list = part_list; ops.newest_folder = 0;
+    chk("listed_part_plan", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_FOLDER && files == 3u &&
+                            g_srv.present_hi == 20u && g_srv.verify_index == 1u);
+    g_srv.next_index = 0;
+    for (k = 0; k < 40u && (k == 0u || g_srv.discovering || g_srv.verify_index); k++) {
+        g_fs.now += 1000u;
+        ws_scan(&g_srv);
+    }
+    e = queued_entry(10);
+    chk("listing_check_finds_unnamed_arw", g_srv.verify_index == 0u && e && e->ext == WS_EXT_ARW);
+    e = queued_entry(11);
+    chk("listing_check_prefers_unnamed_arw", e && e->ext == WS_EXT_ARW && g_srv.q.head == 5u);
+
+    /* A named stem still costs one lookup (its .ARW), a delivered one none. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    fake_put(1, WS_EXT_ARW, 200000);
+    fake_put(2, WS_EXT_ARW, 200000);
+    fake_put(20, WS_EXT_ARW, 200000);
+    g_part = named; g_part_n = 3;
+    (void)ws_folder_plan(&g_srv, &ops, &files);
+    g_srv.verify_index = 0;                  /* the sweep alone */
+    mark_delivered(2, 2);
+    g_srv.window_ms = g_fs.now;              /* no whole window pass in this scan */
+    g_srv.next_index = 0;
+    stats0 = g_fs.stats;
+    ws_scan(&g_srv);
+    /* stem 1: one stat; stem 2: none; stem 20 (the highest): two; the
+     * window's first stem (21): two. */
+    chk("listed_named_stem_one_lookup", g_srv.q.head == 2u && g_fs.stats - stats0 == 5u);
+
+    /* A folder of .JPG only: one lookup a stem too (no .ARW was named, none
+     * is looked for below the highest stem). */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    fake_put(1, WS_EXT_JPG, 3000);
+    fake_put(2, WS_EXT_JPG, 3000);
+    fake_put(20, WS_EXT_JPG, 3000);
+    g_part = named_jpg; g_part_n = 3;
+    (void)ws_folder_plan(&g_srv, &ops, &files);
+    g_srv.verify_index = 0;
+    g_srv.window_ms = g_fs.now;
+    g_srv.next_index = 0;
+    stats0 = g_fs.stats;
+    ws_scan(&g_srv);
+    chk("listed_jpg_folder_one_lookup", g_srv.listed_arw == 0u && g_srv.q.head == 3u && g_fs.stats - stats0 == 6u);
+
+    /* A folder with RAW files where the listing named the .JPG of a pair and
+     * not its .ARW (a listing that ended early, entries not in stem order):
+     * the .ARW is still the file sent. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    fake_put(1, WS_EXT_ARW, 200000);
+    fake_put(2, WS_EXT_ARW, 200000);
+    fake_put(2, WS_EXT_JPG, 3000);
+    fake_put(20, WS_EXT_ARW, 200000);
+    g_part = named_split; g_part_n = 3;
+    (void)ws_folder_plan(&g_srv, &ops, &files);
+    g_srv.verify_index = 0;
+    sweep();
+    e = queued_entry(2);
+    chk("listed_jpg_alone_in_raw_folder_sends_arw", g_srv.listed_arw == 1u && e && e->ext == WS_EXT_ARW &&
+                                                    g_srv.q.head == 3u);
+
+    /* A shot that lands on a number the listing did not name, behind the
+     * mark (numbers used again after a deletion): the resync behind the mark
+     * finds it as .ARW. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    g_srv.cfg.probe_back = 8;
+    fake_put(1, WS_EXT_ARW, 200000);
+    fake_put(2, WS_EXT_ARW, 200000);
+    fake_put(20, WS_EXT_ARW, 200000);
+    g_part = named; g_part_n = 3;
+    (void)ws_folder_plan(&g_srv, &ops, &files);
+    g_srv.verify_index = 0;
+    sweep();
+    fake_put(15, WS_EXT_ARW, 200000);
+    ws_note_capture(&g_srv);
+    for (k = 0; k < 4u; k++) {
+        g_fs.now += 1000u;
+        ws_scan(&g_srv);
+    }
+    e = queued_entry(15);
+    chk("resync_finds_unnamed_arw_behind_mark", e && e->ext == WS_EXT_ARW);
+}
+
+
+/* The new-capture window: a whole pass that takes more than one scan. */
+static void run_window_pass_checks(void) {
+    uint32_t k;
+
+    /* 16 ms a lookup: five stems fit in the slice, the pass of eight goes on
+     * at the next scan. Numbers 301 and 302 were never used; shots 303 and
+     * 306 land between the two scans. The second scan goes on from 306 and
+     * finds it: the mark must not pass 303, looked up one scan earlier. No
+     * capture was notified (the net started the pass), so nothing else would
+     * find 303 again. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    g_srv.next_index = 301;
+    g_srv.scan_end = 301;
+    g_srv.discovering = 0;
+    g_fs.pace_stat_ms = 16;
+    ws_scan(&g_srv);
+    chk("window_pass_cut_by_slice", g_srv.window_pending == 1u && g_srv.window_pos == 5u && g_srv.q.head == 0u);
+    fake_put(303, WS_EXT_JPG, 3000);
+    fake_put(306, WS_EXT_JPG, 3000);
+    for (k = 0; k < 6u; k++) {
+        g_fs.now += 1000u;
+        ws_scan(&g_srv);
+    }
+    chk("window_resumed_pass_skips_no_photo", queued_entry(303) != 0 && queued_entry(306) != 0 &&
+                                              g_srv.next_index == 307u);
+
+    /* The same when the phone acknowledges the later photo at once (the
+     * floor then hides the earlier one from the resync behind the mark). */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    g_srv.cfg.probe_back = 8;
+    g_srv.next_index = 301;
+    g_srv.scan_end = 301;
+    g_srv.discovering = 0;
+    g_fs.pace_stat_ms = 16;
+    ws_note_capture(&g_srv);
+    g_fs.now += 400u;
+    ws_scan(&g_srv);
+    fake_put(303, WS_EXT_JPG, 3000);
+    fake_put(306, WS_EXT_JPG, 3000);
+    for (k = 0; k < 6u; k++) {
+        g_fs.now += 1000u;
+        ws_scan(&g_srv);
+        ack_in_order(g_srv.q.head);
+    }
+    chk("window_resumed_pass_skips_no_photo_acked", ws_delivered_test(&g_srv, 303) && ws_delivered_test(&g_srv, 306));
+
+    g_fs.pace_stat_ms = 0;
+}
+
+/* ---- per-file acknowledgements ---------------------------------------- */
+
+static void http(const char *req) {
+    ws_conn k;
+    conn_init(&g_conn, &g_srv, req);
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+}
+
+/* The cumulative ack (upstream main before per-file acks), kept as the
+ * reference an in-order client must still see. */
+typedef struct old_ack_model { uint32_t ack, acked_index; } old_ack_model;
+
+static void old_ack(old_ack_model *m, uint32_t seq) {
+    const ws_queue *q = &g_srv.q;
+    uint32_t slot;
+    if (seq > q->head || seq <= m->ack) return;
+    m->ack = seq;
+    slot = (seq - 1u) % WS_QUEUE_CAP;
+    if (q->slot[slot].seq == seq && q->slot[slot].index > m->acked_index) m->acked_index = q->slot[slot].index;
+    while (m->ack < q->head) {
+        slot = m->ack % WS_QUEUE_CAP;
+        if (q->slot[slot].seq == m->ack + 1u && q->slot[slot].ready) break;
+        m->ack++;
+    }
+}
+
+/* First seq the manifest lists after the watermark (0 = none). */
+static uint32_t first_listed(void) {
+    uint32_t seq;
+    for (seq = g_srv.q.ack + 1u; seq <= g_srv.q.head; seq++) {
+        const ws_entry *e = &g_srv.q.slot[(seq - 1u) % WS_QUEUE_CAP];
+        if (e->seq == seq && e->ready && !e->done) return seq;
+    }
+    return 0;
+}
+
+static void run_per_file_ack_checks(void) {
+    uint8_t rec[WS_DELIVERED_REC];
+    uint32_t n, k, acks0;
+
+    /* Ten photos; the phone fetches the newest first. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 10;
+    sweep();
+    post_ack(8, 2000);
+    chk("pf_newer_first_keeps_watermark", contains(g_conn.resp, "\"ack\":0,") && g_srv.q.ack == 0u &&
+                                          ws_queue_acked_ahead(&g_srv) == 1u && ws_delivered_test(&g_srv, 8) &&
+                                          !ws_delivered_test(&g_srv, 7));
+    http("GET /manifest?since=0 HTTP/1.1\r\n\r\n");
+    chk("pf_acked_ahead_not_listed", contains(g_conn.resp, "DSC00007.JPG") && contains(g_conn.resp, "DSC00009.JPG") &&
+                                     !contains(g_conn.resp, "DSC00008.JPG"));
+    http("GET /file/8 HTTP/1.1\r\n\r\n");
+    chk("pf_acked_ahead_file_404", contains(g_conn.resp, "404"));
+    http("GET /file/3 HTTP/1.1\r\n\r\n");
+    chk("pf_older_still_served", contains(g_conn.resp, "HTTP/1.1 200 OK") && resp_content_length(g_conn.resp) == 2000u);
+    acks0 = g_srv.acks;
+    post_ack(8, 2000);
+    chk("pf_repeat_is_duplicate", contains(g_conn.resp, "\"duplicate\":true") && g_srv.acks == acks0 &&
+                                  g_srv.q.ack == 0u);
+    http("GET /status HTTP/1.1\r\n\r\n");
+    chk("pf_status_ack_mode", contains(g_conn.resp, "\"ack_mode\":\"per_file\""));
+    chk("pf_status_acked_ahead", contains(g_conn.resp, "\"acked_ahead\":1,") &&
+                                 contains(g_conn.resp, "\"queue_len\":10,") &&
+                                 contains(g_conn.resp, "\"ring_free\":1014"));
+    chk("pf_status_progress_skips_acked_ahead", contains(g_conn.resp, "\"queue_ready\":9,") &&
+                                                contains(g_conn.resp, "\"bytes_pending\":18000,"));
+
+    /* A hole at the bottom holds the watermark; filling it passes the whole
+     * run of acked records at once. */
+    for (k = 7; k >= 2u; k--) ws_queue_ack(&g_srv, k);
+    chk("pf_hole_holds_watermark", g_srv.q.ack == 0u && ws_queue_acked_ahead(&g_srv) == 7u &&
+                                   g_srv.acked_index == 0u && g_srv.acked_hi == 8u && ws_saved_floor(&g_srv) == 8u &&
+                                   ws_saved_ack(&g_srv) == g_srv.q.head);
+    post_ack(1, 2000);
+    chk("pf_fill_jumps_watermark", contains(g_conn.resp, "\"ack\":8,") && g_srv.q.ack == 8u &&
+                                   ws_queue_acked_ahead(&g_srv) == 0u && g_srv.acked_index == 8u);
+    ws_queue_ack(&g_srv, 10);
+    chk("pf_second_hole", g_srv.q.ack == 8u && ws_queue_acked_ahead(&g_srv) == 1u);
+    ws_queue_ack(&g_srv, 9);
+    chk("pf_second_fill", g_srv.q.ack == 10u && ws_queue_pending(&g_srv) == 0u && g_srv.acked_index == 10u);
+    acks0 = g_srv.acks;
+    ws_queue_ack(&g_srv, 0);
+    ws_queue_ack(&g_srv, 11);
+    ws_queue_ack(&g_srv, 9);
+    chk("pf_ack_out_of_range_ignored", g_srv.acks == acks0 && g_srv.q.ack == 10u);
+
+    /* Superseded record below an out-of-order ack: the .JPG of stem 40
+     * (seq 1) is superseded by its .ARW (seq 3); seq 3 acked, then seq 2. */
+    reset_all();
+    ws_queue_push(&g_srv, 40, WS_EXT_JPG, "DSC00040.JPG", 8000, 1);
+    ws_queue_push(&g_srv, 41, WS_EXT_JPG, "DSC00041.JPG", 8000, 1);
+    ws_queue_push(&g_srv, 40, WS_EXT_ARW, "DSC00040.ARW", 300000, 1);
+    ws_queue_ack(&g_srv, 1);                       /* superseded: not ackable */
+    chk("pf_superseded_not_ackable", g_srv.acks == 0u && !ws_delivered_test(&g_srv, 40));
+    ws_queue_ack(&g_srv, 3);
+    chk("pf_superseded_then_hole", g_srv.q.ack == 1u && ws_queue_acked_ahead(&g_srv) == 1u);
+    ws_queue_ack(&g_srv, 2);
+    chk("pf_superseded_passed", g_srv.q.ack == 3u && g_srv.acked_index == 41u);
+
+    /* An old client acking in manifest order sees exactly the cumulative
+     * watermark, acked_index and answers of before, with late .ARW files
+     * superseding queued .JPG files along the way. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 30;
+    sweep();
+    {
+        old_ack_model m;
+        uint32_t same = 1, steps = 0, seq, late = 0;
+        char want[24];
+        ws_buf_lite b;
+        m.ack = 0; m.acked_index = 0;
+        while ((seq = first_listed()) != 0u && steps < 64u) {
+            if (steps == 3u || steps == 11u) {
+                /* a late .ARW of the stem two ahead supersedes its queued .JPG */
+                uint32_t stem = g_srv.q.slot[(seq + 1u) % WS_QUEUE_CAP].index;
+                ws_queue_push(&g_srv, stem, WS_EXT_ARW, "DSC0LATE.ARW", 300000, 1);
+                late++;
+                seq = first_listed();
+            }
+            post_ack(seq, g_srv.q.slot[(seq - 1u) % WS_QUEUE_CAP].size);
+            old_ack(&m, seq);
+            blite_init(&b, want, sizeof(want));
+            blite_puts(&b, "\"ack\":");
+            blite_putu(&b, m.ack);
+            blite_puts(&b, ",");
+            if (g_srv.q.ack != m.ack || g_srv.acked_index != m.acked_index || !contains(g_conn.resp, want) ||
+                ws_queue_acked_ahead(&g_srv) != 0u)
+                same = 0;
+            steps++;
+        }
+        chk("pf_in_order_matches_cumulative", same && late == 2u && steps == 30u &&
+                                              g_srv.q.ack == g_srv.q.head && ws_saved_floor(&g_srv) == g_srv.acked_index &&
+                                              ws_saved_ack(&g_srv) == g_srv.q.ack);
+    }
+
+    /* Ring wrap with holes: seqs above WS_QUEUE_CAP reuse slots 0.. */
     reset_all();
     g_range_lo = 1; g_range_hi = 1100;
     sweep();
-    fake_put(1101, WS_EXT_JPG, 3000);              /* new shot while the queue is full */
-    ws_queue_ack(&g_srv, 1);
-    ws_scan(&g_srv);
-    chk("ring_skip_new_shot_in_freed_slot", g_srv.q.head == WS_QUEUE_CAP + 1u && g_srv.q.slot[0].index == 1101u &&
-                                            g_srv.refused_index == WS_QUEUE_CAP + 1u);
-    for (seq = 2; seq <= WS_QUEUE_CAP + 1u; seq++) ws_queue_ack(&g_srv, seq);   /* no scan meanwhile */
-    chk("ring_skip_floor_above_refused", g_srv.acked_index == 1101u && g_srv.refused_index == WS_QUEUE_CAP + 1u);
+    ack_in_order(1000);
     for (k = 0; k < 4u; k++) ws_scan(&g_srv);
-    chk("ring_skip_refused_still_queued", queued_stems_between(1025, 1100) == 76u && g_srv.refused_index == 0u);
-    chk("ring_skip_delivered_not_requeued", queued_stems_between(1, 1024) == 0u && queued_stems_between(1101, 1101) == 0u);
+    chk("pf_wrap_setup", g_srv.q.head == 1100u && g_srv.q.ack == 1000u && g_srv.q.slot[0].seq == 1025u);
+    ws_queue_ack(&g_srv, 1100);
+    ws_queue_ack(&g_srv, 1050);
+    ws_queue_ack(&g_srv, 1025);
+    http("GET /manifest?since=1020 HTTP/1.1\r\n\r\n");
+    chk("pf_wrap_holes_not_listed", ws_queue_acked_ahead(&g_srv) == 3u && g_srv.q.ack == 1000u &&
+                                    contains(g_conn.resp, "\"seq_id\":1024,") &&
+                                    !contains(g_conn.resp, "\"seq_id\":1025,") &&
+                                    contains(g_conn.resp, "\"seq_id\":1026,"));
+    ack_in_order(1024);
+    chk("pf_wrap_passes_acked_slot", g_srv.q.ack == 1025u);
+    for (k = 1026; k <= 1099u; k++) if (k != 1050u) ws_queue_ack(&g_srv, k);
+    chk("pf_wrap_drained", g_srv.q.ack == 1100u && ws_queue_pending(&g_srv) == 0u &&
+                           ws_queue_acked_ahead(&g_srv) == 0u);
+
+    /* Full ring with holes: every record but the oldest acked. Nothing is
+     * overwritten and new photos wait; acking the oldest frees the ring. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 1100;
+    sweep();
+    for (k = 2; k <= WS_QUEUE_CAP; k++) ws_queue_ack(&g_srv, k);
+    fake_put(1101, WS_EXT_JPG, 3000);              /* new shot */
+    ws_scan(&g_srv);
+    http("GET /status HTTP/1.1\r\n\r\n");
+    chk("pf_full_holes_waits", g_srv.q.head == WS_QUEUE_CAP && g_srv.q.ack == 0u &&
+                               contains(g_conn.resp, "\"ring_free\":0") &&
+                               contains(g_conn.resp, "\"acked_ahead\":1023,"));
+    http("GET /file/1 HTTP/1.1\r\n\r\n");
+    chk("pf_full_holes_oldest_intact", g_srv.q.slot[0].seq == 1u && contains(g_conn.resp, "HTTP/1.1 200 OK"));
+    ws_queue_ack(&g_srv, 1);
+    chk("pf_full_holes_fill_frees_ring", g_srv.q.ack == WS_QUEUE_CAP && ws_queue_pending(&g_srv) == 0u &&
+                                         g_srv.acked_index == WS_QUEUE_CAP);
+    ws_scan(&g_srv);
+    chk("pf_full_holes_new_shot_first", g_srv.q.slot[0].seq == WS_QUEUE_CAP + 1u &&
+                                        g_srv.q.slot[0].index == 1101u);
+    for (k = 0; k < 4u; k++) ws_scan(&g_srv);
+    chk("pf_full_holes_backfill_resumes", queued_stems_between(1025, 1100) == 76u && g_srv.refused_index == 0u);
+
+    /* OFF/ON with holes (folder=): the photos acked out of order are not
+     * sent again, the ones below them that were never acked are. */
+    reset_all();
+    g_range_lo = 1; g_range_hi = 10;
+    sweep();
+    ws_queue_ack(&g_srv, 2);
+    ws_queue_ack(&g_srv, 5);
+    ws_queue_ack(&g_srv, 9);
+    chk("pf_off_state", g_srv.q.ack == 0u && g_srv.acked_index == 0u && ws_saved_floor(&g_srv) == 9u &&
+                        ws_saved_ack(&g_srv) == 10u);
+    n = ws_delivered_save(&g_srv, rec, sizeof(rec));
+    /* Seqs 1-10 were listed: the next ON numbers from 11, so a seq a client
+     * saw never names another photo (photo 10 was never acked). */
+    {
+        uint32_t saved = ws_saved_ack(&g_srv);
+        reset_all();
+        (void)ws_restore(&g_srv, saved, 9, 0, 0, 1, 0);
+        chk("seq_not_reused_after_off_on", ws_queue_push(&g_srv, 3, WS_EXT_JPG, "DSC00003.JPG", 2000, 1) == 11u);
+        reset_all();
+        (void)ws_restore(&g_srv, 0xFFFFFFFFu, 0, 0, 0, 1, 0);
+        chk("restore_corrupt_seq_bounded", g_srv.q.head <= WS_SEQ_RESTORE_MAX && g_srv.q.ack == g_srv.q.head &&
+                                           ws_queue_pending(&g_srv) == 0u && ws_queue_acked_ahead(&g_srv) == 0u);
+    }
+    reset_all();
+    chk("pf_on_record_applies", ws_restore(&g_srv, 9, 9, rec, n, 1, 0) == 1 && g_srv.acked_index == 0u);
+    sweep();
+    chk("pf_on_seq_after_acked", g_srv.q.slot[9].seq == 10u && g_srv.q.slot[9].index == 1u);
+    chk("pf_on_requeues_never_acked", g_srv.q.head == 16u && queued_stems_between(1, 1) == 1u &&
+                                      queued_stems_between(3, 4) == 2u && queued_stems_between(6, 8) == 3u &&
+                                      queued_stems_between(10, 10) == 1u);
+    chk("pf_on_acked_not_resent", queued_stems_between(2, 2) == 0u && queued_stems_between(5, 5) == 0u &&
+                                  queued_stems_between(9, 9) == 0u);
+    /* Same, the record lost: the saved floor (highest acked, 9) applies, so
+     * nothing acknowledged is sent twice (stems below it may be skipped). */
+    reset_all();
+    chk("pf_on_no_record_floor", ws_restore(&g_srv, 9, 9, 0, 0, 1, 0) == 0 && g_srv.acked_index == 9u);
+    sweep();
+    chk("pf_on_no_record_never_twice", g_srv.q.head == 10u && queued_stems_between(10, 10) == 1u);
     g_range_lo = g_range_hi = 0;
+}
+
+/* Transfer timing in /status: every fs.read of a /file stream costs 3 ms on
+ * the fake clock; the 4 KiB io buffer makes 49 reads for 200,000 bytes. */
+static void run_timing_checks(void) {
+    ws_conn k;
+    reset_all();
+    fake_put(1, WS_EXT_ARW, 200000);
+    ws_scan(&g_srv);
+    g_fs.read_cost_ms = 3;
+    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("timing_full_file", g_srv.xfer_bytes == 200000u && g_srv.xfer_reads == 49u &&
+                            g_srv.xfer_read_ms == 147u && g_srv.xfer_read_max_ms == 3u &&
+                            g_srv.xfer_skip_ms == 0u && g_srv.xfer_precrc_ms == 0u);
+    /* A Range with the CRC unknown: no whole-file CRC pass any more; the
+     * skipped prefix (25 reads, 75 ms) feeds the CRC, then 100,000 bytes. */
+    g_srv.q.slot[0].crc_state = WS_CRC_PENDING;
+    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\nRange: bytes=100000-\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("timing_range_costs", g_srv.xfer_precrc_ms == 0u && g_srv.xfer_skip_ms == 75u &&
+                              g_srv.xfer_bytes == 300000u && g_srv.xfer_reads == 49u + 25u);
+    g_srv.tcp_sndbuf = 1048576u;
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("timing_status_fields", contains(g_conn.resp, "\"xfer_kib\":292,") &&
+                                contains(g_conn.resp, "\"xfer_read_ms\":222,") &&
+                                contains(g_conn.resp, "\"xfer_reads\":74,") &&
+                                contains(g_conn.resp, "\"xfer_skip_ms\":75,") &&
+                                contains(g_conn.resp, "\"xfer_precrc_ms\":0,") &&
+                                contains(g_conn.resp, "\"tcp_sndbuf\":1048576,"));
+    /* Widest values still fit the status buffer. */
+    g_srv.xfer_bytes = 0xFFFFFFFFFFFFFFFFull;
+    g_srv.xfer_read_ms = g_srv.xfer_crc_ms = g_srv.xfer_send_ms = 0xFFFFFFFFu;
+    g_srv.xfer_reads = g_srv.xfer_read_max_ms = g_srv.xfer_skip_ms = 0xFFFFFFFFu;
+    g_srv.xfer_precrc_ms = g_srv.tcp_sndbuf = g_srv.errors = g_srv.files_served = 0xFFFFFFFFu;
+    g_srv.capture_count = g_srv.next_index = g_srv.scan_end = g_srv.present_hi = 0xFFFFFFFFu;
+    g_srv.cfg.first_index = 0xFFFFFFFFu;
+    g_srv.ap_recoveries = g_srv.last_recover_rc = 0xFFFFFFFFu;
+    g_srv.chip_dead = 1;
+    g_srv.chip_dead_why = g_srv.restart_needed = g_srv.wakes = 0xFFFFFFFFu;
+    g_srv.suspend_hook = g_srv.presuspends = g_srv.last_presuspend_rc = 0xFFFFFFFFu;
+    { uint32_t i; for (i = 0; i + 1u < sizeof(g_srv.cfg.dcim_dir); i++) g_srv.cfg.dcim_dir[i] = 'D'; }
+    { uint32_t i; for (i = 0; i + 1u < sizeof(g_srv.fw); i++) g_srv.fw[i] = 'F'; }
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("timing_status_widest_fits", ws_http_serve(&g_srv, &k) == 0 &&
+                                     contains(g_conn.resp, "\"tcp_sndbuf\":4294967295,") &&
+                                     contains(g_conn.resp, "\"last_recover_rc\":4294967295,") &&
+                                     contains(g_conn.resp, "\"wakes\":4294967295,") &&
+                                     contains(g_conn.resp, "\"last_presuspend_rc\":4294967295}"));
+    g_fs.read_cost_ms = 0;
 }
 
 
@@ -1735,6 +2392,7 @@ static void run_range_checks(void) {
 }
 
 
+
 /* Worker pacing: every long read, CRC, skip or sweep loop pauses at least
  * every WS_YIELD_MS (50 ms) of work. Each fake read costs 30 ms here: 10
  * reads of 4 KiB for a 40,000-byte file, so a pause after every 2nd read. */
@@ -1757,15 +2415,16 @@ static void run_pace_checks(void) {
     ack_with_crc(2, 40000, 0x12345678u);
     chk("pace_ack_crc", contains(g_conn.resp, "409") && g_fs.yields - y0 == 5u);
     g_fs.pace_read_ms = 0;
-    /* A sweep: 2 stats per stem at 1 ms each, 128 stems per call: about
-     * 256 ms, so about 5 pauses. */
+    /* A sweep: 2 stats per stem at 1 ms each, 128 stems per call, but one
+     * call works WS_SCAN_SLICE_MS (150 ms) at most: 2 or 3 pauses. */
     reset_all();
     g_range_lo = 1; g_range_hi = 400;
     g_fs.pace_stat_ms = 1;
     y0 = g_fs.yields;
     g_srv.next_index = 0;
     ws_scan(&g_srv);
-    chk("pace_sweep", g_srv.q.head > 0u && g_fs.yields - y0 >= 4u && g_fs.yields - y0 <= 6u);
+    chk("pace_sweep", g_srv.q.head > 0u && g_fs.yields - y0 >= 2u && g_fs.yields - y0 <= 3u &&
+                      g_srv.next_index < 1u + 128u);
     g_fs.pace_stat_ms = 0;
     g_range_lo = g_range_hi = 0;
     /* No clock movement, nothing long: no pause. */
@@ -1778,261 +2437,123 @@ static void run_pace_checks(void) {
 }
 
 
-/* ---- per-file acknowledgements ---------------------------------------- */
-
-static void http(const char *req) {
+/* A client that leaves mid-transfer: every long file loop (stream, Range
+ * skip, CRC pass) stops within one read, sends nothing more and keeps the
+ * queue as it was. 200,000 bytes with a 4 KiB buffer = 49 reads. */
+static void serve_with_gone(const char *req, uint32_t gone_after) {
     ws_conn k;
     conn_init(&g_conn, &g_srv, req);
+    g_conn.gone_at_read = g_fs.reads + gone_after;
     k = conn_ops(&g_conn);
     (void)ws_http_serve(&g_srv, &k);
 }
 
-/* The cumulative ack (upstream main before per-file acks), kept as the
- * reference an in-order client must still see. */
-typedef struct old_ack_model { uint32_t ack, acked_index; } old_ack_model;
-
-static void old_ack(old_ack_model *m, uint32_t seq) {
-    const ws_queue *q = &g_srv.q;
-    uint32_t slot;
-    if (seq > q->head || seq <= m->ack) return;
-    m->ack = seq;
-    slot = (seq - 1u) % WS_QUEUE_CAP;
-    if (q->slot[slot].seq == seq && q->slot[slot].index > m->acked_index) m->acked_index = q->slot[slot].index;
-    while (m->ack < q->head) {
-        slot = m->ack % WS_QUEUE_CAP;
-        if (q->slot[slot].seq == m->ack + 1u && q->slot[slot].ready) break;
-        m->ack++;
-    }
-}
-
-/* First seq the manifest lists after the watermark (0 = none). */
-static uint32_t first_listed(void) {
-    uint32_t seq;
-    for (seq = g_srv.q.ack + 1u; seq <= g_srv.q.head; seq++) {
-        const ws_entry *e = &g_srv.q.slot[(seq - 1u) % WS_QUEUE_CAP];
-        if (e->seq == seq && e->ready && !e->done) return seq;
-    }
-    return 0;
-}
-
-static void run_per_file_ack_checks(void) {
-    uint8_t rec[WS_DELIVERED_REC];
-    uint32_t n, k, acks0;
-
-    /* Ten photos; the phone fetches the newest first. */
-    reset_all();
-    g_range_lo = 1; g_range_hi = 10;
-    sweep();
-    post_ack(8, 2000);
-    chk("pf_newer_first_keeps_watermark", contains(g_conn.resp, "\"ack\":0,") && g_srv.q.ack == 0u &&
-                                          ws_queue_acked_ahead(&g_srv) == 1u && ws_delivered_test(&g_srv, 8) &&
-                                          !ws_delivered_test(&g_srv, 7));
-    http("GET /manifest?since=0 HTTP/1.1\r\n\r\n");
-    chk("pf_acked_ahead_not_listed", contains(g_conn.resp, "DSC00007.JPG") && contains(g_conn.resp, "DSC00009.JPG") &&
-                                     !contains(g_conn.resp, "DSC00008.JPG"));
-    http("GET /file/8 HTTP/1.1\r\n\r\n");
-    chk("pf_acked_ahead_file_404", contains(g_conn.resp, "404"));
-    http("GET /file/3 HTTP/1.1\r\n\r\n");
-    chk("pf_older_still_served", contains(g_conn.resp, "HTTP/1.1 200 OK") && resp_content_length(g_conn.resp) == 2000u);
-    acks0 = g_srv.acks;
-    post_ack(8, 2000);
-    chk("pf_repeat_is_duplicate", contains(g_conn.resp, "\"duplicate\":true") && g_srv.acks == acks0 &&
-                                  g_srv.q.ack == 0u);
-    http("GET /status HTTP/1.1\r\n\r\n");
-    chk("pf_status_ack_mode", contains(g_conn.resp, "\"ack_mode\":\"per_file\""));
-    chk("pf_status_acked_ahead", contains(g_conn.resp, "\"acked_ahead\":1,") &&
-                                 contains(g_conn.resp, "\"queue_len\":10,") &&
-                                 contains(g_conn.resp, "\"ring_free\":1014"));
-    chk("pf_status_progress_skips_acked_ahead", contains(g_conn.resp, "\"queue_ready\":9,") &&
-                                                contains(g_conn.resp, "\"bytes_pending\":18000,"));
-
-    /* A hole at the bottom holds the watermark; filling it passes the whole
-     * run of acked records at once. */
-    for (k = 7; k >= 2u; k--) ws_queue_ack(&g_srv, k);
-    chk("pf_hole_holds_watermark", g_srv.q.ack == 0u && ws_queue_acked_ahead(&g_srv) == 7u &&
-                                   g_srv.acked_index == 0u && g_srv.acked_hi == 8u && ws_saved_floor(&g_srv) == 8u &&
-                                   ws_saved_ack(&g_srv) == 8u);
-    post_ack(1, 2000);
-    chk("pf_fill_jumps_watermark", contains(g_conn.resp, "\"ack\":8,") && g_srv.q.ack == 8u &&
-                                   ws_queue_acked_ahead(&g_srv) == 0u && g_srv.acked_index == 8u);
-    ws_queue_ack(&g_srv, 10);
-    chk("pf_second_hole", g_srv.q.ack == 8u && ws_queue_acked_ahead(&g_srv) == 1u);
-    ws_queue_ack(&g_srv, 9);
-    chk("pf_second_fill", g_srv.q.ack == 10u && ws_queue_pending(&g_srv) == 0u && g_srv.acked_index == 10u);
-    acks0 = g_srv.acks;
-    ws_queue_ack(&g_srv, 0);
-    ws_queue_ack(&g_srv, 11);
-    ws_queue_ack(&g_srv, 9);
-    chk("pf_ack_out_of_range_ignored", g_srv.acks == acks0 && g_srv.q.ack == 10u);
-
-    /* Superseded record below an out-of-order ack: the .JPG of stem 40
-     * (seq 1) is superseded by its .ARW (seq 3); seq 3 acked, then seq 2. */
-    reset_all();
-    ws_queue_push(&g_srv, 40, WS_EXT_JPG, "DSC00040.JPG", 8000, 1);
-    ws_queue_push(&g_srv, 41, WS_EXT_JPG, "DSC00041.JPG", 8000, 1);
-    ws_queue_push(&g_srv, 40, WS_EXT_ARW, "DSC00040.ARW", 300000, 1);
-    ws_queue_ack(&g_srv, 1);                       /* superseded: not ackable */
-    chk("pf_superseded_not_ackable", g_srv.acks == 0u && !ws_delivered_test(&g_srv, 40));
-    ws_queue_ack(&g_srv, 3);
-    chk("pf_superseded_then_hole", g_srv.q.ack == 1u && ws_queue_acked_ahead(&g_srv) == 1u);
-    ws_queue_ack(&g_srv, 2);
-    chk("pf_superseded_passed", g_srv.q.ack == 3u && g_srv.acked_index == 41u);
-
-    /* An old client acking in manifest order sees exactly the cumulative
-     * watermark, acked_index and answers of before, with late .ARW files
-     * superseding queued .JPG files along the way. */
-    reset_all();
-    g_range_lo = 1; g_range_hi = 30;
-    sweep();
-    {
-        old_ack_model m;
-        uint32_t same = 1, steps = 0, seq, late = 0;
-        char want[24];
-        ws_buf_lite b;
-        m.ack = 0; m.acked_index = 0;
-        while ((seq = first_listed()) != 0u && steps < 64u) {
-            if (steps == 3u || steps == 11u) {
-                /* a late .ARW of the stem two ahead supersedes its queued .JPG */
-                uint32_t stem = g_srv.q.slot[(seq + 1u) % WS_QUEUE_CAP].index;
-                ws_queue_push(&g_srv, stem, WS_EXT_ARW, "DSC0LATE.ARW", 300000, 1);
-                late++;
-                seq = first_listed();
-            }
-            post_ack(seq, g_srv.q.slot[(seq - 1u) % WS_QUEUE_CAP].size);
-            old_ack(&m, seq);
-            blite_init(&b, want, sizeof(want));
-            blite_puts(&b, "\"ack\":");
-            blite_putu(&b, m.ack);
-            blite_puts(&b, ",");
-            if (g_srv.q.ack != m.ack || g_srv.acked_index != m.acked_index || !contains(g_conn.resp, want) ||
-                ws_queue_acked_ahead(&g_srv) != 0u)
-                same = 0;
-            steps++;
-        }
-        chk("pf_in_order_matches_cumulative", same && late == 2u && steps == 30u &&
-                                              g_srv.q.ack == g_srv.q.head && ws_saved_floor(&g_srv) == g_srv.acked_index &&
-                                              ws_saved_ack(&g_srv) == g_srv.q.ack);
-    }
-
-    /* Ring wrap with holes: seqs above WS_QUEUE_CAP reuse slots 0.. */
-    reset_all();
-    g_range_lo = 1; g_range_hi = 1100;
-    sweep();
-    ack_in_order(1000);
-    for (k = 0; k < 4u; k++) ws_scan(&g_srv);
-    chk("pf_wrap_setup", g_srv.q.head == 1100u && g_srv.q.ack == 1000u && g_srv.q.slot[0].seq == 1025u);
-    ws_queue_ack(&g_srv, 1100);
-    ws_queue_ack(&g_srv, 1050);
-    ws_queue_ack(&g_srv, 1025);
-    http("GET /manifest?since=1020 HTTP/1.1\r\n\r\n");
-    chk("pf_wrap_holes_not_listed", ws_queue_acked_ahead(&g_srv) == 3u && g_srv.q.ack == 1000u &&
-                                    contains(g_conn.resp, "\"seq_id\":1024,") &&
-                                    !contains(g_conn.resp, "\"seq_id\":1025,") &&
-                                    contains(g_conn.resp, "\"seq_id\":1026,"));
-    ack_in_order(1024);
-    chk("pf_wrap_passes_acked_slot", g_srv.q.ack == 1025u);
-    for (k = 1026; k <= 1099u; k++) if (k != 1050u) ws_queue_ack(&g_srv, k);
-    chk("pf_wrap_drained", g_srv.q.ack == 1100u && ws_queue_pending(&g_srv) == 0u &&
-                           ws_queue_acked_ahead(&g_srv) == 0u);
-
-    /* Full ring with holes: every record but the oldest acked. Nothing is
-     * overwritten and new photos wait; acking the oldest frees the ring. */
-    reset_all();
-    g_range_lo = 1; g_range_hi = 1100;
-    sweep();
-    for (k = 2; k <= WS_QUEUE_CAP; k++) ws_queue_ack(&g_srv, k);
-    fake_put(1101, WS_EXT_JPG, 3000);              /* new shot */
-    ws_scan(&g_srv);
-    http("GET /status HTTP/1.1\r\n\r\n");
-    chk("pf_full_holes_waits", g_srv.q.head == WS_QUEUE_CAP && g_srv.q.ack == 0u &&
-                               contains(g_conn.resp, "\"ring_free\":0") &&
-                               contains(g_conn.resp, "\"acked_ahead\":1023,"));
-    http("GET /file/1 HTTP/1.1\r\n\r\n");
-    chk("pf_full_holes_oldest_intact", g_srv.q.slot[0].seq == 1u && contains(g_conn.resp, "HTTP/1.1 200 OK"));
-    ws_queue_ack(&g_srv, 1);
-    chk("pf_full_holes_fill_frees_ring", g_srv.q.ack == WS_QUEUE_CAP && ws_queue_pending(&g_srv) == 0u &&
-                                         g_srv.acked_index == WS_QUEUE_CAP);
-    ws_scan(&g_srv);
-    chk("pf_full_holes_new_shot_first", g_srv.q.slot[0].seq == WS_QUEUE_CAP + 1u &&
-                                        g_srv.q.slot[0].index == 1101u);
-    for (k = 0; k < 4u; k++) ws_scan(&g_srv);
-    chk("pf_full_holes_backfill_resumes", queued_stems_between(1025, 1100) == 76u && g_srv.refused_index == 0u);
-
-    /* OFF/ON with holes (folder=): the photos acked out of order are not
-     * sent again, the ones below them that were never acked are. */
-    reset_all();
-    g_range_lo = 1; g_range_hi = 10;
-    sweep();
-    ws_queue_ack(&g_srv, 2);
-    ws_queue_ack(&g_srv, 5);
-    ws_queue_ack(&g_srv, 9);
-    chk("pf_off_state", g_srv.q.ack == 0u && g_srv.acked_index == 0u && ws_saved_floor(&g_srv) == 9u &&
-                        ws_saved_ack(&g_srv) == 9u);
-    n = ws_delivered_save(&g_srv, rec, sizeof(rec));
-    reset_all();
-    chk("pf_on_record_applies", ws_restore(&g_srv, 9, 9, rec, n, 1, 0) == 1 && g_srv.acked_index == 0u);
-    sweep();
-    chk("pf_on_seq_after_acked", g_srv.q.slot[9].seq == 10u && g_srv.q.slot[9].index == 1u);
-    chk("pf_on_requeues_never_acked", g_srv.q.head == 16u && queued_stems_between(1, 1) == 1u &&
-                                      queued_stems_between(3, 4) == 2u && queued_stems_between(6, 8) == 3u &&
-                                      queued_stems_between(10, 10) == 1u);
-    chk("pf_on_acked_not_resent", queued_stems_between(2, 2) == 0u && queued_stems_between(5, 5) == 0u &&
-                                  queued_stems_between(9, 9) == 0u);
-    /* Same, the record lost: the saved floor (highest acked, 9) applies, so
-     * nothing acknowledged is sent twice (stems below it may be skipped). */
-    reset_all();
-    chk("pf_on_no_record_floor", ws_restore(&g_srv, 9, 9, 0, 0, 1, 0) == 0 && g_srv.acked_index == 9u);
-    sweep();
-    chk("pf_on_no_record_never_twice", g_srv.q.head == 10u && queued_stems_between(10, 10) == 1u);
-    g_range_lo = g_range_hi = 0;
-}
-
-/* Transfer timing in /status: every fs.read of a /file stream costs 3 ms on
- * the fake clock; the 4 KiB io buffer makes 49 reads for 200,000 bytes. */
-static void run_timing_checks(void) {
-    ws_conn k;
+static void run_client_gone_checks(void) {
+    uint32_t r0, gone0, sent0;
     reset_all();
     fake_put(1, WS_EXT_ARW, 200000);
     ws_scan(&g_srv);
-    g_fs.read_cost_ms = 3;
+    r0 = g_fs.reads;
+    serve_with_gone("GET /file/1 HTTP/1.1\r\n\r\n", 10);
+    chk("gone_mid_stream_stops", g_fs.reads - r0 == 10u && g_srv.client_gone == 1u &&
+                                 g_srv.files_served == 0u && g_srv.q.slot[0].crc_state != WS_CRC_KNOWN);
+    /* Range with the CRC unknown: the stop lands in whichever long loop runs
+     * (the whole-file CRC pass first on builds that still have it). */
+    r0 = g_fs.reads;
+    gone0 = g_srv.client_gone;
+    serve_with_gone("GET /file/1 HTTP/1.1\r\nRange: bytes=150000-\r\n\r\n", 5);
+    chk("gone_range_crc_unknown_stops", g_fs.reads - r0 == 5u && g_srv.client_gone == gone0 + 1u &&
+                                        !contains(g_conn.resp, "503"));
+    /* CRC known: the skip itself stops. */
     conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
-    k = conn_ops(&g_conn);
-    (void)ws_http_serve(&g_srv, &k);
-    chk("timing_full_file", g_srv.xfer_bytes == 200000u && g_srv.xfer_reads == 49u &&
-                            g_srv.xfer_read_ms == 147u && g_srv.xfer_read_max_ms == 3u &&
-                            g_srv.xfer_skip_ms == 0u && g_srv.xfer_precrc_ms == 0u);
-    /* A Range with the CRC unknown: no whole-file CRC pass any more; the
-     * skipped prefix (25 reads, 75 ms) feeds the CRC, then 100,000 bytes. */
-    g_srv.q.slot[0].crc_state = WS_CRC_PENDING;
-    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\nRange: bytes=100000-\r\n\r\n");
-    k = conn_ops(&g_conn);
-    (void)ws_http_serve(&g_srv, &k);
-    chk("timing_range_costs", g_srv.xfer_precrc_ms == 0u && g_srv.xfer_skip_ms == 75u &&
-                              g_srv.xfer_bytes == 300000u && g_srv.xfer_reads == 49u + 25u);
-    g_srv.tcp_sndbuf = 1048576u;
+    { ws_conn k = conn_ops(&g_conn); (void)ws_http_serve(&g_srv, &k); }
+    chk("gone_setup_crc_known", g_srv.q.slot[0].crc_state == WS_CRC_KNOWN);
+    r0 = g_fs.reads;
+    gone0 = g_srv.client_gone;
+    sent0 = g_srv.bytes_sent;
+    serve_with_gone("GET /file/1 HTTP/1.1\r\nRange: bytes=150000-\r\n\r\n", 5);
+    chk("gone_mid_skip_stops", g_fs.reads - r0 == 5u && g_srv.client_gone == gone0 + 1u &&
+                               g_srv.bytes_sent == sent0);
+    /* OFF while streaming: should_stop ends the loop the same way. */
+    r0 = g_fs.reads;
+    g_stop_at_read = r0 + 7u;
+    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
+    { ws_conn k = conn_ops(&g_conn); (void)ws_http_serve(&g_srv, &k); }
+    chk("stop_mid_stream_stops", g_fs.reads - r0 == 7u);
+    g_stop_at_read = 0;
+    /* A client that stays gets the whole file. */
+    r0 = g_fs.reads;
+    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
+    { ws_conn k = conn_ops(&g_conn); (void)ws_http_serve(&g_srv, &k); }
+    chk("stay_whole_file", g_fs.reads - r0 >= 49u && resp_content_length(g_conn.resp) == 200000u);
+    /* /status reports the worker's scheduling class and the stops. */
+    g_srv.worker_policy_was = 1u;
+    g_srv.worker_prio_was = 50u;
+    g_srv.worker_policy = 0u;
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    { ws_conn k = conn_ops(&g_conn); (void)ws_http_serve(&g_srv, &k); }
+    chk("status_worker_sched", contains(g_conn.resp, "\"worker_policy\":0,") &&
+                               contains(g_conn.resp, "\"worker_policy_was\":1,") &&
+                               contains(g_conn.resp, "\"worker_prio_was\":50,") &&
+                               contains(g_conn.resp, "\"client_gone\":4"));
+}
+
+
+/* Was "msg value" among the last CAP_LINES log lines? */
+static int logged(const char *msg, uint32_t value) {
+    uint32_t k;
+    for (k = 0; k < CAP_LINES && k < g_cap_n; k++)
+        if (ws_streq(g_cap[k].msg, msg) && g_cap[k].value == value) return 1;
+    return 0;
+}
+
+static void run_req_log_checks(void) {
+    ws_conn k;
+    reset_all();
+    fake_put(1, WS_EXT_JPG, 40000);
+    ws_scan(&g_srv);
+    g_cap_n = 0;
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
     k = conn_ops(&g_conn);
     (void)ws_http_serve(&g_srv, &k);
-    chk("timing_status_fields", contains(g_conn.resp, "\"xfer_kib\":292,") &&
-                                contains(g_conn.resp, "\"xfer_read_ms\":222,") &&
-                                contains(g_conn.resp, "\"xfer_reads\":74,") &&
-                                contains(g_conn.resp, "\"xfer_skip_ms\":75,") &&
-                                contains(g_conn.resp, "\"xfer_precrc_ms\":0,") &&
-                                contains(g_conn.resp, "\"tcp_sndbuf\":1048576}"));
-    /* Widest values still fit the status buffer. */
-    g_srv.xfer_bytes = 0xFFFFFFFFFFFFFFFFull;
-    g_srv.xfer_read_ms = g_srv.xfer_crc_ms = g_srv.xfer_send_ms = 0xFFFFFFFFu;
-    g_srv.xfer_reads = g_srv.xfer_read_max_ms = g_srv.xfer_skip_ms = 0xFFFFFFFFu;
-    g_srv.xfer_precrc_ms = g_srv.tcp_sndbuf = g_srv.errors = g_srv.files_served = 0xFFFFFFFFu;
-    g_srv.capture_count = g_srv.next_index = g_srv.scan_end = g_srv.present_hi = 0xFFFFFFFFu;
-    g_srv.cfg.first_index = 0xFFFFFFFFu;
-    { uint32_t i; for (i = 0; i + 1u < sizeof(g_srv.cfg.dcim_dir); i++) g_srv.cfg.dcim_dir[i] = 'D'; }
-    { uint32_t i; for (i = 0; i + 1u < sizeof(g_srv.fw); i++) g_srv.fw[i] = 'F'; }
-    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    chk("req_log_status", logged("req status 0", 0) && logged("req_end 0", 0));
+    g_cap_n = 0;
+    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\nRange: bytes=1234-\r\n\r\n");
     k = conn_ops(&g_conn);
-    chk("timing_status_widest_fits", ws_http_serve(&g_srv, &k) == 0 &&
-                                     contains(g_conn.resp, "\"tcp_sndbuf\":4294967295}"));
-    g_fs.read_cost_ms = 0;
+    (void)ws_http_serve(&g_srv, &k);
+    chk("req_log_file_range", logged("req file 1", 1234u) && logged("req_end 0", 0));
+    g_cap_n = 0;
+    conn_init(&g_conn, &g_srv, "POST /ack/4294967295 HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("req_log_widest_fits", logged("req ack 4294967295", 0));
+    g_cap_n = 0;
+    conn_init(&g_conn, &g_srv, "nonsense\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("req_log_end_always", logged("req_end 0", 0));
+}
+
+/* More than the queue holds, then a new capture: the backfill walk lags
+ * behind the acks (it does when more than about 2,048 photos are pending),
+ * and an in-order ack of the new capture raises acked_index above the
+ * refused stems. They must still be queued. */
+static void run_ring_skip_checks(void) {
+    uint32_t seq, k;
+    reset_all();
+    g_range_lo = 1; g_range_hi = 1100;
+    sweep();
+    fake_put(1101, WS_EXT_JPG, 3000);              /* new shot while the queue is full */
+    ws_queue_ack(&g_srv, 1);
+    ws_scan(&g_srv);
+    chk("ring_skip_new_shot_in_freed_slot", g_srv.q.head == WS_QUEUE_CAP + 1u && g_srv.q.slot[0].index == 1101u &&
+                                            g_srv.refused_index == WS_QUEUE_CAP + 1u);
+    for (seq = 2; seq <= WS_QUEUE_CAP + 1u; seq++) ws_queue_ack(&g_srv, seq);   /* no scan meanwhile */
+    chk("ring_skip_floor_above_refused", g_srv.acked_index == 1101u && g_srv.refused_index == WS_QUEUE_CAP + 1u);
+    for (k = 0; k < 4u; k++) ws_scan(&g_srv);
+    chk("ring_skip_refused_still_queued", queued_stems_between(1025, 1100) == 76u && g_srv.refused_index == 0u);
+    chk("ring_skip_delivered_not_requeued", queued_stems_between(1, 1024) == 0u && queued_stems_between(1101, 1101) == 0u);
+    g_range_lo = g_range_hi = 0;
 }
 
 int ws_run_checks(void);
@@ -2078,11 +2599,6 @@ int ws_run_checks(void) {
     ws_queue_ack(&g_srv, 1);
     chk("queue_ack_moves", g_srv.q.ack == 1u && ws_queue_pending(&g_srv) == 0u);
     chk("queue_find_acked_gone", ws_queue_find(&g_srv, 1) < 0);
-    /* Seqs 1-3 listed, only 1 acked: OFF saves 3, so the next ON numbers
-     * from 4 and seq 2 or 3 never names another photo. */
-    (void)ws_queue_push(&g_srv, 2, WS_EXT_JPG, "DSC00002.JPG", 5000, 1);
-    (void)ws_queue_push(&g_srv, 3, WS_EXT_JPG, "DSC00003.JPG", 5000, 1);
-    chk("seq_floor_is_head", g_srv.q.ack == 1u && ws_seq_floor(&g_srv) == 3u);
 
     /* ---- Smart Single-Best ---- */
     reset_all();
@@ -2200,6 +2716,33 @@ int ws_run_checks(void) {
     chk("power_capture_active", ws_power_state(&g_srv) == WS_POWER_ACTIVE);
     ws_power_off(&g_srv);
     chk("power_off", ws_power_state(&g_srv) == WS_POWER_OFF);
+    /* The idle rule waits while photos are still looked for on the card:
+     * an empty queue during the first sweep is not an idle camera. */
+    reset_all();
+    ws_power_on(&g_srv);
+    g_srv.discovering = 1;
+    g_fs.now += 46000u;
+    ws_power_tick(&g_srv, g_fs.now);
+    chk("power_no_standby_while_discovering", ws_power_state(&g_srv) == WS_POWER_ACTIVE);
+    g_srv.discovering = 0;
+    g_srv.refused_index = 7u;
+    g_fs.now += 46000u;
+    ws_power_tick(&g_srv, g_fs.now);
+    chk("power_no_standby_while_backfilling", ws_power_state(&g_srv) == WS_POWER_ACTIVE);
+    g_srv.refused_index = 0;
+    g_fs.now += 46000u;
+    ws_power_tick(&g_srv, g_fs.now);
+    chk("power_standby_once_discovery_done", ws_power_state(&g_srv) == WS_POWER_STANDBY);
+    /* The check of a big listing (a net, up to an hour of lookups in a
+     * folder with many unused numbers) does not hold the AP at full power. */
+    g_srv.discovering = 1;
+    ws_power_tick(&g_srv, g_fs.now);
+    g_srv.discovering = 0;
+    g_srv.verify_index = 9u;
+    g_fs.now += 46000u;
+    ws_power_tick(&g_srv, g_fs.now);
+    chk("power_standby_while_listing_is_checked", ws_power_state(&g_srv) == WS_POWER_STANDBY);
+    g_srv.verify_index = 0;
 
     /* ---- cursor/discovery ---- */
     reset_all();
@@ -2245,21 +2788,26 @@ int ws_run_checks(void) {
     chk("scan_budget_bounds_work", g_srv.cfg.scan_budget == 128u);
 
     run_backfill_checks();
-    run_ring_skip_checks();
-    run_range_checks();
-    run_pace_checks();
     run_preview_parser_checks();
     run_preview_http_checks();
     run_preview_io_checks();
     run_per_file_ack_checks();
     run_timing_checks();
+    run_range_checks();
+    run_client_gone_checks();
+    run_req_log_checks();
+    run_pace_checks();
+    run_ring_skip_checks();
     run_folder_plan_checks();
+    run_scan_share_checks();
+    run_listed_lookup_checks();
+    run_window_pass_checks();
     run_cfg_checks();
     run_status_progress_checks();
     run_wait_checks();
+    run_ap_watch_checks();
+    run_dead_chip_checks();
     run_log_checks();
-    run_client_gone_checks();
-    run_req_log_checks();
     run_status_widest_checks();
     run_request_deadline_checks();
     run_zeroed_state_checks();

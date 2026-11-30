@@ -1,5 +1,6 @@
 #!/bin/sh
-# WiFiSync 5 GHz AP control. RAM-only: every write stays in /tmp_bt/wifisync.
+# WiFiSync 5 GHz AP control. RAM-only: every file write stays in
+# /tmp_bt/wifisync, but for four network buffer sizes in /proc/sys/net.
 set -u
 DIR=/tmp_bt/wifisync
 CFG=$DIR/wifisync.cfg
@@ -7,6 +8,7 @@ IFACE=wlan0
 LOG=$DIR/ap.log
 STATE=$DIR/ap.state
 PROC=/proc
+SYS=/sys
 IP=192.168.122.1
 say() { echo "[wifisync] $*" >> "$LOG"; }
 val() {
@@ -61,9 +63,46 @@ retry_ms() {
     fi
   done
 }
-wlan_present() { [ -d /sys/class/net/$IFACE ]; }
+wlan_present() { [ -d "$SYS/class/net/$IFACE" ]; }
 ap_completed() {
   wpa_cli -p "$DIR/ctrl" -i "$IFACE" status 2>/dev/null | grep -q 'wpa_state=COMPLETED'
+}
+# The same state without wpa_cli (the ILCE-6400A has none) and without asking
+# the chip: at COMPLETED our wpa_supplicant logs CTRL-EVENT-CONNECTED to
+# wpa.log (new at each `up`) and turns wlan0's operstate from dormant to up.
+# Either sign counts, only while that wpa_supplicant runs. op is read first,
+# so `up` can log the last one seen.
+ap_seen() {
+  op=none
+  read -r op 2>/dev/null < "$SYS/class/net/$IFACE/operstate"
+  ours "$DIR/wpa.pid" wpa_supplicant || return 1
+  grep -q CTRL-EVENT-CONNECTED "$DIR/wpa.log" 2>/dev/null && { seen=wpa_log; return 0; }
+  [ "$op" = up ] && seen=operstate
+}
+# Bigger socket buffers for the transfers (kernel RAM, back to the defaults
+# at the next boot), by plain redirection: neither camera's BusyBox has `tee`
+# (nor the ILCE-6400's `printf`). `up` logs which ones were applied.
+tune() {
+  if echo "$2" 2>/dev/null > "$PROC/sys/net/$1"; then
+    tuned="$tuned $1=applied"
+  else
+    tuned="$tuned $1=not_applied"
+  fi
+}
+# Our modules only (owned), no ifconfig, no wl. `owned` goes with them only:
+# after a failed rmmod the driver still loaded is ours, not Sony's.
+unload_mods() {
+  if [ -f "$DIR/owned" ]; then
+    for m in bcmdhd mmcioWrapper mmc_core cfg80211 compat wlanIrq; do
+      loaded "$m" && rmmod "$m" 2>>"$LOG" || true
+    done
+    if loaded bcmdhd || loaded mmcioWrapper; then
+      say rmmod_failed
+    else
+      rm -f "$DIR/owned"
+    fi
+  fi
+  echo 'state=OFF' > "$STATE" 2>/dev/null
 }
 down() {
   say down
@@ -72,17 +111,11 @@ down() {
     return 0
   fi
   stop_user
-  if [ -f "$DIR/owned" ]; then
-    for m in bcmdhd mmcioWrapper mmc_core cfg80211 compat wlanIrq; do
-      loaded "$m" && rmmod "$m" 2>>"$LOG" || true
-    done
-  fi
-  rm -f "$DIR/owned"
-  echo 'state=OFF' > "$STATE" 2>/dev/null
+  unload_mods
   return 0
 }
 # /tmp_bt is a 1 MiB tmpfs: each `up` starts a new ap.log and wpa.log and
-# keeps the previous one (the mod also empties them past 64 KiB).
+# keeps the previous one (the mod also empties them past 32 KiB).
 rotate() { [ -f "$1" ] && mv -f "$1" "$1.1"; return 0; }
 up() {
   rotate "$LOG"
@@ -101,7 +134,7 @@ up() {
     return 3
   fi
   : > "$DIR/owned"
-  if [ ! -d /sys/class/net/$IFACE ]; then
+  if [ ! -d "$SYS/class/net/$IFACE" ]; then
     ins_if wlanIrq /usr/kmod/wlanIrq.ko "" || return 1
     ins_if compat /usr/kmod/compat.ko "" || return 1
     ins_if cfg80211 /usr/kmod/cfg80211.ko "" || return 1
@@ -112,10 +145,12 @@ up() {
   fi
   stop_user
   ifconfig "$IFACE" "$IP" netmask 255.255.255.0 up
-  printf '1048576\n' | tee /proc/sys/net/core/wmem_max >/dev/null 2>&1 || true
-  printf '1048576\n' | tee /proc/sys/net/core/rmem_max >/dev/null 2>&1 || true
-  printf '4096 131072 1048576\n' | tee /proc/sys/net/ipv4/tcp_wmem >/dev/null 2>&1 || true
-  printf '4096 131072 1048576\n' | tee /proc/sys/net/ipv4/tcp_rmem >/dev/null 2>&1 || true
+  tuned=
+  tune core/wmem_max 1048576
+  tune core/rmem_max 1048576
+  tune ipv4/tcp_wmem '4096 131072 1048576'
+  tune ipv4/tcp_rmem '4096 131072 1048576'
+  say "net_buffers$tuned"
   wl -i "$IFACE" frameburst 1 >/dev/null 2>&1 || true
   [ -n "$country" ] && wl -i "$IFACE" country "$country" 2>>"$LOG"
   band=$(wl -i "$IFACE" bands 2>/dev/null)
@@ -152,7 +187,14 @@ up() {
   } > "$DIR/wpa.conf"
   chmod 600 "$DIR/wpa.conf"
   wpa_supplicant -B -Dnl80211 -i "$IFACE" -c "$DIR/wpa.conf" -P "$DIR/wpa.pid" -f "$DIR/wpa.log"
-  retry_ms 5000 200 ap_completed || say ap_not_completed
+  # wpa_cli looked up once; without it, never a false ap_not_completed.
+  if type wpa_cli >/dev/null 2>&1; then
+    retry_ms 5000 200 ap_completed || say ap_not_completed
+  elif retry_ms 5000 200 ap_seen; then
+    say "no_wpa_cli: ap_completed ($seen)"
+  else
+    say "no_wpa_cli: ap_unconfirmed (operstate $op)"
+  fi
   # No AP without our wpa_supplicant: never report success then.
   ours "$DIR/wpa.pid" wpa_supplicant || { say wpa_not_running; return 5; }
   ifconfig "$IFACE" "$IP" netmask 255.255.255.0 up
@@ -177,7 +219,10 @@ case "${1:-status}" in
   down) down ;;
   standby) wl -i "$IFACE" pm 2 2>>"$LOG" && echo 'state=STANDBY' > "$STATE" ;;
   active) wl -i "$IFACE" pm 0 2>>"$LOG" && echo 'state=ACTIVE' > "$STATE" ;;
+  # Sony is about to suspend and the chip is still alive: the mod already
+  # killed wpa_supplicant and dhcpd; stop the interface and unload, fast.
+  suspend) say suspend; ifconfig "$IFACE" down 2>/dev/null; unload_mods; ! loaded bcmdhd ;;
   status) cat "$STATE" 2>/dev/null || echo 'state=OFF' ;;
-  *) echo 'usage: ap.sh up|down|standby|active|status' >&2; exit 2 ;;
+  *) echo 'usage: ap.sh up|down|standby|active|suspend|status' >&2; exit 2 ;;
 esac
 exit $?

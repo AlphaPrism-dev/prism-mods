@@ -46,7 +46,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from tools.research.wifisync_client import WifiSyncClient  # noqa: E402
+from tools.research.wifisync_client import WifiSyncClient, WifiSyncError  # noqa: E402
 
 MOD = ROOT / "mods" / "wifisync"
 OUT = ROOT / "artifacts" / "tests" / "wifisync-host-matrix"
@@ -163,6 +163,11 @@ def main() -> int:
         for key in ("camera_id", "fw", "queue_len", "power_state", "ap_chanspec", "uptime_ms"):
             check(f"status_has_{key}", key in st, repr(st))
         check("status_power_active", st["power_state"] == 2)
+        check("status_ap_recovery_fields",
+              st.get("ap_recoveries") == 0 and st.get("last_recover_rc") == 0, repr(st))
+        check("status_dead_chip_fields",
+              all(st.get(k) == 0 for k in ("chip_dead", "restart_needed", "wakes", "suspend_hook",
+                                           "presuspends", "last_presuspend_rc")), repr(st))
 
         # --- full download with independent hash -------------------------
         info = client.download(1, out / "DSC00001.JPG")
@@ -331,8 +336,13 @@ def main() -> int:
         run_legacy_state(server_exe)
         run_preview(server_exe)
         run_growing(server_exe)
+        run_seq_continuity(server_exe)
+        run_big_folder(server_exe, (), "full")
+        run_big_folder(server_exe, ("--list-max", "1024"), "sorted")
+        run_big_folder(server_exe, ("--list-max", "1024", "--list-shuffle", "7"), "shuffled")
         run_cfg(server_exe)
         run_cfg_values(server_exe)
+        run_adapter_shim()
         _write_receipt(tmp, port, proc, state)
         failures = [c for c in CHECKS if not c["pass"]]
         print(f"checks={len(CHECKS)} failures={len(failures)}")
@@ -403,6 +413,77 @@ def _ack_file(srv: HostServer, seq: int, path: Path) -> dict:
     return json.loads(body)
 
 
+def run_seq_continuity(server_exe: Path) -> None:
+    """Seqs are not reused across OFF/ON: photos 1-4 are listed as seq 1-4,
+    only seq 1 is acked, and after OFF/ON the photos still to send get seqs
+    above 4. Reused, seq 2 could name another photo than the one a client
+    saw under it before OFF."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-seq-"))
+    card, state = tmp / "card", tmp / "state"
+    card.mkdir()
+    state.mkdir()
+    photos = {i: make_photo(card, i, "JPG", 3000 + i) for i in range(1, 5)}
+    srv = HostServer(server_exe, card, OUT / "server-seq.log", "--camera-cfg", "--state-dir", str(state))
+    try:
+        srv.start()
+        run1 = srv.settled_manifest()
+        _ack_file(srv, run1["DSC00001.JPG"], photos[1])
+        srv.stop()                                             # OFF, seq 2-4 listed, not acked
+        srv.start()                                            # ON
+        run2 = srv.settled_manifest()
+        check("seq_off_on_same_photos", sorted(run2) == ["DSC00002.JPG", "DSC00003.JPG", "DSC00004.JPG"],
+              repr(sorted(run2)))
+        check("seq_off_on_not_reused", min(run2.values()) > max(run1.values()),
+              f"{sorted(run1.values())} then {sorted(run2.values())}")
+    finally:
+        srv.close()
+
+
+def _sync_until(srv: HostServer, client: WifiSyncClient, want: int, timeout: float) -> int:
+    """Download and ack in order, pass after pass, until `want` photos are
+    synced or `timeout` passes; returns how many were synced."""
+    end = time.time() + timeout
+    n = 0
+    while time.time() < end:
+        client.port = srv.port
+        try:
+            client.sync_once(verbose=False)
+        except (OSError, WifiSyncError):
+            time.sleep(0.2)
+        n = sum(len(cam["files"]) for cam in client.state.get("cameras", {}).values())
+        if n >= want:
+            break
+        time.sleep(0.2)
+    return n
+
+
+def run_big_folder(server_exe: Path, list_args: tuple[str, ...], tag: str) -> None:
+    """folder= mode, 3,000 photos in one folder, a client that downloads and
+    acks in order. Every photo must be offered in the end, none skipped for
+    the session, also across OFF/ON: with the whole folder listed, and with
+    a listing that stops after 1,024 names (as the emulator's FindFirst/
+    FindNext did: folder_files 1022), sorted or scrambled."""
+    tmp = Path(tempfile.mkdtemp(prefix=f"wifisync-big-{tag}-"))
+    card, state, out = tmp / "card", tmp / "state", tmp / "out"
+    card.mkdir()
+    state.mkdir()
+    for i in range(1, 3001):
+        (card / f"DSC0{i:04d}.JPG").write_bytes(bytes([i & 0xFF]) * 1200 + i.to_bytes(4, "little"))
+    srv = HostServer(server_exe, card, OUT / f"server-big-{tag}.log", "--camera-cfg",
+                     "--state-dir", str(state), *list_args)
+    try:
+        srv.start()
+        client = WifiSyncClient("127.0.0.1", srv.port, out, tmp / "client.json", timeout=10.0)
+        got = _sync_until(srv, client, 1500, 120.0)
+        check(f"big_{tag}_first_half", got >= 1500, str(got))
+        srv.stop()                                             # OFF
+        srv.start()                                            # ON
+        got = _sync_until(srv, client, 3000, 180.0)
+        check(f"big_{tag}_every_photo_offered", got == 3000, f"{got} of 3000")
+    finally:
+        srv.close()
+
+
 def run_backfill(server_exe: Path) -> None:
     """B17: in folder mode, an OFF/ON in the same camera session must queue the
     older photos the phone never acknowledged, and only those.
@@ -446,60 +527,6 @@ def run_backfill(server_exe: Path) -> None:
         photos[14] = make_photo(card, 14, "JPG", 3014)         # shot after ON
         check("b17_new_shot_after_on", bool(wait_until(
             lambda: "DSC00014.JPG" in srv.names(), timeout=15)))
-    finally:
-        srv.close()
-
-
-def _get_range(port: int, path: str, rng: str) -> tuple[int, dict, bytes]:
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    c.request("GET", path, headers={"Range": rng})
-    r = c.getresponse()
-    body = r.read()
-    headers = {k.lower(): v for k, v in r.getheaders()}
-    c.close()
-    return r.status, headers, body
-
-
-def run_range(server_exe: Path) -> None:
-    """Resume of a file whose CRC is not known yet, as on the camera (the mod
-    runs no background CRC): the 206 says `X-CRC32: pending`, the CRC is in
-    /manifest once the stream ends, and /ack checks it. Then the Range edges."""
-    tmp = Path(tempfile.mkdtemp(prefix="wifisync-range-"))
-    card = tmp / "card"
-    card.mkdir()
-    arw = make_photo(card, 1, "ARW", 3 * 1024 * 1024 + 123)
-    jpg = make_photo(card, 2, "JPG", 200_000)
-    data = arw.read_bytes()
-    srv = HostServer(server_exe, card, OUT / "server-range.log", "--no-crc-step")
-    try:
-        srv.start()
-        files = srv.settled_manifest()
-        seq = files["DSC00001.ARW"]
-        check("range_crc_unknown_at_start",
-              [f["crc32"] for f in srv.json("/manifest?since=0")["files"] if f["seq_id"] == seq] == [None])
-        status, headers, body = _get_range(srv.port, f"/file/{seq}", "bytes=65536-")
-        check("range_resume_206_pending", status == 206 and headers.get("x-crc32") == "pending" and
-              headers.get("content-range") == f"bytes 65536-{len(data) - 1}/{len(data)}", repr(headers))
-        check("range_resume_body", body == data[65536:])
-        crc = f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"
-        listed = [f["crc32"] for f in srv.json("/manifest?since=0")["files"] if f["seq_id"] == seq]
-        check("range_resume_crc_in_manifest", listed == [crc], repr(listed))
-        bad = _post_ack(srv.port, seq, {"size": len(data), "crc32": f"{int(crc, 16) ^ 1:08x}"})
-        check("range_resume_ack_checks_crc", bad[0] == 409, str(bad[0]))
-        ok = _post_ack(srv.port, seq, {"size": len(data), "crc32": crc})
-        check("range_resume_ack_ok", ok[0] == 200, str(ok[0]))
-        # RFC 7233 edges, on the .JPG
-        seq2 = files["DSC00002.JPG"]
-        jdata = jpg.read_bytes()
-        status, headers, body = _get_range(srv.port, f"/file/{seq2}", "bytes=100-50")
-        check("range_end_below_start_ignored", status == 200 and body == jdata and
-              "content-range" not in headers, str(status))
-        status, headers, body = _get_range(srv.port, f"/file/{seq2}", "bytes=10-4294967295")
-        check("range_end_max_is_rest", status == 206 and body == jdata[10:] and
-              headers.get("content-range") == f"bytes 10-{len(jdata) - 1}/{len(jdata)}", repr(headers))
-        status, headers, _ = _get_range(srv.port, f"/file/{seq2}", "bytes=4294967295-")
-        check("range_start_max_416", status == 416 and headers.get("content-range") == f"bytes */{len(jdata)}",
-              str(status))
     finally:
         srv.close()
 
@@ -562,6 +589,60 @@ def run_per_file(server_exe: Path) -> None:
         st = srv.json("/status")
         check("pf_drained", st["queue_len"] == 0 and st["acked_ahead"] == 0 and st["ring_free"] == 1024,
               repr(st))
+    finally:
+        srv.close()
+
+
+def _get_range(port: int, path: str, rng: str) -> tuple[int, dict, bytes]:
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request("GET", path, headers={"Range": rng})
+    r = c.getresponse()
+    body = r.read()
+    headers = {k.lower(): v for k, v in r.getheaders()}
+    c.close()
+    return r.status, headers, body
+
+
+def run_range(server_exe: Path) -> None:
+    """Resume of a file whose CRC is not known yet, as on the camera (the mod
+    runs no background CRC): the 206 says `X-CRC32: pending`, the CRC is in
+    /manifest once the stream ends, and /ack checks it. Then the Range edges."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-range-"))
+    card = tmp / "card"
+    card.mkdir()
+    arw = make_photo(card, 1, "ARW", 3 * 1024 * 1024 + 123)
+    jpg = make_photo(card, 2, "JPG", 200_000)
+    data = arw.read_bytes()
+    srv = HostServer(server_exe, card, OUT / "server-range.log", "--no-crc-step")
+    try:
+        srv.start()
+        files = srv.settled_manifest()
+        seq = files["DSC00001.ARW"]
+        check("range_crc_unknown_at_start",
+              [f["crc32"] for f in srv.json("/manifest?since=0")["files"] if f["seq_id"] == seq] == [None])
+        status, headers, body = _get_range(srv.port, f"/file/{seq}", "bytes=65536-")
+        check("range_resume_206_pending", status == 206 and headers.get("x-crc32") == "pending" and
+              headers.get("content-range") == f"bytes 65536-{len(data) - 1}/{len(data)}", repr(headers))
+        check("range_resume_body", body == data[65536:])
+        crc = f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"
+        listed = [f["crc32"] for f in srv.json("/manifest?since=0")["files"] if f["seq_id"] == seq]
+        check("range_resume_crc_in_manifest", listed == [crc], repr(listed))
+        bad = _post_ack(srv.port, seq, {"size": len(data), "crc32": f"{int(crc, 16) ^ 1:08x}"})
+        check("range_resume_ack_checks_crc", bad[0] == 409, str(bad[0]))
+        ok = _post_ack(srv.port, seq, {"size": len(data), "crc32": crc})
+        check("range_resume_ack_ok", ok[0] == 200, str(ok[0]))
+        # RFC 7233 edges, on the .JPG
+        seq2 = files["DSC00002.JPG"]
+        jdata = jpg.read_bytes()
+        status, headers, body = _get_range(srv.port, f"/file/{seq2}", "bytes=100-50")
+        check("range_end_below_start_ignored", status == 200 and body == jdata and
+              "content-range" not in headers, str(status))
+        status, headers, body = _get_range(srv.port, f"/file/{seq2}", "bytes=10-4294967295")
+        check("range_end_max_is_rest", status == 206 and body == jdata[10:] and
+              headers.get("content-range") == f"bytes 10-{len(jdata) - 1}/{len(jdata)}", repr(headers))
+        status, headers, _ = _get_range(srv.port, f"/file/{seq2}", "bytes=4294967295-")
+        check("range_start_max_416", status == 416 and headers.get("content-range") == f"bytes */{len(jdata)}",
+              str(status))
     finally:
         srv.close()
 
@@ -770,6 +851,21 @@ def run_growing(server_exe: Path) -> None:
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+def run_adapter_shim() -> None:
+    """The adapter itself (wifisync_mod.c) under the host shim: its checks are
+    added to this matrix as shim_<name>. Linux only; skipped elsewhere."""
+    if not sys.platform.startswith("linux"):
+        print("SKIP adapter shim (Linux only: tests/test_wifisync_adapter_shim.py)")
+        return
+    from tests.test_wifisync_adapter_shim import build_and_run
+    with tempfile.TemporaryDirectory(prefix="wifisync-shim-") as out:
+        r = build_and_run(Path(out))
+    for line in r.stdout.splitlines():
+        verdict, _, name = line.partition(" ")
+        if verdict in ("PASS", "FAIL"):
+            check("shim_" + name, verdict == "PASS")
 
 
 def _get(port: int, path: str, method: str = "GET") -> tuple[int, dict, bytes]:
