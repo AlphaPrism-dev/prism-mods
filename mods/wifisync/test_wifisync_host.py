@@ -339,6 +339,7 @@ def main() -> int:
         run_seq_continuity(server_exe)
         run_cfg(server_exe)
         run_cfg_values(server_exe)
+        run_adapter_shim()
         _write_receipt(tmp, port, proc, state)
         failures = [c for c in CHECKS if not c["pass"]]
         print(f"checks={len(CHECKS)} failures={len(failures)}")
@@ -802,6 +803,21 @@ def run_growing(server_exe: Path) -> None:
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+def run_adapter_shim() -> None:
+    """The adapter itself (wifisync_mod.c) under the host shim: its checks are
+    added to this matrix as shim_<name>. Linux only; skipped elsewhere."""
+    if not sys.platform.startswith("linux"):
+        print("SKIP adapter shim (Linux only: tests/test_wifisync_adapter_shim.py)")
+        return
+    from tests.test_wifisync_adapter_shim import build_and_run
+    with tempfile.TemporaryDirectory(prefix="wifisync-shim-") as out:
+        r = build_and_run(Path(out))
+    for line in r.stdout.splitlines():
+        verdict, _, name = line.partition(" ")
+        if verdict in ("PASS", "FAIL"):
+            check("shim_" + name, verdict == "PASS")
 
 
 def _get(port: int, path: str, method: str = "GET") -> tuple[int, dict, bytes]:

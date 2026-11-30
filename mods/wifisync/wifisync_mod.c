@@ -133,6 +133,18 @@ struct timespec_ {
     int32_t tv_nsec;
 };
 
+#ifdef WS_ADAPTER_SHIM
+/* Host shim build (mods/wifisync/test_adapter_shim*.c): every raw syscall,
+ * the clone and the barriers go to the shim's emulator instead. */
+int  ws_shim_svc(int n, int a, int b, int c, int d, int e, int f);
+int  ws_shim_clone(void (*fn)(void), uint32_t stack_top);
+void ws_shim_dmb(void);
+static int sc3(int n, int a, int b, int c) { return ws_shim_svc(n, a, b, c, 0, 0, 0); }
+static int sc4(int n, int a, int b, int c, int d) { return ws_shim_svc(n, a, b, c, d, 0, 0); }
+static int sc6(int n, int a, int b, int c, int d, int e, int f) { return ws_shim_svc(n, a, b, c, d, e, f); }
+#define WS_DMB() ws_shim_dmb()
+#else
+#define WS_DMB() __asm__ volatile("dmb" ::: "memory")
 static inline int sc3(int n, int a, int b, int c) {
     register int r0 __asm__("r0") = a, r1 __asm__("r1") = b, r2 __asm__("r2") = c;
     register int r7 __asm__("r7") = n;
@@ -155,6 +167,7 @@ static inline int sc6(int n, int a, int b, int c, int d, int e, int f) {
                      : "memory");
     return r0;
 }
+#endif
 
 static int ml_open(const char *path, int flags) { return sc3(SYS_open, (int)path, flags, 0); }
 static int ml_read(int fd, void *buf, uint32_t n) { return sc3(SYS_read, fd, (int)buf, (int)n); }
@@ -239,6 +252,9 @@ static void ap_logs_cap(void) {
 /* ---- thread creation ---------------------------------------------------- */
 
 static int ml_clone(void (*fn)(void), uint32_t stack_top) {
+#ifdef WS_ADAPTER_SHIM
+    return ws_shim_clone(fn, stack_top);
+#else
     register int r0 __asm__("r0") = CLONE_FLAGS;
     register int r1 __asm__("r1") = (int)stack_top;
     register int r2 __asm__("r2") = 0;
@@ -259,16 +275,21 @@ static int ml_clone(void (*fn)(void), uint32_t stack_top) {
         : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r7)
         : "memory", "lr", "cc");
     return r0;
+#endif
 }
 
 /* ---- clock/log ---------------------------------------------------------- */
 
 static uint32_t clock_ms(int id, int *err) {
     struct timespec_ ts;
+#ifdef WS_ADAPTER_SHIM
+    int r0 = ws_shim_svc(SYS_clock_gettime, id, (int)&ts, 0, 0, 0, 0);
+#else
     register int r0 __asm__("r0") = id;
     register int r1 __asm__("r1") = (int)&ts;
     register int r7 __asm__("r7") = SYS_clock_gettime;
     __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r7) : "memory");
+#endif
     if (err) *err = r0;
     if (r0 != 0) return 0;
     return (uint32_t)((uint32_t)ts.tv_sec * 1000u + (uint32_t)(ts.tv_nsec / 1000000));
@@ -1620,9 +1641,9 @@ static void suspend_hook_install(void) {
     WS_STATE->susp_fd = 0;
     WS_STATE->resumed = 0;
     *gc = hc;                               /* close first: it only acts once open has */
-    __asm__ volatile("dmb" ::: "memory");
+    WS_DMB();
     *go = ho;
-    __asm__ volatile("dmb" ::: "memory");
+    WS_DMB();
     {
         /* Read both words back. If another im.elf thread resolved `open` or
          * `close` for the first time in between, the dynamic linker wrote
@@ -1633,9 +1654,9 @@ static void suspend_hook_install(void) {
         platform_log("got_close", rc);
         if (ro != ho || rc != hc) {
             if (*go == ho) *go = WS_STATE->got_open_orig;
-            __asm__ volatile("dmb" ::: "memory");
+            WS_DMB();
             if (*gc == hc) *gc = WS_STATE->got_close_orig;
-            __asm__ volatile("dmb" ::: "memory");
+            WS_DMB();
             platform_log("suspend_hook_refused", 3);
             return;
         }
@@ -1648,9 +1669,9 @@ static void suspend_hook_remove(void) {
     volatile uint32_t *go = (volatile uint32_t *)IM_OPEN_GOT;
     volatile uint32_t *gc = (volatile uint32_t *)IM_CLOSE_GOT;
     if (*go == (uint32_t)im_open_hook && WS_STATE->got_open_orig) *go = WS_STATE->got_open_orig;
-    __asm__ volatile("dmb" ::: "memory");
+    WS_DMB();
     if (*gc == (uint32_t)im_close_hook && WS_STATE->got_close_orig) *gc = WS_STATE->got_close_orig;
-    __asm__ volatile("dmb" ::: "memory");
+    WS_DMB();
     WS_STATE->srv.suspend_hook = 0;
 }
 
@@ -1663,7 +1684,7 @@ static void presuspend(void) {
     int rc = 0;
     if (!WS_STATE->ready) return;
     WS_STATE->susp_gen++;                   /* first: the worker compares it after its wake pass */
-    __asm__ volatile("dmb" ::: "memory");
+    WS_DMB();
     WS_STATE->srv.suspending = 1;           /* the worker stops and starts nothing */
     WS_STATE->resumed = 0;                  /* a wake not handled yet is superseded by this suspend */
     platform_log("presuspend", WS_STATE->srv.presuspends + 1u);
@@ -1795,7 +1816,7 @@ static void ws_worker(void) {
             uint32_t plan;
             if (WS_STATE->resumed == wake_gen) WS_STATE->resumed = 0;
             plan = ws_on_wake(&WS_STATE->srv, ap_owns_modules());
-            __asm__ volatile("dmb" ::: "memory");
+            WS_DMB();
             if (wake_gen && WS_STATE->susp_gen != wake_gen) {
                 /* im.elf began the next suspend before this wake was handled:
                  * its teardown owns the AP again (ws_on_wake cleared the flag). */

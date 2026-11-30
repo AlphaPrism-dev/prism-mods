@@ -41,6 +41,7 @@ separate workstream.
 | `test_wifisync_host.py` | Protocol matrix over TCP (discovery, Smart rule, resume, ack, events, burst). |
 | `test_wifisync_unicorn.py` | Runs the core on Cortex-A5 Thumb in Unicorn + strict `.mod` packaging checks. |
 | `test_checks_host.c`, `wifisync_checks.c` | 352 portable assertions shared by both runners; `test_checks_host.c` adds 8 host-only checks with real processes. |
+| `test_adapter_shim.c`, `test_adapter_shim_sys.c` | Host shim that executes `wifisync_mod.c` (built with `-DWS_ADAPTER_SHIM`: syscalls, clone and barriers go to an emulator): `run_ap` and its wrapper, the worker loop, `sock_send`, OFF, ON, `ap_health_bits`. Linux only. |
 | `fuzz_preview.c` | Fuzz harness for the `/preview` TIFF walker under AddressSanitizer; a tool, not run by the suite (build line in its header). |
 
 ## Build
@@ -424,6 +425,11 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
 
 # end-to-end protocol matrix (160 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/test_wifisync_host.py"
+
+# the adapter itself (wifisync_mod.c) under a host shim, Linux only: its raw
+# syscalls go to an emulator (mods/wifisync/test_adapter_shim*.c); also run by
+# test_wifisync_host.py on Linux and by `python -m unittest discover -s tests`
+python3 -m unittest tests.test_wifisync_adapter_shim
 
 # Cortex-A5 Thumb + packaging (376 checks for 8.2.5.7; 374 + 2 skips without the live libmpr.so) -> artifacts/tests/wifisync-unicorn/receipt.json
 .\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build --no-build
