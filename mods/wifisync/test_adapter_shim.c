@@ -22,18 +22,28 @@
 
 /* im.elf's suspend function, PLT stubs, path and GOT words: the shim's own
  * copies (same bytes as on the camera), so suspend_hook_install() can run.
- * The mod reads them through a profile table of the shim's (WS_HOOK_PROFILES):
- * [0] a decoy whose function hash is wrong, [1] the 8.2.5.7 profile of the
- * generated header with its addresses moved onto these copies. */
-#include "wifisync_hook_profiles.h"
+ * Two small buffers stand for libmpr.so (the capture site at
+ * SHIM_CAPTURE_OFF) and libInfraFsys.so (six entry points), and two shim
+ * files for their /usr/lib files. The mod reads all of them through a camera
+ * profile table of the shim's (WS_CAMERA_PROFILES): [0] a decoy of another
+ * build (other libraries, a wrong suspend-function hash), [1] the 8.2.5.7
+ * profile of the generated header with its addresses moved onto these copies.
+ * The trampolines are fake addresses: only the jump bytes carry them. */
+#include "wifisync_camera_profiles.h"
 static uint8_t  shim_im_fn[0x5C];
 static uint8_t  shim_open_plt[12], shim_close_plt[12];
 static char     shim_power_path[17];
 static uint32_t shim_got[2] __attribute__((aligned(4)));
-static ws_hook_profile shim_profiles[2];
+static uint8_t  shim_mpr_lib[256] __attribute__((aligned(16)));
+static uint8_t  shim_fsys_lib[256] __attribute__((aligned(16)));
+static ws_camera_profile shim_profiles[2];
 #define WS_AP_LOG_MAX   4096u
-#define WS_HOOK_PROFILES shim_profiles
-#define SHIM_8257_LOG_ID 0x866729EBu   /* hook_profiles/ilce6400-fw200-8257.json */
+#define WS_CAMERA_PROFILES shim_profiles
+#define SHIM_TRAMP          0x00C0FFE1u
+#define WS_CAPTURE_HOOK_ADDR(i) (SHIM_TRAMP + (uint32_t)(i) * 0x40u)
+#define SHIM_CAPTURE_OFF    0x40u
+#define SHIM_LIB_LEN        5000u
+#define SHIM_8257_ID        "ilce6400-fw200-8257"   /* camera_profiles/ilce6400-fw200-8257.json */
 
 #include "wifisync_mod.c"
 
@@ -150,25 +160,66 @@ static int ff_next(void *fi) {
     return 0;
 }
 
+/* The shim's /usr/lib files: SHIM_LIB_LEN bytes of a pattern of their own. */
+static char g_lib_text[2][SHIM_LIB_LEN + 1];
+static uint32_t fnv_bytes(const void *d, uint32_t n) {
+    const uint8_t *b = (const uint8_t *)d;
+    uint32_t h = 2166136261u, i;
+    for (i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
+    return h;
+}
+static void lib_files_put(void) {
+    uint32_t i;
+    for (i = 0; i < SHIM_LIB_LEN; i++) {
+        g_lib_text[0][i] = (char)('A' + i % 23u);       /* libInfraFsys.so */
+        g_lib_text[1][i] = (char)('a' + i % 19u);       /* libmpr.so */
+    }
+    shim_file_put(LIBFSYS_PATH, g_lib_text[0]);
+    shim_file_put(LIBMPR_PATH, g_lib_text[1]);
+}
+
 /* The 8.2.5.7 profile of the generated header, moved onto the shim's copies. */
 static int g_profile_8257_found;
 static void shim_profiles_set(void) {
-    uint32_t i;
+    uint32_t i, h;
     const uint32_t at[WS_HOOK_RANGES] = {
         (uint32_t)(uintptr_t)shim_im_fn, (uint32_t)(uintptr_t)shim_power_path,
         (uint32_t)(uintptr_t)shim_open_plt, (uint32_t)(uintptr_t)shim_close_plt };
+    ws_camera_profile *p = &shim_profiles[1];
     memset(shim_profiles, 0, sizeof(shim_profiles));
     g_profile_8257_found = 0;
-    for (i = 0; i < sizeof(ws_hook_profiles) / sizeof(ws_hook_profiles[0]); i++)
-        if ((ws_hook_profiles[i].id_lo | ws_hook_profiles[i].id_hi << 16) == SHIM_8257_LOG_ID) {
-            shim_profiles[1] = ws_hook_profiles[i];
+    for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++)
+        if (!strcmp(ws_camera_profiles[i].id, SHIM_8257_ID)) {
+            *p = ws_camera_profiles[i];
             g_profile_8257_found = 1;
         }
-    for (i = 0; i < WS_HOOK_RANGES; i++) shim_profiles[1].range[i].addr = at[i];
-    shim_profiles[1].open_got = (uint32_t)(uintptr_t)&shim_got[0];
-    shim_profiles[1].close_got = (uint32_t)(uintptr_t)&shim_got[1];
-    shim_profiles[0] = shim_profiles[1];
-    shim_profiles[0].range[WS_HOOK_FN].fnv_lo ^= 1u;      /* another build's function */
+    for (i = 0; i < WS_HOOK_RANGES; i++) p->suspend.range[i].addr = at[i];
+    p->suspend.open_got = (uint32_t)(uintptr_t)&shim_got[0];
+    p->suspend.close_got = (uint32_t)(uintptr_t)&shim_got[1];
+    /* Libraries: the shim files' fingerprints; entry points inside the buffers. */
+    h = fnv_bytes(g_lib_text[0], 4096u);
+    p->fsys.len = SHIM_LIB_LEN; p->fsys.fnv_lo = h & 0xFFFFu; p->fsys.fnv_hi = h >> 16;
+    h = fnv_bytes(g_lib_text[1], 4096u);
+    p->mpr.len = SHIM_LIB_LEN; p->mpr.fnv_lo = h & 0xFFFFu; p->mpr.fnv_hi = h >> 16;
+    p->capture.off = SHIM_CAPTURE_OFF;
+    for (i = 0; i < WS_FSYS_FNS; i++) {
+        p->fsys_fn[i].off = 0x10u + 0x20u * i;
+        h = fnv_bytes(shim_fsys_lib + p->fsys_fn[i].off, p->fsys_fn[i].len);
+        p->fsys_fn[i].fnv_lo = h & 0xFFFFu; p->fsys_fn[i].fnv_hi = h >> 16;
+    }
+    shim_profiles[0] = *p;
+    snprintf(shim_profiles[0].id, sizeof(shim_profiles[0].id), "decoy");
+    shim_profiles[0].fsys.len++;                                /* another build's libraries */
+    shim_profiles[0].suspend.range[WS_HOOK_FN].fnv_lo ^= 1u;    /* and another im.elf */
+}
+
+/* /proc/self/maps lines of the two libraries, at the shim's buffers. */
+static const char *lib_maps(void) {
+    static char m[160];
+    snprintf(m, sizeof(m), "%08x-%08x r-xp 00000000 00:00 0 %s\n%08x-%08x r-xp 00000000 00:00 0 %s\n",
+             (unsigned)(uintptr_t)shim_fsys_lib, (unsigned)(uintptr_t)shim_fsys_lib + 256u, LIBFSYS_PATH,
+             (unsigned)(uintptr_t)shim_mpr_lib, (unsigned)(uintptr_t)shim_mpr_lib + 256u, LIBMPR_PATH);
+    return m;
 }
 
 /* /proc/self/maps: one read-write line over the shim's im.elf copies, then `extra`. */
@@ -216,8 +267,18 @@ static void fresh(void) {
     memcpy(shim_close_plt, "\x00\xc6\x8f\xe2\x0b\xca\x8c\xe2\x80\xfc\xbc\xe5", 12);
     memcpy(shim_power_path, "/sys/power/state", 17);
     shim_got[0] = shim_got[1] = GOT_PLT0;
+    {
+        uint32_t i;
+        for (i = 0; i < sizeof(shim_fsys_lib); i++) shim_fsys_lib[i] = (uint8_t)(i * 7u + 3u);
+        for (i = 0; i < sizeof(shim_mpr_lib); i++) shim_mpr_lib[i] = (uint8_t)(i * 5u + 1u);
+        memcpy(shim_mpr_lib + SHIM_CAPTURE_OFF, ws_con_put_orig, sizeof(ws_con_put_orig));
+    }
+    lib_files_put();
     shim_profiles_set();
     shim_maps_put("");
+    /* ON's profile is chosen (fsys_resolve() ran): the 8.2.5.7 one, libmpr here. */
+    WS_STATE->cam_profile = 2u;
+    WS_STATE->mpr_base = (uint32_t)(uintptr_t)shim_mpr_lib;
 }
 
 /* ws_server set up as ON does, for the paths that need it (worker loop). */
@@ -493,7 +554,7 @@ static void t_got_readback(void) {
                               shim_got[1] == (uint32_t)(uintptr_t)im_close_hook &&
                               WS_STATE->srv.suspend_hook == 1u && shim_log_has("got_open"));
     chk("hook_profile_8257_in_generated_table", g_profile_8257_found);
-    chk("hook_profile_first_match_wins", WS_STATE->hook_profile == 2u && shim_log_has("hook_profile"));
+    chk("hook_section_of_own_profile", WS_STATE->hook_profile == 2u && shim_log_has("hook_profile"));
     {
         /* The suspend open is recognised by the profile's path address (the
          * same text elsewhere is another open). Not ready: no teardown here. */
@@ -1223,6 +1284,8 @@ static void loader_reload_keep_files(void) {
     WS_STATE->fsys.close = ff_close; WS_STATE->fsys.stat = ff_stat;
     WS_STATE->fsys.find_first = ff_first; WS_STATE->fsys.find_next = ff_next;
     WS_STATE->fsys.ready = 1;
+    WS_STATE->cam_profile = 2u;                  /* as fsys_resolve() leaves it */
+    WS_STATE->mpr_base = (uint32_t)(uintptr_t)shim_mpr_lib;
 }
 static void t_stack_reused(void) {
     char maps[96];
@@ -1274,8 +1337,11 @@ static void t_hook_unavailable(void) {
         WS_STATE->ready == 1u && WS_STATE->srv.suspend_hook == 0u && WS_STATE->srv.suspend_unavail == 1u &&
         shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0);
     chk("status_identity_set_at_on", !strcmp(WS_STATE->srv.model, "ILCE-6400") &&
-                                     !strcmp(WS_STATE->srv.firmware, "2.00") && WS_STATE->srv.build[0] == '8' &&
-                                     !strncmp(WS_STATE->srv.target, "ilce_6400", 9));
+                                     !strcmp(WS_STATE->srv.firmware, "2.00") &&
+                                     !strcmp(WS_STATE->srv.build, "8.2.5.7") &&
+                                     !strcmp(WS_STATE->srv.target, "ilce_6400_8257") &&
+                                     !strcmp(WS_STATE->srv.profile, SHIM_8257_ID) &&
+                                     WS_STATE->srv.cfg.camera_id == 0xA6E41F02u);
     /* The AP is up with our driver; the camera sleeps a minute: at wake the
      * chip is dead, our daemon gets SIGKILL, nothing is spawned, no ioctl. */
     shim_file_put("/tmp_bt/wifisync/owned", "");
@@ -1421,12 +1487,206 @@ static void t_cfg_written_whole(void) {
 /* ---- the libraries are identified before im.elf's text is read -------- */
 static void t_hook_check_after_libraries(void) {
     fresh();
-    WS_STATE->fsys.ready = 0;                    /* another build: fsys_resolve() refuses */
+    WS_STATE->fsys.ready = 0;                    /* another build: no profile has its libraries */
+    WS_STATE->cam_profile = 0;
+    shim_file_put(LIBMPR_PATH, "not this build");
     shim_im_fn[4] ^= 0xFFu;
     ws_on(1);
-    chk("on_refused_fsys_before_reading_im_elf", shim_log_has("on_refused_fsys") &&
-                                                 !shim_log_has("on_refused_hook") &&
-                                                 !shim_log_has("suspend_hook_unavailable"));
+    chk("on_refused_profile_before_reading_im_elf", shim_log_has("on_refused_profile") &&
+                                                    !shim_log_has("on_refused_hook") &&
+                                                    !shim_log_has("suspend_hook_unavailable"));
+}
+
+/* ---- camera profiles: chosen from the running libraries, checked, used -- */
+static void profile_fresh(void) {
+    fresh();
+    WS_STATE->fsys.ready = 0;                    /* ON's state: nothing chosen yet */
+    WS_STATE->fsys.open = 0; WS_STATE->fsys.read = 0; WS_STATE->fsys.close = 0;
+    WS_STATE->fsys.stat = 0; WS_STATE->fsys.find_first = 0; WS_STATE->fsys.find_next = 0;
+    WS_STATE->cam_profile = 0;
+    WS_STATE->mpr_base = 0;
+    shim_maps_put(lib_maps());
+}
+/* After fsys_resolve() chose the profile: Fsys calls go to the fake Fsys
+ * (the resolved entry points are inside the shim's data buffers). */
+static void chosen_then_fake_fsys(void) {
+    int rc = fsys_resolve();
+    if (rc != 0) printf("note: fsys_resolve %d\n", rc);
+    WS_STATE->fsys.open = ff_open;  WS_STATE->fsys.read = ff_read;
+    WS_STATE->fsys.close = ff_close; WS_STATE->fsys.stat = ff_stat;
+    WS_STATE->fsys.find_first = ff_first; WS_STATE->fsys.find_next = ff_next;
+}
+static int site_is_jump_to(uint32_t tramp) {
+    const uint8_t *b = shim_mpr_lib + SHIM_CAPTURE_OFF;
+    return !memcmp(b, ws_jump_head, 8) && b[8] == (uint8_t)tramp && b[9] == (uint8_t)(tramp >> 8) &&
+           b[10] == (uint8_t)(tramp >> 16) && b[11] == (uint8_t)(tramp >> 24);
+}
+static int site_is_orig(void) {
+    return !memcmp(shim_mpr_lib + SHIM_CAPTURE_OFF, ws_con_put_orig, sizeof(ws_con_put_orig));
+}
+static void t_camera_profiles(void) {
+    uint32_t i, k, base = (uint32_t)(uintptr_t)shim_fsys_lib;
+    int ok;
+    /* The generated table: three bodies and builds, every capture site the
+     * 12 bytes the trampolines replay, ids unique, fingerprints distinct. */
+    ok = WS_CAMERA_PROFILE_COUNT == 3u;
+    for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
+        const ws_camera_profile *c = &ws_camera_profiles[i];
+        uint32_t h = fnv_bytes(ws_con_put_orig, sizeof(ws_con_put_orig));
+        ok = ok && c->capture.len == 12u && !(c->capture.off & 3u) &&
+             c->capture.fnv_lo == (h & 0xFFFFu) && c->capture.fnv_hi == (h >> 16);
+        for (k = 0; k < i; k++)
+            ok = ok && strcmp(c->id, ws_camera_profiles[k].id) &&
+                 (c->mpr.len != ws_camera_profiles[k].mpr.len || c->fsys.len != ws_camera_profiles[k].fsys.len ||
+                  c->mpr.fnv_lo != ws_camera_profiles[k].mpr.fnv_lo || c->fsys.fnv_lo != ws_camera_profiles[k].fsys.fnv_lo);
+    }
+    chk("profile_table_three_builds_one_trampoline_shape", ok && g_profile_8257_found);
+    chk("profile_ids_of_the_three_builds",
+        !strcmp(ws_camera_profiles[0].id, "ilce6400-fw200-8257") &&
+        !strcmp(ws_camera_profiles[1].id, "ilce6400-fw200-8260") &&
+        !strcmp(ws_camera_profiles[2].id, "ilce6400a-fw101-8276") &&
+        ws_camera_profiles[0].has_suspend == 1u && ws_camera_profiles[1].has_suspend == 0u &&
+        ws_camera_profiles[2].has_suspend == 1u);
+    /* The camera_id each single-build package derived: 0xA64 | libInfraFsys FNV. */
+    chk("profile_camera_ids_as_before",
+        (ws_camera_profiles[0].camera_id_lo | ws_camera_profiles[0].camera_id_hi << 16) == 0xA6E41F02u &&
+        (ws_camera_profiles[1].camera_id_lo | ws_camera_profiles[1].camera_id_hi << 16) == 0xA6C5B626u &&
+        (ws_camera_profiles[2].camera_id_lo | ws_camera_profiles[2].camera_id_hi << 16) == 0xA6FB59F6u);
+    chk("profile_pick_by_fingerprint",
+        camera_profile_pick(411548u, 0x61E41F02u, 12740352u, 0x7A4ED0D1u) == 0u /* the shim's table */ &&
+        camera_profile_pick(SHIM_LIB_LEN, fnv_bytes(g_lib_text[0], 4096u),
+                            SHIM_LIB_LEN, fnv_bytes(g_lib_text[1], 4096u)) == 2u &&
+        camera_profile_pick(SHIM_LIB_LEN, fnv_bytes(g_lib_text[0], 4096u),
+                            SHIM_LIB_LEN, fnv_bytes(g_lib_text[1], 4096u) ^ 1u) == 0u);
+
+    /* Selection at ON: the decoy has other libraries, the 8.2.5.7 one is used. */
+    profile_fresh();
+    chk("profile_chosen_from_running_libraries",
+        fsys_resolve() == 0 && WS_STATE->cam_profile == 2u && shim_log_has("camera_profile") &&
+        WS_STATE->fsys.ready == 1u && WS_STATE->mpr_base == (uint32_t)(uintptr_t)shim_mpr_lib &&
+        (uint32_t)(uintptr_t)WS_STATE->fsys.open == ((base + shim_profiles[1].fsys_fn[WS_FSYS_OPEN].off) | 1u) &&
+        (uint32_t)(uintptr_t)WS_STATE->fsys.find_next ==
+            ((base + shim_profiles[1].fsys_fn[WS_FSYS_FINDNEXT].off) | 1u));
+    profile_fresh();
+    shim_profiles[0].fsys = shim_profiles[1].fsys;        /* both match: the first wins */
+    shim_profiles[0].fsys_fn[0].fnv_lo ^= 1u;             /* and its checks fail: no second try */
+    chk("profile_first_match_wins_and_is_checked",
+        fsys_resolve() == -1 && WS_STATE->cam_profile == 1u && shim_log_has("fsys_prologue_refused") &&
+        WS_STATE->fsys.ready == 0u && WS_STATE->fsys.open == 0);
+
+    /* No profile: refused, the body's fingerprint logged, nothing touched. */
+    profile_fresh();
+    shim_file_put(LIBMPR_PATH, "an unknown libmpr.so");
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("profile_none_refuses_on", shim_log_has("camera_profile_none") && shim_log_has("lib_mpr_len") &&
+                                   shim_log_has("lib_mpr_fnv") && shim_log_has("lib_fsys_fnv") &&
+                                   shim_log_has("on_refused_profile") && !shim_log_has("mod_active") &&
+                                   WS_STATE->cam_profile == 0u && WS_STATE->ready == 0u &&
+                                   shim_called(281) == 0 && g_sh.nchildren == 0u && site_is_orig() &&
+                                   shim_called(125) == 0 && shim_got[0] == GOT_PLT0);
+    ws_on(0);
+    chk("profile_none_off_writes_nothing", site_is_orig() && shim_called(125) == 0 && shim_log_has("mod_off"));
+
+    /* An Fsys entry or the capture site not as the profile says: refused. */
+    profile_fresh();
+    shim_fsys_lib[shim_profiles[1].fsys_fn[WS_FSYS_STAT].off + 1u] ^= 0x10u;
+    chk("profile_fsys_entry_differs_refused", fsys_resolve() == -1 && shim_log_has("fsys_prologue_refused") &&
+                                              WS_STATE->fsys.stat == 0 && WS_STATE->mpr_base == 0u);
+    profile_fresh();
+    shim_mpr_lib[SHIM_CAPTURE_OFF + 3u] ^= 0x01u;         /* another patch, or another build's code */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("profile_capture_site_differs_refused", shim_log_has("mpr_hook_refused") && shim_log_has("on_refused_fsys") &&
+                                                !shim_log_has("mod_active") && shim_called(125) == 0 &&
+                                                shim_called(281) == 0);
+
+    /* The capture hook: written at ON (RWX page, every CPU flushed, read back),
+     * the original bytes back at OFF. */
+    profile_fresh();
+    chosen_then_fake_fsys();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    {
+        int mp = call_index(125, 0);
+        chk("capture_hook_written_at_on",
+            shim_log_has("mod_active") && WS_STATE->capture_hook == 1u && shim_log_has("capture_hook") &&
+            site_is_jump_to(WS_CAPTURE_HOOK_ADDR(1u)) && mp >= 0 &&
+            (uint32_t)g_sh.calls[mp].a == (((uint32_t)(uintptr_t)shim_mpr_lib + SHIM_CAPTURE_OFF) & ~0xFFFu) &&
+            g_sh.calls[mp].c == 7 && shim_called(0x0F0002) == 4 && shim_called(241) == 5);
+    }
+    chk("capture_hook_before_the_ap", call_index(125, 0) < call_index(2, 0));
+    chk("status_profile_after_selection", !strcmp(WS_STATE->srv.profile, SHIM_8257_ID) &&
+                                          !strcmp(WS_STATE->srv.target, "ilce_6400_8257"));
+    g_sh.next_child.polls_to_exit = 1;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+    ws_on(0);
+    chk("capture_hook_removed_at_off", site_is_orig() && WS_STATE->capture_hook == 0u &&
+                                       shim_log_has("capture_hook_removed") && shim_log_has("mod_off"));
+
+    /* Our jump still there from an ON whose OFF did not run (the loader zeroed
+     * the state): taken back as ours, removed at OFF. */
+    profile_fresh();
+    memcpy(shim_mpr_lib + SHIM_CAPTURE_OFF, ws_jump_head, 8);
+    for (i = 0; i < 4u; i++) shim_mpr_lib[SHIM_CAPTURE_OFF + 8u + i] = (uint8_t)(WS_CAPTURE_HOOK_ADDR(1u) >> (i * 8u));
+    chosen_then_fake_fsys();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("capture_hook_ours_taken_back", shim_log_has("mpr_hook_installed") && shim_log_has("mod_active") &&
+                                        WS_STATE->capture_hook == 1u && shim_called(125) == 0);
+    g_sh.next_child.polls_to_exit = 1;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+    ws_on(0);
+    chk("capture_hook_ours_removed_at_off", site_is_orig());
+
+    /* A jump to another trampoline (another copy of the mod): not ours. */
+    profile_fresh();
+    memcpy(shim_mpr_lib + SHIM_CAPTURE_OFF, ws_jump_head, 8);
+    chk("capture_site_other_jump_refused", fsys_resolve() == -1 && shim_log_has("mpr_hook_refused"));
+
+    /* mprotect refused: nothing written, ON refused. */
+    profile_fresh();
+    chosen_then_fake_fsys();
+    g_sh.mprotect_rc = -13;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("capture_hook_mprotect_refused", shim_log_has("capture_hook_refused") &&
+                                         shim_log_has("on_refused_capture_hook") && site_is_orig() &&
+                                         !shim_log_has("mod_active") && shim_called(281) == 0);
+
+    /* Changed under us between ON and OFF: OFF leaves it alone. */
+    profile_fresh();
+    chosen_then_fake_fsys();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    shim_mpr_lib[SHIM_CAPTURE_OFF + 9u] ^= 0x40u;
+    {
+        uint8_t now[12];
+        memcpy(now, shim_mpr_lib + SHIM_CAPTURE_OFF, 12);
+        g_sh.next_child.polls_to_exit = 1;
+        snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+        ws_on(0);
+        chk("capture_hook_not_ours_left_at_off", shim_log_has("capture_hook_lost") &&
+                                                 !memcmp(now, shim_mpr_lib + SHIM_CAPTURE_OFF, 12));
+    }
+
+    /* The suspend hook: this profile's im.elf section first, then the others. */
+    fresh();
+    shim_profiles[0].suspend.range[WS_HOOK_FN].fnv_lo ^= 1u;  /* the decoy's section matches too */
+    WS_STATE->cam_profile = 1u;
+    chk("hook_section_own_profile_first", suspend_hook_check() == 0u && WS_STATE->hook_profile == 1u);
+    fresh();
+    WS_STATE->cam_profile = 1u;                                 /* the decoy's section is wrong */
+    chk("hook_section_other_profiles_next", suspend_hook_check() == 0u && WS_STATE->hook_profile == 2u);
+    fresh();
+    shim_profiles[1].has_suspend = 0u;                          /* no section matches here */
+    chk("hook_section_none", suspend_hook_check() == 1u && WS_STATE->hook_profile == 0u);
 }
 
 int shim_run_all(void) {
@@ -1467,6 +1727,7 @@ int shim_run_all(void) {
     t_ap_logs_capped();
     t_cfg_written_whole();
     t_hook_check_after_libraries();
+    t_camera_profiles();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }

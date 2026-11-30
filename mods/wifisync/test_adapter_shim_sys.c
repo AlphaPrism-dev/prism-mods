@@ -306,6 +306,15 @@ int ws_shim_svc(int n, int a, int b, int c, int d, int e, int f) {
         p->revents = p->events;
         return 1;
     }
+    case 125:   /* mprotect: the capture hook makes libmpr's page RWX */
+        return g_sh.mprotect_rc;
+    case 241:   /* sched_setaffinity (the flush on each CPU) */
+        return 0;
+    case 242:   /* sched_getaffinity */
+        *(uint32_t *)P(c) = 0xFu;
+        return 4;
+    case 0x0F0002:  /* ARM cacheflush */
+        return 0;
     case 192: { /* mmap2 */
         g_sh.mmap_prot = c;
         return (int)(uint32_t)(uintptr_t)g_sh.mmap_area;
