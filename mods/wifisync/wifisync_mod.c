@@ -1052,9 +1052,13 @@ static int platform_set_power(void *ctx, uint32_t state) {
 
 /* ---------------------------------------------------------------- server */
 
+/* OFF, or the camera is suspending (until the worker has handled the wake):
+ * a long poll, a transfer or a scan ends at once, so the worker stops reading
+ * the card while the camera goes to sleep and is back in its loop for the wake
+ * instead of sitting out a 20 s /events poll on a link that is gone. */
 static int platform_should_stop(void *ctx) {
     (void)ctx;
-    return (WS_STATE->stop_flag || !WS_STATE->session) ? 1 : 0;
+    return (WS_STATE->stop_flag || !WS_STATE->session || WS_STATE->srv.suspending) ? 1 : 0;
 }
 
 static int is_ascii_digit(char c) { return c >= '0' && c <= '9'; }

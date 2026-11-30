@@ -374,6 +374,9 @@ it never keeps the camera awake.
 * Closing it means Linux has resumed: the worker cold-starts the AP (WL_REG_ON
   pulse, `ap.sh up`), counted as a recovery (`wake 1`). If our modules were
   still loaded across the suspend, the chip counts as dead instead (`wake 2`).
+  From the teardown until that wake is handled, a running request (a
+  `/events` long poll, a download, a scan) ends as at OFF, so the cold start
+  is not held back by a request on a link that is gone.
   Each wake carries the number of the suspend it ends: one the worker has not
   handled when im.elf begins the next suspend is dropped, and one it is
   handling at that moment starts nothing (`wake_superseded`), so a cold start
