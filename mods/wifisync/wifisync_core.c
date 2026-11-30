@@ -1071,6 +1071,8 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->scan_end);
     buf_puts(w, ",\"listed_hi\":");
     buf_putu(w, s->present_hi);
+    buf_puts(w, ",\"listing_abandoned\":");    /* additive: listings cut short this ON */
+    buf_putu(w, s->listing_abandoned);
     buf_puts(w, ",\"files_served\":");
     buf_putu(w, s->files_served);
     buf_puts(w, ",\"errors\":");

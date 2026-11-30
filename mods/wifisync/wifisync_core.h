@@ -219,6 +219,7 @@ typedef struct ws_server {
     uint32_t    sweep_floor;         /* acked_index when this ON's first sweep began: acks
                                       * during the sweep do not raise it (the delivered
                                       * bitmap already names what they acknowledged) */
+    uint32_t    listing_abandoned;   /* card listings abandoned or cut short this ON */
     uint32_t    previews_served;
     uint8_t     delivered[WS_DELIVERED_BYTES];  /* stems acknowledged this camera session */
     uint32_t    pace_ms;             /* clock at the last pause of a long file loop */

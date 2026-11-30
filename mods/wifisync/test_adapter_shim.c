@@ -732,6 +732,49 @@ static void t_listings(void) {
         discover_dcim_dir(&cfg, &max_idx, g_sh.now_ms + 3000u) == 1 && g_ff_nexts <= 3001u);
 }
 
+/* ---- a cut listing is counted, said in GET /log, and tried again ------- */
+static int ring_has(const char *msg) {
+    uint32_t i;
+    for (i = 0; i < WS_LOG_LINES; i++)
+        if (!strcmp(WS_STATE->srv.log_ring[i].msg, msg)) return 1;
+    return 0;
+}
+static void t_listing_retries(void) {
+    ws_config cfg;
+    uint32_t max_idx = 77u;
+    /* A listing that reaches its step cap is not a whole one. */
+    fresh();
+    cfg_defaults(&cfg);
+    g_ff_entries = 13000;
+    chk("listing_capped_is_abandoned", discover_dcim_dir(&cfg, &max_idx, g_sh.now_ms + 3000u) == 1 &&
+                                       max_idx == 0u);
+    /* Default mode: ON's listing cut by its 3 s bound; ws_init then resets
+     * the log ring, so the line is pushed after it. */
+    fresh();
+    g_ff_entries = 12000;
+    g_ff_next_ms = 1;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("on_listing_cut_in_log_and_status", ring_has("dcim_listing_abandoned") &&
+                                            WS_STATE->srv.listing_abandoned == 1u && shim_log_has("mod_active"));
+    /* Folder mode: ON's listing cut (5 s for 100 entries); the worker lists
+     * again with its own budget and sweeps what it found. */
+    fresh();
+    server_up();
+    g_ff_entries = 100;
+    g_ff_next_ms = 50;
+    plan_folder();
+    chk("folder_listing_cut_at_on", WS_STATE->srv.listing_abandoned == 1u && WS_STATE->srv.present_hi == 0u &&
+                                    WS_STATE->relist_left == 3u);
+    WS_STATE->srv.next_index = 1234u;            /* the blind sweep went on meanwhile */
+    WS_STATE->srv.last_scan_ms = g_sh.now_ms;    /* no card scan in this pass */
+    maintenance();
+    chk("worker_lists_the_folder_again", WS_STATE->relist_left == 0u && WS_STATE->srv.present_hi == 100u &&
+                                         WS_STATE->srv.next_index == 0u && WS_STATE->srv.cfg.first_index == 1u &&
+                                         WS_STATE->srv.listing_abandoned == 1u && shim_log_has("folder_files"));
+}
+
 /* ---- without the hook: OFF after a possible sleep, no deep standby ------ */
 static void degraded_on(void) {
     fresh();
@@ -985,6 +1028,7 @@ int shim_run_all(void) {
     t_cfg_keeps_folder_mode();
     t_zeroed_without_restore();
     t_listings();
+    t_listing_retries();
     t_off_without_hook();
     t_stack_reused();
     t_hook_unavailable();
