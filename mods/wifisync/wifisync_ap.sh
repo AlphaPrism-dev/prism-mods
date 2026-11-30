@@ -65,14 +65,19 @@ wlan_present() { [ -d /sys/class/net/$IFACE ]; }
 ap_completed() {
   wpa_cli -p "$DIR/ctrl" -i "$IFACE" status 2>/dev/null | grep -q 'wpa_state=COMPLETED'
 }
-# Our modules only (owned), no ifconfig, no wl: safe to call on a dead chip.
+# Our modules only (owned), no ifconfig, no wl. `owned` goes with them only:
+# after a failed rmmod the driver still loaded is ours, not Sony's.
 unload_mods() {
   if [ -f "$DIR/owned" ]; then
     for m in bcmdhd mmcioWrapper mmc_core cfg80211 compat wlanIrq; do
       loaded "$m" && rmmod "$m" 2>>"$LOG" || true
     done
+    if loaded bcmdhd || loaded mmcioWrapper; then
+      say rmmod_failed
+    else
+      rm -f "$DIR/owned"
+    fi
   fi
-  rm -f "$DIR/owned"
   echo 'state=OFF' > "$STATE" 2>/dev/null
 }
 down() {

@@ -347,6 +347,11 @@ and a reboot). So the mod never issues an ioctl to a chip that may be dead:
   what blocks is the driver's own lock, which a pulse cannot release.
 * OFF first waits up to 3 s for the group of a call it just cut, so its
   `ap.sh down` is not refused (`off_busy` when one is still alive).
+* `ap.sh` removes `/tmp_bt/wifisync/owned` only once our modules are gone;
+  after a failed `rmmod` (`rmmod_failed` in `ap.log`) the driver still
+  loaded stays ours, so it is never mistaken for Sony's Wi-Fi (`up` would
+  refuse with 3 until a restart), and a wake with it loaded counts as a dead
+  chip.
 * OFF on a dead chip sends the SIGKILLs only. ON is refused while
   `chip_dead` exists and the modules are still loaded (`on_refused_chip_dead`,
   then `restart_camera 3`): restart the camera to get Wi-Fi back.
