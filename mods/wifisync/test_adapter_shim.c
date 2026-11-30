@@ -77,6 +77,7 @@ static void fresh(void) {
     WS_STATE->fsys.find_next = ff_next;
     WS_STATE->fsys.ready = 1;
     WS_STATE->listen_fd = -1;
+    WS_STATE->session = 1;                       /* as ON sets it once it may run */
     memcpy(shim_im_fn, k_im_fn, sizeof(shim_im_fn));
     memcpy(shim_open_plt, "\x00\xc6\x8f\xe2\x0b\xca\x8c\xe2\xac\xfd\xbc\xe5", 12);
     memcpy(shim_close_plt, "\x00\xc6\x8f\xe2\x0b\xca\x8c\xe2\x80\xfc\xbc\xe5", 12);
@@ -226,6 +227,140 @@ static void t_on_worker_alive(void) {
                                              WS_STATE->worker_running == 1u);
 }
 
+/* ---- ON refused because Sony's own Wi-Fi holds the chip: no `down` ---- */
+static void on_with_up_rc(int rc) {
+    fresh();
+    shim_file_put("/proc/modules", "bcmdhd 1 0 - Live 0x0\n");
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    g_sh.next_child.rc = rc;
+    ws_on(1);
+}
+static void t_on_refused_sony(void) {
+    on_with_up_rc(3);
+    chk("on_refused_sony_busy_no_down", shim_log_has("on_refused_ap") && shim_log_has("ap_call_up") &&
+                                        !shim_log_has("ap_call_down") && g_sh.nchildren == 1u);
+    on_with_up_rc(1);
+    chk("on_refused_own_failure_downs", shim_log_has("on_refused_ap") && shim_log_has("ap_call_down"));
+}
+
+/* ---- the suspend hook: GOT words read back after the install ---------- */
+static uint32_t g_linker_word;
+static void linker_resolves_open(void) {
+    if (g_sh.dmbs == 2u) shim_got[0] = g_linker_word;   /* between the store and the read-back */
+}
+static void t_got_readback(void) {
+    fresh();
+    WS_STATE->ready = 1;
+    suspend_hook_install();
+    chk("got_hook_installed", shim_got[0] == (uint32_t)(uintptr_t)im_open_hook &&
+                              shim_got[1] == (uint32_t)(uintptr_t)im_close_hook &&
+                              WS_STATE->srv.suspend_hook == 1u && shim_log_has("got_open"));
+    suspend_hook_remove();
+    chk("got_hook_removed", shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0);
+    fresh();
+    WS_STATE->ready = 1;
+    g_linker_word = 0x40123457u;                       /* libc's open, resolved by im.elf */
+    g_sh.on_dmb = linker_resolves_open;
+    suspend_hook_install();
+    chk("got_overwritten_hook_not_claimed", WS_STATE->srv.suspend_hook == 0u &&
+                                            shim_log_has("suspend_hook_refused") &&
+                                            shim_got[0] == g_linker_word && shim_got[1] == GOT_PLT0);
+}
+
+/* ---- ON refused while a call of ours from before OFF is alive ---------- */
+static void t_on_pending(void) {
+    fresh();
+    shim_file_put("/tmp_bt/wifisync/pending", "4242\n");
+    g_sh.group_alive[0] = 4242;
+    ws_on(1);
+    chk("on_refused_pending_group_alive", shim_log_has("on_refused_pending") && shim_called(281) == 0 &&
+                                          shim_file_get("/tmp_bt/wifisync/pending") != 0);
+    fresh();
+    shim_file_put("/tmp_bt/wifisync/pending", "4242\n");
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;           /* ap.sh up succeeds */
+    ws_on(1);
+    chk("on_pending_gone_starts", !shim_log_has("on_refused_pending") && shim_called(281) == 1 &&
+                                 shim_file_get("/tmp_bt/wifisync/pending") == 0);
+}
+
+/* ---- the loader zeroed worker_running: ON asks the worker's file -------- */
+static void t_on_worker_file(void) {
+    fresh();
+    shim_file_put("/tmp_bt/wifisync/worker", "2000\n");
+    shim_file_put("/proc/self/task/2000/comm", "wifisync\n");
+    ws_on(1);
+    chk("on_refused_worker_from_file", shim_log_has("on_refused_worker") && shim_called(281) == 0);
+    fresh();
+    shim_file_put("/tmp_bt/wifisync/worker", "2000\n");
+    shim_file_put("/proc/self/task/2000/comm", "im.elf\n");    /* tid reused by im.elf */
+    ws_on(1);
+    chk("on_worker_file_stale_removed", !shim_log_has("on_refused_worker") &&
+                                        shim_file_get("/tmp_bt/wifisync/worker") == 0);
+}
+
+/* ---- zeroed state (session 0) stops the worker and the long loops ------- */
+static void t_session(void) {
+    fresh();
+    chk("session_set_runs", platform_should_stop(0) == 0);
+    WS_STATE->session = 0;
+    chk("session_zeroed_stops", platform_should_stop(0) == 1);
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    WS_STATE->session = 0;                       /* the loader zeroed it under this worker */
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    ws_worker();
+    chk("session_zeroed_worker_leaves_at_once", g_sh.polls == 0u && shim_called_with(6, 50) &&
+                                                shim_file_get("/tmp_bt/wifisync/worker") == 0);
+}
+
+/* ---- sockets: never blocked past one 200 ms slice when OFF comes -------- */
+static void stop_after_3_polls(void) {
+    if (g_sh.polls >= 3u) WS_STATE->stop_flag = 1;
+}
+static void t_sock_stop(void) {
+    fresh();
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_sh.on_poll = stop_after_3_polls;
+    chk("sock_send_stops_at_off", sock_send((void *)(uintptr_t)7u, "abc", 3u) == -1 && g_sh.sends == 0u &&
+                                  g_sh.polls == 3u);
+    fresh();
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    chk("sock_recv_gives_up_after_5s", sock_recv((void *)(uintptr_t)7u, g_sh.recv_data, 8u) == -1 &&
+                                       g_sh.recvs == 0u && g_sh.now_ms - 100000u >= 5000u &&
+                                       g_sh.now_ms - 100000u <= 5400u);
+    fresh();
+    chk("sock_send_does_not_block", sock_send((void *)(uintptr_t)7u, "abc", 3u) == 0 &&
+                                    (g_sh.send_flags & 0x40) && (g_sh.send_flags & 0x4000));
+}
+
+/* ---- state files: whole or not at all, one temporary per thread -------- */
+static void t_state_atomic(void) {
+    fresh();
+    server_up();
+    WS_STATE->worker_tid = 2000;
+    g_sh.tid = 1000;                             /* the menu thread (OFF) */
+    save_state(7, 3);
+    chk("state_saved_by_rename_menu", shim_file_get("/tmp_bt/wifisync/state.txt") != 0 &&
+                                      shim_file_get("/tmp_bt/wifisync/state.txt.m") == 0 &&
+                                      shim_file_get("/tmp_bt/wifisync/delivered.bin") != 0 &&
+                                      shim_called(38) == 2);
+    g_sh.tid = 2000;                             /* the worker */
+    save_state(8, 3);
+    chk("state_saved_by_rename_worker", shim_file_get("/tmp_bt/wifisync/state.txt.w") == 0 &&
+                                        !strncmp(shim_file_get("/tmp_bt/wifisync/state.txt")->data, "ack=8\n", 6) &&
+                                        shim_called(38) == 4);
+}
+
+/* ---- the worker stack is not executable ------------------------------- */
+static void t_stack_prot(void) {
+    fresh();
+    (void)ml_mmap(64u * 1024u);
+    chk("worker_stack_rw_not_rwx", g_sh.mmap_prot == 3);
+}
+
 int shim_run_all(void) {
     t_run_ap();
     t_sock_send();
@@ -233,6 +368,14 @@ int shim_run_all(void) {
     t_off_wait();
     t_health();
     t_on_worker_alive();
+    t_on_refused_sony();
+    t_got_readback();
+    t_on_pending();
+    t_on_worker_file();
+    t_session();
+    t_sock_stop();
+    t_state_atomic();
+    t_stack_prot();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }
