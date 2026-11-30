@@ -341,6 +341,37 @@ and a reboot). So the mod never issues an ioctl to a chip that may be dead:
 * OFF on a dead chip sends the SIGKILLs and leaves one background unload.
   ON is refused while `chip_dead` exists and the modules are still loaded.
 
+### Camera suspend
+
+WiFiSync stops when the camera goes to sleep and comes back when it wakes;
+it never keeps the camera awake.
+
+* im.elf writes `mem` or `warm` to `/sys/power/state` when upm allows the
+  suspend (message `0x0092014F`, after every component has deactivated). On
+  the ILCE-6400 2.00 (8.2.5.7) im.elf this is function `0x93D8`, called from
+  the `0x0092014F` handler at `0x9C48`: it opens the file through `open@plt`,
+  writes, then `close@plt`. The write returns once Linux has resumed. This is
+  the chain of [E0799](../../docs/evidence/0799-ilce-7m3-avcam-suspend-ter-tsk-stall-and-power-lever-chain.md)
+  (ILCE-7M3 4.04), checked on this im.elf.
+* At ON the mod checks that function, both PLT stubs and the path string
+  byte for byte, then points im.elf's two GOT words for `open` (`0x14C20`)
+  and `close` (`0x14CAC`) at its own functions; OFF puts them back. The
+  hooks do not chain to libc: they are raw `open`/`close` syscalls (im.elf's
+  own code never reads errno). Any mismatch logs `suspend_hook_refused` and
+  leaves only the dead-chip handling above.
+* Opening `/sys/power/state` first runs the pre-suspend teardown on im.elf's
+  thread, bounded: the worker is told to stop and start nothing (its running
+  `ap.sh` call is cut), up to 1.5 s to let it finish, SIGKILL to
+  wpa_supplicant and dhcpd, `ap.sh suspend` (`ifconfig wlan0 down` and rmmod
+  while the chip still answers, capped at 4 s), then WL_REG_ON low. On a
+  chip already dead only the SIGKILLs run. Logged as `presuspend` and
+  `presuspend_rc`.
+* Closing it means Linux has resumed: the worker cold-starts the AP (WL_REG_ON
+  pulse, `ap.sh up`), counted as a recovery (`wake 1`). If our modules were
+  still loaded across the suspend, the chip counts as dead instead (`wake 2`).
+* Without the hook, a wake is seen from the boot clock running ahead of the
+  monotonic one and handled the same way.
+
 ## Tests and receipts
 
 ```bash

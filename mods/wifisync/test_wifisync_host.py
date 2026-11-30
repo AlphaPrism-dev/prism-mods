@@ -166,7 +166,8 @@ def main() -> int:
         check("status_ap_recovery_fields",
               st.get("ap_recoveries") == 0 and st.get("last_recover_rc") == 0, repr(st))
         check("status_dead_chip_fields",
-              all(st.get(k) == 0 for k in ("chip_dead", "unload_stuck", "wakes")), repr(st))
+              all(st.get(k) == 0 for k in ("chip_dead", "unload_stuck", "wakes", "suspend_hook",
+                                           "presuspends", "last_presuspend_rc")), repr(st))
 
         # --- full download with independent hash -------------------------
         info = client.download(1, out / "DSC00001.JPG")

@@ -377,6 +377,10 @@ struct ws_mod_state {
     uint32_t   worker_tid;
     uint32_t   kmsg_seen;           /* newest kernel SDIO failure stamp already handled */
     volatile uint32_t ap_busy;      /* an ap.sh call is being waited for */
+    volatile uint32_t resumed;      /* im.elf closed /sys/power/state: the suspend is over */
+    volatile uint32_t susp_fd;      /* fd + 1 of im.elf's open /sys/power/state, 0 none */
+    uint32_t   got_open_orig;       /* im.elf GOT words before our interposition */
+    uint32_t   got_close_orig;
 };
 
 #define WS_STATE ((struct ws_mod_state *)__smod_bss)
@@ -734,7 +738,8 @@ static void ap_rc_path(char *out, uint32_t cap, const char *action) {
  * thread (ON/OFF themselves) never does. */
 static int child_stop(void *ctx) {
     (void)ctx;
-    return WS_STATE->stop_flag && sc3(224 /*SYS_gettid*/, 0, 0, 0) == (int)WS_STATE->worker_tid;
+    return (WS_STATE->stop_flag || WS_STATE->srv.suspending) &&
+           sc3(224 /*SYS_gettid*/, 0, 0, 0) == (int)WS_STATE->worker_tid;
 }
 
 /* The wrapper writes "<rc>\n" with a shell builtin; only a complete line counts. */
@@ -934,11 +939,13 @@ static void wlan_ops(ws_wlan_ops *o) {
     o->group_alive = group_alive_cb;
 }
 
-/* Kernel ms of the newest "mmcio_... failed" line in the last 4 KiB of the
- * kernel log (syslog READ_ALL copies without consuming); 0 when none or
- * when the log cannot be read. No fork. */
-static uint32_t kmsg_sdio_fail_ms(void) {
-    char buf[4096];
+/* Kernel ms of the newest "mmcio_... failed" line in the last 1 KiB of the
+ * kernel log (syslog READ_ALL copies the newest records without consuming;
+ * a storm line is about 55 bytes); 0 when none or when the log cannot be
+ * read. No fork. Not inlined: it also runs on the camera's menu thread and on
+ * im.elf's suspend path, so its buffer stays off their frames. */
+static __attribute__((noinline)) uint32_t kmsg_sdio_fail_ms(void) {
+    char buf[1024];
     int n = sc3(SYS_syslog, 3 /*SYSLOG_ACTION_READ_ALL*/, (int)buf, (int)sizeof(buf));
     return n > 0 ? ws_kmsg_sdio_fail_ms(buf, (uint32_t)n) : 0u;
 }
@@ -1011,7 +1018,8 @@ static int platform_set_power(void *ctx, uint32_t state) {
         if (!WS_STATE->srv.chip_dead || dead_chip_step()) (void)gpio_power_off_safe();
         return 0;
     }
-    if (WS_STATE->srv.chip_dead) return 0;     /* the dead-chip pass owns the AP */
+    /* The dead-chip pass owns the AP; while suspending nothing may start. */
+    if (WS_STATE->srv.chip_dead || WS_STATE->srv.suspending) return 0;
     if (state == WS_POWER_STANDBY) {
         if (WS_STATE->ap_up) (void)run_ap("standby");
         return 0;
@@ -1483,6 +1491,123 @@ static void ap_recover(void) {
     platform_log("ap_recover", (uint32_t)rc);
 }
 
+/* ---- camera suspend: im.elf's /sys/power/state, interposed ----------------
+ * ILCE-6400 2.00 (8.2.5.7) im.elf, non-PIE at 0x8000: the 0x0092014F handler
+ * (0x9C48) calls 0x93D8, which opens "/sys/power/state" (0xBF5E) through
+ * open@plt and writes "warm" (mode 0x27) or "mem", then close@plt. The write
+ * returns once Linux has resumed. Same chain as E0799 (ILCE-7M3 4.04). Only
+ * these two im.elf GOT words change, in RAM; OFF puts them back. The hooks do
+ * not chain to libc: open and close are raw syscalls (im.elf's own code never
+ * reads errno: no __errno_location import). */
+#define IM_SUSPEND_FN    0x000093D8u
+#define IM_SUSPEND_PATH  0x0000BF5Eu
+#define IM_OPEN_PLT      0x00008E6Cu
+#define IM_CLOSE_PLT     0x00009024u
+#define IM_OPEN_GOT      0x00014C20u
+#define IM_CLOSE_GOT     0x00014CACu
+
+static void presuspend(void);
+
+__attribute__((used)) static int im_open_hook(const char *path, int flags, int mode) {
+    int susp = path == (const char *)IM_SUSPEND_PATH;
+    int fd;
+    if (susp) presuspend();             /* before the write: the chip is still alive */
+    fd = sc3(SYS_open, (int)path, flags, mode);
+    if (fd < 0) {
+        if (susp) WS_STATE->resumed = 1;   /* no suspend after all */
+        return -1;
+    }
+    if (susp) WS_STATE->susp_fd = (uint32_t)fd + 1u;
+    return fd;
+}
+
+__attribute__((used)) static int im_close_hook(int fd) {
+    uint32_t s = WS_STATE->susp_fd;
+    if (s && (uint32_t)fd + 1u == s) {   /* the write returned: Linux has resumed */
+        WS_STATE->susp_fd = 0;
+        WS_STATE->resumed = 1;
+    }
+    return sc3(SYS_close, fd, 0, 0) < 0 ? -1 : 0;
+}
+
+static void suspend_hook_install(void) {
+    volatile uint32_t *go = (volatile uint32_t *)IM_OPEN_GOT;
+    volatile uint32_t *gc = (volatile uint32_t *)IM_CLOSE_GOT;
+    uint32_t ho = (uint32_t)im_open_hook, hc = (uint32_t)im_close_hook;
+    if (!same_code(IM_SUSPEND_FN,
+                   "\xb0\xb5\x41\xf2\x01\x01\x00\xaf\x05\x46\x11\x48\xff\xf7\x42\xed"
+                   "\x04\x1e\x19\xdb\x01\x2d\x05\xd1\x01\xf0\xdc\xfa\x20\x46\x0d\x49"
+                   "\x04\x22\x0a\xe0\x01\xf0\xf4\xfa\x10\xb1\x01\xf0\xd3\xfa\x06\xe0"
+                   "\x01\xf0\xd0\xfa\x08\x49\x20\x46\x03\x22\xff\xf7\xbe\xed\x20\x46"
+                   "\xff\xf7\x04\xee\x00\x20\xb0\xbd\x4f\xf0\xff\x30\xb0\xbd\x00\xbf"
+                   "\x5e\xbf\x00\x00\x6f\xbf\x00\x00\x74\xbf\x00\x00", 0x5Cu) ||
+        !same_code(IM_OPEN_PLT, "\x00\xc6\x8f\xe2\x0b\xca\x8c\xe2\xac\xfd\xbc\xe5", 12u) ||
+        !same_code(IM_CLOSE_PLT, "\x00\xc6\x8f\xe2\x0b\xca\x8c\xe2\x80\xfc\xbc\xe5", 12u) ||
+        !same_code(IM_SUSPEND_PATH, "/sys/power/state", 17u)) {
+        platform_log("suspend_hook_refused", 1);
+        return;
+    }
+    if (*go == ho && *gc == hc) {           /* still ours from an ON without OFF */
+        WS_STATE->srv.suspend_hook = 1;
+        platform_log("suspend_hook", 2);
+        return;
+    }
+    if (*go == ho || *gc == hc) {
+        platform_log("suspend_hook_refused", 2);
+        return;
+    }
+    WS_STATE->got_open_orig = *go;
+    WS_STATE->got_close_orig = *gc;
+    WS_STATE->susp_fd = 0;
+    WS_STATE->resumed = 0;
+    *gc = hc;                               /* close first: it only acts once open has */
+    __asm__ volatile("dmb" ::: "memory");
+    *go = ho;
+    __asm__ volatile("dmb" ::: "memory");
+    WS_STATE->srv.suspend_hook = 1;
+    platform_log("suspend_hook", 1);
+}
+
+static void suspend_hook_remove(void) {
+    volatile uint32_t *go = (volatile uint32_t *)IM_OPEN_GOT;
+    volatile uint32_t *gc = (volatile uint32_t *)IM_CLOSE_GOT;
+    if (*go == (uint32_t)im_open_hook && WS_STATE->got_open_orig) *go = WS_STATE->got_open_orig;
+    __asm__ volatile("dmb" ::: "memory");
+    if (*gc == (uint32_t)im_close_hook && WS_STATE->got_close_orig) *gc = WS_STATE->got_close_orig;
+    __asm__ volatile("dmb" ::: "memory");
+    WS_STATE->srv.suspend_hook = 0;
+}
+
+/* On im.elf's thread, inside its open of /sys/power/state, bounded: stop the
+ * AP and unload our modules while the chip still answers, then WL_REG_ON low.
+ * On a chip already dead: SIGKILL the daemons only, no ioctl. */
+static void presuspend(void) {
+    ws_clock_ops clk;
+    int rc = 0;
+    if (!WS_STATE->ready) return;
+    WS_STATE->srv.suspending = 1;           /* the worker stops and starts nothing */
+    platform_log("presuspend", WS_STATE->srv.presuspends + 1u);
+    clk.ctx = 0;
+    clk.now_ms = platform_now_cb;
+    clk.sleep_ms = child_sleep_ms;
+    if (ws_wait_flag_clear(&WS_STATE->ap_busy, 1500u, 10u, &clk) != 0)
+        platform_log("presuspend_wait", 1500u);
+    chip_check_kmsg();
+    if (ap_owns_modules()) {
+        kill_daemons_cb(0);
+        rc = WS_STATE->srv.chip_dead ? (int)WS_AP_REFUSED : run_ap("suspend");
+    }
+    if (!wlan_mods_loaded()) {
+        (void)gpio_power_off_safe();
+        WS_STATE->srv.presuspend_done = 1;
+    }
+    WS_STATE->ap_up = 0;
+    WS_STATE->srv.ap_up = 0;
+    WS_STATE->srv.presuspends++;
+    WS_STATE->srv.last_presuspend_rc = (uint32_t)rc;
+    platform_log("presuspend_rc", (uint32_t)rc);
+}
+
 /* The modules are gone after a dead chip: cold start, counted as a recovery,
  * unless the AP is meant to be down (OFF, deep standby). */
 static void dead_chip_cold_start(void) {
@@ -1571,12 +1696,31 @@ static void ws_worker(void) {
         }
         last_mono = beat;
         last_wall = wall;
+        if (WS_STATE->resumed || (woke && !WS_STATE->srv.suspend_hook)) {
+            /* Back from a camera suspend. Torn down before it: cold start.
+             * Otherwise our driver stayed loaded and the chip lost power:
+             * mark it dead before anything can issue an ioctl. */
+            uint32_t plan;
+            WS_STATE->resumed = 0;
+            plan = ws_on_wake(&WS_STATE->srv, ap_owns_modules());
+            platform_log("wake", plan);
+            if (plan == WS_WAKE_DEAD) {
+                platform_log("chip_dead", WS_DEAD_WAKE);
+                (void)write_file(AP_CHIP_DEAD_MARK, "1\n", 2u, 0);
+            } else if (!WS_STATE->stop_flag) {
+                dead_chip_cold_start();
+            }
+            last_health_ms = beat;
+        } else if (WS_STATE->srv.suspending) {
+            /* Between the pre-suspend teardown and the resume: start nothing. */
+            last_health_ms = beat;
+        } else if (woke) {
+            platform_log("wake_no_suspend", 0);     /* no write seen: the kernel log decides */
+        }
         if (woke || (uint32_t)(beat - last_health_ms) >= 5000u) chip_check_kmsg();   /* no fork */
-        /* Power was cut during the suspend: a driver still loaded talks to a
-         * dead chip. Mark it before anything can issue an ioctl. */
-        if (woke && !WS_STATE->srv.chip_dead && ap_owns_modules()) chip_mark_dead(WS_DEAD_WAKE);
-        if (woke) WS_STATE->srv.wakes++;
-        if (WS_STATE->srv.chip_dead) {
+        if (WS_STATE->srv.suspending) {
+            /* nothing until the resume */
+        } else if (WS_STATE->srv.chip_dead) {
             if (dead_chip_step() && !WS_STATE->stop_flag) dead_chip_cold_start();
             last_health_ms = beat;
         } else if (woke || (uint32_t)(beat - last_health_ms) >= 5000u) {      /* every 5 s, no fork */
@@ -1822,6 +1966,7 @@ __attribute__((used)) void ws_on(int on) {
 
     if (!on) {
         ws_clock_ops clk;
+        suspend_hook_remove();                 /* im.elf's open/close back to libc */
         WS_STATE->stop_flag = 1;
         clk.ctx = 0;
         clk.now_ms = platform_now_cb;
@@ -2009,6 +2154,7 @@ __attribute__((used)) void ws_on(int on) {
         WS_STATE->ready = 0;
         return;
     }
+    suspend_hook_install();
     platform_log("mod_active", 0);
 }
 

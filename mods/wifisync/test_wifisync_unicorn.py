@@ -299,6 +299,7 @@ def verify_mod() -> None:
     else:
         for name in ("hook_orig_bytes_match_firmware", "ws_lit_r1_matches_firmware_literal"):
             skip(name, f"{MPR} not present")
+    check_imelf_suspend_hook(blob)
     patch = bytes.fromhex(str(hook["tmpl_hex"]))
     check("hook_template_jump", patch[:4] == b"\xdf\xf8\x04\xf0"
           or patch[:6] == b"\x00\xbf\xdf\xf8\x00\xf0", patch.hex())
@@ -315,6 +316,48 @@ def verify_mod() -> None:
     check("pack_reloc_single_word", len(pack.get("reloc_words", [])) == 1,
           str(pack.get("reloc_words")))
     check("pack_on_off_present", bool(pack) and "code_bytes" in pack, str(pack.get("code_bytes")))
+
+
+def imelf_jump_slots(im: bytes) -> dict:
+    """JUMP_SLOT GOT address per symbol name, from im.elf's .rel.plt."""
+    shoff, = struct.unpack_from("<I", im, 0x20)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", im, 0x2E)
+    secs = [struct.unpack_from("<10I", im, shoff + i * shentsize) for i in range(shnum)]
+    names_off = secs[shstrndx][4]
+
+    def name(off: int) -> str:
+        return im[off:im.index(b"\0", off)].decode()
+
+    by = {name(names_off + sh[0]): sh for sh in secs}
+    rel, dynsym, dynstr = by[".rel.plt"], by[".dynsym"], by[".dynstr"]
+    out = {}
+    for i in range(rel[5] // 8):
+        off, info = struct.unpack_from("<II", im, rel[4] + i * 8)
+        st_name, = struct.unpack_from("<I", im, dynsym[4] + (info >> 8) * 16)
+        out[name(dynstr[4] + st_name)] = off
+    return out
+
+
+def check_imelf_suspend_hook(blob: bytes) -> None:
+    """The im.elf bytes and GOT words the suspend hook pins, against the firmware."""
+    imelf = RETAIL_LIB.parent / "bin/im.elf"
+    names = ("imelf_suspend_fn_pinned", "imelf_suspend_path", "imelf_plt_pinned",
+             "imelf_open_got_0x14c20", "imelf_close_got_0x14cac")
+    if TARGET != "ilce_6400_8257" or not imelf.is_file():
+        for n in names:
+            skip(n, f"{imelf} not present or not the 8.2.5.7 target")
+        return
+    im = imelf.read_bytes()
+
+    def at(va: int, n: int) -> bytes:
+        return im[va - 0x8000:va - 0x8000 + n]
+
+    check("imelf_suspend_fn_pinned", at(0x93D8, 0x5C) in blob, at(0x93D8, 0x5C).hex())
+    check("imelf_suspend_path", at(0xBF5E, 17) == b"/sys/power/state\0")
+    check("imelf_plt_pinned", at(0x8E6C, 12) in blob and at(0x9024, 12) in blob)
+    slots = imelf_jump_slots(im)
+    check("imelf_open_got_0x14c20", slots.get("open") == 0x14C20, hex(slots.get("open", 0)))
+    check("imelf_close_got_0x14cac", slots.get("close") == 0x14CAC, hex(slots.get("close", 0)))
 
 
 def main() -> int:

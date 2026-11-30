@@ -1069,6 +1069,12 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->unload_stuck);
     buf_puts(w, ",\"wakes\":");
     buf_putu(w, s->wakes);
+    buf_puts(w, ",\"suspend_hook\":");
+    buf_putu(w, s->suspend_hook);
+    buf_puts(w, ",\"presuspends\":");
+    buf_putu(w, s->presuspends);
+    buf_puts(w, ",\"last_presuspend_rc\":");
+    buf_putu(w, s->last_presuspend_rc);
     buf_puts(w, ",\"worker_policy\":");        /* additive: 0 = SCHED_OTHER */
     buf_putu(w, s->worker_policy);
     buf_puts(w, ",\"worker_policy_was\":");
@@ -2280,7 +2286,19 @@ uint32_t ws_child_busy(ws_server *s, const ws_wlan_ops *ops) {
 uint32_t ws_ap_gate(ws_server *s, const char *action, const ws_wlan_ops *ops) {
     if (ws_child_busy(s, ops)) return WS_AP_BUSY;
     if (s->chip_dead && !ws_streq(action, "unload")) return WS_AP_REFUSED;
+    if (s->suspending && !ws_streq(action, "suspend")) return WS_AP_REFUSED;
     return 0;
+}
+
+uint32_t ws_on_wake(ws_server *s, int ours_loaded) {
+    s->wakes++;
+    s->suspending = 0;
+    if (s->presuspend_done || !ours_loaded) {
+        s->presuspend_done = 0;
+        return WS_WAKE_COLD;
+    }
+    (void)ws_chip_mark_dead(s, WS_DEAD_WAKE);
+    return WS_WAKE_DEAD;
 }
 
 int ws_chip_mark_dead(ws_server *s, uint32_t why) {

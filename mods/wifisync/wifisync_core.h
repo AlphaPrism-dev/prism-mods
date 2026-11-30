@@ -234,6 +234,11 @@ typedef struct ws_server {
     uint32_t    unload_stuck;        /* 1: the unload outlived WS_UNLOAD_STUCK_MS (D state) */
     uint32_t    pend_pgid[WS_PEND_MAX]; /* process groups of ours that may still be alive */
     uint32_t    wakes;               /* wakes from a camera suspend seen since ON */
+    uint32_t    suspending;          /* the camera is suspending: only "ap.sh suspend" may run */
+    uint32_t    suspend_hook;        /* 1: im.elf's /sys/power/state open is interposed */
+    uint32_t    presuspend_done;     /* our modules were unloaded before the last suspend */
+    uint32_t    presuspends;         /* pre-suspend teardowns since ON */
+    uint32_t    last_presuspend_rc;  /* "ap.sh suspend" code, 122 dead chip, 0 nothing loaded */
     const char *last_ap_action;      /* "up", "down", "standby", "active" or 0 */
     uint32_t    last_ap_ms;          /* uptime ms when that ap.sh call started */
     uint32_t    worker_beat_ms;      /* uptime ms of the worker's last loop pass */
@@ -524,7 +529,8 @@ void ws_child_track(ws_server *s, uint32_t pgid);
 uint32_t ws_child_busy(ws_server *s, const ws_wlan_ops *ops);
 /* May "ap.sh <action>" run now? 0 yes; WS_AP_BUSY while a group of ours is
  * alive; WS_AP_REFUSED when the chip may be dead and the action would ioctl
- * it. "unload" (rmmod only) is the one action allowed on a dead chip. */
+ * it ("unload", rmmod only, is the one action allowed on a dead chip), or
+ * while the camera suspends (only "suspend" then). */
 uint32_t ws_ap_gate(ws_server *s, const char *action, const ws_wlan_ops *ops);
 /* Enter the dead-chip state (WS_DEAD_*). Returns 1 when newly entered. */
 int ws_chip_mark_dead(ws_server *s, uint32_t why);
@@ -536,6 +542,15 @@ int ws_chip_mark_dead(ws_server *s, uint32_t why);
 /* One worker pass in the dead-chip state; returns WS_DR_* bits. Unload
  * attempts are spaced like recoveries (5 s, 15 s, 30 s, 60 s); one at a time. */
 uint32_t ws_dead_restart_step(ws_server *s, uint32_t now_ms, const ws_wlan_ops *ops);
+/* ---- Camera suspend ------------------------------------------------------
+ * im.elf writes "mem" or "warm" to /sys/power/state when upm says the camera
+ * may suspend (message 0x0092014F). The mod interposes that open: before it,
+ * the AP is torn down while the chip is alive (presuspend_done); after the
+ * write returns, Linux has resumed and the worker cold-starts the AP. */
+#define WS_WAKE_COLD        1u       /* nothing of ours loaded: cold-start the AP */
+#define WS_WAKE_DEAD        2u       /* our driver stayed loaded: the chip lost power */
+/* The camera woke from a suspend; ours_loaded = our modules are loaded. */
+uint32_t ws_on_wake(ws_server *s, int ours_loaded);
 /* The newest kernel-log line that reports an SDIO register access failure
  * ("mmcio_" ... "failed", as after Sony power-save), as kernel ms from its
  * "[ sss.uuuuuu]" stamp; 0 when none. buf is a syslog(2) READ_ALL copy. */

@@ -184,7 +184,10 @@ case "${1:-status}" in
   # The chip may be dead (Sony power-save cut its power): the mod already
   # killed wpa_supplicant and dhcpd; unload the modules without any ioctl.
   unload) say unload; unload_mods; ! loaded bcmdhd ;;
+  # Sony is about to suspend and the chip is still alive: the mod already
+  # killed wpa_supplicant and dhcpd; stop the interface and unload, fast.
+  suspend) say suspend; ifconfig "$IFACE" down 2>/dev/null; unload_mods; ! loaded bcmdhd ;;
   status) cat "$STATE" 2>/dev/null || echo 'state=OFF' ;;
-  *) echo 'usage: ap.sh up|down|standby|active|unload|status' >&2; exit 2 ;;
+  *) echo 'usage: ap.sh up|down|standby|active|unload|suspend|status' >&2; exit 2 ;;
 esac
 exit $?

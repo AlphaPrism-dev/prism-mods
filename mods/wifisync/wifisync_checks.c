@@ -405,7 +405,9 @@ static void run_protocol_checks(void) {
         chk("http_status_queue_len", contains(c.resp, "\"queue_len\":1"));
         chk("http_status_no_overflow", c.overflow == 0);
         chk("http_status_ap_recovery", contains(c.resp, "\"ap_recoveries\":0,\"last_recover_rc\":0,"));
-        chk("http_status_dead_chip", contains(c.resp, "\"chip_dead\":0,\"unload_stuck\":0,\"wakes\":0}"));
+        chk("http_status_dead_chip", contains(c.resp, "\"chip_dead\":0,\"unload_stuck\":0,\"wakes\":0,"));
+        chk("http_status_suspend", contains(c.resp, "\"suspend_hook\":0,\"presuspends\":0,"
+                                                   "\"last_presuspend_rc\":0,"));
     }
 
     /* Manifest lists the queued ARW only. */
@@ -1337,6 +1339,41 @@ static void run_dead_chip_checks(void) {
     (void)ws_chip_mark_dead(&g_srv, WS_DEAD_KMSG);
     chk("dead_no_modules_cold_at_once", ws_dead_restart_step(&g_srv, t, &o) == (WS_DR_KILLED | WS_DR_COLD) &&
                                         g_fw.spawns == 0u);
+    /* Camera suspend. While suspending only "ap.sh suspend" may run. */
+    reset_all();
+    ws_memset(&g_fw, 0, sizeof(g_fw));
+    g_fw.loaded = 1;
+    g_fw.next_pgid = 200;
+    g_srv.suspending = 1;
+    chk("susp_gate_only_suspend", ws_ap_gate(&g_srv, "up", &o) == WS_AP_REFUSED &&
+                                  ws_ap_gate(&g_srv, "standby", &o) == WS_AP_REFUSED &&
+                                  ws_ap_gate(&g_srv, "unload", &o) == WS_AP_REFUSED &&
+                                  ws_ap_gate(&g_srv, "suspend", &o) == 0u);
+    /* Torn down before the suspend: the wake cold-starts. */
+    g_srv.presuspend_done = 1;
+    chk("wake_after_teardown_cold", ws_on_wake(&g_srv, 0) == WS_WAKE_COLD && !g_srv.presuspend_done &&
+                                    !g_srv.suspending && !g_srv.chip_dead && g_srv.wakes == 1u);
+    chk("wake_nothing_loaded_cold", ws_on_wake(&g_srv, 0) == WS_WAKE_COLD && g_srv.wakes == 2u);
+    /* Our driver stayed loaded across the suspend: the chip lost power. No
+     * wl, no ifconfig (not even "suspend") until the unload and cold start. */
+    g_srv.suspending = 1;
+    chk("wake_driver_loaded_dead", ws_on_wake(&g_srv, 1) == WS_WAKE_DEAD && g_srv.chip_dead &&
+                                   g_srv.chip_dead_why == WS_DEAD_WAKE && !g_srv.suspending);
+    ioctl_ok = 0;
+    for (i = 0; i < 4u; i++) ioctl_ok |= (ws_ap_gate(&g_srv, ioctl_actions[i], &o) != WS_AP_REFUSED);
+    ioctl_ok |= (ws_ap_gate(&g_srv, "suspend", &o) != WS_AP_REFUSED);
+    chk("wake_dead_no_ioctl", ioctl_ok == 0u);
+    r = 0;
+    for (i = 0; i < 40u && !(r & WS_DR_COLD); i++) {
+        r = ws_dead_restart_step(&g_srv, t + i * 1000u, &o);
+        if (i == 3u) { g_fw.unload_unloads = 1; fw_finish(201u); }
+        ioctl_ok = 0;
+        if (g_srv.chip_dead) ioctl_ok |= (ws_ap_gate(&g_srv, "up", &o) != WS_AP_REFUSED &&
+                                          ws_ap_gate(&g_srv, "up", &o) != WS_AP_BUSY);
+        if (ioctl_ok) break;
+    }
+    chk("wake_dead_unload_then_cold", (r & WS_DR_COLD) && ioctl_ok == 0u && g_fw.kills == 1u &&
+                                      g_fw.spawns == 1u && ws_ap_gate(&g_srv, "up", &o) == 0u);
     /* Kernel log: newest SDIO failure stamp; the cut first line is ignored. */
     chk("kmsg_newest_sdio_fail", ws_kmsg_sdio_fail_ms(kmsg, ws_strlen(kmsg)) == 212931u);
     chk("kmsg_none", ws_kmsg_sdio_fail_ms("x\n<6>[ 1.000000] mmc0: ok\n", 26u) == 0u);
