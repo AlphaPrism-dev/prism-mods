@@ -374,6 +374,10 @@ it never keeps the camera awake.
 * Closing it means Linux has resumed: the worker cold-starts the AP (WL_REG_ON
   pulse, `ap.sh up`), counted as a recovery (`wake 1`). If our modules were
   still loaded across the suspend, the chip counts as dead instead (`wake 2`).
+  Each wake carries the number of the suspend it ends: one the worker has not
+  handled when im.elf begins the next suspend is dropped, and one it is
+  handling at that moment starts nothing (`wake_superseded`), so a cold start
+  never begins while the camera is going back to sleep.
 * Without the hook, a wake is seen from the boot clock running ahead of the
   monotonic one and handled the same way.
 

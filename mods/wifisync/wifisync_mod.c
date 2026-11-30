@@ -377,7 +377,9 @@ struct ws_mod_state {
     uint32_t   worker_tid;
     uint32_t   kmsg_seen;           /* newest kernel SDIO failure stamp already handled */
     volatile uint32_t ap_busy;      /* an ap.sh call is being waited for */
-    volatile uint32_t resumed;      /* im.elf closed /sys/power/state: the suspend is over */
+    volatile uint32_t resumed;      /* susp_gen of the suspend im.elf just ended (it closed
+                                     * /sys/power/state), 0 none */
+    volatile uint32_t susp_gen;     /* pre-suspend teardowns begun, counted on im.elf's thread */
     volatile uint32_t susp_fd;      /* fd + 1 of im.elf's open /sys/power/state, 0 none */
     uint32_t   got_open_orig;       /* im.elf GOT words before our interposition */
     uint32_t   got_close_orig;
@@ -1530,7 +1532,7 @@ __attribute__((used)) static int im_open_hook(const char *path, int flags, int m
     if (susp) presuspend();             /* before the write: the chip is still alive */
     fd = sc3(SYS_open, (int)path, flags, mode);
     if (fd < 0) {
-        if (susp) WS_STATE->resumed = 1;   /* no suspend after all */
+        if (susp) WS_STATE->resumed = WS_STATE->susp_gen;   /* no suspend after all */
         return -1;
     }
     if (susp) WS_STATE->susp_fd = (uint32_t)fd + 1u;
@@ -1541,7 +1543,7 @@ __attribute__((used)) static int im_close_hook(int fd) {
     uint32_t s = WS_STATE->susp_fd;
     if (s && (uint32_t)fd + 1u == s) {   /* the write returned: Linux has resumed */
         WS_STATE->susp_fd = 0;
-        WS_STATE->resumed = 1;
+        WS_STATE->resumed = WS_STATE->susp_gen;
     }
     return sc3(SYS_close, fd, 0, 0) < 0 ? -1 : 0;
 }
@@ -1602,7 +1604,10 @@ static void presuspend(void) {
     uint32_t t0 = platform_now();
     int rc = 0;
     if (!WS_STATE->ready) return;
+    WS_STATE->susp_gen++;                   /* first: the worker compares it after its wake pass */
+    __asm__ volatile("dmb" ::: "memory");
     WS_STATE->srv.suspending = 1;           /* the worker stops and starts nothing */
+    WS_STATE->resumed = 0;                  /* a wake not handled yet is superseded by this suspend */
     platform_log("presuspend", WS_STATE->srv.presuspends + 1u);
     clk.ctx = 0;
     clk.now_ms = platform_now_cb;
@@ -1713,7 +1718,7 @@ static void ws_worker(void) {
         platform_log("worker_sched_now", WS_STATE->srv.worker_policy);
     }
     while (!WS_STATE->stop_flag && session && WS_STATE->session == session) {
-        uint32_t beat = platform_now(), wall = platform_sleep_clock_ms();
+        uint32_t beat = platform_now(), wall = platform_sleep_clock_ms(), wake_gen;
         int woke = 0;
         WS_STATE->srv.worker_beat_ms = beat - WS_STATE->srv.start_ms;
         /* The sleep clock ran ahead of the monotonic one: the camera slept. */
@@ -1723,18 +1728,26 @@ static void ws_worker(void) {
         }
         last_mono = beat;
         last_wall = wall;
-        if (WS_STATE->resumed || (woke && !WS_STATE->srv.suspend_hook)) {
+        wake_gen = WS_STATE->resumed;       /* the suspend im.elf just ended, 0 none */
+        if (wake_gen || (woke && !WS_STATE->srv.suspend_hook)) {
             /* Back from a camera suspend. Torn down before it: cold start.
              * Otherwise our driver stayed loaded and the chip lost power:
              * mark it dead before anything can issue an ioctl. */
             uint32_t plan;
-            WS_STATE->resumed = 0;
+            if (WS_STATE->resumed == wake_gen) WS_STATE->resumed = 0;
             plan = ws_on_wake(&WS_STATE->srv, ap_owns_modules());
+            __asm__ volatile("dmb" ::: "memory");
+            if (wake_gen && WS_STATE->susp_gen != wake_gen) {
+                /* im.elf began the next suspend before this wake was handled:
+                 * its teardown owns the AP again (ws_on_wake cleared the flag). */
+                WS_STATE->srv.suspending = 1;
+                platform_log("wake_superseded", wake_gen);
+            }
             platform_log("wake", plan);
             if (plan == WS_WAKE_DEAD) {
                 platform_log("chip_dead", WS_DEAD_WAKE);
                 (void)write_file(AP_CHIP_DEAD_MARK, "1\n", 2u, 0);
-            } else if (!WS_STATE->stop_flag) {
+            } else if (!WS_STATE->stop_flag && !WS_STATE->srv.suspending) {
                 dead_chip_cold_start();
             }
             last_health_ms = beat;
