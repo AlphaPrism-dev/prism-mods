@@ -19,11 +19,11 @@ separate workstream.
 
 | Item | State |
 | --- | --- |
-| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (128 checks), Cortex-A5 Unicorn-tested |
+| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (181 checks), Cortex-A5 Unicorn-tested |
 | `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, 1 hook) | builds reproducibly; packaging checked offline; `8.2.5.7` target built and packaging-checked offline, **not run on a camera** |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; **not yet run on a camera** |
-| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (100 checks, including OFF/ON) |
+| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (113 checks, including OFF/ON) |
 | Physical camera validation (Phase 1/2 gates) | **open** — needs one supervised session |
 
 ## Files
@@ -40,7 +40,7 @@ separate workstream.
 | `wifisync_host.c` | x86-64 reference server (same core, real sockets/files); `--state-dir` stands in for OFF/ON, `--camera-cfg` applies the camera's folder-mode values. `--cfg` parses a `wifisync.cfg` like the mod, `--print-cfg` prints the result and exits. |
 | `test_wifisync_host.py` | Protocol matrix over TCP (discovery, Smart rule, resume, ack, events, burst). |
 | `test_wifisync_unicorn.py` | Runs the core on Cortex-A5 Thumb in Unicorn + strict `.mod` packaging checks. |
-| `test_checks_host.c`, `wifisync_checks.c` | 123 portable assertions shared by both runners; `test_checks_host.c` adds 5 host-only checks with real processes. |
+| `test_checks_host.c`, `wifisync_checks.c` | 176 portable assertions shared by both runners; `test_checks_host.c` adds 5 host-only checks with real processes. |
 
 ## Build
 
@@ -229,7 +229,7 @@ never stopped by name.
 ## Tests and receipts
 
 ```bash
-# 128 core checks on x86-64 (123 shared assertions + 5 host-only process checks; real files/sockets in the matrix below)
+# 181 core checks on x86-64 (176 shared assertions + 5 host-only process checks; real files/sockets in the matrix below)
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   gcc -std=c11 -Wall -Wextra -Werror -O2 -Imods/wifisync \
   -o artifacts/tests/wifisync/host/wifisync_checks \
@@ -237,10 +237,10 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   mods/wifisync/test_checks_host.c && \
   ./artifacts/tests/wifisync/host/wifisync_checks"
 
-# end-to-end protocol matrix (100 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
+# end-to-end protocol matrix (113 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/test_wifisync_host.py"
 
-# Cortex-A5 Thumb + packaging (146 checks for 8.2.5.7; 144 + 2 skips without the live libmpr.so) -> artifacts/tests/wifisync-unicorn/receipt.json
+# Cortex-A5 Thumb + packaging (200 checks for 8.2.5.7; 198 + 2 skips without the live libmpr.so) -> artifacts/tests/wifisync-unicorn/receipt.json
 .\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build --no-build
 # same for the 8.2.5.7 target -> artifacts/tests/wifisync-unicorn/receipt-ilce_6400_8257.json
 .\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build-8257 --no-build --target ilce_6400_8257
