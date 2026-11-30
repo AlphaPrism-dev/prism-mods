@@ -781,6 +781,25 @@ static void t_off_without_hook(void) {
     g_sh.next_child.polls_to_exit = 1;
     ws_on(1);
     chk("deep_standby_with_hook", WS_STATE->standby_deep == 1u);
+    /* With the hook none of the OFF rule applies (the hook tears the AP down
+     * before a sleep): after a minute's sleep on the clocks and an hour
+     * without a look of the worker, OFF still runs ap.sh down, which unloads
+     * the modules. Nothing is marked dead and no restart is asked. */
+    fresh();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    WS_STATE->worker_running = 0;                /* the worker has ended */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+    g_sh.next_child.polls_to_exit = 1;
+    g_sh.boot_extra_ms += 60000u;
+    g_sh.now_ms += 3600000u;
+    ws_on(0);
+    chk("off_with_hook_runs_down_whatever_the_clocks",
+        WS_STATE->hook_unavail == 0u && shim_log_has("suspend_hook") && shim_log_has("ap_call_down") &&
+        !shim_log_has("off_no_chip_commands") && WS_STATE->srv.chip_dead == 0u &&
+        shim_file_get(AP_CHIP_DEAD_MARK) == 0);
 }
 
 /* ---- one worker stack for the session, found again after the loader's memset */
