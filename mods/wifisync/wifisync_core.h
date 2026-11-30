@@ -232,6 +232,27 @@ typedef struct ws_child_ops {
  * Never waits longer than cap_ms plus a short reap window. */
 uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint32_t step_ms);
 
+/* Wait until *flag reads 0, by clock: at most timeout_ms of now_ms() time,
+ * whatever each sleep really lasts (with HZ=100 a 1 ms sleep can take 10 ms,
+ * so counting sleeps is not a time bound). Returns 0 when the flag cleared,
+ * -1 on timeout. */
+typedef struct ws_clock_ops {
+    void *ctx;
+    uint32_t (*now_ms)(void *ctx);
+    void (*sleep_ms)(void *ctx, uint32_t ms);
+} ws_clock_ops;
+int ws_wait_flag_clear(const volatile uint32_t *flag, uint32_t timeout_ms, uint32_t step_ms,
+                       const ws_clock_ops *ops);
+
+/* What the worker does with one poll() result on its listening socket. */
+enum ws_poll_step {
+    WS_POLL_IDLE    = 0,   /* timeout or EINTR: poll already waited */
+    WS_POLL_ACCEPT  = 1,   /* POLLIN: a connection is pending */
+    WS_POLL_BACKOFF = 2    /* error, or ready without POLLIN (POLLERR/POLLHUP/POLLNVAL):
+                            * poll returns at once, so sleep before the next pass */
+};
+int ws_poll_step(int poll_rc, uint32_t revents);
+
 /* ---- helpers shared with the adapters and tests ----------------------- */
 uint32_t ws_strlen(const char *s);
 int      ws_streq(const char *a, const char *b);

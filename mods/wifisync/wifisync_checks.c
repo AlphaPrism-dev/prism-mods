@@ -500,6 +500,17 @@ static int fc_poll(void *ctx, int pid, int *status) {
 static void fc_kill(void *ctx, int pid) { (void)pid; ((fake_child *)ctx)->killed = 1; }
 static void fc_sleep(void *ctx, uint32_t ms) { ((fake_child *)ctx)->slept_ms += ms; }
 
+/* A clock that moves 10 ms per 1 ms sleep request (HZ=100 rounding). */
+typedef struct fake_clock { uint32_t now, sleeps, clear_after; volatile uint32_t flag; } fake_clock;
+static uint32_t fk_now(void *ctx) { return ((fake_clock *)ctx)->now; }
+static void fk_sleep(void *ctx, uint32_t ms) {
+    fake_clock *k = (fake_clock *)ctx;
+    (void)ms;
+    k->now += 10u;
+    k->sleeps++;
+    if (k->clear_after && k->sleeps >= k->clear_after) k->flag = 0;
+}
+
 static void run_wait_checks(void) {
     fake_child f;
     ws_child_ops ops;
@@ -518,6 +529,28 @@ static void run_wait_checks(void) {
     ws_memset(&f, 0, sizeof(f));                         /* a hung ap.sh: never exits */
     chk("wait_hung_child_times_out", ws_wait_bounded(&ops, 42, 1000, 20) == WS_WAIT_TIMED_OUT);
     chk("wait_hung_child_killed_within_cap", f.killed && f.slept_ms <= 1000u + 20u * 10u);
+
+    /* OFF waits for the worker by the clock: 4 s, not 4000 sleeps of 10 ms. */
+    {
+        fake_clock k;
+        ws_clock_ops clk;
+        ws_memset((void *)&k, 0, sizeof(k));
+        clk.ctx = &k; clk.now_ms = fk_now; clk.sleep_ms = fk_sleep;
+        k.flag = 1;
+        chk("off_wait_bounded_by_clock", ws_wait_flag_clear(&k.flag, 4000u, 1u, &clk) == -1 &&
+                                         k.now == 4000u && k.sleeps == 400u);
+        ws_memset((void *)&k, 0, sizeof(k));
+        k.flag = 1; k.clear_after = 3;
+        chk("off_wait_returns_when_worker_stops", ws_wait_flag_clear(&k.flag, 4000u, 1u, &clk) == 0 &&
+                                                  k.sleeps == 3u);
+    }
+    /* The worker sleeps on every poll result that did not wait. */
+    chk("poll_step_accept", ws_poll_step(1, 0x0001u) == WS_POLL_ACCEPT);
+    chk("poll_step_timeout_idle", ws_poll_step(0, 0) == WS_POLL_IDLE && ws_poll_step(-4, 0) == WS_POLL_IDLE);
+    chk("poll_step_err_hup_nval_backoff", ws_poll_step(1, 0x0008u) == WS_POLL_BACKOFF &&
+                                          ws_poll_step(1, 0x0010u) == WS_POLL_BACKOFF &&
+                                          ws_poll_step(1, 0x0020u) == WS_POLL_BACKOFF &&
+                                          ws_poll_step(-9, 0) == WS_POLL_BACKOFF);
 }
 
 int ws_run_checks(void);

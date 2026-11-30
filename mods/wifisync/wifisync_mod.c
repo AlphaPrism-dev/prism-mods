@@ -66,6 +66,7 @@
 #define SYS_close       6
 #define SYS_kill        37
 #define SYS_setpgid     57
+#define SYS_sched_setscheduler 156
 #define SYS_lseek       19
 #define SYS_ioctl       54
 #define SYS_chmod       15
@@ -582,6 +583,10 @@ static int run_ap(const char *action) {
     envp[1] = 0;
     pid = sc3(SYS_fork, 0, 0, 0);
     if (pid == 0) {
+        int prio0 = 0;                          /* struct sched_param { int sched_priority; } */
+        /* Leave the menu thread's real-time class: ap.sh, wpa_supplicant and
+         * dhcpd run as normal tasks (SCHED_OTHER = 0, priority 0). */
+        (void)sc3(SYS_sched_setscheduler, 0, 0, (int)&prio0);
         (void)sc3(SYS_setpgid, 0, 0, 0);        /* own group, so a timeout kills it all */
         (void)sc3(SYS_execve, (int)argv[0], (int)argv, (int)envp);
         ml_exit(127);
@@ -905,8 +910,9 @@ static void ws_worker(void) {
         p.events = POLLIN;
         p.revents = 0;
         int pr = sc3(SYS_poll, (int)&p, 1, 200);
-        if (pr < 0 && pr != -4 /*EINTR*/) delay_ms(100);   /* poll did not wait: do not spin */
-        if (pr > 0 && (p.revents & POLLIN)) {
+        int step = ws_poll_step(pr, (uint32_t)(uint16_t)p.revents);
+        if (step == WS_POLL_BACKOFF) delay_ms(100);   /* poll did not wait: do not spin */
+        if (step == WS_POLL_ACCEPT) {
             int fd = sc3(SYS_accept, WS_STATE->listen_fd, 0, 0);
             if (fd < 0) delay_ms(100);     /* a pending connection accept refuses would spin */
             if (fd >= 0) {
@@ -1106,8 +1112,14 @@ __attribute__((used)) void ws_on(int on) {
     (void)ml_mkdir("/tmp_bt/wifisync");
 
     if (!on) {
+        ws_clock_ops clk;
         WS_STATE->stop_flag = 1;
-        for (uint32_t i = 0; i < 4000u && WS_STATE->worker_running; i++) delay_ms(1);
+        clk.ctx = 0;
+        clk.now_ms = platform_now_cb;
+        clk.sleep_ms = child_sleep_ms;
+        /* 4 s by the clock (a sleep count is not a time bound with HZ=100). */
+        if (ws_wait_flag_clear(&WS_STATE->worker_running, 4000u, 10u, &clk) != 0)
+            platform_log("worker_stop_timeout", 4000u);
         if (WS_STATE->ready) {
             ws_power_off(&WS_STATE->srv);      /* AP down + WL_REG_ON low */
             save_state(WS_STATE->srv.q.ack, WS_STATE->srv.acked_index);

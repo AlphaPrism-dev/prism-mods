@@ -1253,6 +1253,23 @@ uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint
     return WS_WAIT_TIMED_OUT;
 }
 
+int ws_wait_flag_clear(const volatile uint32_t *flag, uint32_t timeout_ms, uint32_t step_ms,
+                       const ws_clock_ops *ops) {
+    uint32_t t0 = ops->now_ms(ops->ctx);
+    if (!step_ms) step_ms = 10u;
+    while (*flag) {
+        if ((uint32_t)(ops->now_ms(ops->ctx) - t0) >= timeout_ms) return -1;
+        ops->sleep_ms(ops->ctx, step_ms);
+    }
+    return 0;
+}
+
+int ws_poll_step(int poll_rc, uint32_t revents) {
+    if (poll_rc == 0 || poll_rc == -4 /*EINTR*/) return WS_POLL_IDLE;
+    if (poll_rc > 0 && (revents & 1u /*POLLIN*/)) return WS_POLL_ACCEPT;
+    return WS_POLL_BACKOFF;
+}
+
 /* ------------------------------------------------------------- init */
 
 void ws_init(ws_server *s, const ws_config *cfg, const ws_fs_ops *fs,
