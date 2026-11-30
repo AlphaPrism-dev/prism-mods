@@ -554,7 +554,8 @@ def check_profiles_against_firmware(vals: list[dict], rel: list[int], ref_lo: in
     from tools.research.wifisync_camera_header import PROFILE_BYTES
     from tools.wifisync_hook_profile import Image, firmware_files, system_version, verify, verify_camera
 
-    raw = [json.loads(f.read_text(encoding="utf-8")) for f in sorted(PROFILE_DIR.glob("*.json"))]
+    from tools.research.wifisync_camera_header import profile_files
+    raw = [json.loads(text) for _, text in profile_files(PROFILE_DIR)]   # the table's order
     by_sha: dict[str, Path] = {}
     versions: dict[str, Path] = {}        # system version -> a version.txt that holds it
     for d in firmware_dirs():
