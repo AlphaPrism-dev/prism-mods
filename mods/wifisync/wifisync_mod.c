@@ -1408,7 +1408,6 @@ static void relist_folder(void) {
     ws_dir_ops dops;
     uint32_t files = 0, n = 0, deadline = platform_now() + WS_LIST_WORKER_MS;
     int plan;
-    char msg[48];
     dops.ctx = &deadline;
     dops.list = fsys_list_dir;
     dops.newest_folder = fsys_newest_folder;
@@ -1425,8 +1424,7 @@ static void relist_folder(void) {
         /* The delivered record is keyed by folder: ON's restore took it for
          * the configured one. Read it again for this folder (between two
          * requests: the streaming buffer is free). */
-        folder_msg(msg, sizeof(msg), "folder_fallback", WS_STATE->srv.cfg.dcim_dir);
-        platform_log(msg, files);
+        platform_log("folder_fallback", files);   /* the folder: dcim_dir in /status */
         ws_delivered_clear(&WS_STATE->srv);
         if (read_file("/tmp_bt/wifisync/delivered.bin", (char *)WS_STATE->io,
                       WS_DELIVERED_REC + 2u, &n) == 0)

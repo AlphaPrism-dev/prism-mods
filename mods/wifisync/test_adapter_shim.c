@@ -822,7 +822,7 @@ static void t_relist_fallback(void) {
     chk("worker_listing_falls_back_to_newest_folder",
         !strcmp(WS_STATE->srv.cfg.dcim_dir, "A:/DCIM/102MSDCF") && WS_STATE->srv.present_hi == 50u &&
         WS_STATE->srv.next_index == 0u && ws_delivered_test(&WS_STATE->srv, 7u) &&
-        !ws_delivered_test(&WS_STATE->srv, 8u) && shim_log_has("folder_fallback:102MSDCF"));
+        !ws_delivered_test(&WS_STATE->srv, 8u) && shim_log_has("folder_fallback"));
     /* The configured folder is empty and the A:/DCIM walk is cut (cap). */
     fresh();
     server_up();
