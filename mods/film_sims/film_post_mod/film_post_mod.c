@@ -220,7 +220,9 @@ static inline __attribute__((always_inline)) uint8_t mul_u8(uint8_t a, uint8_t b
     uint32_t b256 = (uint32_t)b + ((uint32_t)b >> 7);
     return (uint8_t)(((uint32_t)a * b256 + 128u) >> 8);
 }
-static inline __attribute__((always_inline)) uint8_t blend_overlay_u8(uint8_t base, uint8_t blend) {
+/* Kept for the documented overlay formula; unused today. Marked unused so clang's
+ * -Wunused-function (-Werror) accepts the same source GCC compiles. */
+static inline __attribute__((always_inline, unused)) uint8_t blend_overlay_u8(uint8_t base, uint8_t blend) {
     if (base <= 127u) {
         uint32_t v = 2u * (uint32_t)base * (uint32_t)blend;
         uint32_t r = (v * 257u + 32768u) >> 16;
@@ -1286,10 +1288,22 @@ static void process_still_info(uint8_t *still_info) {
         pool->n_workers = w + 1;
     }
 
+    /* Diagnostic build only (E9240): FP_BASE_Q overrides the first-try quality so a single
+     * pass can fit the destination budget. The default build is unchanged. */
+#ifdef FP_BASE_Q
+    int base_q = FP_BASE_Q;
+#else
     int base_q = (qual_idx == 1u) ? 96 : ((qual_idx == 2u) ? 85 : 92);
+#endif
     int q_tries[3] = { base_q, base_q > 78 ? 78 : base_q - 8, 65 };
     size_t new_size = 0u;
+    /* Diagnostic build only (E9239): FP_SINGLE_PASS caps the quality ladder at one try so the
+     * encode fits the ~36 s guest deadline. The default build is unchanged. */
+#ifdef FP_SINGLE_PASS
+    for (int t = 0; t < 1; ++t) {
+#else
     for (int t = 0; t < 3; ++t) {
+#endif
         if (fp_jdec_begin(orig_buf, orig_size, jdec, &dec_info) != 0) break;
         if (fp_jenc_begin(W, H, is_420, q_tries[t], best_info.has_soi, orig_buf, orig_size, out_jpg, orig_size, jenc) != 0) {
             continue;

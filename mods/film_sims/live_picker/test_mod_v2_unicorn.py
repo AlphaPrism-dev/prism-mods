@@ -13,7 +13,9 @@ Covered (BM-7.5):
     `draw_banner`) and never underflows `n_presets - 1`;
   * `write_table()` straddling a `0x...ff8` page boundary writes all 384 EC bytes across both
     4 KiB pages and leaves their neighbours alone;
-  * the OSD banner bases come from the payload (`osd_a_pa` / `osd_b_pa`), not the old constants.
+  * the OSD banner bases come from the payload (`osd_a_pa` / `osd_b_pa`), not the old constants;
+  * the power lever (`0x15010012`, E9224) disarms the picker, restores the stock tables and clears
+    the banner, and stays inert while already unarmed; Playback/Mode-Dial ids are still unmapped.
 
 The suite needs `unicorn` (2.1.x) and the rebuilt skeleton; it skips, loudly, when either is
 missing instead of passing on a stale asset.
@@ -37,6 +39,9 @@ ORIL_B8 = 0x644D3380
 ORIL_BC = 0x000CEE64
 OSD_A_PA = 0x23A80000
 OSD_B_PA = 0x23B16000
+KEY_LEFT_PRESS = 0x15010092  # film_sim_live_template.c
+KEY_POWER_OFF = 0x15010012  # film_sim_live_template.c (E9224: lever-exclusive push id)
+KEY_MENU_EVENT = 0x15010102  # film_sim_live_template.c
 OSD_SIZE = 0x96000  # one 640x480 RGBA4444 frame, E0044
 # The /dev/mem offset column carries the physical address; `lo` is the VA the banner writes at.
 OSD_VA_A, OSD_VA_B = 0x70000000, 0x72000000
@@ -357,6 +362,110 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual((empty.state_u32(36), empty.state_u32(40)), (0, 0))
         self.assertEqual(bytes(empty.m.mem_read(OSD_VA_A, 0x1000)), b"\x00" * 0x1000,
                          "no banner without a payload address")
+
+    def cc_word(self, h):
+        return struct.unpack_from("<H", h.page_bytes(PA["cc"]), PA["cc"] & 0xFFF)[0]
+
+    def ec_table(self, h):
+        return h.page_bytes(PA["ec"])[PA["ec"] & 0xFFF:][:384]
+
+    def test_stock_restores_the_live_cc_word(self):
+        # BM-7.3: Stock (Off) restores the CC_TUNING word captured on the first arm, not 0xFFFF.
+        h = self.harness()
+        struct.pack_into("<H", h.page(PA["cc"]), PA["cc"] & 0xFFF, 0x1234)
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.live_life(1)
+        self.assertEqual(self.cc_word(h), 0x0000, "the applied look enables CC while it is on")
+        h.event(KEY_LEFT_PRESS)  # index 1 -> 0, Stock (Off)
+        self.assertEqual(self.cc_word(h), 0x1234, "Stock restores the captured live word")
+        log = "".join(h.log)
+        self.assertIn("live_on", log)
+        self.assertNotIn("cc_stock_unread", log)
+
+    def test_unread_cc_falls_back_to_the_legacy_bypass(self):
+        # A state that never read the live word keeps the old 0xFFFF restore and says so once.
+        h = self.harness()
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.refuse_pages.add(PA["cc"] >> 12)
+        h.live_life(1)
+        self.assertIn("cc_stock_unread", "".join(h.log))
+        h.refuse_pages.discard(PA["cc"] >> 12)
+        h.event(KEY_LEFT_PRESS)
+        self.assertEqual(self.cc_word(h), 0xFFFF, "no capture means the legacy bypass")
+
+    def test_cc_capture_at_a_page_straddle_fails_closed(self):
+        # BM-7.3: a mis-packed cc_tuning_pa at a page boundary must not map or read past the
+        # page; the capture fails and the legacy 0xFFFF fallback is logged once.
+        h = self.harness()
+        straddle_pa = (PA["cc"] & ~0xFFF) + 0xFFF
+        h.set_field("cc_tuning_pa", straddle_pa)
+        h.live_life(1)
+        log = "".join(h.log)
+        self.assertIn("cc_stock_unread", log)
+        self.assertEqual(log.count("cc_stock_unread"), 1, "the fallback is logged once")
+        # The CC page is also the A0/A1 page, so apply_preset() maps it later on purpose; the
+        # capture runs before any table write, so it must not be the first page mapped.
+        self.assertNotEqual(h.mmaps[0][0], straddle_pa >> 12,
+                            "the capture must not map the straddling CC page before the look writes")
+
+    def test_rearm_keeps_the_first_cc_capture(self):
+        # BM-7.3: a re-arm with a look still applied must keep the first capture; re-capturing
+        # would save the look's own CC word and restore it as "stock".
+        h = self.harness()
+        struct.pack_into("<H", h.page(PA["cc"]), PA["cc"] & 0xFFF, 0x1234)
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.live_life(1)          # first arm: captures 0x1234, applies the look (CC on)
+        h.event(KEY_MENU_EVENT)  # MENU disarm; the mod keeps running
+        h.live_life(1)          # re-arm: must keep cc_stock = 0x1234
+        h.event(KEY_LEFT_PRESS)  # Stock (Off)
+        self.assertEqual(self.cc_word(h), 0x1234, "the re-arm did not re-capture the look's word")
+
+    def test_power_off_disarms_and_restores_stock(self):
+        # BM-7.4 power-off half (E9224): the lever latches one push-only id. The picker must
+        # disarm, restore the stock tables and clear the banner; the handler tail-calls
+        # live_original_event_push (code inspection; the harness stub cannot distinguish
+        # forwarding from swallowing).
+        h = self.harness()
+        struct.pack_into("<H", h.page(PA["cc"]), PA["cc"] & 0xFFF, 0x1234)
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        stock_ec = [0xAAAA0000 + i for i in range(96)]
+        h.set_array("ec_stock", stock_ec)
+        h.live_life(1)  # applies look 1: CC on, EC = the look's table, banner up
+        self.assertEqual(self.ec_table(h), struct.pack("<96I", *range(96)))
+        self.assertEqual(self.cc_word(h), 0x0000, "the applied look enables CC while it is on")
+        at = OSD_VA_A + (42 * 640 + 120) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFC2F,
+                         "the banner border is drawn while armed")
+        h.event(KEY_POWER_OFF)
+        self.assertEqual(h.state_u32(20), 0, "the power lever disarms the picker")
+        self.assertEqual(self.cc_word(h), 0x1234, "the captured stock CC word is restored")
+        ec = self.ec_table(h)
+        want = bytes(h.m.mem_read(BASE + h.payload + h.fields["ec_stock"], 384))
+        self.assertEqual(ec, want, "the EC table is the payload's stock table")
+        self.assertEqual(ec, struct.pack("<96I", *stock_ec))
+        self.assertNotEqual(ec, struct.pack("<96I", *range(96)), "the look's table is gone")
+        self.assertIn("power_off_disarm", "".join(h.log))
+        for base in (OSD_VA_A, OSD_VA_B):
+            for y in range(42, 42 + 26):
+                row = bytes(h.m.mem_read(base + (y * 640 + 120) * 2, 400 * 2))
+                self.assertEqual(row, bytes(800), f"banner row {y} at {base:#x} is cleared")
+
+    def test_power_off_disarm_only_when_armed(self):
+        # After a MENU disarm the picker is already off; the lever id must fall through to the
+        # stock hub untouched instead of rewriting the tables of the look that is still applied.
+        h = self.harness()
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.live_life(1)
+        look_ec = struct.pack("<96I", *range(96))
+        self.assertEqual(self.ec_table(h), look_ec)
+        h.event(KEY_MENU_EVENT)  # the arm ignores the first MENU for disarm (still forwarded)
+        h.event(KEY_MENU_EVENT)
+        self.assertEqual(h.state_u32(20), 0, "MENU disarms the picker")
+        h.event(KEY_POWER_OFF)
+        self.assertEqual(h.state_u32(20), 0)
+        self.assertEqual(self.ec_table(h), look_ec,
+                         "an unarmed picker writes no stock table on the lever id")
+        self.assertNotIn("power_off_disarm", "".join(h.log))
 
 
 if __name__ == "__main__":

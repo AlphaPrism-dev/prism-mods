@@ -10,7 +10,9 @@
  * - Left/Up and Right/Down cycle Stock + up to 20 looks live in ISP RAM
  *   (EC, FC, A0, A1, B2, RefAdr[0] 3D LUT and CC_TUNING_PA);
  * - draws a compact translucent pill banner on OSD_A and OSD_B;
- * - Center (ENTER) locks the chosen look and disarms key capture.
+ * - Center (ENTER) locks the chosen look and disarms key capture;
+ * - MENU and the power lever disarm; the lever also restores Stock (Off) before the guest's own
+ *   shutdown handling runs (E9224).
  *
  * The payload is read through `const volatile` pointers: it is `const`, so without the qualifier GCC
  * folds this template's zero initializer and every address becomes 0.
@@ -31,6 +33,10 @@
 #define KEY_LEFT_PRESS  0x15010092u
 #define KEY_LEFT_REL    0x15010091u
 #define KEY_MENU_EVENT  0x15010102u
+/* E9224: in the E0785 media boot the power lever pushed 0x15010012, the only `EventManager::push`
+ * id exclusive to the lever window across 2,525 pushes; no release id followed it (the lever
+ * latches). Playback and Mode-Dial ids remain unmapped (BM-7.4's open half). */
+#define KEY_POWER_OFF   0x15010012u
 
 #define OSD_W 640u
 #define OSD_H 480u
@@ -63,6 +69,12 @@ struct live_state {
     uint32_t idx;
     uint32_t osd_a;
     uint32_t osd_b;
+    /* BM-7.3: the CC_TUNING word exactly as it read on the first arm, restored verbatim on
+     * Stock (Off) instead of a hardcoded 0xFFFF bypass. Captured once: a re-arm with a look
+     * still applied would otherwise save the look's own CC word as "stock". These two fields
+     * end the struct at 48 bytes, the size the loader reserves (`--bss 48`). */
+    uint16_t cc_stock;
+    uint16_t cc_stock_valid;
 };
 
 #pragma GCC diagnostic push
@@ -307,14 +319,32 @@ static int oril_header_ok(void) {
     return ok;
 }
 
-static void write_refadr(int fd, int on, const volatile uint8_t *lut) {
+/* BM-7.3: read the live CC_TUNING word once, before any Fuji look is applied, so Stock (Off)
+ * can restore the value the camera itself had instead of a hardcoded bypass. Returns 1 and
+ * stores the word on success; a failed map or a mis-packed address leaves it unread (0). */
+static int read_cc_tuning(volatile uint16_t *out) {
+    uint32_t pa = LP->cc_tuning_pa;
+    if (!pa_in_range(pa) || (pa & 0xfffu) > 0xffeu || pa > PA_MAX - 2u) return 0;
+    int fd = (int)sc3(5, (long)"/dev/mem", 0x101002, 0);
+    if (fd < 0) return 0;
+    long m = sc6(192, 0, 4096, 3, 1, fd, (long)(pa >> 12));
+    int ok = 0;
+    if (!(m < 0 && m > -4096)) {
+        *out = *(volatile uint16_t *)(m + (pa & 0xfffu));
+        ok = 1;
+        sc3(91, m, 4096, 0);
+    }
+    sc3(6, fd, 0, 0);
+    return ok;
+}
+
+static void write_refadr(int fd, int on, const volatile uint8_t *lut, uint16_t cc_off) {
     static const uint16_t cc_enable = 0x0000u;
-    static const uint16_t cc_bypass = 0xffffu;
     if (on && lut) {
         write_refadr_bytes(fd, lut);
         write_table(fd, LP->cc_tuning_pa, 1, 2, &cc_enable);
     } else {
-        write_table(fd, LP->cc_tuning_pa, 1, 2, &cc_bypass);
+        write_table(fd, LP->cc_tuning_pa, 1, 2, &cc_off);
         write_refadr_bytes(fd, 0);
     }
 }
@@ -331,6 +361,11 @@ static void apply_preset(uint32_t idx) {
      * than the arrays hold would read past the payload. */
     if (LP->n_presets < 2u || LP->n_presets > (uint32_t)LIVE_MAX_SLOTS) return;
     if (idx >= LP->n_presets) return;
+    volatile struct live_state *s = LIVE_STATE;
+    /* BM-7.3: the CC word restored with a look switched off is the live value captured on the
+     * first arm, not a fixed bypass. A state that never captured one keeps the legacy 0xFFFF
+     * and `live_life` logged `cc_stock_unread` once. */
+    uint16_t cc_off = s->cc_stock_valid ? s->cc_stock : 0xffffu;
     update_status(LIVE_STATE, idx);
     int fd = (int)sc3(5, (long)"/dev/mem", 0x101002, 0);
     if (fd < 0) return;
@@ -340,7 +375,7 @@ static void apply_preset(uint32_t idx) {
         write_table(fd, LP->color_a0_pa, 9, 2, LP->a0_stock);
         write_table(fd, LP->color_a1_pa, 9, 2, LP->a1_stock);
         write_table(fd, LP->color_b2_pa, 9, 2, LP->b2_stock);
-        write_refadr(fd, 0, 0);
+        write_refadr(fd, 0, 0, cc_off);
     } else {
         uint32_t p = idx - 1u;
         write_table(fd, LP->ec_gamma_pa, 96, 4, LP->ec[p]);
@@ -349,7 +384,7 @@ static void apply_preset(uint32_t idx) {
         write_table(fd, LP->color_a1_pa, 9, 2, LP->a1[p]);
         write_table(fd, LP->color_b2_pa, 9, 2, LP->b2[p]);
         int8_t li = LP->lut_idx[idx];
-        write_refadr(fd, li >= 0, li >= 0 ? LP->refadr[li] : 0);
+        write_refadr(fd, li >= 0, li >= 0 ? LP->refadr[li] : 0, cc_off);
     }
     sc3(6, fd, 0, 0);
 }
@@ -500,6 +535,17 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             log_line("menu_disarm", s->idx);
             return live_original_event_push(mgr, ev, notify);
         }
+        /* BM-7.4 power-off half (E9224): the lever latches one press-only id. Restore stock before
+         * the guest's shutdown path runs and still forward the event. This restore is defensive:
+         * the power-off -> backup flush ordering is still open (BM-2.2 / E9224), and Playback and
+         * Mode-Dial ids are unmapped, so those transitions have no handler yet. */
+        if (id == KEY_POWER_OFF) {
+            s->armed = 0u;
+            clear_banner(s);
+            apply_preset(0u);
+            log_line("power_off_disarm", s->idx);
+            return live_original_event_push(mgr, ev, notify);
+        }
         if (id == KEY_LEFT_PRESS || id == KEY_UP_PRESS) {
             s->skip_first_menu = 0u;
             s->idx = (s->idx == 0u) ? (LP->n_presets - 1u) : (s->idx - 1u);
@@ -546,6 +592,18 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
         s->magic = 0u;
         log_line("oril_mismatch", 0u);
         return;
+    }
+    /* BM-7.3: capture the camera's own CC_TUNING word on the first arm since boot. A re-arm
+     * (playback/menu reopened while the mod kept running) keeps the first capture: by then the
+     * live word may already belong to a look, and saving it would restore that look as "stock". */
+    if (s->magic != LIVE_MAGIC) {
+        if (read_cc_tuning(&s->cc_stock)) {
+            s->cc_stock_valid = 1u;
+        } else {
+            s->cc_stock = 0xffffu;
+            s->cc_stock_valid = 0u;
+            log_line("cc_stock_unread", 0u);
+        }
     }
     uint32_t init_idx = (s->magic == LIVE_MAGIC && s->idx < LP->n_presets) ? s->idx : 1u;
     s->magic = 0u;

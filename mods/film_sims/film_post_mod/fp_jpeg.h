@@ -9,7 +9,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef __GNUC__
+#if defined(__GNUC__) && !defined(__clang__)
+/* GCC-only: keep the byte loops from being turned into memcpy/memset calls. Clang defines
+ * __GNUC__ too but rejects this attribute under -Werror, so the clang/macOS route compiles the
+ * same loops untouched (-ffreestanding -fno-builtin still suppresses the helper calls). */
 #define FP_NO_LOOP_DIST __attribute__((optimize("no-tree-loop-distribute-patterns")))
 #else
 #define FP_NO_LOOP_DIST

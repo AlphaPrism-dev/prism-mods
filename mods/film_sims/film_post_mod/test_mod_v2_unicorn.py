@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import math
 from pathlib import Path
 import struct
 import sys
+import unittest
 
 from PIL import Image, ImageCms
 from unicorn import (
@@ -56,17 +58,49 @@ _SUBMENU_ITEM = struct.Struct("<BB2x24s108s")
 TARGETS = {
     "ilce_6400": {
         "hook_va": 0x079D0A1A,
+        "enc_hook_va": 0x079D099C,
         "resume_va": 0x079D0A27,
         "libmpr_range": (0x07144000, 0x07E2C000),
     },
     "ilce_6400a": {
         "hook_va": 0x07E3FBE6,
+        "enc_hook_va": 0x07E3FB68,
         "resume_va": 0x07E3FBF3,
         "libmpr_range": (0x075CE000, 0x082B6000),
+    },
+    "ilce_6400_8257": {
+        # Retail 2.00 updater libmpr.so (40a86215…). Carries the same 12-byte
+        # WriteStill/EncodeStill prologue sequences as the captured 8.2.6.0 library, at file
+        # offsets 0xF480 higher: 0x89BE9A / 0x89BE1C under the reference layout base 0x07144000
+        # (E0756/E0757), so both hook VAs move +0xF480 from the ilce_6400 pair. libmpr_range
+        # bounds the updater file extent (base + 0xC26700 = the recorded 12,740,352 bytes),
+        # unlike the sibling entries, whose end bounds the whole mapped image.
+        "hook_va": 0x079DFE9A,
+        "enc_hook_va": 0x079DFE1C,
+        "resume_va": 0x079DFEA7,
+        "libmpr_range": (0x07144000, 0x07D6A700),
+    },
+    "ilce_6400_8257_qemu": {
+        # DIAGNOSTIC / PROBE-CONTROL variant (E9226), not the BM-4.2 enablement fix. The
+        # packaged QEMU capture boot under `norandmaps` maps the same 8.2.5.7 libmpr.so at the
+        # fixed 0x06D00000-0x07900000 r-xp (0xC00000), so the updater prologues at file
+        # offsets 0x89BE9A / 0x89BE1C address as 0x0759BE9A / 0x0759BE1C — 0x444000 below the
+        # camera-layout pair because 0x07144000 - 0x06D00000 = 0x444000. The RLC1 reference
+        # stays 0x07144000 (the loader rebases through it), so this build is the right
+        # probe/trace control for the norandmaps boot and must not be installed as an AON
+        # target: the same slide would move its words off the prologues. The mod flags
+        # (0x24 = RELOC|SUBMENU, no AUTO_ON bit 8) are what kept the camera-layout mod
+        # disabled in E9226.
+        "hook_va": 0x0759BE9A,
+        "enc_hook_va": 0x0759BE1C,
+        "resume_va": 0x0759BEA7,
+        "libmpr_range": (0x06D00000, 0x07900000),
     },
 }
 
 EXPECTED_ORIG_HEX = "b0b582b000af044608463a60"
+EXPECTED_ENC_HEX = "b0b50c46054600af03c9a269"
+UPDATER_LIBMPR_SHA256 = "40a86215a4a03d30be0f12a492739898c509a5eb221586e774478c545b09bb12"
 MOD_BASE = 0x20000000
 RETURN_SENTINEL = 0xDEAD0000
 STACK_BASE = 0x40000000
@@ -165,6 +199,16 @@ class ModHarness:
         assert len(items) == 4
         assert [it[0] for it in items] == ["Halation", "Halation Mix", "Film Grain", "JPEG Quality"]
         assert [it[1] for it in items] == [0, 0, 0, 0]
+
+        # The pre-slide RLC1 words must be exactly this target's two resume literals, so a mod
+        # built for another layout cannot pass the harness silently.
+        target = next(name for name, cfg in TARGETS.items() if cfg is target_cfg)
+        expected_resume = {target_cfg["resume_va"], target_cfg["enc_hook_va"] + 0xD}
+        words = {struct.unpack_from("<I", parsed["code"], off)[0] for off in parsed["reloc_offs"]}
+        assert words == expected_resume, (
+            f"RLC1 words {{{', '.join(f'{w:#x}' for w in sorted(words))}}} are not the "
+            f"{target} resume literals {{{', '.join(f'{w:#x}' for w in sorted(expected_resume))}}}"
+        )
 
         # Apply RLC1 ASLR slide to mod code
         for rel_off in parsed["reloc_offs"]:
@@ -646,6 +690,70 @@ def main() -> int:
     args = ap.parse_args()
     run_suite(args.build_dir, args.target)
     return 0
+
+
+class TestUpdaterLibmprPrologues(unittest.TestCase):
+    """BM-4.1: the declared ilce_6400_8257 hook VAs must land on the real 12-byte prologues
+    inside the retail 8.2.5.7 libmpr.so (40a86215...) at the reference layout base 0x07144000
+    (E0756/E0757). Pure offline check: no Unicorn, no built mod, no network."""
+
+    UPDATER = Path(__file__).resolve().parents[3] / (
+        "firmware/extracted_FirmwareData_ILCE6400V200/firmware.tar_unpacked/"
+        "0700_part_image/dev/nflasha15_unpacked/lib/libmpr.so"
+    )
+    BASE = 0x07144000
+
+    def setUp(self):
+        if not self.UPDATER.is_file():
+            self.skipTest("the 8.2.5.7 updater libmpr.so is not present")
+
+    def test_8257_hook_vas_match_the_updater_prologues(self):
+        data = self.UPDATER.read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(), UPDATER_LIBMPR_SHA256)
+        cfg = TARGETS["ilce_6400_8257"]
+        for name, va, pattern in (
+            ("WriteStill", cfg["hook_va"], EXPECTED_ORIG_HEX),
+            ("EncodeStill", cfg["enc_hook_va"], EXPECTED_ENC_HEX),
+        ):
+            off = va - self.BASE
+            self.assertEqual(data[off:off + 12].hex(), pattern,
+                             f"{name}: the updater prologue must sit at file offset {off:#x}")
+
+    def test_8257_hooks_are_the_ilce_6400_pair_shifted(self):
+        lo, hi = TARGETS["ilce_6400"], TARGETS["ilce_6400_8257"]
+        self.assertEqual(hi["hook_va"] - lo["hook_va"], 0xF480)
+        self.assertEqual(hi["enc_hook_va"] - lo["enc_hook_va"], 0xF480)
+        self.assertEqual(hi["hook_va"] - hi["enc_hook_va"], 0x7E)
+
+    def test_8257_qemu_vas_are_the_norandmaps_mapping_of_the_same_prologues(self):
+        """E9226: the diagnostic QEMU variant addresses the fixed `norandmaps` capture-boot
+        libmpr base 0x06D00000, so its VAs are the updater file offsets seen from that base,
+        exactly 0x444000 (the base delta) below the camera-layout pair."""
+        data = self.UPDATER.read_bytes()
+        cfg = TARGETS["ilce_6400_8257_qemu"]
+        qemu_base = cfg["libmpr_range"][0]
+        self.assertEqual(qemu_base, 0x06D00000)
+        for name, va, pattern in (
+            ("WriteStill", cfg["hook_va"], EXPECTED_ORIG_HEX),
+            ("EncodeStill", cfg["enc_hook_va"], EXPECTED_ENC_HEX),
+        ):
+            off = va - qemu_base
+            self.assertEqual(data[off:off + 12].hex(), pattern,
+                             f"{name}: the updater prologue must sit at file offset {off:#x}")
+        camera = TARGETS["ilce_6400_8257"]
+        self.assertEqual(camera["hook_va"] - cfg["hook_va"], 0x444000)
+        self.assertEqual(camera["enc_hook_va"] - cfg["enc_hook_va"], 0x444000)
+        self.assertEqual(cfg["resume_va"], (cfg["hook_va"] & ~1) + 0xD)
+        self.assertEqual(cfg["enc_hook_va"] + 0xD, 0x0759BE29)
+
+    def test_each_prologue_pattern_is_unique_in_the_updater(self):
+        data = self.UPDATER.read_bytes()
+        for pattern in (EXPECTED_ORIG_HEX, EXPECTED_ENC_HEX):
+            blob = bytes.fromhex(pattern)
+            first = data.find(blob)
+            self.assertNotEqual(first, -1)
+            self.assertEqual(data.find(blob, first + 1), -1,
+                             f"{pattern}: the pattern must occur exactly once")
 
 
 if __name__ == "__main__":
