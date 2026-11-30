@@ -373,7 +373,11 @@ it never keeps the camera awake.
   and `close` (`0x14CAC`) at its own functions; OFF puts them back. The
   hooks do not chain to libc: they are raw `open`/`close` syscalls (im.elf's
   own code never reads errno). Any mismatch logs `suspend_hook_refused` and
-  leaves only the dead-chip handling above.
+  leaves only the dead-chip handling above. After the two stores both words
+  are read back (`got_open`, `got_close` in the log); if one is not ours (a
+  first call resolved by the dynamic linker at that instant), the words that
+  are ours get their originals back and `suspend_hook_refused 3` is logged,
+  so `suspend_hook 1` is only reported for a hook that is really in place.
 * Opening `/sys/power/state` first runs the pre-suspend teardown on im.elf's
   thread, bounded: the worker is told to stop and start nothing (its running
   `ap.sh` call is cut), up to 1.5 s to let it finish, SIGKILL to

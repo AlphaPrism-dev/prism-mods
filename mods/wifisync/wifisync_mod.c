@@ -1535,12 +1535,14 @@ static void ap_recover(void) {
  * these two im.elf GOT words change, in RAM; OFF puts them back. The hooks do
  * not chain to libc: open and close are raw syscalls (im.elf's own code never
  * reads errno: no __errno_location import). */
+#ifndef IM_SUSPEND_FN                    /* the host shim points these at its own copies */
 #define IM_SUSPEND_FN    0x000093D8u
 #define IM_SUSPEND_PATH  0x0000BF5Eu
 #define IM_OPEN_PLT      0x00008E6Cu
 #define IM_CLOSE_PLT     0x00009024u
 #define IM_OPEN_GOT      0x00014C20u
 #define IM_CLOSE_GOT     0x00014CACu
+#endif
 
 #define PRESUSPEND_SETTLE_MS 3000u   /* for the worker's cut ap.sh call to be gone */
 #define OFF_SETTLE_MS        3000u   /* the same at OFF, on the menu thread */
@@ -1603,6 +1605,23 @@ static void suspend_hook_install(void) {
     __asm__ volatile("dmb" ::: "memory");
     *go = ho;
     __asm__ volatile("dmb" ::: "memory");
+    {
+        /* Read both words back. If another im.elf thread resolved `open` or
+         * `close` for the first time in between, the dynamic linker wrote
+         * its own address over ours: put back the original of any word that
+         * is still ours and do not claim the hook. */
+        uint32_t ro = *go, rc = *gc;
+        platform_log("got_open", ro);
+        platform_log("got_close", rc);
+        if (ro != ho || rc != hc) {
+            if (*go == ho) *go = WS_STATE->got_open_orig;
+            __asm__ volatile("dmb" ::: "memory");
+            if (*gc == hc) *gc = WS_STATE->got_close_orig;
+            __asm__ volatile("dmb" ::: "memory");
+            platform_log("suspend_hook_refused", 3);
+            return;
+        }
+    }
     WS_STATE->srv.suspend_hook = 1;
     platform_log("suspend_hook", 1);
 }
