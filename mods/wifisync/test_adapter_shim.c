@@ -140,14 +140,31 @@ static char g_ff_name[16];
  * DCF folders, 100MSDCF then 102MSDCF (the rest repeat 100MSDCF). */
 static const char *g_ff_empty;
 static uint32_t g_ff_dcim, g_ff_in_dcim, g_ff_in_empty;
+/* The find information block as Sony's FindFirst/FindNext leave it (see
+ * fsys_cat_each): the name pointer, the size at +0x08, the FAT write date
+ * and time at +0x14/+0x16 (2026-11-30, 12:34 and the stem's seconds), the
+ * attributes at +0x26 (0x10 a folder; 0x21, read-only, for stems that are
+ * multiples of 7, else 0x20). */
 static void ff_set(void *fi) {
+    uint8_t *b = (uint8_t *)fi;
+    uint32_t stem = g_ff_pos % 10000u, size = 0, date = 0, tm = 0, attr = 0x10;
     if (g_ff_in_empty)
         snprintf(g_ff_name, sizeof(g_ff_name), "%s", g_ff_pos == 1u ? "." : "..");
     else if (g_ff_in_dcim)
         snprintf(g_ff_name, sizeof(g_ff_name), "%s", g_ff_pos == 2u ? "102MSDCF" : "100MSDCF");
-    else
-        snprintf(g_ff_name, sizeof(g_ff_name), "DSC%05u.JPG", (unsigned)(g_ff_pos % 10000u));
+    else {
+        snprintf(g_ff_name, sizeof(g_ff_name), "DSC%05u.JPG", (unsigned)stem);
+        size = 200000u;
+        date = (46u << 9) | (11u << 5) | 30u;
+        tm = (12u << 11) | (34u << 5) | (stem % 30u);
+        attr = (stem % 7u) ? 0x20u : 0x21u;
+    }
     *(const char **)fi = g_ff_name;
+    memcpy(b + 8, &size, 4);
+    memset(b + 12, 0, 4);
+    b[0x14] = (uint8_t)date; b[0x15] = (uint8_t)(date >> 8);
+    b[0x16] = (uint8_t)tm; b[0x17] = (uint8_t)(tm >> 8);
+    b[0x26] = (uint8_t)attr;
 }
 static int ff_first(const char *pat, uint32_t attr, void *fi) {
     (void)attr;
@@ -2016,6 +2033,119 @@ static void t_camera_profiles(void) {
     chk("hook_section_none", suspend_hook_check() == 1u && WS_STATE->hook_profile == 0u);
 }
 
+/* ---- the card catalog over the adapter's Fsys walk ---------------------- */
+typedef struct mem_conn { const char *req; uint32_t pos, len; } mem_conn;
+static char g_mc_out[262144];
+static int mc_recv(void *ctx, void *buf, uint32_t len) {
+    mem_conn *m = (mem_conn *)ctx;
+    uint32_t left = (uint32_t)strlen(m->req) - m->pos, n = len < left ? len : left;
+    memcpy(buf, m->req + m->pos, n);
+    m->pos += n;
+    return (int)n;
+}
+static int mc_send(void *ctx, const void *buf, uint32_t len) {
+    mem_conn *m = (mem_conn *)ctx;
+    if (m->len + len + 1u > sizeof(g_mc_out)) return -1;
+    memcpy(g_mc_out + m->len, buf, len);
+    m->len += len;
+    g_mc_out[m->len] = 0;
+    return 0;
+}
+static int mc_wait(void *ctx, uint32_t ms) { (void)ctx; (void)ms; return 0; }
+static int mc_gone(void *ctx) { (void)ctx; return 0; }
+static int cat_req(const char *req) {
+    mem_conn m;
+    ws_conn k;
+    m.req = req; m.pos = 0; m.len = 0;
+    g_mc_out[0] = 0;
+    k.ctx = &m; k.recv = mc_recv; k.send = mc_send; k.wait = mc_wait; k.idle = 0; k.gone = mc_gone;
+    return ws_http_serve(&WS_STATE->srv, &k);
+}
+static int cat_next(char *out, uint32_t cap) {
+    const char *p = strstr(g_mc_out, "\"next\":\"");
+    uint32_t i = 0;
+    if (!p) return -1;
+    for (p += 8; *p && *p != '"' && i + 1u < cap; p++) out[i++] = *p;
+    out[i] = 0;
+    return strstr(g_mc_out, "\"done\":true") ? 1 : 0;
+}
+static void t_catalog(void) {
+    uint32_t t0, waited0, total = 0, pages = 0, busy, ms, i;
+    int done = 0;
+    char after[32] = "", req[128];
+    /* A 3,000-photo folder, 1 ms per FindNext (as the folder-mode checks
+     * assume): one page of 500 is one walk of the folder, paced. */
+    fresh();
+    server_up();
+    WS_STATE->srv.cat.list = fsys_cat_list;
+    g_ff_entries = 3000;
+    g_ff_dcim = 1;
+    g_ff_next_ms = 1;
+    g_sh.busy_from = g_sh.now_ms;
+    g_sh.max_busy_ms = 0;
+    t0 = g_sh.now_ms;
+    chk("catalog_page_over_fsys_walk", cat_req("GET /catalog?limit=500 HTTP/1.1\r\n\r\n") == 0 &&
+                                       strstr(g_mc_out, "\"count\":500,") &&
+                                       strstr(g_mc_out, "\"files\":[{\"folder\":\"100MSDCF\",\"name\":\"DSC00001.JPG\"") &&
+                                       strstr(g_mc_out, "\"next\":\"100MSDCF/DSC00500.JPG\",\"done\":false"));
+    ms = g_sh.now_ms - t0;
+    printf("catalog page of 500 over 3,000 entries: %u ms, longest stretch without a sleep %u ms\n",
+           ms, busy_end());
+    chk("catalog_walk_sleeps_every_50ms", busy_end() <= WS_YIELD_MS + 1u);
+    chk("catalog_page_under_budget", ms < WS_CAT_BUDGET_MS);
+    chk("catalog_meta_from_find_buffer",
+        strstr(g_mc_out, "{\"folder\":\"100MSDCF\",\"name\":\"DSC00007.JPG\",\"ext\":\"JPG\",\"size\":200000,"
+                         "\"date\":\"2026-11-30T12:34:14\",\"protected\":true}") &&
+        strstr(g_mc_out, "\"name\":\"DSC00008.JPG\",\"ext\":\"JPG\",\"size\":200000,"
+                         "\"date\":\"2026-11-30T12:34:16\",\"protected\":false}"));
+    /* The whole card in pages of 500, with the worker's maintenance between
+     * pages (as its loop runs it after each request): a capture during the
+     * sweep is queued before the next page. */
+    WS_STATE->srv.next_index = 3001u;
+    WS_STATE->srv.scan_end = 3001u;
+    WS_STATE->srv.discovering = 0;
+    WS_STATE->srv.cfg.probe_forward = 8u;
+    g_ff_file = 1;
+    g_ff_photos = 3000;
+    t0 = g_sh.now_ms;
+    waited0 = g_sh.slept_ms + g_sh.polled_ms;
+    for (i = 0; i < 20u && !done; i++) {
+        snprintf(req, sizeof(req), "GET /catalog?after=%s&limit=500 HTTP/1.1\r\n\r\n", after);
+        if (cat_req(req) != 0 || !strstr(g_mc_out, "200 OK")) break;
+        {
+            const char *p = g_mc_out;
+            while ((p = strstr(p, "{\"folder\":")) != 0) { total++; p++; }
+        }
+        pages++;
+        done = cat_next(after, sizeof(after));
+        if (pages == 2u) {
+            g_ff_photos = 3001;                      /* a new shot, its capture noted */
+            ws_note_capture(&WS_STATE->srv);
+            WS_STATE->srv.last_capture_ms = g_sh.now_ms - 1000u;
+        }
+        maintenance();
+        if (pages == 2u)
+            chk("catalog_live_capture_queued_between_pages", WS_STATE->srv.q.head == 1u &&
+                                                           ws_queue_find(&WS_STATE->srv, 1u) >= 0 &&
+                                                           WS_STATE->srv.q.slot[ws_queue_find(&WS_STATE->srv, 1u)].index == 3001u);
+    }
+    busy = (g_sh.now_ms - t0) - (g_sh.slept_ms + g_sh.polled_ms - waited0);
+    printf("catalog of 3,000 photos: %u pages, %u ms, busy %u ms (%u%%)\n", pages, g_sh.now_ms - t0, busy,
+           busy * 100u / (g_sh.now_ms - t0));
+    chk("catalog_3000_in_pages_of_500", total == 3000u && pages == 6u && done == 1);
+    chk("catalog_sweep_paced", busy * 100u <= 92u * (g_sh.now_ms - t0));
+    /* 3 ms a FindNext: the folder cannot be walked within the budget. 503
+     * busy, the walk stopped at the deadline, nothing of it used. */
+    g_ff_next_ms = 3;
+    t0 = g_sh.now_ms;
+    chk("catalog_slow_walk_503", cat_req("GET /catalog HTTP/1.1\r\n\r\n") == 0 && strstr(g_mc_out, "503") &&
+                                 strstr(g_mc_out, "\"error\":\"busy\""));
+    ms = g_sh.now_ms - t0;
+    printf("catalog with 3 ms a FindNext: 503 after %u ms\n", ms);
+    chk("catalog_slow_walk_bounded", ms <= WS_CAT_BUDGET_MS + 50u);
+    chk("catalog_status", strstr(g_mc_out, "503") && WS_STATE->srv.catalog_cut == 1u);
+}
+
 int shim_run_all(void) {
     t_run_ap();
     t_sock_send();
@@ -2058,6 +2188,7 @@ int shim_run_all(void) {
     t_status_from_profile();
     t_camera_profiles();
     t_wl_reg_on();
+    t_catalog();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }
