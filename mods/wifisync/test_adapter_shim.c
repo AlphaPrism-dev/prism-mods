@@ -672,6 +672,57 @@ static void t_listings(void) {
         discover_dcim_dir(&cfg, &max_idx, g_sh.now_ms + 3000u) == 1 && g_ff_nexts <= 3001u);
 }
 
+/* ---- without the hook: OFF after a possible sleep, no deep standby ------ */
+static void degraded_on(void) {
+    fresh();
+    shim_im_fn[4] ^= 0xFFu;                      /* not the im.elf the hook was made for */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\nbcmdhd 1 0 - Live 0x0\n");
+    shim_file_put("/tmp_bt/wifisync/wpa.pid", "321\n");
+    shim_file_put("/proc/321/comm", "wpa_supplicant\n");
+    WS_STATE->worker_running = 0;                /* the worker has ended */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+    g_sh.next_child.polls_to_exit = 1;
+}
+static void t_off_without_hook(void) {
+    uint32_t children;
+    degraded_on();
+    ws_on(0);
+    chk("off_without_hook_no_sleep_runs_down", shim_log_has("ap_call_down") &&
+                                               !shim_log_has("off_no_chip_commands"));
+    degraded_on();
+    children = g_sh.nchildren;
+    g_sh.boot_extra_ms += 60000u;                /* the camera slept a minute */
+    ws_on(0);
+    chk("off_without_hook_after_sleep_kills_only",
+        shim_log_has("off_no_chip_commands") && WS_STATE->srv.chip_dead_why == WS_DEAD_WAKE &&
+        !shim_log_has("ap_call_down") && killed9(321) && g_sh.nchildren == children &&
+        shim_file_get(AP_CHIP_DEAD_MARK) != 0);
+    degraded_on();
+    g_sh.now_ms += WS_SLEEP_MIN_MS + 1000u;      /* the worker has not looked for 11 s */
+    ws_on(0);
+    chk("off_without_hook_unseen_kills_only", WS_STATE->srv.chip_dead_why == WS_DEAD_UNSEEN &&
+                                              !shim_log_has("ap_call_down") && killed9(321));
+    /* standby=deep (the submenu) is never used without the hook. */
+    fresh();
+    shim_im_fn[4] ^= 0xFFu;
+    WS_STATE->cfg[0] = 1;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("no_deep_standby_without_hook", WS_STATE->standby_deep == 0u &&
+                                        shim_log_has("standby_deep_refused_no_hook"));
+    fresh();
+    WS_STATE->cfg[0] = 1;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("deep_standby_with_hook", WS_STATE->standby_deep == 1u);
+}
+
 /* ---- one worker stack for the session, found again after the loader's memset */
 static void loader_reload_keep_files(void) {
     memset(__smod_bss, 0, sizeof(struct ws_mod_state));     /* load_code() at the next ON */
@@ -852,6 +903,7 @@ int shim_run_all(void) {
     t_cfg_keeps_folder_mode();
     t_zeroed_without_restore();
     t_listings();
+    t_off_without_hook();
     t_stack_reused();
     t_hook_unavailable();
     t_no_pm_without_hook();

@@ -408,6 +408,8 @@ struct ws_mod_state {
     uint32_t   standby_deep;
     uint32_t   custom_folder;
     uint32_t   hook_unavail;        /* this ON runs without the suspend hook (another im.elf) */
+    uint32_t   alive_mono, alive_boot, alive_real;   /* the clocks at the worker's last look
+                                    * that saw no sleep (without the hook; see off_sleep_why) */
     uint32_t   disc_max_idx;
     uint32_t   last_cap_seen;
     uint32_t   last_cap_event_ms;
@@ -1369,6 +1371,39 @@ static void plan_folder(void) {
     platform_log("folder_hi", WS_STATE->srv.present_hi);
 }
 
+/* Without the suspend hook nothing tears the AP down before a sleep, and the
+ * chip may lose power under our driver. The worker stamps the clocks at each
+ * look that saw no sleep; a sleep is seen when the clocks that keep counting
+ * through one (BOOTTIME, REALTIME) ran ahead of the monotonic one by more
+ * than 5 s since that stamp. */
+static void alive_stamp(void) {
+    WS_STATE->alive_mono = platform_now();
+    WS_STATE->alive_boot = platform_sleep_clock_ms();
+    WS_STATE->alive_real = clock_ms(0 /*CLOCK_REALTIME*/, 0);
+}
+static int clocks_jumped(void) {
+    uint32_t mono = platform_now() - WS_STATE->alive_mono;
+    return (int32_t)((platform_sleep_clock_ms() - WS_STATE->alive_boot) - mono) > 5000 ||
+           (int32_t)((clock_ms(0, 0) - WS_STATE->alive_real) - mono) > 5000;
+}
+
+/* The camera's shortest power-save delay is taken as 10 s: a worker that has
+ * not looked for longer may have slept unseen. */
+#define WS_SLEEP_MIN_MS 10000u
+
+/* At OFF without the hook: may the chip be dead since the worker's last
+ * look? WS_DEAD_WAKE the clocks show a sleep, WS_DEAD_KMSG a new SDIO
+ * failure in the kernel log, WS_DEAD_UNSEEN no look for longer than
+ * WS_SLEEP_MIN_MS (on the monotonic or the real-time clock); 0 none. */
+static uint32_t off_sleep_why(void) {
+    uint32_t k = kmsg_sdio_fail_ms();
+    if (clocks_jumped()) return WS_DEAD_WAKE;
+    if (k && k != WS_STATE->kmsg_seen) return WS_DEAD_KMSG;
+    if ((uint32_t)(platform_now() - WS_STATE->alive_mono) > WS_SLEEP_MIN_MS ||
+        (uint32_t)(clock_ms(0, 0) - WS_STATE->alive_real) > WS_SLEEP_MIN_MS) return WS_DEAD_UNSEEN;
+    return 0;
+}
+
 static void maintenance(void) {
     /* Once a stop is asked (OFF, a camera suspend until its wake is handled,
      * a state the loader zeroed under this worker): no card scan, no folder
@@ -1376,6 +1411,9 @@ static void maintenance(void) {
      * backfill) do not look at should_stop, and Fsys is left alone while the
      * camera goes to sleep. */
     if (platform_should_stop(0)) return;
+    /* A look that saw no sleep (also inside a long request: sock_idle). A
+     * sleep keeps the old stamp, so OFF still sees it. */
+    if (WS_STATE->hook_unavail && !clocks_jumped()) alive_stamp();
     uint32_t now = platform_now();
     if (WS_STATE->srv.capture_count != WS_STATE->last_cap_seen) {
         WS_STATE->last_cap_seen = WS_STATE->srv.capture_count;
@@ -2102,6 +2140,12 @@ static void apply_submenu(ws_config *c) {
     else if (cfg[2] == 3) c->channel = 48;
     else c->channel = 36;
     WS_STATE->standby_deep = (cfg[0] == 1) ? 1u : 0u;
+    if (WS_STATE->standby_deep && WS_STATE->hook_unavail) {
+        /* Deep standby is ap.sh down and up again: chip commands at times a
+         * sleep may have gone unseen. Not without the hook. */
+        WS_STATE->standby_deep = 0;
+        platform_log("standby_deep_refused_no_hook", 0);
+    }
 }
 
 static int bind_listener(uint16_t port) {
@@ -2181,6 +2225,17 @@ __attribute__((used)) void ws_on(int on) {
         /* 4 s by the clock (a sleep count is not a time bound with HZ=100). */
         if (ws_wait_flag_clear(&WS_STATE->worker_running, 4000u, 10u, &clk) != 0)
             platform_log("worker_stop_timeout", 4000u);
+        if (WS_STATE->ready && WS_STATE->hook_unavail && !WS_STATE->srv.chip_dead) {
+            /* Without the hook a sleep since the worker's last look may have
+             * left the chip dead under our driver: then no ifconfig, wl or
+             * rmmod (ap.sh down). Our daemons get SIGKILL by pidfile, the
+             * modules stay, Wi-Fi is off until the camera restarts. */
+            uint32_t why = off_sleep_why();
+            if (why) {
+                platform_log("off_no_chip_commands", why);
+                chip_mark_dead(why);
+            }
+        }
         if (WS_STATE->ready) {
             /* OFF cut the worker's ap.sh call: wait for its killed group, or
              * the "down" below is refused (123) and the driver stays loaded
@@ -2402,6 +2457,7 @@ __attribute__((used)) void ws_on(int on) {
         on_abort();
         return;
     }
+    alive_stamp();                            /* the AP just came up: no sleep since */
     if (!WS_STATE->worker_stack) {
         WS_STATE->worker_stack = worker_stack_get();
         if (!WS_STATE->worker_stack) {

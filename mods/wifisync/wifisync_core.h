@@ -231,7 +231,7 @@ typedef struct ws_server {
     uint32_t    last_recover_rc;     /* ap_rc of the last recovery's ap.sh up */
     /* Suspend awareness (ws_dead_restart_step, ws_on_wake). */
     uint32_t    chip_dead;           /* the chip may be gone: no wl, no ifconfig, no rmmod */
-    uint32_t    chip_dead_why;       /* WS_DEAD_KMSG, WS_DEAD_WAKE or WS_DEAD_MARKER */
+    uint32_t    chip_dead_why;       /* WS_DEAD_KMSG, WS_DEAD_WAKE, WS_DEAD_MARKER or WS_DEAD_UNSEEN */
     uint32_t    daemons_killed;      /* wpa_supplicant and dhcpd got SIGKILL for this loss */
     uint32_t    restart_needed;      /* 1: the chip is dead with our modules loaded; Wi-Fi
                                       * stays off until the camera restarts */
@@ -541,6 +541,8 @@ uint32_t ws_ap_backoff_ms(uint32_t attempts_done);
 #define WS_DEAD_KMSG        1u       /* the kernel logged SDIO register accesses failing */
 #define WS_DEAD_WAKE        2u       /* the driver stayed loaded across a camera suspend */
 #define WS_DEAD_MARKER      3u       /* found dead before an OFF, the modules still loaded */
+#define WS_DEAD_UNSEEN      4u       /* no suspend hook, and the worker had not looked for
+                                      * longer than a sleep needs: a sleep may have gone unseen */
 typedef struct ws_wlan_ops {
     void *ctx;
     int  (*modules_loaded)(void *ctx);         /* bcmdhd or mmcioWrapper in /proc/modules */
