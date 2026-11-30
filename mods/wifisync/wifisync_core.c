@@ -634,7 +634,7 @@ static const char *header_value(const char *head, const char *name, uint32_t nam
 }
 
 static int send_status(ws_server *s, ws_conn *c) {
-    char b[640];
+    char b[WS_STATUS_MAX];   /* the widest body is checked (status_widest_has_margin) */
     ws_buf o;
     ws_buf *w = &o;
     buf_init(w, b, sizeof(b));
