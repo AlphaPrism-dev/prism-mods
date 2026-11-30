@@ -17,18 +17,22 @@
  * tools/native_camera/mlv2/reference_layout_ilce6400.txt (0x07144000). pack_mod_v2 lists
  * both words for relocation by the live libmpr.so base. */
 #define WS_CAPTURE_TRAMPOLINES \
-    WS_CAPTURE_TRAMPOLINE 0, 0x079bd2b0, 0x079bd1b1 ; \
-    WS_CAPTURE_TRAMPOLINE 1, 0x079ade30, 0x079add31 ; \
-    WS_CAPTURE_TRAMPOLINE 2, 0x079ae024, 0x079adf25
+    WS_CAPTURE_TRAMPOLINE 0, 0x079ade30, 0x079add31 ; \
+    WS_CAPTURE_TRAMPOLINE 1, 0x079bd2b0, 0x079bd1b1 ; \
+    WS_CAPTURE_TRAMPOLINE 2, 0x079ade30, 0x079add31 ; \
+    WS_CAPTURE_TRAMPOLINE 3, 0x079ae024, 0x079adf25 ; \
+    WS_CAPTURE_TRAMPOLINE 4, 0x0798eb10, 0x0798ea11
 /* Offsets of the trampolines from ws_capture_hooks, in table order. */
 #define WS_CAPTURE_OFFSETS \
     .word ws_capture_hook_0 - ws_capture_hooks ; \
     .word ws_capture_hook_1 - ws_capture_hooks ; \
-    .word ws_capture_hook_2 - ws_capture_hooks
+    .word ws_capture_hook_2 - ws_capture_hooks ; \
+    .word ws_capture_hook_3 - ws_capture_hooks ; \
+    .word ws_capture_hook_4 - ws_capture_hooks
 #else
 #include <stdint.h>
 
-#define WS_CAMERA_PROFILE_COUNT 3u
+#define WS_CAMERA_PROFILE_COUNT 5u
 
 /* The byte ranges of a suspend-hook section, in this order. */
 #define WS_HOOK_FN        0u   /* the function that writes /sys/power/state */
@@ -87,7 +91,28 @@ typedef struct {
 _Static_assert(sizeof(ws_camera_profile) == 348u, "tools/research/wifisync_camera_header.py PROFILE_BYTES");
 
 static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
-    /* 0. ilce6400-fw200-8257: ILCE-6400 FW 2.00, Sony CE Linux 8.2.5.7 (Sony public updater) */
+    /* 0. ilce6100-fwunk-8260: ILCE-6100, menu version unknown, Sony CE Linux 8.2.6.0 (camera dump) */
+    { "ilce6100-fwunk-8260", "ilce_6100", "8.2.6.0", "ILCE-6100", "unknown",
+      "high/bcm4339_H_14.txt",
+      0x2ad5u, 0xa644u, 38115u,
+      { 12665872u, 0x7b77u, 0x409fu },   /* libmpr.so */
+      { 411504u, 0xb626u, 0xe1c5u },   /* libInfraFsys.so */
+      { 0x00869d24u, 12u, 0xb16fu, 0x955cu },   /* ConPutWriteStill */
+      {
+        { 0x0001bf84u,  6u, 0xe8e5u, 0x7a7eu },   /* Fsys_Open */
+        { 0x00018588u,  6u, 0x8b36u, 0x99beu },   /* Fsys_Read */
+        { 0x00018388u,  8u, 0x947eu, 0xc97cu },   /* Fsys_Close */
+        { 0x0001a544u,  6u, 0x3b2cu, 0x536eu },   /* Fsys_Stat */
+        { 0x00019478u,  6u, 0x8eccu, 0xebefu },   /* Fsys_FindFirst */
+        { 0x00019634u,  6u, 0xbc6au, 0x3713u },   /* Fsys_FindNext */
+      },
+      1u, { 0xed01u, 0xab7eu, {   /* im.elf 21820 bytes, SHA-256 ab7eed01e7ac204f... */
+        { 0x000093d8u,   92u, 0x56dfu, 0x30bcu },   /* suspend_fn */
+        { 0x0000bf5eu,   17u, 0x4459u, 0xed5eu },   /* path */
+        { 0x00008e6cu,   12u, 0x950du, 0x379au },   /* open_plt */
+        { 0x00009024u,   12u, 0x2f4eu, 0xfcd3u },   /* close_plt */
+      }, 0x00014c20u, 0x00014cacu } },
+    /* 1. ilce6400-fw200-8257: ILCE-6400 FW 2.00, Sony CE Linux 8.2.5.7 (Sony public updater) */
     { "ilce6400-fw200-8257", "ilce_6400_8257", "8.2.5.7", "ILCE-6400", "2.00",
       "high/bcm4339_H_14.txt",
       0x1f02u, 0xa6e4u, 38111u,
@@ -108,7 +133,7 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
         { 0x00008e6cu,   12u, 0x950du, 0x379au },   /* open_plt */
         { 0x00009024u,   12u, 0x2f4eu, 0xfcd3u },   /* close_plt */
       }, 0x00014c20u, 0x00014cacu } },
-    /* 1. ilce6400-fw200-8260: ILCE-6400 FW 2.00, Sony CE Linux 8.2.6.0 (camera dump) */
+    /* 2. ilce6400-fw200-8260: ILCE-6400 FW 2.00, Sony CE Linux 8.2.6.0 (camera dump) */
     { "ilce6400-fw200-8260", "ilce_6400", "8.2.6.0", "ILCE-6400", "2.00",
       "high/bcm4339_H_14.txt",
       0xb626u, 0xa6c5u, 38111u,
@@ -129,7 +154,7 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
         { 0x00008e6cu,   12u, 0x950du, 0x379au },   /* open_plt */
         { 0x00009024u,   12u, 0x2f4eu, 0xfcd3u },   /* close_plt */
       }, 0x00014c20u, 0x00014cacu } },
-    /* 2. ilce6400a-fw101-8276: ILCE-6400A FW 1.01, Sony CE Linux 8.2.7.6 */
+    /* 3. ilce6400a-fw101-8276: ILCE-6400A FW 1.01, Sony CE Linux 8.2.7.6 */
     { "ilce6400a-fw101-8276", "ilce_6400a", "8.2.7.6", "ILCE-6400A", "1.01",
       "high/bcm4339_H_14.txt",
       0xf9efu, 0xa67au, 38117u,
@@ -150,6 +175,27 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
         { 0x0000912cu,   12u, 0x20e9u, 0x6951u },   /* open_plt */
         { 0x000090e4u,   12u, 0xb1b9u, 0xe126u },   /* close_plt */
       }, 0x000151e8u, 0x000151d0u } },
+    /* 4. ilce7rm3a-fwunk-8260: ILCE-7RM3A, menu version unknown, Sony CE Linux 8.2.6.0 (camera dump) */
+    { "ilce7rm3a-fwunk-8260", "ilce_7rm3a", "8.2.6.0", "ILCE-7RM3A", "unknown",
+      "high/bcm4339_H_14.txt",
+      0xa869u, 0xa6e7u, 37161u,
+      { 12454172u, 0xa4c5u, 0x241au },   /* libmpr.so */
+      { 411504u, 0xb626u, 0xe1c5u },   /* libInfraFsys.so */
+      { 0x0084aa04u, 12u, 0xb16fu, 0x955cu },   /* ConPutWriteStill */
+      {
+        { 0x0001bf84u,  6u, 0xe8e5u, 0x7a7eu },   /* Fsys_Open */
+        { 0x00018588u,  6u, 0x8b36u, 0x99beu },   /* Fsys_Read */
+        { 0x00018388u,  8u, 0x947eu, 0xc97cu },   /* Fsys_Close */
+        { 0x0001a544u,  6u, 0x3b2cu, 0x536eu },   /* Fsys_Stat */
+        { 0x00019478u,  6u, 0x8eccu, 0xebefu },   /* Fsys_FindFirst */
+        { 0x00019634u,  6u, 0xbc6au, 0x3713u },   /* Fsys_FindNext */
+      },
+      1u, { 0xed01u, 0xab7eu, {   /* im.elf 21820 bytes, SHA-256 ab7eed01e7ac204f... */
+        { 0x000093d8u,   92u, 0x56dfu, 0x30bcu },   /* suspend_fn */
+        { 0x0000bf5eu,   17u, 0x4459u, 0xed5eu },   /* path */
+        { 0x00008e6cu,   12u, 0x950du, 0x379au },   /* open_plt */
+        { 0x00009024u,   12u, 0x2f4eu, 0xfcd3u },   /* close_plt */
+      }, 0x00014c20u, 0x00014cacu } },
 };
 #endif
 
