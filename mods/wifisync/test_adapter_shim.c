@@ -929,6 +929,23 @@ static void t_relist_fallback(void) {
         WS_STATE->relist_left == 1u && WS_STATE->srv.listing_abandoned == 1u &&
         WS_STATE->srv.next_index == 0u && ws_delivered_test(&WS_STATE->srv, 7u) &&
         !ws_delivered_test(&WS_STATE->srv, 8u));
+    /* A photo of the configured folder is queued (the blind sweep found
+     * it) and a later listing of that folder names none: no fallback, the
+     * queued record still names a file of 100MSDCF. */
+    fresh();
+    server_up();
+    snprintf(WS_STATE->srv.cfg.dcim_dir, sizeof(WS_STATE->srv.cfg.dcim_dir), "A:/DCIM/100MSDCF");
+    (void)ws_queue_push(&WS_STATE->srv, 12u, WS_EXT_JPG, "DSC00012.JPG", 100000u, 1u);
+    g_ff_entries = 50;
+    g_ff_empty = "100MSDCF";
+    g_ff_dcim = 2;
+    WS_STATE->relist_left = 1;
+    WS_STATE->relist_at = g_sh.now_ms;
+    WS_STATE->srv.last_scan_ms = g_sh.now_ms;
+    maintenance();
+    chk("worker_listing_keeps_the_folder_of_queued_photos",
+        !strcmp(WS_STATE->srv.cfg.dcim_dir, "A:/DCIM/100MSDCF") && !shim_log_has("folder_fallback") &&
+        ws_queue_pending(&WS_STATE->srv) == 1u);
     /* The configured folder is empty and the A:/DCIM walk is cut (cap). */
     fresh();
     server_up();

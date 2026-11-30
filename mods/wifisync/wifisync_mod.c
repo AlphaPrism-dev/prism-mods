@@ -1411,7 +1411,11 @@ static void relist_folder(void) {
     int plan;
     dops.ctx = &deadline;
     dops.list = fsys_list_dir;
-    dops.newest_folder = fsys_newest_folder;
+    /* The fallback only while nothing is queued: a queued record names a
+     * file of the folder in use (its path is built from that folder when
+     * the file is served), and photos queued from the folder prove it holds
+     * some, so a listing that found none was a failed one. */
+    dops.newest_folder = ws_queue_pending(&WS_STATE->srv) ? 0 : fsys_newest_folder;
     WS_STATE->relist_left--;
     plan = ws_folder_plan(&WS_STATE->srv, &dops, &files);
     if (ws_delivered_key(&WS_STATE->srv) != key) {
