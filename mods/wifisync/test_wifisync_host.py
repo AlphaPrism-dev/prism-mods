@@ -7,6 +7,9 @@ embeds, then runs the real protocol matrix over TCP:
   * discovery + Smart Single-Best (JPG -> JPG, ARW -> ARW, RAW+JPG -> ARW only)
   * full download with size/CRC-32/SHA-256 agreement
   * interrupted transfer resumed with `Range: bytes=<offset>-`
+  * resume with the CRC not known yet (--no-crc-step, as on the camera): one
+    pass, `X-CRC32: pending`, CRC in /manifest after it, checked at /ack;
+    RFC 7233 edges (end below start, end 2^32-1, start past the end)
   * POST /ack watermark, duplicate ack, 409 on a wrong size
   * per-file acks: a newer photo acked first does not pass older pending
     ones; holes, OFF/ON with holes, ack_mode/acked_ahead/ring_free in /status
@@ -318,6 +321,7 @@ def main() -> int:
         check("repeat_scan_no_duplicates", m["files"] == [], repr(m["files"]))
 
         log.flush()
+        run_range(server_exe)
         run_backfill(server_exe)
         run_per_file(server_exe)
         run_all_delivered(server_exe)
@@ -439,6 +443,60 @@ def run_backfill(server_exe: Path) -> None:
         photos[14] = make_photo(card, 14, "JPG", 3014)         # shot after ON
         check("b17_new_shot_after_on", bool(wait_until(
             lambda: "DSC00014.JPG" in srv.names(), timeout=15)))
+    finally:
+        srv.close()
+
+
+def _get_range(port: int, path: str, rng: str) -> tuple[int, dict, bytes]:
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request("GET", path, headers={"Range": rng})
+    r = c.getresponse()
+    body = r.read()
+    headers = {k.lower(): v for k, v in r.getheaders()}
+    c.close()
+    return r.status, headers, body
+
+
+def run_range(server_exe: Path) -> None:
+    """Resume of a file whose CRC is not known yet, as on the camera (the mod
+    runs no background CRC): the 206 says `X-CRC32: pending`, the CRC is in
+    /manifest once the stream ends, and /ack checks it. Then the Range edges."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-range-"))
+    card = tmp / "card"
+    card.mkdir()
+    arw = make_photo(card, 1, "ARW", 3 * 1024 * 1024 + 123)
+    jpg = make_photo(card, 2, "JPG", 200_000)
+    data = arw.read_bytes()
+    srv = HostServer(server_exe, card, OUT / "server-range.log", "--no-crc-step")
+    try:
+        srv.start()
+        files = srv.settled_manifest()
+        seq = files["DSC00001.ARW"]
+        check("range_crc_unknown_at_start",
+              [f["crc32"] for f in srv.json("/manifest?since=0")["files"] if f["seq_id"] == seq] == [None])
+        status, headers, body = _get_range(srv.port, f"/file/{seq}", "bytes=65536-")
+        check("range_resume_206_pending", status == 206 and headers.get("x-crc32") == "pending" and
+              headers.get("content-range") == f"bytes 65536-{len(data) - 1}/{len(data)}", repr(headers))
+        check("range_resume_body", body == data[65536:])
+        crc = f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"
+        listed = [f["crc32"] for f in srv.json("/manifest?since=0")["files"] if f["seq_id"] == seq]
+        check("range_resume_crc_in_manifest", listed == [crc], repr(listed))
+        bad = _post_ack(srv.port, seq, {"size": len(data), "crc32": f"{int(crc, 16) ^ 1:08x}"})
+        check("range_resume_ack_checks_crc", bad[0] == 409, str(bad[0]))
+        ok = _post_ack(srv.port, seq, {"size": len(data), "crc32": crc})
+        check("range_resume_ack_ok", ok[0] == 200, str(ok[0]))
+        # RFC 7233 edges, on the .JPG
+        seq2 = files["DSC00002.JPG"]
+        jdata = jpg.read_bytes()
+        status, headers, body = _get_range(srv.port, f"/file/{seq2}", "bytes=100-50")
+        check("range_end_below_start_ignored", status == 200 and body == jdata and
+              "content-range" not in headers, str(status))
+        status, headers, body = _get_range(srv.port, f"/file/{seq2}", "bytes=10-4294967295")
+        check("range_end_max_is_rest", status == 206 and body == jdata[10:] and
+              headers.get("content-range") == f"bytes 10-{len(jdata) - 1}/{len(jdata)}", repr(headers))
+        status, headers, _ = _get_range(srv.port, f"/file/{seq2}", "bytes=4294967295-")
+        check("range_start_max_416", status == 416 and headers.get("content-range") == f"bytes */{len(jdata)}",
+              str(status))
     finally:
         srv.close()
 
