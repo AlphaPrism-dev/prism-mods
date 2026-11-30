@@ -1258,14 +1258,18 @@ static void copy_val(char *dst, uint32_t cap, const char *v, uint32_t n) {
     dst[i] = 0;
 }
 
-/* Read A:/mods/wifisync.cfg through Fsys (read-only). */
+/* Read A:/mods/wifisync.cfg through Fsys (read-only). Returns 1 when it has a
+ * folder= line. Only ws_on() stores that in custom_folder: ws_cfg() runs on
+ * the menu thread while the worker reads custom_folder, and clearing it
+ * there for a moment let the worker switch folders and drop the delivered
+ * record. */
 static int load_config(ws_config *c) {
     char path[WS_PATH_MAX];
     void *h = 0;
     char buf[WS_CFG_MAX];         /* the whole file: the shipped one is 1,342 bytes */
     const char *pre = "A:/mods/wifisync.cfg";
     uint32_t i = 0;
-    WS_STATE->custom_folder = 0;
+    int folder = 0;
     cfg_defaults(c);
     while (pre[i]) { path[i] = pre[i]; i++; }
     path[i] = 0;
@@ -1274,13 +1278,13 @@ static int load_config(ws_config *c) {
         WS_STATE->fsys.close((int)(uint32_t)h);
         if (n > 0) {
             buf[n] = 0;
-            if (ws_parse_cfg(c, buf)) WS_STATE->custom_folder = 1;
+            folder = ws_parse_cfg(c, buf);
             platform_log("config_sd", (uint32_t)n);
         }
     } else {
         platform_log("config_default", 0);
     }
-    return 0;
+    return folder;
 }
 
 /* Write the effective config for ap.sh (submenu choices win over the SD file). */
@@ -1434,7 +1438,7 @@ __attribute__((used)) void ws_on(int on) {
         platform_log("on_refused_fsys", 0);
         return;
     }
-    load_config(&cfg);
+    WS_STATE->custom_folder = (uint32_t)load_config(&cfg);
     standby_cfg = cfg.standby_mode;           /* standby= from wifisync.cfg */
     apply_submenu(&cfg);                      /* the submenu value overrides it */
     if (!WS_STATE->custom_folder) {
@@ -1555,7 +1559,7 @@ __attribute__((used)) void ws_on(int on) {
 __attribute__((used)) void ws_cfg(int reason) {
     ws_config cfg;
     if (!WS_STATE->fsys.ready) return;
-    load_config(&cfg);
+    (void)load_config(&cfg);                  /* folder= takes effect at the next ON */
     apply_submenu(&cfg);
     write_effective_cfg(&cfg);
     platform_log("cfg_changed", (uint32_t)reason);
