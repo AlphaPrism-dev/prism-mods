@@ -53,6 +53,7 @@ typedef struct fake_fs {
     uint32_t  power_calls;
     uint32_t  last_power;
     uint32_t  log_lines;
+    uint32_t  reads;                 /* fs_read calls, to count the passes over a file */
     uint32_t  read_cost_ms;          /* clock advance per fs_read call (transfer timing) */
 } fake_fs;
 
@@ -167,6 +168,7 @@ static int fs_read(void *ctx, void *handle, void *buf, uint32_t len) {
     uint32_t i;
     (void)ctx;
     if (!f) return -1;
+    g_fs.reads++;
     g_fs.now += g_fs.read_cost_ms;
     if (g_read_fail_at && f->pos >= g_read_fail_at) return -1;
     if (g_read_eof_at && f->pos >= g_read_eof_at) return 0;
@@ -1447,6 +1449,44 @@ static void run_folder_plan_checks(void) {
 }
 
 
+/* ---- Range: RFC 7233 edges ------------------------------------------- */
+
+static void range_get(const char *req) {
+    ws_conn k;
+    conn_init(&g_conn, &g_srv, req);
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+}
+
+static void run_range_checks(void) {
+    const char *body;
+
+    /* RFC 7233 edges: never a wrapped length. */
+    reset_all();
+    fake_put(1, WS_EXT_JPG, 40000);
+    ws_scan(&g_srv);
+    range_get("GET /file/1 HTTP/1.1\r\nRange: bytes=100-50\r\n\r\n");
+    chk("range_end_below_start_ignored", contains(g_conn.resp, "HTTP/1.1 200 OK") &&
+                                         resp_content_length(g_conn.resp) == 40000u &&
+                                         !contains(g_conn.resp, "Content-Range"));
+    range_get("GET /file/1 HTTP/1.1\r\nRange: bytes=10-4294967295\r\n\r\n");
+    chk("range_end_max_is_rest", contains(g_conn.resp, "Content-Range: bytes 10-39999/40000") &&
+                                 resp_content_length(g_conn.resp) == 39990u);
+    range_get("GET /file/1 HTTP/1.1\r\nRange: bytes=0-4294967294\r\n\r\n");
+    chk("range_end_past_size_is_rest", contains(g_conn.resp, "Content-Range: bytes 0-39999/40000") &&
+                                       resp_content_length(g_conn.resp) == 40000u);
+    range_get("GET /file/1 HTTP/1.1\r\nRange: bytes=39999-39999\r\n\r\n");
+    body = resp_body(g_conn.resp);
+    chk("range_last_byte", contains(g_conn.resp, "Content-Range: bytes 39999-39999/40000") &&
+                           resp_content_length(g_conn.resp) == 1u && body &&
+                           (uint8_t)body[0] == pattern_byte(1, 39999u));
+    range_get("GET /file/1 HTTP/1.1\r\nRange: bytes=4294967295-\r\n\r\n");
+    chk("range_start_max_416", contains(g_conn.resp, "416") && contains(g_conn.resp, "bytes */40000"));
+    range_get("GET /file/1 HTTP/1.1\r\nRange: bytes=40000-40005\r\n\r\n");
+    chk("range_start_at_size_416", contains(g_conn.resp, "416"));
+}
+
+
 /* ---- per-file acknowledgements ---------------------------------------- */
 
 static void http(const char *req) {
@@ -1914,6 +1954,7 @@ int ws_run_checks(void) {
     chk("scan_budget_bounds_work", g_srv.cfg.scan_budget == 128u);
 
     run_backfill_checks();
+    run_range_checks();
     run_preview_parser_checks();
     run_preview_http_checks();
     run_preview_io_checks();

@@ -1192,6 +1192,9 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
     total = e->size;
     start = 0;
     end = total;
+    /* RFC 7233 2.1: a last-byte-pos below the first-byte-pos makes the range
+     * invalid, and an invalid Range is ignored: 200 with the whole file. */
+    if (have_range && have_end && range_end < range_start) have_range = 0;
     if (have_range) {
         if (range_start >= total) {
             char hdr[256];
@@ -1203,7 +1206,10 @@ static int serve_file(ws_server *s, ws_conn *c, uint32_t seq,
             return c->send(c->ctx, hdr, rb.len);
         }
         start = range_start;
-        if (have_end && range_end + 1u < total) end = range_end + 1u;
+        /* A last-byte-pos at or past the last byte means the rest of the
+         * file (RFC 7233 2.1). total >= 1 here, and nothing is added to
+         * range_end, so 4294967295 cannot wrap. */
+        if (have_end && range_end < total - 1u) end = range_end + 1u;
     }
     /* Partial/resumed transfers need an upfront full-file CRC; full transfers compute it in one streaming pass. */
     if (e->crc_state != WS_CRC_KNOWN && (have_range || start != 0u || end != total)) {
