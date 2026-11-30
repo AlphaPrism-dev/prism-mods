@@ -1314,6 +1314,38 @@ static void t_hook_unavailable(void) {
                                                     WS_STATE->srv.chip_dead_why == WS_DEAD_WAKE && killed9(321));
 }
 
+/* ---- with the hook the real-time clock is no sleep sign ------------------
+ * 0369194e made it one without the hook. With the hook (the 8.2.5.7 body)
+ * the date set forward a minute while the worker runs is no wake: nothing is
+ * killed, the chip is not marked dead, and OFF runs ap.sh down. */
+static void t_hook_ignores_realtime(void) {
+    fresh();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    shim_file_put("/tmp_bt/wifisync/owned", "");
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\nbcmdhd 1 0 - Live 0x0\n");
+    shim_file_put("/tmp_bt/wifisync/wpa.pid", "321\n");
+    shim_file_put("/proc/321/comm", "wpa_supplicant\n");
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 3;
+    g_sh.on_poll = realtime_jumps_at_first_poll;
+    g_sh.tid = 2000;                             /* the worker */
+    ws_worker();
+    g_sh.tid = 1000;                             /* the menu thread (OFF) */
+    chk("hook_realtime_jump_is_no_wake", WS_STATE->hook_unavail == 0u && WS_STATE->srv.suspend_hook == 1u &&
+                                         !shim_log_has("wake_detected") && WS_STATE->srv.chip_dead == 0u &&
+                                         !killed9(321));
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+    g_sh.next_child.polls_to_exit = 1;
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\n");   /* what ap.sh down leaves */
+    ws_on(0);
+    chk("hook_realtime_jump_off_runs_down", shim_log_has("ap_call_down") && !shim_log_has("off_no_chip_commands") &&
+                                            WS_STATE->srv.chip_dead == 0u && shim_file_get(AP_CHIP_DEAD_MARK) == 0);
+    g_sh.real_extra_ms = 0;
+}
+
 /* ---- without the hook a sleep may go unseen: no `wl pm` on that chip ---- */
 static uint32_t pm_children(int hook) {
     uint32_t before;
@@ -1429,6 +1461,7 @@ int shim_run_all(void) {
     t_off_without_hook();
     t_stack_reused();
     t_hook_unavailable();
+    t_hook_ignores_realtime();
     t_no_pm_without_hook();
     t_hook_lost();
     t_ap_logs_capped();
