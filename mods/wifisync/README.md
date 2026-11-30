@@ -154,6 +154,12 @@ not guess them.
 
 `ACTIVE -> STANDBY` after `idle_sec` (default 45 s) with an empty queue.
 
+The worker is never held by one client: a request's head (and an `/ack`
+body) must arrive within 10 s in all, and the worker waits for its sockets in
+200 ms polls with a stop check between them (5 s without progress ends the
+call), then reads or writes without blocking. OFF therefore ends a transfer
+within one poll slice instead of a socket timeout.
+
 OFF waits 4 s for the worker. If the worker is still alive after that (a
 socket call, an Fsys read), the next ON is refused (`on_refused_worker`)
 until it has ended: it would otherwise set up the server, the listener and
