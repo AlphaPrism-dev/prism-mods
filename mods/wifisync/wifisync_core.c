@@ -1128,7 +1128,7 @@ int ws_parse_cfg(ws_config *c, const char *text) {
     uint32_t lines = 0;
     /* The cursor strictly advances each pass (below); the line cap is a
      * second bound, because this runs on the camera's real-time menu thread. */
-    while (*p && lines++ < WS_CFG_MAX) {
+    while (*p && lines++ < WS_CFG_MAX_LINES) {
         const char *line = p, *end;
         uint32_t n = 0;
         char key[24];

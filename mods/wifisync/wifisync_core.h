@@ -24,6 +24,7 @@
 #define WS_BURST_QUIET_MS   300u
 #define WS_MAX_RANGE        4096u        /* probe steps for the first catch-up */
 #define WS_CFG_MAX          2048u        /* wifisync.cfg bytes read, NUL included */
+#define WS_CFG_MAX_LINES    2048u        /* lines ws_parse_cfg() looks at, at most */
 
 /* DCF extension of a queued file. */
 enum ws_ext {
@@ -207,7 +208,7 @@ int ws_http_serve(ws_server *s, ws_conn *c);
 /* Parse wifisync.cfg text (key=value lines; '#' comments, blank lines, CRLF
  * and lines without '=' are skipped) into `c`, which holds the defaults.
  * Every line advances the cursor, so the loop ends at the text's NUL; it
- * also stops after WS_CFG_MAX lines. Returns 1 when a folder= key was applied. */
+ * also stops after WS_CFG_MAX_LINES lines. Returns 1 when a folder= key was applied. */
 int ws_parse_cfg(ws_config *c, const char *text);
 
 /* ---- helpers shared with the adapters and tests ----------------------- */
