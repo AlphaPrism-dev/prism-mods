@@ -1044,9 +1044,12 @@ void ws_power_tick(ws_server *s, uint32_t now_ms) {
     if (s->power == WS_POWER_OFF) return;
     /* A capture or any queued file keeps the AP ACTIVE at full TX rate. */
     /* Nor while photos are still being looked for on the card (the first
-     * sweep, the refused backfill, the check of a big listing). */
+     * sweep, the refused backfill). Not the check of a big listing: it is a
+     * net behind everything else, it can take an hour over a folder with
+     * many unused numbers (two lookups for each), and a photo it finds is
+     * queued, which brings the AP back like any other. */
     if ((s->last_capture_ms && (uint32_t)(now_ms - s->last_capture_ms) < 5000u) ||
-        count_ready(s) > 0u || s->discovering || s->refused_index || s->verify_index) {
+        count_ready(s) > 0u || s->discovering || s->refused_index) {
         power_apply(s, WS_POWER_ACTIVE);
         s->last_activity_ms = now_ms;
         return;

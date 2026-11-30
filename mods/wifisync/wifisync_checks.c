@@ -2733,6 +2733,16 @@ int ws_run_checks(void) {
     g_fs.now += 46000u;
     ws_power_tick(&g_srv, g_fs.now);
     chk("power_standby_once_discovery_done", ws_power_state(&g_srv) == WS_POWER_STANDBY);
+    /* The check of a big listing (a net, up to an hour of lookups in a
+     * folder with many unused numbers) does not hold the AP at full power. */
+    g_srv.discovering = 1;
+    ws_power_tick(&g_srv, g_fs.now);
+    g_srv.discovering = 0;
+    g_srv.verify_index = 9u;
+    g_fs.now += 46000u;
+    ws_power_tick(&g_srv, g_fs.now);
+    chk("power_standby_while_listing_is_checked", ws_power_state(&g_srv) == WS_POWER_STANDBY);
+    g_srv.verify_index = 0;
 
     /* ---- cursor/discovery ---- */
     reset_all();
