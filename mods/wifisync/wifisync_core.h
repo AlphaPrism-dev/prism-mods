@@ -37,6 +37,9 @@
 #define WS_YIELD_BYTES      (1024u * 1024u)
 #define WS_SCAN_SLICE_MS    150u         /* card work of one ws_scan at most: at one scan a second,
                                           * background discovery keeps the CPU under ~20% */
+#define WS_SCAN_WALK_MS     50u          /* of that slice, what a walk waiting behind the
+                                          * new-capture window always gets (the first sweep, the
+                                          * backfill, the listing check): see scan_walk_part() */
 
 /* GET /preview/<seq>: the embedded JPEG of a queued .ARW. Every bound below is
  * a hard limit; a file outside them gets a 4xx and is not parsed further. */
@@ -218,7 +221,8 @@ typedef struct ws_server {
     uint32_t    verify_index;        /* after a listing of WS_LIST_VERIFY_MIN entries or more:
                                       * next stem up to present_hi it did not name, probed once,
                                       * after everything else (0 = none) */
-    uint32_t    scan_left, scan_t0;  /* probes this ws_scan may still make; its start (ms) */
+    uint32_t    scan_left, scan_until;   /* probes the running part of ws_scan may still make;
+                                          * its time bound (ms) */
     uint32_t    sweep_floor;         /* acked_index when this ON's first sweep began: acks
                                       * during the sweep do not raise it (the delivered
                                       * bitmap already names what they acknowledged) */

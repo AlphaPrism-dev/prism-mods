@@ -607,8 +607,9 @@ static int smart_pick_in(ws_server *s, uint32_t index, uint32_t floor) {
     has_arw = probe_file(s, index, WS_EXT_ARW, &arw_size, &arw_mtime);
     has_jpg = probe_file(s, index, WS_EXT_JPG, &jpg_size, &jpg_mtime);
     /* One scan works WS_SCAN_SLICE_MS at most, then waits for the next
-     * (once a second on the camera): Fsys lookups in a big folder cost CPU. */
-    if ((uint32_t)(cb_now(s) - s->scan_t0) >= WS_SCAN_SLICE_MS) s->scan_left = 0;
+     * (once a second on the camera): Fsys lookups in a big folder cost CPU.
+     * Each part of a scan has its own bound: see scan_walk_part(). */
+    if ((int32_t)(cb_now(s) - s->scan_until) >= 0) s->scan_left = 0;
     if (has_arw < 0 || has_jpg < 0) return -1;
     if (!has_arw && !has_jpg) return PICK_MISSING;
     if (has_arw) {
@@ -631,9 +632,26 @@ static int smart_pick(ws_server *s, uint32_t index) {
     return smart_pick_in(s, index, s->acked_index);
 }
 
+/* One scan is two parts: the new-capture window first, then the walk behind
+ * it (the first sweep; in steady state the backfill and the listing check).
+ * The window looks up stems that do not exist yet, the dearest lookup in a
+ * big folder. With the whole slice to itself it used all of it at 10 ms a
+ * lookup (8 stems, 2 lookups each), at every scan, and the walk never made a
+ * probe: no photo of the folder was offered, the backfill never moved. So
+ * when a walk waits, the window stops WS_SCAN_WALK_MS before the end of the
+ * slice (ws_scan sets that bound), and the walk, started here, gets what is
+ * left of the slice that began at t0, WS_SCAN_WALK_MS at least. `probes`:
+ * the stem budget the window left. */
+static void scan_walk_part(ws_server *s, uint32_t t0, uint32_t probes) {
+    uint32_t end = t0 + WS_SCAN_SLICE_MS, least = cb_now(s) + WS_SCAN_WALK_MS;
+    if ((int32_t)(least - end) > 0) end = least;
+    s->scan_until = end;
+    s->scan_left = probes;
+}
+
 int ws_scan(ws_server *s) {
     uint32_t now = cb_now(s);
-    uint32_t added = 0;
+    uint32_t added = 0, budget, used = 0;
     uint32_t i, p, stop;
     int r;
 
@@ -665,8 +683,12 @@ int ws_scan(ws_server *s) {
         s->last_scan_ms = now;
         return 0;
     }
-    s->scan_left = s->cfg.scan_budget ? s->cfg.scan_budget : 128u;
-    s->scan_t0 = now;
+    budget = s->cfg.scan_budget ? s->cfg.scan_budget : 128u;
+    /* The window's part: the whole slice, less the walk's share when a walk
+     * waits behind it. */
+    s->scan_left = budget;
+    s->scan_until = now + WS_SCAN_SLICE_MS;
+    if (s->discovering || s->refused_index || s->verify_index) s->scan_until -= WS_SCAN_WALK_MS;
     pace_start(s);
 
     if (s->discovering) {
@@ -683,6 +705,7 @@ int ws_scan(ws_server *s) {
             if (wstop > 10000u) wstop = 10000u;
             for (p = s->watch_index; p < wstop && s->scan_left; p++) {
                 s->scan_left--;
+                used++;
                 r = smart_pick_in(s, p, s->sweep_floor);
                 if (r == PICK_NO_ROOM) break;
                 if (r == PICK_QUEUED || r == PICK_KNOWN) {
@@ -693,6 +716,7 @@ int ws_scan(ws_server *s) {
                 }
             }
         }
+        scan_walk_part(s, now, budget - used);
         while (s->next_index < s->scan_end && s->scan_left) {
             i = s->next_index;
             if (listed_absent(s, i)) {          /* the listing says no photo: no Fsys call */
@@ -761,6 +785,7 @@ int ws_scan(ws_server *s) {
         if (stop > 10000u) stop = 10000u;
         while (p < stop && s->scan_left) {
             s->scan_left--;
+            used++;
             if (cb_stop(s)) break;
             r = smart_pick(s, p);
             if (r == PICK_NO_ROOM) break;       /* the mark must not pass it */
@@ -787,6 +812,7 @@ int ws_scan(ws_server *s) {
          * appears, after the window has offered any new capture the free
          * slot; a missing stem (a deleted shot) only advances the walk, so no
          * gap can stall it. */
+        scan_walk_part(s, now, budget - used);
         while (s->refused_index && s->scan_left) {
             if (s->refused_index >= s->next_index) {
                 s->refused_index = 0;

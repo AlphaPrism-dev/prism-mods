@@ -1728,6 +1728,69 @@ static void run_folder_plan_checks(void) {
     g_range_lo = g_range_hi = 0;
 }
 
+/* Slow lookups: at 10 ms a stat the 8-stem new-capture window alone is 160 ms,
+ * more than the 150 ms slice of one scan. It must leave the walk behind it
+ * its share (WS_SCAN_WALK_MS), at every scan. */
+static void run_scan_share_checks(void) {
+    ws_dir_ops ops;
+    uint32_t files, t0, seq, found = 0, before;
+    ops.ctx = 0; ops.list = fd_list; ops.newest_folder = fd_newest;
+
+    /* First sweep of a listed folder (JPG only: 2 stats, 20 ms a stem). */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;              /* the camera's folder-mode values */
+    g_srv.cfg.probe_forward = 8;
+    ws_memset(&g_dcim, 0, sizeof(g_dcim));
+    g_dcim.folder = "A:/DCIM/100MSDCF"; g_dcim.lo = 1; g_dcim.hi = 300;
+    g_range_lo = 1; g_range_hi = 300;
+    (void)ws_folder_plan(&g_srv, &ops, &files);
+    g_fs.pace_stat_ms = 10;
+    g_srv.next_index = 0;
+    t0 = g_fs.now;
+    ws_scan(&g_srv);
+    chk("share_sweep_advances_behind_slow_window", g_srv.discovering == 1u && g_srv.next_index > 1u &&
+                                                   g_srv.q.head > 0u && g_srv.q.slot[0].index == 1u &&
+                                                   g_fs.now - t0 <= WS_SCAN_SLICE_MS + 20u);
+    /* A capture is still offered first, and the sweep goes on in the same scan. */
+    before = g_srv.next_index;
+    g_range_hi = 301;
+    g_fs.now += 1000u;
+    ws_scan(&g_srv);
+    for (seq = 1; seq <= g_srv.q.head; seq++)
+        if (g_srv.q.slot[seq - 1u].index == 301u) found = 1;
+    chk("share_capture_first_and_sweep_goes_on", found && g_srv.watch_index == 302u && g_srv.next_index > before);
+
+    /* Steady state: the backfill behind the forward window. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    g_range_lo = 1; g_range_hi = 300;
+    g_srv.next_index = 301;
+    g_srv.scan_end = 301;
+    g_srv.discovering = 0;
+    g_srv.refused_index = 1;
+    g_fs.pace_stat_ms = 10;
+    t0 = g_fs.now;
+    ws_scan(&g_srv);
+    chk("share_backfill_advances_behind_slow_window", g_srv.refused_index > 1u && g_srv.q.head > 0u &&
+                                                      g_srv.next_index == 301u &&
+                                                      g_fs.now - t0 <= WS_SCAN_SLICE_MS + 20u);
+    /* Nothing behind the window: it keeps the whole slice (its 8 stems, 16
+     * stats; 5 stems if it stopped 50 ms early). */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    g_srv.next_index = 301;
+    g_srv.scan_end = 301;
+    g_srv.discovering = 0;
+    g_fs.pace_stat_ms = 10;
+    before = g_fs.stats;
+    ws_scan(&g_srv);
+    chk("share_window_whole_slice_when_nothing_waits", g_fs.stats - before == 16u);
+    g_fs.pace_stat_ms = 0;
+    g_range_lo = g_range_hi = 0;
+}
+
 
 /* ---- per-file acknowledgements ---------------------------------------- */
 
@@ -2516,6 +2579,7 @@ int ws_run_checks(void) {
     run_pace_checks();
     run_ring_skip_checks();
     run_folder_plan_checks();
+    run_scan_share_checks();
     run_cfg_checks();
     run_status_progress_checks();
     run_wait_checks();

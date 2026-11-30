@@ -824,7 +824,30 @@ static void t_scan_duty(void) {
         uint32_t total = g_sh.now_ms - t0, waited = g_sh.slept_ms + g_sh.polled_ms - waited0;
         printf("sweep duty %u ms busy of %u ms, %u stats\n", total - waited, total, g_ff_stats);
         chk("sweep_duty_under_20_percent", g_ff_stats > 100u && (total - waited) * 5u <= total);
+        /* At 30 ms a lookup the new-capture window (stems 3001 and up, none
+         * there) used the whole slice of every scan: the sweep stayed on
+         * stem 1 for the 120 s. It now has its share: a stem a scan at least. */
+        printf("sweep at stem %u after %u ms\n", (unsigned)WS_STATE->srv.next_index, total);
+        chk("sweep_advances_with_slow_lookups", WS_STATE->srv.discovering == 1u &&
+                                                WS_STATE->srv.next_index >= 100u);
     }
+    /* The same past the first sweep, with room in the ring: the backfill
+     * behind the forward window advances too. */
+    fresh();
+    server_up();
+    WS_STATE->srv.cfg.scan_budget = 32u;
+    WS_STATE->srv.next_index = 3001u;
+    WS_STATE->srv.scan_end = 3001u;
+    WS_STATE->srv.discovering = 0;
+    WS_STATE->srv.refused_index = 1u;
+    g_ff_stat_ms = 30;
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 100;
+    g_sh.on_poll = stop_after_polls;
+    ws_worker();
+    chk("backfill_advances_with_slow_lookups", WS_STATE->srv.refused_index >= 10u &&
+                                               WS_STATE->srv.next_index == 3001u);
     /* Past the first sweep, the ring full and nobody downloading: no Fsys
      * call at all (the window and the backfill each probed a stem a tick,
      * and the backfill walked on over stems it found missing). */
