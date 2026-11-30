@@ -172,6 +172,13 @@ blocked in the Wi-Fi driver (`ifconfig`, `wl`, `rmmod` on a wedged chip) used
 to freeze the camera at OFF; now the menu thread does not wait for it without bound. A new
 capture or a request forces `ACTIVE`.
 
+When Sony's own Wi-Fi holds the chip (`bcmdhd` loaded, not by `ap.sh`: no
+`/tmp_bt/wifisync/owned`), `up` refuses with 3 and ON logs `on_refused_ap 3`
+without calling `down`; `down` itself does nothing in that state. `ap.sh` only
+stops the `wpa_supplicant` and `dhcpd` it started, through its own pid files,
+and only while `/proc/<pid>/comm` still names that daemon; Sony's daemons are
+never stopped by name.
+
 ## Tests and receipts
 
 ```bash

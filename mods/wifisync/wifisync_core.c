@@ -1374,6 +1374,10 @@ int ws_poll_step(int poll_rc, uint32_t revents) {
     return WS_POLL_BACKOFF;
 }
 
+int ws_on_refused_needs_down(uint32_t ap_rc) {
+    return ap_rc != WS_AP_SONY_BUSY;
+}
+
 int ws_on_gate(uint32_t ready, uint32_t worker_running) {
     if (ready) return WS_ON_ALREADY;
     if (worker_running) return WS_ON_WORKER_ALIVE;

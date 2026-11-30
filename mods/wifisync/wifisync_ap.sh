@@ -6,6 +6,7 @@ CFG=$DIR/wifisync.cfg
 IFACE=wlan0
 LOG=$DIR/ap.log
 STATE=$DIR/ap.state
+PROC=/proc
 IP=192.168.122.1
 say() { echo "[wifisync] $*" >> "$LOG"; }
 val() {
@@ -20,28 +21,38 @@ ins_if() {
   loaded "$1" && return 0
   insmod "$2" $3 2>>"$LOG"
 }
-kill_pidfile() {
-  [ -f "$1" ] || return 0
+# The pid in our pidfile, only while it is still that daemon ($2): a daemon
+# that died on its own leaves its pidfile, and the pid may be reused.
+ours() {
+  [ -f "$1" ] || return 1
   pid=$(cat "$1" 2>/dev/null)
-  [ -n "$pid" ] && kill "$pid" 2>/dev/null
-  sleep 1
-  [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  read -r comm 2>/dev/null < "$PROC/$pid/comm" || return 1
+  [ "$comm" = "$2" ]
+}
+kill_pidfile() {
+  if ours "$1" "$2"; then
+    kill "$pid" 2>/dev/null
+    sleep 1
+    ours "$1" "$2" && kill -9 "$pid" 2>/dev/null
+  fi
   rm -f "$1"
 }
+# Only the daemons this script started (their pidfiles in $DIR): Sony's own
+# wpa_supplicant and dhcpd are never ours to stop.
 stop_user() {
-  kill_pidfile "$DIR/dhcpd.pid"
-  kill_pidfile "$DIR/wpa.pid"
-  for p in /proc/[0-9]*; do
-    [ -r "$p/comm" ] || continue
-    read -r comm < "$p/comm" 2>/dev/null || continue
-    case "$comm" in
-      wpa_supplicant|dhcpd) kill "${p#/proc/}" 2>/dev/null ;;
-    esac
-  done
+  kill_pidfile "$DIR/dhcpd.pid" dhcpd
+  kill_pidfile "$DIR/wpa.pid" wpa_supplicant
   ifconfig "$IFACE" down 2>/dev/null
 }
+# Sony's own Wi-Fi holds the chip: bcmdhd is loaded and ap.sh did not load it.
+sony_holds_chip() { loaded bcmdhd && [ ! -f "$DIR/owned" ]; }
 down() {
   say down
+  if sony_holds_chip; then
+    say "down skipped: Sony WiFi holds the chip"
+    return 0
+  fi
   stop_user
   if [ -f "$DIR/owned" ]; then
     for m in bcmdhd mmcioWrapper mmc_core cfg80211 compat wlanIrq; do
@@ -62,7 +73,7 @@ up() {
   allow_2g=$(val allow_2g) || allow_2g=0
   case "$chan" in 36|40|44|48) ;; *) say "bad_channel $chan"; return 1 ;; esac
   case "$width" in 20|40|80) ;; *) width=80 ;; esac
-  if loaded bcmdhd && [ ! -f "$DIR/owned" ]; then
+  if sony_holds_chip; then
     say "busy Sony WiFi ON"
     return 3
   fi

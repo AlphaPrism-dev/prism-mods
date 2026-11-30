@@ -1457,8 +1457,10 @@ __attribute__((used)) void ws_on(int on) {
     (void)write_file("/proc/sys/net/ipv4/tcp_rmem", "4096 131072 1048576\n", 20u, 0);
     ws_power_on(&WS_STATE->srv);              /* cold start: GPIO + ap.sh up */
     if (WS_STATE->srv.power != WS_POWER_ACTIVE) {
-        platform_log("on_refused_ap", 0);
-        (void)run_ap("down");
+        platform_log("on_refused_ap", WS_STATE->srv.ap_rc);
+        /* Undo our own partial bring-up, but never when ap.sh refused because
+         * Sony's Wi-Fi holds the chip: `down` would stop its daemons. */
+        if (ws_on_refused_needs_down(WS_STATE->srv.ap_rc)) (void)run_ap("down");
         (void)gpio_power_off_safe();
         WS_STATE->ready = 0;
         ml_close(WS_STATE->listen_fd);
