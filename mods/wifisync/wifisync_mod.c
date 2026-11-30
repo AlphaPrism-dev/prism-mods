@@ -64,6 +64,8 @@
 #define SYS_write       4
 #define SYS_open        5
 #define SYS_close       6
+#define SYS_kill        37
+#define SYS_setpgid     57
 #define SYS_lseek       19
 #define SYS_ioctl       54
 #define SYS_chmod       15
@@ -542,11 +544,36 @@ static void delay_ms(uint32_t ms) {
 
 /* ---- AP control --------------------------------------------------------- */
 
+/* Bounded child wait (ws_wait_bounded) over raw syscalls. */
+static int child_poll_exit(void *ctx, int pid, int *status) {
+    (void)ctx;
+    return sc4(SYS_wait4, pid, (int)status, 1 /*WNOHANG*/, 0);
+}
+
+static void child_kill_group(void *ctx, int pid) {
+    (void)ctx;
+    (void)sc3(SYS_kill, -pid, 9 /*SIGKILL*/, 0);   /* the group: the shell and its children */
+    (void)sc3(SYS_kill, pid, 9, 0);
+}
+
+static void child_sleep_ms(void *ctx, uint32_t ms) { (void)ctx; delay_ms(ms); }
+
+/* Caps: `up` loads modules and waits for wlan0 (3 s) and the AP (5 s);
+ * the others are a few commands. A blocked driver can make any of them hang,
+ * and ws_on() runs on the camera's real-time menu thread: never wait forever. */
+static uint32_t ap_cap_ms(const char *action) {
+    if (action[0] == 'u') return 30000u;        /* up */
+    if (action[0] == 'd') return 10000u;        /* down */
+    return 4000u;                               /* standby, active */
+}
+
 static int run_ap(const char *action) {
     const char *argv[4];
     char env0[] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
     char *envp[2];
-    int pid, status = 0;
+    ws_child_ops ops;
+    int pid;
+    uint32_t rc;
     argv[0] = "/bin/sh";
     argv[1] = "/tmp_bt/wifisync/ap.sh";
     argv[2] = action;
@@ -555,16 +582,23 @@ static int run_ap(const char *action) {
     envp[1] = 0;
     pid = sc3(SYS_fork, 0, 0, 0);
     if (pid == 0) {
+        (void)sc3(SYS_setpgid, 0, 0, 0);        /* own group, so a timeout kills it all */
         (void)sc3(SYS_execve, (int)argv[0], (int)argv, (int)envp);
         ml_exit(127);
     }
-    if (pid < 0) return -1;
-    if (sc4(SYS_wait4, pid, (int)&status, 0, 0) < 0) return -1;
-    {
-        int rc = ((status & 0x7F) == 0) ? ((status >> 8) & 0xFF) : (128 + (status & 0x7F));
-        platform_log("ap_rc", (uint32_t)rc);
-        return rc == 0 ? 0 : -1;
+    if (pid < 0) {
+        WS_STATE->srv.ap_rc = 255u;
+        return -1;
     }
+    ops.ctx = 0;
+    ops.poll_exit = child_poll_exit;
+    ops.kill_group = child_kill_group;
+    ops.sleep_ms = child_sleep_ms;
+    rc = ws_wait_bounded(&ops, pid, ap_cap_ms(action), 20u);
+    WS_STATE->srv.ap_rc = rc;
+    if (rc == WS_WAIT_TIMED_OUT) platform_log("ap_timeout", ap_cap_ms(action));
+    platform_log("ap_rc", rc);
+    return rc == 0 ? 0 : -1;
 }
 
 static int wlan_mods_loaded(void) {
@@ -608,6 +642,7 @@ static int platform_set_power(void *ctx, uint32_t state) {
     if (state == WS_POWER_OFF) {
         (void)run_ap("down");
         WS_STATE->ap_up = 0;
+        WS_STATE->srv.ap_up = 0;
         (void)gpio_power_off_safe();
         return 0;
     }
@@ -615,6 +650,7 @@ static int platform_set_power(void *ctx, uint32_t state) {
         if (WS_STATE->standby_deep) {
             (void)run_ap("down");
             WS_STATE->ap_up = 0;
+            WS_STATE->srv.ap_up = 0;
             (void)gpio_power_off_safe();
         } else if (WS_STATE->ap_up) {
             (void)run_ap("standby");
@@ -639,6 +675,7 @@ static int platform_set_power(void *ctx, uint32_t state) {
     delay_ms(150);
     rc = run_ap("up");
     if (rc == 0) WS_STATE->ap_up = 1;
+    WS_STATE->srv.ap_up = WS_STATE->ap_up;
     return rc;
 }
 

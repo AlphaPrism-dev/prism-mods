@@ -91,7 +91,7 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/status` | GET | JSON: `camera_id`, `fw`, `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering` |
+| `/status` | GET | JSON: `camera_id`, `fw`, `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering`, `ap_up` (the mod's view of the AP) and `ap_rc` (last `ap.sh` exit code; 124 = timed out and killed) |
 | `/events?since=N` | GET | Long poll (20 s): returns immediately when a scan enqueues a photo or the capture hook fires (`"woke":true`; after a bare capture notice `head` may not have advanced yet) |
 | `/manifest?since=N` | GET | Bounded page of unacknowledged files (`seq_id`, `name`, `ext`, `size`, `mtime`, `crc32` or `null`) |
 | `/file/<seq>` | GET | Stream with `X-File-Size`, whole-file `X-CRC32`, `Accept-Ranges: bytes`; `Range: bytes=<start>[-<end>]` returns `206` |
@@ -150,7 +150,13 @@ not guess them.
 | `STANDBY` (`standby=low`) | `wl pm 2`, AP stays associated, wake < 200 ms |
 | `STANDBY` (`standby=deep`) | AP down + WL_REG_ON low; needs the Phase 2.5 BLE wake (not implemented) |
 
-`ACTIVE -> STANDBY` after `idle_sec` (default 45 s) with an empty queue. A new
+`ACTIVE -> STANDBY` after `idle_sec` (default 45 s) with an empty queue.
+
+Every `ap.sh` call is capped: `up` 30 s, `down` 10 s, `standby`/`active` 4 s.
+Past the cap the script's process group is killed, `ap_timeout` is logged and
+`ap_rc` reads 124. ON and OFF run on the camera's menu thread, so an `ap.sh`
+blocked in the Wi-Fi driver (`ifconfig`, `wl`, `rmmod` on a wedged chip) used
+to freeze the camera at OFF; now the menu thread waits at most the cap. A new
 capture or a request forces `ACTIVE`.
 
 ## Tests and receipts

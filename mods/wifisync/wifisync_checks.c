@@ -486,6 +486,40 @@ static void run_cfg_checks(void) {
                                  c.camera_id == 0xa6400abcu);
 }
 
+/* ws_wait_bounded with a fake child: exits after N polls, or never. */
+typedef struct fake_child { uint32_t polls, exit_after, killed, slept_ms; int status; } fake_child;
+
+static int fc_poll(void *ctx, int pid, int *status) {
+    fake_child *f = (fake_child *)ctx;
+    (void)pid;
+    f->polls++;
+    if (f->killed) { *status = 9; return 1; }           /* reaped after SIGKILL */
+    if (f->exit_after && f->polls >= f->exit_after) { *status = f->status; return 1; }
+    return 0;
+}
+static void fc_kill(void *ctx, int pid) { (void)pid; ((fake_child *)ctx)->killed = 1; }
+static void fc_sleep(void *ctx, uint32_t ms) { ((fake_child *)ctx)->slept_ms += ms; }
+
+static void run_wait_checks(void) {
+    fake_child f;
+    ws_child_ops ops;
+    ops.poll_exit = fc_poll;
+    ops.kill_group = fc_kill;
+    ops.sleep_ms = fc_sleep;
+    ws_memset(&f, 0, sizeof(f));
+    ops.ctx = &f;
+    f.exit_after = 3;
+    f.status = 0;                                        /* exit(0) */
+    chk("wait_child_exits_rc0", ws_wait_bounded(&ops, 42, 10000, 20) == 0u && !f.killed && f.slept_ms == 40u);
+    ws_memset(&f, 0, sizeof(f));
+    f.exit_after = 1;
+    f.status = 3 << 8;                                   /* exit(3) */
+    chk("wait_child_exit_code", ws_wait_bounded(&ops, 42, 10000, 20) == 3u);
+    ws_memset(&f, 0, sizeof(f));                         /* a hung ap.sh: never exits */
+    chk("wait_hung_child_times_out", ws_wait_bounded(&ops, 42, 1000, 20) == WS_WAIT_TIMED_OUT);
+    chk("wait_hung_child_killed_within_cap", f.killed && f.slept_ms <= 1000u + 20u * 10u);
+}
+
 int ws_run_checks(void);
 
 int ws_run_checks(void) {
@@ -665,6 +699,7 @@ int ws_run_checks(void) {
     chk("scan_budget_bounds_work", g_srv.cfg.scan_budget == 128u);
 
     run_cfg_checks();
+    run_wait_checks();
 
     return (int)g_check_fail;
 }

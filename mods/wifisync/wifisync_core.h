@@ -158,6 +158,8 @@ typedef struct ws_server {
     uint8_t     pad2[2];
     uint32_t    boot_id;
     char        fw[24];              /* firmware/kernel identity string */
+    uint32_t    ap_up;               /* set by the adapter: 1 while it believes the AP is up */
+    uint32_t    ap_rc;               /* set by the adapter: last ap.sh exit code (124 = timed out) */
 } ws_server;
 
 /* ---- initialisation ---------------------------------------------------- */
@@ -210,6 +212,25 @@ int ws_http_serve(ws_server *s, ws_conn *c);
  * Every line advances the cursor, so the loop ends at the text's NUL; it
  * also stops after WS_CFG_MAX_LINES lines. Returns 1 when a folder= key was applied. */
 int ws_parse_cfg(ws_config *c, const char *text);
+
+/* ---- bounded wait for a helper process ---------------------------------- */
+/* The adapter runs ap.sh as a child from the camera's real-time menu thread
+ * (ON/OFF) and from the worker (standby/active). An unbounded wait there froze
+ * the camera when the script blocked in the Wi-Fi driver, so every wait is
+ * capped: poll the child, and past the cap kill its process group. */
+#define WS_WAIT_TIMED_OUT   124u
+typedef struct ws_child_ops {
+    void *ctx;
+    /* waitpid(pid, WNOHANG): > 0 exited (*status set), 0 still running, < 0 error. */
+    int  (*poll_exit)(void *ctx, int pid, int *status);
+    void (*kill_group)(void *ctx, int pid);      /* SIGKILL to the child's process group */
+    void (*sleep_ms)(void *ctx, uint32_t ms);
+} ws_child_ops;
+/* Wait at most cap_ms (polling every step_ms) for child `pid`. Returns its
+ * exit code 0..255 (128 + signal when killed by a signal), WS_WAIT_TIMED_OUT
+ * after killing its group when it outlived the cap, or 255 on a wait error.
+ * Never waits longer than cap_ms plus a short reap window. */
+uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint32_t step_ms);
 
 /* ---- helpers shared with the adapters and tests ----------------------- */
 uint32_t ws_strlen(const char *s);
