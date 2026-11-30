@@ -5,17 +5,25 @@ Two independent receipts in one run:
 
 1. **Core behaviour on Cortex-A5 Thumb.** `wifisync_core.c` + `wifisync_checks.c`
    are cross-compiled with arm-linux-gnueabi-gcc, loaded into Unicorn and
-   `ws_run_checks()` executes 72 assertions (CRC-32 vectors, RLC-free queue,
+   `ws_run_checks()` executes 102 assertions (CRC-32 vectors, RLC-free queue,
    Smart Single-Best, discovery window, burst quiet window, HTTP/1.1 parsing,
-   Range bodies, ack watermark, long-poll wake, power machine).
+   Range bodies, ack watermark, long-poll wake, power machine, wifisync.cfg
+   parsing).
 
 2. **SMOD v2 packaging.** The produced `WiFiSync.mod` is parsed strictly and
-   checked against the live ILCE-6400 bytes: header/flags, bss size, one hook
-   at `libmpr.so + 0x00869D24` whose original bytes equal the live library file,
-   submenu table (3 items), and the Thumb lifecycle entries.
+   checked against the target's ILCE-6400 bytes: header/flags, bss size, one hook
+   at `libmpr.so + 0x00869D24` (live camera) or `+ 0x008791A4` (public updater,
+   `--target ilce_6400_8257`) whose original bytes equal that library file, the
+   RLC1 resume word (hook + 0x0D), `ws_lit_r1` equal to the library word at hook
+   + 0x10C, submenu table (3 items), and the Thumb lifecycle entries.
+
+The public-updater library is required for `ilce_6400_8257`. For the default
+target the two library checks are skipped when the captured library is absent,
+and a skip makes the run fail unless `--allow-skip` is given.
 
 Usage (from the repository root, Windows Python with Unicorn installed):
-    python mods/wifisync/test_wifisync_unicorn.py artifacts/tests/wifisync-build
+    python mods/wifisync/test_wifisync_unicorn.py artifacts/tests/wifisync-build [--allow-skip]
+    python mods/wifisync/test_wifisync_unicorn.py artifacts/tests/wifisync-build-8257 --target ilce_6400_8257
 """
 from __future__ import annotations
 
@@ -45,10 +53,26 @@ BASE = 0x40000000
 STACK = 0x40800000
 STOP = 0x40F00000
 CHECKS: list[dict] = []
+SKIPPED: list[dict] = []
 
-MPR = ROOT / "artifacts/dumps/a6400-live-lib/libmpr.so"
+
+def option(name: str, default: str) -> str:
+    for i, arg in enumerate(sys.argv):
+        if arg == name and i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+        if arg.startswith(name + "="):
+            return arg.split("=", 1)[1]
+    return default
+
+
+TARGET = option("--target", "ilce_6400")
+ALLOW_SKIP = "--allow-skip" in sys.argv
+RETAIL_LIB = ROOT / "firmware/extracted_a6400/firmware.tar_unpacked/0700_part_image/dev/nflasha15_unpacked/lib"
+MPR, CON_PUT_OFF = {
+    "ilce_6400": (ROOT / "artifacts/dumps/a6400-live-lib/libmpr.so", 0x00869D24),
+    "ilce_6400_8257": (RETAIL_LIB / "libmpr.so", 0x008791A4),
+}[TARGET]
 MPR_REF_BASE = 0x07144000
-CON_PUT_OFF = 0x00869D24
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -56,6 +80,11 @@ def check(name: str, cond: bool, detail: str = "") -> None:
     print(("PASS " if cond else "FAIL ") + name + (("  " + detail) if detail and not cond else ""))
     if not cond:
         raise AssertionError(name + (" " + detail if detail else ""))
+
+
+def skip(name: str, detail: str) -> None:
+    SKIPPED.append({"name": name, "detail": detail})
+    print(f"SKIP {name}  {detail}")
 
 
 def to_wsl(path: Path) -> str:
@@ -213,6 +242,14 @@ def run_unicorn(elf: Path) -> None:
     check("unicorn_all_named_checks_pass", all(c["pass"] for c in CHECKS if c["name"].startswith("core:")))
 
 
+def symbol(name: str) -> int:
+    for line in (BUILD / "wifisync.sym").read_text().splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[2] == name:
+            return int(parts[0], 16)
+    raise AssertionError(f"{name} missing from wifisync.sym")
+
+
 def verify_mod() -> None:
     mod_path = BUILD / "WiFiSync.mod"
     check("mod_exists", mod_path.is_file(), str(mod_path))
@@ -227,10 +264,24 @@ def verify_mod() -> None:
     check("mod_bss_311296", info.bss_size == 311296, str(info.bss_size))
     hook = info.hooks[0]
     check("hook_target", int(str(hook["target"]), 16) == MPR_REF_BASE + CON_PUT_OFF, str(hook["target"]))
-    mpr = MPR.read_bytes()
-    expected = mpr[CON_PUT_OFF:CON_PUT_OFF + 12]
-    check("hook_orig_bytes_match_firmware", bytes.fromhex(str(hook["orig_hex"])) == expected,
-          f"{hook['orig_hex']} != {expected.hex()}")
+    code = blob[68 + 40:68 + 40 + info.code_size]
+    resume_off = struct.unpack_from("<I", blob, 68 + 40 + info.code_size + 8 + 32)[0] & 0xFFFFFF
+    resume = struct.unpack_from("<I", code, resume_off)[0]
+    check("reloc_resume_is_hook_plus_0x0d", resume == MPR_REF_BASE + CON_PUT_OFF + 0x0D, hex(resume))
+    if MPR.is_file():
+        mpr = MPR.read_bytes()
+        expected = mpr[CON_PUT_OFF:CON_PUT_OFF + 12]
+        check("hook_orig_bytes_match_firmware", bytes.fromhex(str(hook["orig_hex"])) == expected,
+              f"{hook['orig_hex']} != {expected.hex()}")
+        lit = struct.unpack_from("<I", code, symbol("ws_lit_r1"))[0]
+        firmware_lit = struct.unpack_from("<I", mpr, CON_PUT_OFF + 0x10C)[0]
+        check("ws_lit_r1_matches_firmware_literal", lit == firmware_lit,
+              f"{lit:#010x} != {firmware_lit:#010x}")
+    elif TARGET == "ilce_6400_8257":
+        check("firmware_library_present", False, f"{MPR} (unpack the public updater)")
+    else:
+        for name in ("hook_orig_bytes_match_firmware", "ws_lit_r1_matches_firmware_literal"):
+            skip(name, f"{MPR} not present")
     patch = bytes.fromhex(str(hook["tmpl_hex"]))
     check("hook_template_jump", patch[:4] == b"\xdf\xf8\x04\xf0"
           or patch[:6] == b"\x00\xbf\xdf\xf8\x00\xf0", patch.hex())
@@ -256,15 +307,20 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     receipt = {
         "status": "wifisync_unicorn",
+        "target": TARGET,
         "checks": CHECKS,
+        "skipped": SKIPPED,
         "failures": [c for c in CHECKS if not c["pass"]],
         "arm_elf": str(elf),
         "mod": str(BUILD / "WiFiSync.mod"),
     }
-    (OUT / "receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    name = "receipt.json" if TARGET == "ilce_6400" else f"receipt-{TARGET}.json"
+    (OUT / name).write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     failures = receipt["failures"]
-    print(f"checks={len(CHECKS)} failures={len(failures)}")
-    return 1 if failures else 0
+    print(f"checks={len(CHECKS)} failures={len(failures)} skipped={len(SKIPPED)}")
+    if SKIPPED and not ALLOW_SKIP:
+        print("skipped checks fail the run; pass --allow-skip to accept them")
+    return 1 if failures or (SKIPPED and not ALLOW_SKIP) else 0
 
 
 if __name__ == "__main__":

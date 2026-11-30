@@ -2,15 +2,15 @@
 
 | | |
 | :--- | :--- |
-| **Status** | **Not run on a camera yet:** camera half verified offline (72 core assertions, 93 Unicorn checks, 62 end-to-end TCP checks; [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md)) |
+| **Status** | **Not run on a camera yet:** camera half verified offline (72 core assertions, 93 Unicorn checks, 67 end-to-end TCP checks; [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md)); the public-updater `8.2.5.7` target is built offline only ([receipt](../../docs/evidence/external-wifisync-retail-200/README.md)) |
 | **Tested on** | Nothing yet on hardware |
 | **Known issues** | None reported; the physical 5 GHz AP gate is open |
 | **Not tested yet** | The 5 GHz access point on a camera, transfer speed, battery drain |
 | **How to revert** | Turn it OFF in `MENU → Mods`, or power off (RAM-only) |
 | **What to send back** | The `/status` JSON, the AP channel, files transferred and time taken, via a [physical test report](../../.github/ISSUE_TEMPLATE/physical-test-report.yml) |
 
-A RAM-only `SMOD v2` mod for the Sony **ILCE-6400** (`CXD90045`, firmware 2.00)
-that turns the camera into a 5 GHz Wi-Fi access point and serves newly captured
+A RAM-only `SMOD v2` mod for the Sony **ILCE-6400** (`CXD90045`, firmware 2.00;
+one package per internal build, see [Build](#build)) that turns the camera into a 5 GHz Wi-Fi access point and serves newly captured
 photos over an HTTP/1.1 subset on TCP `:8765`, so a phone can fetch them in the
 background without leaving the shooting mode.
 
@@ -19,11 +19,11 @@ separate workstream.
 
 | Item | State |
 | --- | --- |
-| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (72 checks), Cortex-A5 Unicorn-tested |
-| `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, 1 hook) | builds reproducibly; packaging checked offline |
+| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (107 checks), Cortex-A5 Unicorn-tested |
+| `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, 1 hook) | builds reproducibly; packaging checked offline; `8.2.5.7` target built and packaging-checked offline, **not run on a camera** |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; **not yet run on a camera** |
-| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (62 checks) |
+| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (88 checks) |
 | Physical camera validation (Phase 1/2 gates) | **open** — needs one supervised session |
 
 ## Files
@@ -35,18 +35,30 @@ separate workstream.
 | `wifisync_hook.S` | 12-byte `ConPutWriteStill` interposition trampoline (calls the counter, replays the prologue, resumes at `+8`). |
 | `wifisync_ap.sh` | Canonical camera-side AP script (RAM-only, `/tmp_bt/wifisync` only). |
 | `wifisync.cfg` | Example `E:\mods\wifisync.cfg`. |
-| `build_wsl.sh` | Cross-build + pack (`SMOD v2`, `--bss 311296`, RLC1 for `libmpr.so`). |
+| `build_wsl.sh` | Cross-build + pack (`SMOD v2`, `--bss 311296`, RLC1 for `libmpr.so`); `--target ilce_6400` (default) or `ilce_6400_8257`. |
 | `build_checks_arm_wsl.sh` | Builds the Cortex-A5 check binary used by Unicorn. |
-| `wifisync_host.c` | x86-64 reference server (same core, real sockets/files). |
+| `wifisync_host.c` | x86-64 reference server (same core, real sockets/files); `--cfg` parses a `wifisync.cfg` like the mod, `--print-cfg` prints the result and exits. |
 | `test_wifisync_host.py` | Protocol matrix over TCP (discovery, Smart rule, resume, ack, events, burst). |
 | `test_wifisync_unicorn.py` | Runs the core on Cortex-A5 Thumb in Unicorn + strict `.mod` packaging checks. |
-| `test_checks_host.c`, `wifisync_checks.c` | 72 portable assertions shared by both runners. |
+| `test_checks_host.c`, `wifisync_checks.c` | 102 portable assertions shared by both runners; `test_checks_host.c` adds 5 host-only checks with real processes. |
 
 ## Build
 
 ```bash
 wsl.exe --exec bash mods/wifisync/build_wsl.sh artifacts/tests/wifisync-build
+wsl.exe --exec bash mods/wifisync/build_wsl.sh artifacts/tests/wifisync-build-8257 --target ilce_6400_8257
 ```
+
+Both internal builds of firmware 2.00 show 2.00 in the menu. The default target
+pins the live camera build (Sony CE Linux `8.2.6.0`); `--target ilce_6400_8257`
+pins the build that Sony's public updater installs (`8.2.5.7`; values in the
+[receipt](../../docs/evidence/external-wifisync-retail-200/README.md)). The
+default package on an `8.2.5.7` body meets other bytes at its hook site, so
+Mod Loader v2's original-byte check refuses to switch it ON (read from
+`tools/native_camera/mlv2/core.c`, not run). The reverse case was not checked:
+the bytes at `+0x008791A4` of the `8.2.6.0` `libmpr.so` were not read. The
+mod's library size check is a second barrier for the worker only; it does not
+remove a hook.
 
 The output is `artifacts/tests/wifisync-build/WiFiSync.mod` (29,672 bytes,
 SHA-256 `8fcbb90ece61da70b565e045483cf0a2687432643ba88ec2424ce7f6b90b930a` for
@@ -59,7 +71,12 @@ derived from `sizeof(struct ws_mod_state)`.
 
 1. Copy to the card root:
    - `WiFiSync.mod` → `E:\mods\WiFiSync.mod`
-   - `wifisync.cfg` → `E:\mods\wifisync.cfg` (edit SSID/PSK first)
+   - `wifisync.cfg` → `E:\mods\wifisync.cfg` (edit SSID/PSK first; `#` comments,
+     blank lines and CRLF line ends are fine; up to 2,047 bytes are read. Builds
+     before this fix froze the camera at ON as soon as the file had a comment, a
+     blank line or a line without `=` (the parser looped forever inside `ws_on()`
+     on the menu thread), and read only 767 bytes, so `folder=` in this example
+     was never reached)
    - optional `wifisync_ap.sh` → `E:\mods\wifisync_ap.sh` (overrides the embedded script)
 2. Install/load Mod Loader v2 as usual (`tools/research/install_mlv2.py` or the
    Mod Manager GUI). The `.mod` is RAM-only; a camera restart unloads it.
@@ -74,14 +91,22 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/status` | GET | JSON: `camera_id`, `fw`, `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering` |
-| `/events?since=N` | GET | Long poll (20 s): returns immediately when a scan enqueues a photo (`"woke":true`) |
+| `/status` | GET | JSON: `camera_id`, `fw`, `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering`, `ap_up` (the mod's view of the AP), `ap_rc` (last `ap.sh` exit code; 124 = timed out and killed), `standby_deep` (effective standby mode; the submenu overrides `standby=`), `ap_health` (checked every 5 s without forking: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded, 8 wpa_supplicant alive), `last_ap_action`, `last_ap_ms` and `worker_beat_ms` (uptime ms) |
+| `/log` | GET | The last 32 log lines kept in RAM, oldest first, as `uptime_ms message value` (`ap_call_up` is logged before each `ap.sh` call, `ap_timeout` and `ap_rc` after it) |
+| `/events?since=N` | GET | Long poll (20 s): returns immediately when a scan enqueues a photo or the capture hook fires (`"woke":true`; after a bare capture notice `head` may not have advanced yet) |
 | `/manifest?since=N` | GET | Bounded page of unacknowledged files (`seq_id`, `name`, `ext`, `size`, `mtime`, `crc32` or `null`) |
 | `/file/<seq>` | GET | Stream with `X-File-Size`, whole-file `X-CRC32`, `Accept-Ranges: bytes`; `Range: bytes=<start>[-<end>]` returns `206` |
 | `/ack/<seq>` | POST | Body `{"size":N,"crc32":"hex"}`; verifies, advances the watermark, idempotent |
 
 The PC client resumes with `Range: bytes=<.part size>-`, verifies size + CRC-32,
 renames atomically and only then POSTs the ack.
+
+`X-CRC32` on `/file/<seq>` is the literal `pending` when the server does not
+hold the file's CRC yet and streams the whole file (no `Range`): it computes
+the CRC during that same stream and has it once the last byte is sent. A client
+must not compare the header with `pending`; the reference client then reads the
+CRC from `/manifest?since=<seq-1>` before renaming the `.part` file. Ranged
+requests compute the CRC first and always carry the hex value.
 
 ## Smart Single-Best
 
@@ -126,13 +151,19 @@ not guess them.
 | `STANDBY` (`standby=low`) | `wl pm 2`, AP stays associated, wake < 200 ms |
 | `STANDBY` (`standby=deep`) | AP down + WL_REG_ON low; needs the Phase 2.5 BLE wake (not implemented) |
 
-`ACTIVE -> STANDBY` after `idle_sec` (default 45 s) with an empty queue. A new
+`ACTIVE -> STANDBY` after `idle_sec` (default 45 s) with an empty queue.
+
+Every `ap.sh` call is capped: `up` 30 s, `down` 10 s, `standby`/`active` 4 s.
+Past the cap the script's process group is killed, `ap_timeout` is logged and
+`ap_rc` reads 124. ON and OFF run on the camera's menu thread, so an `ap.sh`
+blocked in the Wi-Fi driver (`ifconfig`, `wl`, `rmmod` on a wedged chip) used
+to freeze the camera at OFF; now the menu thread waits at most the cap. A new
 capture or a request forces `ACTIVE`.
 
 ## Tests and receipts
 
 ```bash
-# 72 core assertions on x86-64 (real files/sockets in the matrix below)
+# 107 core checks on x86-64 (102 shared assertions + 5 host-only process checks; real files/sockets in the matrix below)
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   gcc -std=c11 -Wall -Wextra -Werror -O2 -Imods/wifisync \
   -o artifacts/tests/wifisync/host/wifisync_checks \
@@ -140,11 +171,13 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   mods/wifisync/test_checks_host.c && \
   ./artifacts/tests/wifisync/host/wifisync_checks"
 
-# end-to-end protocol matrix (62 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
+# end-to-end protocol matrix (88 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/test_wifisync_host.py"
 
-# Cortex-A5 Thumb + packaging (93 checks) -> artifacts/tests/wifisync-unicorn/receipt.json
+# Cortex-A5 Thumb + packaging (125 checks for 8.2.5.7; 123 + 2 skips without the live libmpr.so) -> artifacts/tests/wifisync-unicorn/receipt.json
 .\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build --no-build
+# same for the 8.2.5.7 target -> artifacts/tests/wifisync-unicorn/receipt-ilce_6400_8257.json
+.\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build-8257 --no-build --target ilce_6400_8257
 
 # Phase 0 firmware contracts (22 checks) -> artifacts/analysis/wifisync-contracts/manifest.json
 .\venv\Scripts\python.exe -m tools.research.wifisync_contracts
@@ -172,3 +205,8 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/
   set `folder=` for a different folder.
 * BLE wake-on-demand (Phase 2.5) is not implemented; `standby=deep` is therefore
   only usable with the phone retrying.
+* In the `8.2.5.7` package, the recovered BusyBox 1.13.4 applet table lists
+  neither `tee` nor `printf` (applet symlinks not checked), so the four
+  `printf … | tee` lines of `wifisync_ap.sh` (lines 85-88) would do nothing
+  there; `ws_on()` already writes the same `/proc/sys/net` values before
+  `ap.sh up` (read from the code).

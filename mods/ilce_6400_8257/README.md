@@ -21,5 +21,6 @@ bash mods/open_gate/build_wsl.sh artifacts/tests/og32-8257 --target ilce_6400_82
 ```
 
 Verification, method and limits: [external receipt](../../docs/evidence/external-open-gate-retail-200/README.md).
-The packages are verified in Unicorn and in QEMU only. No physical camera was used, and a camera
+`OpenGate32.mod` is verified in Unicorn on the retail images and in QEMU; `OpenGateSensor.mod`
+only by the synthetic Unicorn checks. No physical camera was used, and a camera
 must be checked for this exact build before any RAM-only trial.

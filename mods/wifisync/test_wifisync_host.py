@@ -8,9 +8,11 @@ embeds, then runs the real protocol matrix over TCP:
   * full download with size/CRC-32/SHA-256 agreement
   * interrupted transfer resumed with `Range: bytes=<offset>-`
   * POST /ack watermark, duplicate ack, 409 on a wrong size
-  * /events long-poll wake on a new photo
+  * /events long-poll wake on a new photo (and the head advancing)
+  * a .ARW written after its sibling .JPG was queued supersedes the JPG
   * 15-photo mixed burst, no duplicates, every file bit-identical
   * repeated manifest pass adds nothing
+  * the shipped wifisync.cfg and a hostile one parse and the server starts
 
 Receipts: artifacts/tests/wifisync-host-matrix/receipt.json (+ server.log).
 Run from the repository root:
@@ -142,6 +144,12 @@ def main() -> int:
         check("smart_arw_only", "DSC00002.ARW" in names)
         check("smart_raw_plus_jpg_skips_jpg", "DSC00003.JPG" not in names)
 
+        # The stem right after the last discovered photo must be found: the
+        # discovery sweep's trailing misses must not push the watch window past it.
+        make_photo(card, 4, "JPG", 5500)
+        check("next_stem_after_discovery", bool(wait_until(
+            lambda: "DSC00004.JPG" in manifest_names(), timeout=15)))
+
         st = client.status()
         for key in ("camera_id", "fw", "queue_len", "power_state", "ap_chanspec", "uptime_ms"):
             check(f"status_has_{key}", key in st, repr(st))
@@ -201,6 +209,35 @@ def main() -> int:
         make_photo(card, base, "ARW", 160000)
         t.join(timeout=25)
         check("events_woke", bool(woke.get("r", {}).get("woke")), repr(woke))
+        # The wake can come from the capture notice (events++ in
+        # ws_note_capture) before the scan has queued the photo, so a wake alone
+        # does not prove a new entry: require the head to advance, and let the
+        # scan catch up so the next stems do not collide with this one.
+        check("events_photo_queued", bool(wait_until(
+            lambda: int(client.status()["next_index"]) > base and
+            int(client.status()["queue_head"]) > int(st["queue_head"]), timeout=15)))
+
+        # --- late ARW sibling of an already queued JPG --------------------
+        # The JPG is seen by a scan first; the ARW of the same stem lands later
+        # and must still supersede it. The camera gets the resync from its
+        # capture hook; the host harness approximates it with the directory mtime.
+        st = client.status()
+        late = int(st["next_index"]) + 1
+        make_photo(card, late, "JPG", 6500)
+        late_jpg = f"DSC0{late:04d}.JPG"
+        late_arw = f"DSC0{late:04d}.ARW"
+        check("late_jpg_queued_first", bool(wait_until(
+            lambda: late_jpg in {f["name"] for f in client.manifest_all(0)["files"]}, timeout=15)))
+        # Margin beyond one 300 ms scan tick plus the 300 ms burst quiet window, so
+        # the ARW below is a distinct later write and not part of the same scan.
+        time.sleep(1.0)
+        make_photo(card, late, "ARW", 180000)
+        check("late_arw_queued", bool(wait_until(
+            lambda: late_arw in {f["name"] for f in client.manifest_all(0)["files"]}, timeout=15)))
+        # Re-read: manifest_all() spans several requests, so the snapshot that
+        # first showed the ARW can still carry the JPG fetched one page earlier.
+        names_now = {f["name"] for f in client.manifest_all(0)["files"]}
+        check("late_arw_supersedes_jpg", late_jpg not in names_now, repr(sorted(names_now)))
 
         # --- 15-photo mixed burst ---------------------------------------
         st = client.status()
@@ -262,6 +299,8 @@ def main() -> int:
         check("repeat_scan_no_duplicates", m["files"] == [], repr(m["files"]))
 
         log.flush()
+        run_cfg(server_exe)
+        run_cfg_values(server_exe)
         _write_receipt(tmp, port, proc, state)
         failures = [c for c in CHECKS if not c["pass"]]
         print(f"checks={len(CHECKS)} failures={len(failures)}")
@@ -273,6 +312,90 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
         log.close()
+
+
+def _start_with_cfg(server_exe: Path, card: Path, cfg: Path, log) -> subprocess.Popen:
+    port = free_port()
+    proc = subprocess.Popen([str(server_exe), "--root", str(card), "--port", str(port),
+                             "--duration", "30", "--cfg", str(cfg)], stdout=log, stderr=subprocess.STDOUT)
+    proc.port = port  # type: ignore[attr-defined]
+    return proc
+
+
+CFG_CASES = {
+    # name: (file bytes, expected folder flag, expected "key=value" pieces of --print-cfg)
+    "starts_with_comment": (b"# WiFiSync\nchannel=40\n", 0, ["channel=40"]),
+    "indented_comment": (b"   # indented\n\t# tab\nwidth=40\n", 0, ["width=40"]),
+    "blank_line": (b"ssid=Cam-5G\n\nidle_sec=90\n", 0, ["ssid=Cam-5G", "idle_sec=90"]),
+    "line_without_equals": (b"not a key\nchannel=44\n", 0, ["channel=44"]),
+    "crlf": (b"# c\r\n\r\nfolder=100MSDCF\r\nwidth=20\r\n", 1,
+             ["dcim_dir=A:/DCIM/100MSDCF", "width=20"]),
+    "last_line_unterminated": (b"# c\nchannel=48", 0, ["channel=48"]),
+    "only_comments": (b"# a\n# b\n", 0, ["ssid=A6400-5G-SYNC", "channel=36"]),
+    "empty": (b"", 0, ["ssid=A6400-5G-SYNC"]),
+}
+
+
+def _print_cfg(server_exe: Path, cfg: Path) -> str:
+    """Parse `cfg` with the server's --print-cfg; '' when it does not return in 5 s."""
+    try:
+        r = subprocess.run([str(server_exe), "--root", str(cfg.parent), "--cfg", str(cfg), "--print-cfg"],
+                           capture_output=True, text=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        return ""
+    return r.stdout.strip()
+
+
+def run_cfg_values(server_exe: Path) -> None:
+    """Every line shape a wifisync.cfg can hold parses and returns, and the
+    shipped example yields its values, folder= included (it sits past byte
+    767, where the mod used to stop reading)."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-cfgv-"))
+    for name, (data, folder, pieces) in CFG_CASES.items():
+        f = tmp / f"{name}.cfg"
+        f.write_bytes(data)
+        out = _print_cfg(server_exe, f)
+        check(f"cfg_case_{name}", out.startswith(f"folder={folder} ") and
+              all(piece in out + " " for piece in pieces), repr(out))
+    out = _print_cfg(server_exe, MOD / "wifisync.cfg")
+    for piece in ("folder=1 ", "dcim_dir=A:/DCIM/100MSDCF ", "ssid=A6400-5G-SYNC ", "psk=change-this-passphrase ",
+                  "channel=36 ", "width=80 ", "idle_sec=45 ", "standby=0 ", "min_jpg=1024 ", "min_arw=100000 "):
+        check(f"cfg_shipped_{piece.strip().split('=')[0]}", piece in out + " ", repr(out))
+
+
+def run_cfg(server_exe: Path) -> None:
+    """The shipped wifisync.cfg (comments, blank lines) and a hostile one are
+    parsed and the server starts. Before the fix, parse_cfg() never returned
+    on the first comment or blank line: on the camera that loop ran inside
+    ws_on() on the menu thread and froze the whole system."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-cfg-"))
+    card = tmp / "card"
+    card.mkdir()
+    hostile = tmp / "hostile.cfg"
+    hostile.write_bytes(b"# comment\r\n\r\n   \nnot a key\n\t\ncamera_id=a6400abc\r\n"
+                        b"folder=100MSDCF\n" + b"#" * 900)
+    with open(OUT / "server-cfg.log", "w", encoding="utf-8") as log:
+        for name, cfg in (("shipped", MOD / "wifisync.cfg"), ("hostile", hostile)):
+            proc = _start_with_cfg(server_exe, card, cfg, log)
+            try:
+                ok = wait_until(lambda: _probe(proc.port), timeout=10)
+                check(f"cfg_{name}_parsed_server_up", bool(ok))
+                if name == "hostile":
+                    st = json.loads(_get(proc.port, "/status")[2])
+                    check("cfg_hostile_key_after_junk_applied", st["camera_id"] == "a6400abc", repr(st))
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
+def _get(port: int, path: str, method: str = "GET") -> tuple[int, dict, bytes]:
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request(method, path)
+    r = c.getresponse()
+    body = r.read()
+    headers = {k.lower(): v for k, v in r.getheaders()}
+    c.close()
+    return r.status, headers, body
 
 
 def _probe(port: int) -> bool:

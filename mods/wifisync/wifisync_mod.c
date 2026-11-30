@@ -27,7 +27,11 @@
 /* ---------------------------------------------------------------- addresses */
 
 #define MPR_REF_BASE        0x07144000u
+#ifdef TARGET_ILCE6400_8257
+#define MPR_CON_PUT_WS_OFF  0x008791A4u   /* MprMonCtrl::ConPutWriteStill (public updater, 8.2.5.7) */
+#else
 #define MPR_CON_PUT_WS_OFF  0x00869D24u   /* MprMonCtrl::ConPutWriteStill (live camera) */
+#endif
 #define MPR_REF_CON_PUT_WS  (MPR_REF_BASE + MPR_CON_PUT_WS_OFF + 1u)
 
 #define FSY_REF_BASE        0x04CDE000u
@@ -38,11 +42,19 @@
 #define FSY_FINDFIRST_OFF   0x00019478u
 #define FSY_FINDNEXT_OFF    0x00019634u
 
+#ifdef TARGET_ILCE6400_8257
+/* Pinned identities of the public-updater ILCE-6400 2.00 libraries (Sony CE Linux 8.2.5.7). */
+#define LIBMPR_LEN          12740352u
+#define LIBMPR_FNV4096      0x7A4ED0D1u
+#define LIBFSYS_LEN         411548u
+#define LIBFSYS_FNV4096     0x61E41F02u
+#else
 /* Pinned identities of the live ILCE-6400 2.00 libraries. */
 #define LIBMPR_LEN          12665872u
 #define LIBMPR_FNV4096      0x409F7B77u
 #define LIBFSYS_LEN         411504u
 #define LIBFSYS_FNV4096     0xE1C5B626u
+#endif
 
 /* ------------------------------------------------------------ raw syscalls */
 
@@ -52,6 +64,10 @@
 #define SYS_write       4
 #define SYS_open        5
 #define SYS_close       6
+#define SYS_unlink      10
+#define SYS_kill        37
+#define SYS_setpgid     57
+#define SYS_sched_setscheduler 156
 #define SYS_lseek       19
 #define SYS_ioctl       54
 #define SYS_chmod       15
@@ -228,12 +244,15 @@ static uint32_t platform_now(void) {
 
 static uint32_t platform_now_cb(void *ctx) { (void)ctx; return platform_now(); }
 
+static void log_ring_push(const char *msg, uint32_t value);   /* after WS_STATE below */
+
 static void platform_log_raw(const char *msg, uint32_t value) {
     char line[96];
     uint32_t i = 0, v = value;
     char digits[10];
     int d = 0;
     int fd;
+    log_ring_push(msg, value);                 /* RAM ring, GET /log */
     while (*msg && i + 12 < sizeof(line)) line[i++] = *msg++;
     line[i++] = ' ';
     if (!v) digits[d++] = '0';
@@ -297,6 +316,10 @@ struct ws_mod_state {
 
 #define WS_STATE ((struct ws_mod_state *)__smod_bss)
 #define WS_BSS_MAGIC 0x53595357u   /* "WSYS" */
+
+static void log_ring_push(const char *msg, uint32_t value) {
+    ws_log_push(&WS_STATE->srv, platform_now(), msg, value);
+}
 
 /* The build script reads this 4-byte rodata value to pass the exact --bss
  * budget (linked at 0, so the symbol value is also the file offset). */
@@ -530,29 +553,98 @@ static void delay_ms(uint32_t ms) {
 
 /* ---- AP control --------------------------------------------------------- */
 
+/* Bounded child wait (ws_wait_bounded) over raw syscalls. */
+static int child_poll_exit(void *ctx, int pid, int *status) {
+    (void)ctx;
+    return sc4(SYS_wait4, pid, (int)status, 1 /*WNOHANG*/, 0);
+}
+
+static void child_kill_group(void *ctx, int pid) {
+    (void)ctx;
+    (void)sc3(SYS_kill, -pid, 9 /*SIGKILL*/, 0);   /* the group: the shell and its children */
+    (void)sc3(SYS_kill, pid, 9, 0);
+}
+
+static void child_sleep_ms(void *ctx, uint32_t ms) { (void)ctx; delay_ms(ms); }
+
+#define AP_RC_PATH "/tmp_bt/wifisync/ap.rc"
+
+/* The wrapper writes "<rc>\n" with a shell builtin; only a complete line counts. */
+static int child_read_rc(void *ctx, uint32_t *rc) {
+    char buf[8];
+    uint32_t n = 0, v = 0;
+    (void)ctx;
+    if (read_file(AP_RC_PATH, buf, sizeof(buf), &n) != 0 || n < 2u || buf[n - 1u] != '\n') return 0;
+    if (ws_parse_u32(buf, &v) != 0 || v > 255u) return 0;
+    *rc = v;
+    return 1;
+}
+
+/* Caps: `up` loads modules and waits for wlan0 (3 s) and the AP (5 s);
+ * the others are a few commands. A blocked driver can make any of them hang,
+ * and ws_on() runs on the camera's real-time menu thread: never wait forever. */
+static uint32_t ap_cap_ms(const char *action) {
+    if (action[0] == 'u') return 30000u;        /* up */
+    if (action[0] == 'd') return 10000u;        /* down */
+    return 4000u;                               /* standby, active */
+}
+
 static int run_ap(const char *action) {
-    const char *argv[4];
+    const char *argv[6];
     char env0[] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
     char *envp[2];
-    int pid, status = 0;
+    ws_child_ops ops;
+    int pid, wait_err = 0;
+    uint32_t rc;
+    /* Run ap.sh through a wrapper that leaves its exit code in AP_RC_PATH:
+     * im.elf's SIGCHLD handler may reap the child before wait4 sees it.
+     * Builtins only (echo, exit): this BusyBox lacks some applets. */
     argv[0] = "/bin/sh";
-    argv[1] = "/tmp_bt/wifisync/ap.sh";
-    argv[2] = action;
-    argv[3] = 0;
+    argv[1] = "-c";
+    argv[2] = "/bin/sh /tmp_bt/wifisync/ap.sh \"$1\"; r=$?; echo $r > " AP_RC_PATH "; exit $r";
+    argv[3] = "sh";
+    argv[4] = action;
+    argv[5] = 0;
+    (void)sc3(SYS_unlink, (int)AP_RC_PATH, 0, 0);
     envp[0] = env0;
     envp[1] = 0;
+    {
+        char m[16];
+        const char *pre = "ap_call_";
+        uint32_t i = 0, j = 0;
+        while (pre[i]) { m[i] = pre[i]; i++; }
+        while (action[j] && i + 1u < sizeof(m)) m[i++] = action[j++];
+        m[i] = 0;
+        WS_STATE->srv.last_ap_action = action;
+        WS_STATE->srv.last_ap_ms = platform_now() - WS_STATE->srv.start_ms;
+        platform_log(m, platform_now());        /* before the fork: a hung call is visible */
+    }
     pid = sc3(SYS_fork, 0, 0, 0);
     if (pid == 0) {
+        int prio0 = 0;                          /* struct sched_param { int sched_priority; } */
+        /* Leave the menu thread's real-time class: ap.sh, wpa_supplicant and
+         * dhcpd run as normal tasks (SCHED_OTHER = 0, priority 0). */
+        (void)sc3(SYS_sched_setscheduler, 0, 0, (int)&prio0);
+        (void)sc3(SYS_setpgid, 0, 0, 0);        /* own group, so a timeout kills it all */
         (void)sc3(SYS_execve, (int)argv[0], (int)argv, (int)envp);
         ml_exit(127);
     }
-    if (pid < 0) return -1;
-    if (sc4(SYS_wait4, pid, (int)&status, 0, 0) < 0) return -1;
-    {
-        int rc = ((status & 0x7F) == 0) ? ((status >> 8) & 0xFF) : (128 + (status & 0x7F));
-        platform_log("ap_rc", (uint32_t)rc);
-        return rc == 0 ? 0 : -1;
+    if (pid < 0) {
+        WS_STATE->srv.ap_rc = 255u;
+        return -1;
     }
+    ops.ctx = 0;
+    ops.poll_exit = child_poll_exit;
+    ops.kill_group = child_kill_group;
+    ops.sleep_ms = child_sleep_ms;
+    ops.read_rc = child_read_rc;
+    rc = ws_wait_bounded(&ops, pid, ap_cap_ms(action), 20u, &wait_err);
+    WS_STATE->srv.ap_rc = rc;
+    if (wait_err) platform_log("ap_wait_err", (uint32_t)(-wait_err));   /* 10 = ECHILD */
+    if (rc == WS_WAIT_TIMED_OUT) platform_log("ap_timeout", ap_cap_ms(action));
+    if (rc == WS_WAIT_LOST) platform_log("ap_rc_unknown", 0);
+    platform_log("ap_rc", rc);
+    return rc == 0 ? 0 : -1;
 }
 
 static int wlan_mods_loaded(void) {
@@ -596,6 +688,7 @@ static int platform_set_power(void *ctx, uint32_t state) {
     if (state == WS_POWER_OFF) {
         (void)run_ap("down");
         WS_STATE->ap_up = 0;
+        WS_STATE->srv.ap_up = 0;
         (void)gpio_power_off_safe();
         return 0;
     }
@@ -603,6 +696,7 @@ static int platform_set_power(void *ctx, uint32_t state) {
         if (WS_STATE->standby_deep) {
             (void)run_ap("down");
             WS_STATE->ap_up = 0;
+            WS_STATE->srv.ap_up = 0;
             (void)gpio_power_off_safe();
         } else if (WS_STATE->ap_up) {
             (void)run_ap("standby");
@@ -627,6 +721,7 @@ static int platform_set_power(void *ctx, uint32_t state) {
     delay_ms(150);
     rc = run_ap("up");
     if (rc == 0) WS_STATE->ap_up = 1;
+    WS_STATE->srv.ap_up = WS_STATE->ap_up;
     return rc;
 }
 
@@ -807,6 +902,7 @@ static int sock_send(void *ctx, const void *buf, uint32_t len) {
             if (n == -4 /*EINTR*/) continue;
             return -1;
         }
+        if (n == 0) return -1;      /* no progress: never spin on this real-time thread */
         p += n;
         len -= (uint32_t)n;
     }
@@ -846,16 +942,69 @@ static void save_state(uint32_t ack, uint32_t acked_index) {
     (void)write_file("/tmp_bt/wifisync/state.txt", line, i, 0);
 }
 
+/* AP health without forking: wlan0 present and up, bcmdhd loaded,
+ * wpa_supplicant alive. Bits as in ws_server.ap_health. */
+static int module_listed(const char *name) {
+    int fd = ml_open("/proc/modules", O_RDONLY);
+    char buf[256];
+    char line[96];
+    uint32_t lp = 0, nl = ws_strlen(name);
+    int found = 0;
+    int n, i;
+    if (fd < 0) return 0;
+    while (!found && (n = ml_read(fd, buf, sizeof(buf))) > 0) {
+        for (i = 0; i < n && !found; i++) {
+            char ch = buf[i];
+            if (ch == '\n') {
+                line[lp] = 0;
+                if (ws_strneq(line, name, nl)) found = 1;
+                lp = 0;
+            } else if (lp + 1u < sizeof(line)) {
+                line[lp++] = ch;
+            }
+        }
+    }
+    ml_close(fd);
+    return found;
+}
+
+static uint32_t ap_health_bits(void) {
+    char buf[16];
+    uint32_t n = 0, bits = 0, pid = 0;
+    if (read_file("/sys/class/net/wlan0/operstate", buf, sizeof(buf), &n) == 0) {
+        bits |= 1u;
+        if (n >= 2u && buf[0] == 'u' && buf[1] == 'p') bits |= 2u;
+    }
+    if (module_listed("bcmdhd ")) bits |= 4u;
+    if (read_file("/tmp_bt/wifisync/wpa.pid", buf, sizeof(buf), &n) == 0 &&
+        ws_parse_u32(buf, &pid) == 0 && pid > 1u && sc3(SYS_kill, (int)pid, 0, 0) == 0)
+        bits |= 8u;
+    return bits;
+}
+
 static void ws_worker(void) {
+    uint32_t last_health_ms = 0;
     WS_STATE->worker_running = 1;
     platform_log("worker_start", 0);
     while (!WS_STATE->stop_flag) {
+        uint32_t beat = platform_now();
+        WS_STATE->srv.worker_beat_ms = beat - WS_STATE->srv.start_ms;
+        if ((uint32_t)(beat - last_health_ms) >= 5000u) {      /* every 5 s, no fork */
+            uint32_t h = ap_health_bits();
+            last_health_ms = beat;
+            if (h != WS_STATE->srv.ap_health) platform_log("ap_health", h);
+            WS_STATE->srv.ap_health = h;
+        }
         struct pollfd_ p;
         p.fd = WS_STATE->listen_fd;
         p.events = POLLIN;
         p.revents = 0;
-        if (sc3(SYS_poll, (int)&p, 1, 200) > 0 && (p.revents & POLLIN)) {
+        int pr = sc3(SYS_poll, (int)&p, 1, 200);
+        int step = ws_poll_step(pr, (uint32_t)(uint16_t)p.revents);
+        if (step == WS_POLL_BACKOFF) delay_ms(100);   /* poll did not wait: do not spin */
+        if (step == WS_POLL_ACCEPT) {
             int fd = sc3(SYS_accept, WS_STATE->listen_fd, 0, 0);
+            if (fd < 0) delay_ms(100);     /* a pending connection accept refuses would spin */
             if (fd >= 0) {
                 ws_conn k;
                 struct timeval_ { int32_t sec; int32_t usec; } tv;
@@ -927,100 +1076,11 @@ static void copy_val(char *dst, uint32_t cap, const char *v, uint32_t n) {
     dst[i] = 0;
 }
 
-static int parse_cfg(ws_config *c, const char *text) {
-    const char *p = text;
-    while (*p) {
-        const char *line = p;
-        uint32_t n = 0;
-        char key[24];
-        const char *eq;
-        while (*p && *p != '\n') p++;
-        while (n < (uint32_t)(p - line) && (line[n] == ' ' || line[n] == '\t')) n++;
-        if (n >= (uint32_t)(p - line) || line[n] == '#') continue;
-        eq = line + n;
-        while (eq < p && *eq != '=') eq++;
-        if (eq >= p) continue;
-        {
-            uint32_t kn = (uint32_t)(eq - (line + n));
-            if (kn >= sizeof(key)) kn = sizeof(key) - 1u;
-            for (uint32_t i = 0; i < kn; i++) key[i] = line[n + i];
-            key[kn] = 0;
-        }
-        {
-            const char *v = eq + 1;
-            uint32_t vn = (uint32_t)(p - v);
-            while (vn && (v[vn - 1] == '\r' || v[vn - 1] == ' ')) vn--;
-            if (ws_streq(key, "ssid")) copy_val(c->ssid, sizeof(c->ssid), v, vn);
-            else if (ws_streq(key, "psk")) copy_val(c->psk, sizeof(c->psk), v, vn);
-            else if (ws_streq(key, "folder")) {
-                char tmp[40];
-                uint32_t i = 0;
-                const char *pre = "A:/DCIM/";
-                while (*pre && i + 1u < sizeof(tmp)) tmp[i++] = *pre++;
-                copy_val(tmp + i, sizeof(tmp) - i, v, vn);
-                copy_val(c->dcim_dir, sizeof(c->dcim_dir), tmp, ws_strlen(tmp));
-                WS_STATE->custom_folder = 1;
-            }
-            else if (ws_streq(key, "channel")) {
-                uint32_t x;
-                if (ws_parse_u32(v, &x) == 0 && (x == 36 || x == 40 || x == 44 || x == 48))
-                    c->channel = (uint8_t)x;
-            }
-            else if (ws_streq(key, "width")) {
-                uint32_t x;
-                if (ws_parse_u32(v, &x) == 0 && (x == 20 || x == 40 || x == 80))
-                    c->width = (uint8_t)x;
-            }
-            else if (ws_streq(key, "idle_sec")) {
-                uint32_t x;
-                if (ws_parse_u32(v, &x) == 0 && x <= 3600) c->idle_sec = (uint16_t)x;
-            }
-            else if (ws_streq(key, "first_index")) {
-                uint32_t x;
-                if (ws_parse_u32(v, &x) == 0 && x >= 1 && x <= 9999) c->first_index = x;
-            }
-            else if (ws_streq(key, "min_jpg")) {
-                uint32_t x;
-                if (ws_parse_u32(v, &x) == 0) c->min_jpg = x;
-            }
-            else if (ws_streq(key, "min_arw")) {
-                uint32_t x;
-                if (ws_parse_u32(v, &x) == 0) c->min_arw = x;
-            }
-            else if (ws_streq(key, "standby")) {
-                c->standby_mode = (vn >= 4 && v[0] == 'd' && v[1] == 'e') ? 1 : 0;
-            }
-            else if (ws_streq(key, "camera_id")) {
-                uint32_t x = 0, i;
-                int ok = vn > 0;
-                for (i = 0; i < vn; i++) {
-                    char ch = v[i];
-                    int h;
-                    if (ch >= '0' && ch <= '9') h = ch - '0';
-                    else if (ch >= 'a' && ch <= 'f') h = ch - 'a' + 10;
-                    else if (ch >= 'A' && ch <= 'F') h = ch - 'A' + 10;
-                    else { ok = 0; break; }
-                    x = (x << 4) | (uint32_t)h;
-                }
-                if (ok) c->camera_id = x;
-            }
-        }
-        if (*p == '\n') p++;
-    }
-    {
-        uint32_t l = ws_strlen(c->psk);
-        if (l < 8 || l > 63) copy_val(c->psk, sizeof(c->psk), "a6400-wifisync", 15);
-        l = ws_strlen(c->ssid);
-        if (l == 0 || l > 32) copy_val(c->ssid, sizeof(c->ssid), "A6400-5G-SYNC", 13);
-    }
-    return 0;
-}
-
 /* Read A:/mods/wifisync.cfg through Fsys (read-only). */
 static int load_config(ws_config *c) {
     char path[WS_PATH_MAX];
     void *h = 0;
-    char buf[768];
+    char buf[WS_CFG_MAX];         /* the whole file: the shipped one is 1,342 bytes */
     const char *pre = "A:/mods/wifisync.cfg";
     uint32_t i = 0;
     WS_STATE->custom_folder = 0;
@@ -1032,7 +1092,7 @@ static int load_config(ws_config *c) {
         WS_STATE->fsys.close((int)(uint32_t)h);
         if (n > 0) {
             buf[n] = 0;
-            parse_cfg(c, buf);
+            if (ws_parse_cfg(c, buf)) WS_STATE->custom_folder = 1;
             platform_log("config_sd", (uint32_t)n);
         }
     } else {
@@ -1128,6 +1188,7 @@ static int load_state(uint32_t *acked_index) {
 
 __attribute__((used)) void ws_on(int on) {
     ws_config cfg;
+    uint32_t standby_cfg;
     ws_fs_ops fs;
     ws_platform plat;
     int saved_ack;
@@ -1142,8 +1203,14 @@ __attribute__((used)) void ws_on(int on) {
     (void)ml_mkdir("/tmp_bt/wifisync");
 
     if (!on) {
+        ws_clock_ops clk;
         WS_STATE->stop_flag = 1;
-        for (uint32_t i = 0; i < 4000u && WS_STATE->worker_running; i++) delay_ms(1);
+        clk.ctx = 0;
+        clk.now_ms = platform_now_cb;
+        clk.sleep_ms = child_sleep_ms;
+        /* 4 s by the clock (a sleep count is not a time bound with HZ=100). */
+        if (ws_wait_flag_clear(&WS_STATE->worker_running, 4000u, 10u, &clk) != 0)
+            platform_log("worker_stop_timeout", 4000u);
         if (WS_STATE->ready) {
             ws_power_off(&WS_STATE->srv);      /* AP down + WL_REG_ON low */
             save_state(WS_STATE->srv.q.ack, WS_STATE->srv.acked_index);
@@ -1163,7 +1230,8 @@ __attribute__((used)) void ws_on(int on) {
         return;
     }
     load_config(&cfg);
-    apply_submenu(&cfg);
+    standby_cfg = cfg.standby_mode;           /* standby= from wifisync.cfg */
+    apply_submenu(&cfg);                      /* the submenu value overrides it */
     if (!WS_STATE->custom_folder) {
         uint32_t max_idx = 0;
         discover_dcim_dir(&cfg, &max_idx);
@@ -1207,6 +1275,9 @@ __attribute__((used)) void ws_on(int on) {
     plat.ctx = 0; plat.now_ms = platform_now_cb; plat.log = platform_log_cb;
     plat.set_power = platform_set_power; plat.should_stop = platform_should_stop;
     ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
+    WS_STATE->srv.standby_deep = WS_STATE->standby_deep;
+    platform_log("standby_cfg", standby_cfg);
+    platform_log("standby_deep", WS_STATE->standby_deep);
     {
         char kv[64];
         uint32_t n = 0;

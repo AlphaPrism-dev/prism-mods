@@ -5,6 +5,9 @@
  * Offline only: binds 127.0.0.1, reads one directory, writes nothing.
  */
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1 /* macOS hides INADDR_LOOPBACK under strict POSIX mode */
+#endif
 #include "wifisync_core.h"
 
 #include <errno.h>
@@ -149,12 +152,38 @@ static int sc_wait(void *ctx, uint32_t timeout_ms) {
 
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
 
+/* Stand-in for the camera's capture hook. On the camera ws_note_capture() runs
+ * from the ConPutWriteStill hook when a still write completes
+ * (docs/WIFISYNC_MOD.md section 3); it arms the burst quiet window and the
+ * resync behind the high-water mark. A plain directory has no such hook, so a
+ * change of the directory mtime stands in for it. This is an approximation: it
+ * fires when a file is created or renamed in (not when its write completes),
+ * and it cannot see changes on filesystems with coarse mtime such as FAT.
+ * Without it, a .ARW that lands after its sibling .JPG was already queued is
+ * never found. */
+static void note_dir_change(void) {
+    static long last_sec = -1, last_nsec = -1;
+    struct stat st;
+    long sec, nsec;
+    if (stat(g_root, &st) != 0) return;
+    sec = (long)st.st_mtime;
+#ifdef __APPLE__
+    nsec = (long)st.st_mtimespec.tv_nsec;
+#else
+    nsec = (long)st.st_mtim.tv_nsec;
+#endif
+    if (last_sec >= 0 && (sec != last_sec || nsec != last_nsec)) ws_note_capture(&g_srv);
+    last_sec = sec;
+    last_nsec = nsec;
+}
+
 /* One maintenance tick: discover new photos, compute CRCs while idle, apply
  * the power state machine. Called between connections and between long-poll
  * slices, so /events wakes as soon as a scan enqueues a new photo. */
 static void maintenance(void *ctx) {
     uint32_t now;
     (void)ctx;
+    note_dir_change();
     now = host_now(0);
     if ((uint32_t)(now - g_srv.last_scan_ms) >= 300u) {
         (void)ws_scan(&g_srv);
@@ -164,6 +193,31 @@ static void maintenance(void *ctx) {
 }
 
 static void idle_cb(void *ctx) { maintenance(ctx); }
+
+/* Parse a wifisync.cfg the way the mod's load_config() does: at most
+ * WS_CFG_MAX - 1 bytes, NUL-terminated, through the core's ws_parse_cfg(). */
+static int g_cfg_folder;
+
+static int load_cfg_file(const char *path) {
+    char buf[WS_CFG_MAX];
+    size_t n;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    g_cfg_folder = ws_parse_cfg(&g_cfg, buf);
+    fprintf(stderr, "wifisync: cfg %s folder=%d\n", path, g_cfg_folder);
+    return 0;
+}
+
+static void print_cfg(void) {
+    printf("folder=%d dcim_dir=%s ssid=%s psk=%s channel=%u width=%u idle_sec=%u standby=%u "
+           "first_index=%u min_jpg=%u min_arw=%u camera_id=%08x\n",
+           g_cfg_folder, g_cfg.dcim_dir, g_cfg.ssid, g_cfg.psk, g_cfg.channel, g_cfg.width,
+           g_cfg.idle_sec, g_cfg.standby_mode, g_cfg.first_index, g_cfg.min_jpg, g_cfg.min_arw,
+           g_cfg.camera_id);
+}
 
 static void defaults(void) {
     memset(&g_cfg, 0, sizeof(g_cfg));
@@ -198,8 +252,16 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--idle") && i + 1 < argc) g_cfg.idle_sec = (uint16_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--first") && i + 1 < argc) g_cfg.first_index = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--forward") && i + 1 < argc) g_cfg.probe_forward = (uint32_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--cfg") && i + 1 < argc) {
+            if (load_cfg_file(argv[++i]) != 0) { fprintf(stderr, "cannot read %s\n", argv[i]); return 2; }
+        }
+        else if (!strcmp(argv[i], "--print-cfg")) {   /* parse, print, exit: no server */
+            print_cfg();
+            return 0;
+        }
         else {
-            fprintf(stderr, "usage: %s --root DIR [--port N] [--duration S] [--idle S]\n", argv[0]);
+            fprintf(stderr, "usage: %s --root DIR [--port N] [--duration S] [--idle S] [--first N]"
+                            " [--forward N] [--cfg FILE [--print-cfg]]\n", argv[0]);
             return 2;
         }
     }
