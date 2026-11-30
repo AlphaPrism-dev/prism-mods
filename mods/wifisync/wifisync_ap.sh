@@ -121,9 +121,10 @@ up() {
   fi
   stop_user
   ifconfig "$IFACE" "$IP" netmask 255.255.255.0 up
-  # The socket buffer sysctls (wmem_max, rmem_max, tcp_wmem, tcp_rmem) are
-  # written by the mod at ON, before this call: not repeated here, which
-  # keeps the embedded copy under the mod's 64 KiB.
+  printf '1048576\n' | tee /proc/sys/net/core/wmem_max >/dev/null 2>&1 || true
+  printf '1048576\n' | tee /proc/sys/net/core/rmem_max >/dev/null 2>&1 || true
+  printf '4096 131072 1048576\n' | tee /proc/sys/net/ipv4/tcp_wmem >/dev/null 2>&1 || true
+  printf '4096 131072 1048576\n' | tee /proc/sys/net/ipv4/tcp_rmem >/dev/null 2>&1 || true
   wl -i "$IFACE" frameburst 1 >/dev/null 2>&1 || true
   [ -n "$country" ] && wl -i "$IFACE" country "$country" 2>>"$LOG"
   band=$(wl -i "$IFACE" bands 2>/dev/null)
