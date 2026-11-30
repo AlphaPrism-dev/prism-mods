@@ -24,6 +24,14 @@
  *      Rear LCD switches between 59.94 fps (ON) and stock 29.97 fps (OFF) without requiring
  *      an EVF eye-sensor cycle or Display Quality menu toggle.
  *
+ * ILCE-7M3 4.04 (TARGET_ILCE7M3, QEMU-only so far): same Backup_read hook (libbackup.so + 0x1204, identical
+ *   14-byte prologue; 4.04 viewUnified2.so setCameraDispResolutionEEFrameRateNoAdapter 0x2a2610 reads
+ *   0x01071489 for dev == 1 when Display Quality 0x01070c8a is High, through libObj.so
+ *   BackupManager::Bkup_Read 0x15b2cc -> Backup_read). The mount-adapter and panel-output helpers are
+ *   not identified in 4.04, so this build has no live apply: the override takes effect at Sony's next
+ *   own call (eye sensor, Display Quality change, playback -> shooting). It also counts every
+ *   Backup_read that passes through the hook (all_reads) to show the hook is live.
+ *
  * Log: /tmp_bt/mods/rear_lcd_60fps.log
  */
 #include <stdint.h>
@@ -44,17 +52,26 @@ struct rear_lcd_60fps_state {
     uint32_t last_adapter;
     uint32_t last_orig_val;
     uint32_t toggle_seq;
+#ifdef TARGET_ILCE7M3
+    uint32_t all_reads;
+#endif
 };
 
+#ifdef TARGET_ILCE7M3
+_Static_assert(sizeof(struct rear_lcd_60fps_state) == 36u, "state size must match --bss 36");
+#else
 _Static_assert(sizeof(struct rear_lcd_60fps_state) == 32u, "state size must match --bss 32");
+#endif
 
 extern uint32_t __smod_bss[] __attribute__((visibility("hidden"), aligned(4)));
 #define R_STATE ((volatile struct rear_lcd_60fps_state *)(void *)__smod_bss)
 
 extern int rlcd_orig_backup_read(uint32_t id, void *buf);
+#ifndef TARGET_ILCE7M3
 extern uint32_t rlcd_get_mount_adapter_type(void);
 extern int rlcd_get_panel_out_device(void);
 extern void rlcd_set_ee_fps_no_adapter(int dev);
+#endif
 
 static inline uint32_t target_bk4_id(void) {
     uint32_t id;
@@ -69,6 +86,9 @@ static inline uint32_t target_bk4_id(void) {
 __attribute__((visibility("default")))
 int rlcd_hook_backup_read(uint32_t id, void *buf) {
     int rc = rlcd_orig_backup_read(id, buf);
+#ifdef TARGET_ILCE7M3
+    R_STATE->all_reads++;
+#endif
     if (rc == 0 && buf != (void *)0 && id == target_bk4_id()) {
         volatile struct rear_lcd_60fps_state *st = R_STATE;
         st->read_hits++;
@@ -83,6 +103,10 @@ int rlcd_hook_backup_read(uint32_t id, void *buf) {
 }
 
 static void apply_live_if_rear_lcd(volatile struct rear_lcd_60fps_state *st) {
+#ifdef TARGET_ILCE7M3
+    (void)st;   /* no live apply on 4.04 (helpers not identified) */
+    return;
+#else
     uint32_t adp = rlcd_get_mount_adapter_type() & 0xffu;
     int dev = rlcd_get_panel_out_device();
     st->last_adapter = adp;
@@ -94,6 +118,7 @@ static void apply_live_if_rear_lcd(volatile struct rear_lcd_60fps_state *st) {
         rlcd_set_ee_fps_no_adapter(PANEL_DEV_REAR_LCD);
         st->live_apply_count++;
     }
+#endif
 }
 
 static long sc3(long n, long a, long b, long c) {
@@ -119,7 +144,11 @@ static char *put_hex(char *dst, uint32_t v) {
 }
 
 static void write_log(int on, const volatile struct rear_lcd_60fps_state *st) {
+#ifdef TARGET_ILCE7M3
+    char buf[160];   /* the 4.04 line adds all= and orig= (129 bytes with the newline) */
+#else
     char buf[128];
+#endif
     char *p = buf;
     p = put_str(p, "rear_lcd_60fps on=");
     *p++ = on ? '1' : '0';
@@ -133,6 +162,12 @@ static void write_log(int on, const volatile struct rear_lcd_60fps_state *st) {
     p = put_hex(p, st->last_panel_dev);
     p = put_str(p, " adp=0x");
     p = put_hex(p, st->last_adapter);
+#ifdef TARGET_ILCE7M3
+    p = put_str(p, " all=0x");
+    p = put_hex(p, st->all_reads);
+    p = put_str(p, " orig=0x");
+    p = put_hex(p, st->last_orig_val);
+#endif
     *p++ = '\n';
 
     long fd = sc3(5 /* open */, (long)"/tmp_bt/mods/rear_lcd_60fps.log",
