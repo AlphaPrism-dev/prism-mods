@@ -10,6 +10,7 @@
 #endif
 #include "wifisync_core.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -27,6 +28,7 @@
 static ws_server   g_srv;
 static ws_config   g_cfg;
 static char        g_root[512];
+static char        g_state_dir[512];
 static uint8_t     g_io[256u * 1024u];
 static volatile sig_atomic_t g_stop;
 
@@ -194,6 +196,96 @@ static void maintenance(void *ctx) {
 
 static void idle_cb(void *ctx) { maintenance(ctx); }
 
+/* OFF/ON stand-in. On the camera, OFF writes /tmp_bt/wifisync/state.txt and
+ * delivered.bin (a tmpfs that lives until the camera powers off) and the next
+ * ON re-creates the server, restores the watermark and the delivered stems
+ * from them and runs discovery again (wifisync_mod.c save_state/load_state,
+ * ws_restore/ws_on). Here a process exit is OFF and a restart with the
+ * same --state-dir is ON; the file formats and the restore steps are the
+ * folder-mode ones of the mod. */
+static void state_path(char *out, size_t cap, const char *name) {
+    snprintf(out, cap, "%s/%s", g_state_dir, name);
+}
+
+static void save_state(void) {
+    char path[640];
+    FILE *f;
+    if (!g_state_dir[0]) return;
+    state_path(path, sizeof(path), "state.txt");
+    f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "ack=%u\nacked_index=%u\n", g_srv.q.ack, g_srv.acked_index);
+    fclose(f);
+    {
+        uint8_t rec[WS_DELIVERED_REC];
+        uint32_t n = ws_delivered_save(&g_srv, rec, sizeof(rec));
+        state_path(path, sizeof(path), "delivered.bin");
+        f = fopen(path, "wb");
+        if (!f) return;
+        fwrite(rec, 1, n, f);
+        fclose(f);
+    }
+}
+
+static void load_state(void) {
+    char path[640], buf[128];
+    unsigned ack = 0, acked = 0;
+    const char *p;
+    FILE *f;
+    size_t n;
+    if (!g_state_dir[0]) return;
+    state_path(path, sizeof(path), "state.txt");
+    f = fopen(path, "r");
+    if (f) {
+        n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        if (!strncmp(buf, "ack=", 4)) ack = (unsigned)strtoul(buf + 4, 0, 10);
+        p = strstr(buf, "acked_index=");
+        if (p) acked = (unsigned)strtoul(p + 12, 0, 10);
+    }
+    {
+        uint8_t rec[WS_DELIVERED_REC + 1u];
+        uint32_t rec_len = 0;
+        int applied;
+        state_path(path, sizeof(path), "delivered.bin");
+        f = fopen(path, "rb");
+        if (f) {
+            rec_len = (uint32_t)fread(rec, 1, sizeof(rec), f);
+            fclose(f);
+        }
+        /* The host is always a fixed folder: folder mode, no disc_max_idx. */
+        applied = ws_restore(&g_srv, ack, acked, rec, rec_len, 1, 0);
+        fprintf(stderr, "wifisync: restored ack=%u acked_index=%u delivered_record=%d\n",
+                ack, g_srv.acked_index, applied);
+    }
+}
+
+/* The folder-mode values the mod applies on the camera (wifisync_mod.c
+ * cfg_defaults; discover_dcim_dir() only overrides them without folder=). */
+static int g_folder_mode;
+
+/* Folder mode lists the card at ON (ws_folder_plan). The host card is one
+ * flat directory: it is the configured folder, and there is no other. */
+static int host_list_dir(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg) {
+    DIR *d = opendir(g_root);
+    struct dirent *e;
+    (void)ctx; (void)dir;
+    if (!d) return -1;
+    while ((e = readdir(d)) != 0) each(arg, e->d_name);
+    closedir(d);
+    return 0;
+}
+
+static void camera_cfg(void) {
+    g_folder_mode = 1;
+    g_cfg.probe_forward = 8;
+    g_cfg.probe_back = 8;
+    g_cfg.discover_span = 9999;
+    g_cfg.discover_miss_limit = 512;
+    g_cfg.scan_budget = 32;
+}
+
 /* Parse a wifisync.cfg the way the mod's load_config() does: at most
  * WS_CFG_MAX - 1 bytes, NUL-terminated, through the core's ws_parse_cfg(). */
 static int g_cfg_folder;
@@ -243,6 +335,7 @@ int main(int argc, char **argv) {
     int listener, one = 1;
     struct sockaddr_in addr;
     time_t start;
+    uint32_t saved_ack;
 
     defaults();
     for (int i = 1; i < argc; i++) {
@@ -252,6 +345,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--idle") && i + 1 < argc) g_cfg.idle_sec = (uint16_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--first") && i + 1 < argc) g_cfg.first_index = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--forward") && i + 1 < argc) g_cfg.probe_forward = (uint32_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--camera-cfg")) camera_cfg();
+        else if (!strcmp(argv[i], "--state-dir") && i + 1 < argc) snprintf(g_state_dir, sizeof(g_state_dir), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--cfg") && i + 1 < argc) {
             if (load_cfg_file(argv[++i]) != 0) { fprintf(stderr, "cannot read %s\n", argv[i]); return 2; }
         }
@@ -261,7 +356,7 @@ int main(int argc, char **argv) {
         }
         else {
             fprintf(stderr, "usage: %s --root DIR [--port N] [--duration S] [--idle S] [--first N]"
-                            " [--forward N] [--cfg FILE [--print-cfg]]\n", argv[0]);
+                            " [--forward N] [--camera-cfg] [--state-dir DIR] [--cfg FILE [--print-cfg]]\n", argv[0]);
             return 2;
         }
     }
@@ -273,6 +368,20 @@ int main(int argc, char **argv) {
     plat.should_stop = host_should_stop;
     ws_init(&g_srv, &g_cfg, &fs, &plat, g_io, sizeof(g_io));
     snprintf(g_srv.fw, sizeof(g_srv.fw), "host-ref");
+    if (g_folder_mode) {
+        ws_dir_ops dops;
+        uint32_t files = 0;
+        int plan;
+        dops.ctx = 0;
+        dops.list = host_list_dir;
+        dops.newest_folder = 0;
+        plan = ws_folder_plan(&g_srv, &dops, &files);
+        if (plan == WS_PLAN_NO_LISTING) g_srv.cfg.discover_span = 512u;
+        if (plan == WS_PLAN_NO_PHOTO) g_srv.cfg.discover_span = 64u;
+        fprintf(stderr, "wifisync: folder plan=%d files=%u lo=%u hi=%u\n", plan, files,
+                g_srv.cfg.first_index, g_srv.present_hi);
+    }
+    load_state();
 
     listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0) { perror("socket"); return 1; }
@@ -291,6 +400,7 @@ int main(int argc, char **argv) {
 
     start = time(0);
     ws_power_on(&g_srv);
+    saved_ack = g_srv.q.ack;
     while (!g_stop) {
         struct pollfd p;
         p.fd = listener;
@@ -317,8 +427,13 @@ int main(int argc, char **argv) {
             }
         }
         maintenance(0);
+        if (g_srv.q.ack != saved_ack) {    /* same trigger as the mod's worker loop */
+            save_state();
+            saved_ack = g_srv.q.ack;
+        }
         if (duration > 0 && (time(0) - start) > duration) break;
     }
+    save_state();                          /* OFF */
     close(listener);
     printf("wifisync-host done head=%u ack=%u pending=%u captures=%u files_served=%u bytes=%u errors=%u\n",
            g_srv.q.head, g_srv.q.ack, ws_queue_pending(&g_srv), g_srv.capture_count,

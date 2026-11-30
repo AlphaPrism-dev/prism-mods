@@ -31,6 +31,13 @@
 #define WS_CFG_MAX          2048u        /* wifisync.cfg bytes read, NUL included */
 #define WS_CFG_MAX_LINES    2048u        /* lines ws_parse_cfg() looks at, at most */
 
+/* Stems the phone acknowledged in this camera session: one bit per DCF index
+ * 0..9999. Carried across OFF/ON by the adapter as a record of
+ * WS_DELIVERED_REC bytes: magic, folder key, bitmap, CRC-32 (ws_delivered_*). */
+#define WS_DELIVERED_BYTES  1250u
+#define WS_DELIVERED_MAGIC  0x31445357u  /* "WSD1" little-endian */
+#define WS_DELIVERED_REC    (8u + WS_DELIVERED_BYTES + 4u)
+
 /* DCF extension of a queued file. */
 enum ws_ext {
     WS_EXT_NONE = 0,
@@ -159,12 +166,21 @@ typedef struct ws_server {
     uint32_t    next_index;          /* DCF cursor: next stem to probe (0 = discovery not started) */
     uint32_t    scan_end;            /* exclusive end of the current probe window */
     uint32_t    miss_run;            /* consecutive misses in the current window */
-    uint32_t    acked_index;         /* highest DCF index acknowledged (idempotent rescan) */
+    uint32_t    acked_index;         /* highest DCF index acknowledged; also a skip floor:
+                                      * stems <= acked_index are never queued */
     uint8_t     discovering;         /* 1 while the bounded first sweep is running */
-    uint8_t     window_added;        /* 1 when the current window produced a hit */
+    uint8_t     window_added;        /* 1 when the current window saw an existing photo
+                                      * (queued, or already delivered) */
     uint8_t     pad2[2];
     uint32_t    boot_id;
     char        fw[24];              /* firmware/kernel identity string */
+    uint32_t    watch_index;         /* during the first sweep: next stem above the listed
+                                      * range, probed every tick for new captures (0 = off) */
+    uint32_t    present_hi;          /* highest stem the folder listing found (0 = no listing) */
+    uint8_t     present[WS_DELIVERED_BYTES];  /* stems the listing found, up to present_hi */
+    uint32_t    refused_index;       /* backfill cursor: next stem the full queue refused,
+                                      * walked behind next_index as room appears (0 = none) */
+    uint8_t     delivered[WS_DELIVERED_BYTES];  /* stems acknowledged this camera session */
     uint32_t    ap_up;               /* set by the adapter: 1 while it believes the AP is up */
     uint32_t    ap_rc;               /* set by the adapter: last ap.sh exit code (124 = timed out) */
     /* Observability, set by the adapter and reported by /status and /log. */
@@ -201,13 +217,64 @@ uint32_t ws_queue_push(ws_server *s, uint32_t index, uint8_t ext,
 int32_t  ws_queue_find(const ws_server *s, uint32_t seq);       /* slot or -1 */
 uint32_t ws_queue_pending(const ws_server *s);
 uint32_t ws_queue_next_pending(const ws_server *s);             /* seq or 0 */
-/* Advance the watermark; only a contiguous prefix of acknowledgements moves it. */
+/* Advance the watermark to `seq` (records below it are passed too) and mark
+ * the stem of `seq` itself as delivered. */
 void ws_queue_ack(ws_server *s, uint32_t seq);
 /* The value the adapters save for OFF/ON ("ack=" in state.txt), which the
  * next ON restores as both watermark and head: the highest seq ever assigned
  * (head), so the next ON never hands out again a seq a client saw in a
  * manifest, acknowledged or not (a reused seq could name another photo). */
 uint32_t ws_seq_floor(const ws_server *s);
+
+/* ---- folder mode: list the card once at ON ---------------------------- */
+typedef struct ws_dir_ops {
+    void *ctx;
+    /* Call each(arg, name) for every entry of `dir` ("A:/DCIM/<folder>").
+     * 0 when the directory could be read, < 0 when not (missing, no API). */
+    int (*list)(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg);
+    /* "A:/DCIM/<highest-named DCF folder>" into out; 0, or < 0 when none. May be NULL. */
+    int (*newest_folder)(void *ctx, char *out, uint32_t cap);
+} ws_dir_ops;
+#define WS_PLAN_FOLDER     0   /* the configured folder holds photos */
+#define WS_PLAN_FALLBACK   1   /* it held none: the newest DCF folder (with photos) is used */
+#define WS_PLAN_NO_PHOTO   2   /* listing worked, no photo anywhere: tiny first sweep */
+#define WS_PLAN_NO_LISTING (-1)  /* nothing could be listed: the caller caps the blind sweep */
+/* Folder mode at ON (after ws_init): list cfg.dcim_dir and mark the stems
+ * that have a .JPG or .ARW. When it holds none (empty or missing), switch
+ * cfg.dcim_dir to the newest DCF folder and list that. The first sweep then
+ * covers [lowest, highest] stem found, skips unlisted stems without probing,
+ * and new captures above the highest are watched from the first tick.
+ * *files gets the number of photos listed. Returns a WS_PLAN_* value. */
+int ws_folder_plan(ws_server *s, const ws_dir_ops *ops, uint32_t *files);
+
+/* ---- delivered stems (survive OFF/ON through the adapter) -------------- */
+int      ws_delivered_test(const ws_server *s, uint32_t index);
+void     ws_delivered_clear(ws_server *s);
+/* FNV-1a of dcim_dir and the effective filename prefix ("DSC0" when the
+ * configured one is empty): a record from another folder does not apply. */
+uint32_t ws_delivered_key(const ws_server *s);
+/* The 8-byte record header (magic, key), little-endian; the bitmap follows,
+ * then the 4-byte trailer: CRC-32 of header + bitmap. */
+void     ws_delivered_header(const ws_server *s, uint8_t out[8]);
+void     ws_delivered_trailer(const ws_server *s, uint8_t out[4]);
+/* Serialise the whole record into out (cap >= WS_DELIVERED_REC). Returns bytes or 0. */
+uint32_t ws_delivered_save(const ws_server *s, uint8_t *out, uint32_t cap);
+/* Apply a record. Returns 1 when it is well formed (exact length, magic and
+ * CRC): the bitmap is then taken when the folder key matches, or cleared when
+ * it does not. Returns 0 (state unchanged) for anything else. */
+int      ws_delivered_load(ws_server *s, const uint8_t *rec, uint32_t len);
+/* Restore what survives an OFF/ON in one camera session (call after
+ * ws_init(); the mod's ws_on() and the host harness both use it):
+ *   saved_ack          the ack watermark from state.txt; seq continues after it
+ *   saved_acked_index  the legacy high-water mark from state.txt
+ *   rec, rec_len       the delivered record (rec may be NULL)
+ *   folder_mode        folder= is set: a well-formed record replaces the
+ *                      acked_index floor
+ *   disc_max_idx       without folder=: the card's highest stem at ON (0 =
+ *                      none); only newer photos are sent
+ * Returns 1 when the record was applied. */
+int      ws_restore(ws_server *s, uint32_t saved_ack, uint32_t saved_acked_index,
+                    const uint8_t *rec, uint32_t rec_len, int folder_mode, uint32_t disc_max_idx);
 
 /* ---- capture hook and scanning ---------------------------------------- */
 /* Called from the ConPutWriteStill interposition: O(1), no I/O, no locks. */

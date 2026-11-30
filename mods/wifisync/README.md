@@ -19,11 +19,11 @@ separate workstream.
 
 | Item | State |
 | --- | --- |
-| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (128 checks), Cortex-A5 Unicorn-tested |
+| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (181 checks), Cortex-A5 Unicorn-tested |
 | `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, 1 hook) | builds reproducibly; packaging checked offline; `8.2.5.7` target built and packaging-checked offline, **not run on a camera** |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; **not yet run on a camera** |
-| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (100 checks) |
+| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (113 checks, including OFF/ON) |
 | Physical camera validation (Phase 1/2 gates) | **open** — needs one supervised session |
 
 ## Files
@@ -37,10 +37,10 @@ separate workstream.
 | `wifisync.cfg` | Example `E:\mods\wifisync.cfg`. |
 | `build_wsl.sh` | Cross-build + pack (`SMOD v2`, `--bss 311296`, RLC1 for `libmpr.so`); `--target ilce_6400` (default) or `ilce_6400_8257`. |
 | `build_checks_arm_wsl.sh` | Builds the Cortex-A5 check binary used by Unicorn. |
-| `wifisync_host.c` | x86-64 reference server (same core, real sockets/files); `--cfg` parses a `wifisync.cfg` like the mod, `--print-cfg` prints the result and exits. |
+| `wifisync_host.c` | x86-64 reference server (same core, real sockets/files); `--state-dir` stands in for OFF/ON, `--camera-cfg` applies the camera's folder-mode values. `--cfg` parses a `wifisync.cfg` like the mod, `--print-cfg` prints the result and exits. |
 | `test_wifisync_host.py` | Protocol matrix over TCP (discovery, Smart rule, resume, ack, events, burst). |
 | `test_wifisync_unicorn.py` | Runs the core on Cortex-A5 Thumb in Unicorn + strict `.mod` packaging checks. |
-| `test_checks_host.c`, `wifisync_checks.c` | 123 portable assertions shared by both runners; `test_checks_host.c` adds 5 host-only checks with real processes. |
+| `test_checks_host.c`, `wifisync_checks.c` | 176 portable assertions shared by both runners; `test_checks_host.c` adds 5 host-only checks with real processes. |
 
 ## Build
 
@@ -137,7 +137,40 @@ directories in v1. Instead it probes `DSC0<index>.ARW`/`.JPG` with `Fsys_Stat`:
 * a capture event adds one backward resync window (`probe_back`) to catch a
   numbering reset;
 * files under `min_arw`/`min_jpg` are ignored, and probing pauses while a burst
-  is being written (`last_capture < 300 ms`).
+  is being written (`last_capture < 300 ms`); the sweep resumes on the same
+  stem afterwards;
+* a photo that exists but needs nothing (already acknowledged or already
+  queued), or that the full queue (1,024 entries) cannot take yet, counts as
+  part of the run, not as a miss, so the watch window lands after the last
+  photo on the card even when every photo was already sent;
+* photos the full queue refused wait on a separate backfill cursor, walked
+  behind the watch window as the phone acknowledges: a new capture is offered
+  each free slot first, and a missing stem (a deleted shot) only advances the
+  walk, so a gap cannot stall it.
+
+### OFF/ON in one camera session
+
+OFF writes `/tmp_bt/wifisync/state.txt` (the `ack` watermark, so seq numbers
+continue) and `delivered.bin` (one bit per DCF stem the phone acknowledged with
+`POST /ack`, with a key of the folder and the filename prefix actually used,
+and a CRC-32). `/tmp_bt` is a tmpfs, so both live until the camera powers off.
+
+* With `folder=`, the next ON queues every photo of that folder the phone has
+  not acknowledged, including photos numbered below an acknowledged one (B17:
+  before, everything below the highest acknowledged number was skipped, so a
+  phone that acknowledged a later seq first lost the earlier ones). A photo
+  the phone acknowledged in this camera session, with or without `folder=`, is
+  not queued again.
+* Without `folder=`, ON still sends only photos newer than the card's highest
+  number at ON.
+* A missing, torn or corrupted `delivered.bin` is ignored and the old floor
+  (everything up to the highest acknowledged number) applies: photos may be
+  skipped, never sent twice.
+
+`POST /ack/<seq>` answers as before: it moves the watermark to `seq` and passes
+the records below it in the current session. Acknowledging such a passed seq
+afterwards (a duplicate answer) still records that photo as delivered when the
+`size` (and a known CRC) match.
 
 Directory enumeration through `Fsys_FindFirst/Next` is the next contract to
 verify; the DTA layout and the third argument are not qualified yet, so v1 does
@@ -196,7 +229,7 @@ never stopped by name.
 ## Tests and receipts
 
 ```bash
-# 128 core checks on x86-64 (123 shared assertions + 5 host-only process checks; real files/sockets in the matrix below)
+# 181 core checks on x86-64 (176 shared assertions + 5 host-only process checks; real files/sockets in the matrix below)
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   gcc -std=c11 -Wall -Wextra -Werror -O2 -Imods/wifisync \
   -o artifacts/tests/wifisync/host/wifisync_checks \
@@ -204,10 +237,10 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   mods/wifisync/test_checks_host.c && \
   ./artifacts/tests/wifisync/host/wifisync_checks"
 
-# end-to-end protocol matrix (100 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
+# end-to-end protocol matrix (113 checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/test_wifisync_host.py"
 
-# Cortex-A5 Thumb + packaging (146 checks for 8.2.5.7; 144 + 2 skips without the live libmpr.so) -> artifacts/tests/wifisync-unicorn/receipt.json
+# Cortex-A5 Thumb + packaging (200 checks for 8.2.5.7; 198 + 2 skips without the live libmpr.so) -> artifacts/tests/wifisync-unicorn/receipt.json
 .\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build --no-build
 # same for the 8.2.5.7 target -> artifacts/tests/wifisync-unicorn/receipt-ilce_6400_8257.json
 .\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build-8257 --no-build --target ilce_6400_8257
@@ -236,6 +269,10 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/
   not set `CLONE_SETTLS`); only read-only Fsys entry points are called.
 * Numbering across DCF folders (`100MSDCF` → `101MSDCF`) is not followed;
   set `folder=` for a different folder.
+* The delivered record is keyed by folder name and filename prefix, not by
+  card: after swapping in another card with the same folder name in the same
+  camera session, photos whose numbers the phone already acknowledged on the
+  first card are skipped. Power-cycling the camera clears the record.
 * BLE wake-on-demand (Phase 2.5) is not implemented; `standby=deep` is therefore
   only usable with the phone retrying.
 * In the `8.2.5.7` package, the recovered BusyBox 1.13.4 applet table lists

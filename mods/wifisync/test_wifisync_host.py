@@ -12,6 +12,7 @@ embeds, then runs the real protocol matrix over TCP:
   * a .ARW written after its sibling .JPG was queued supersedes the JPG
   * 15-photo mixed burst, no duplicates, every file bit-identical
   * repeated manifest pass adds nothing
+  * B17: folder-mode OFF/ON re-queues the photos never acknowledged, and only those
   * the shipped wifisync.cfg and a hostile one parse and the server starts
 
 Receipts: artifacts/tests/wifisync-host-matrix/receipt.json (+ server.log).
@@ -299,6 +300,9 @@ def main() -> int:
         check("repeat_scan_no_duplicates", m["files"] == [], repr(m["files"]))
 
         log.flush()
+        run_backfill(server_exe)
+        run_all_delivered(server_exe)
+        run_legacy_state(server_exe)
         run_growing(server_exe)
         run_cfg(server_exe)
         run_cfg_values(server_exe)
@@ -313,6 +317,169 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
         log.close()
+
+
+class HostServer:
+    """One host server process; stop() is the mod's OFF, start() again is ON."""
+
+    def __init__(self, exe: Path, card: Path, log_path: Path, *args: str) -> None:
+        self.exe, self.card, self.args = exe, card, args
+        self.log = open(log_path, "a", encoding="utf-8")
+        self.proc: subprocess.Popen | None = None
+        self.port = 0
+
+    def start(self) -> None:
+        self.port = free_port()
+        self.proc = subprocess.Popen(
+            [str(self.exe), "--root", str(self.card), "--port", str(self.port),
+             "--duration", "120", *self.args],
+            stdout=self.log, stderr=subprocess.STDOUT,
+        )
+        if not wait_until(lambda: _probe(self.port), timeout=10):
+            raise AssertionError("host server did not start")
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            self.proc = None
+        self.log.flush()
+
+    def close(self) -> None:
+        self.stop()
+        self.log.close()
+
+    def json(self, path: str) -> dict:
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("GET", path)
+        r = c.getresponse()
+        body = r.read()
+        c.close()
+        return json.loads(body)
+
+    def names(self) -> list[str]:
+        return [f["name"] for f in self.json("/manifest?since=0")["files"]]
+
+    def settled_manifest(self, timeout: float = 25.0) -> dict[str, int]:
+        """Name -> seq once the first discovery sweep is over."""
+        wait_until(lambda: int(self.json("/status")["discovering"]) == 0, timeout=timeout)
+        return {f["name"]: f["seq_id"] for f in self.json("/manifest?since=0")["files"]}
+
+
+def _ack_file(srv: HostServer, seq: int, path: Path) -> dict:
+    status, body = _post_ack(srv.port, seq, {"size": path.stat().st_size, "crc32": crc32_file(path)})
+    if status != 200:
+        raise AssertionError(f"ack {seq} -> HTTP {status} {body[:80]!r}")
+    return json.loads(body)
+
+
+def run_backfill(server_exe: Path) -> None:
+    """B17: in folder mode, an OFF/ON in the same camera session must queue the
+    older photos the phone never acknowledged, and only those.
+
+    Camera folder-mode values (--camera-cfg) and the mod's OFF/ON state file
+    (--state-dir). The phone acknowledges seq 1-3 in order, then seq 8 while
+    seq 4-7 are still pending: this is what the Android app does when its
+    stored watermark is ahead of the camera's (camera_id is constant and seq
+    restarts at 1 in every camera session), and what a newest-first client
+    would do. /ack moves the watermark past 4-7 (unchanged behaviour). The
+    phone then acknowledges seq 5 too (a duplicate answer). The OFF/ON must
+    bring back 4, 6 and 7, and not 1-3, 5 or 8."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-b17-"))
+    card, state = tmp / "card", tmp / "state"
+    card.mkdir()
+    state.mkdir()
+    photos = {i: make_photo(card, i, "JPG", 3000 + i) for i in range(1, 13)}
+    srv = HostServer(server_exe, card, OUT / "server-backfill.log", "--camera-cfg", "--state-dir", str(state))
+    try:
+        srv.start()
+        run1 = srv.settled_manifest()
+        check("b17_run1_queues_card", sorted(run1) == [f"DSC0{i:04d}.JPG" for i in range(1, 13)],
+              repr(sorted(run1)))
+        for i in (1, 2, 3, 8):
+            res = _ack_file(srv, run1[f"DSC0{i:04d}.JPG"], photos[i])
+        check("b17_late_ack_moves_watermark", res["ack"] == run1["DSC00008.JPG"], repr(res))
+        # seq 5 was passed by the watermark without its own ack; the phone
+        # then acknowledges it (duplicate answer), so it counts as delivered.
+        res = _ack_file(srv, run1["DSC00005.JPG"], photos[5])
+        check("b17_passed_seq_ack_is_duplicate", res.get("duplicate") is True, repr(res))
+        srv.stop()                                             # OFF
+        photos[13] = make_photo(card, 13, "JPG", 3013)         # shot while OFF
+        srv.start()                                            # ON
+        run2 = srv.settled_manifest()
+        names = {int(n[4:8]) for n in run2}
+        check("b17_unacked_requeued_after_off_on", {4, 6, 7} <= names, repr(sorted(names)))
+        check("b17_acked_not_resent", not names & {1, 2, 3, 5, 8}, repr(sorted(names)))
+        check("b17_rest_requeued", {9, 10, 11, 12, 13} <= names, repr(sorted(names)))
+        check("b17_seq_continues_after_watermark", min(run2.values()) > run1["DSC00008.JPG"],
+              repr(sorted(run2.values())))
+        photos[14] = make_photo(card, 14, "JPG", 3014)         # shot after ON
+        check("b17_new_shot_after_on", bool(wait_until(
+            lambda: "DSC00014.JPG" in srv.names(), timeout=15)))
+    finally:
+        srv.close()
+
+
+def run_all_delivered(server_exe: Path) -> None:
+    """Folder mode, every photo acknowledged in order, OFF/ON, then one new
+    shot: the watch cursor must land after the last photo on the card, not back
+    on first_index where the forward window only meets delivered photos."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-delivered-"))
+    card, state = tmp / "card", tmp / "state"
+    card.mkdir()
+    state.mkdir()
+    photos = {i: make_photo(card, i, "JPG", 3000 + i) for i in range(1, 13)}
+    srv = HostServer(server_exe, card, OUT / "server-backfill.log", "--camera-cfg", "--state-dir", str(state))
+    try:
+        srv.start()
+        run1 = srv.settled_manifest()
+        for i in range(1, 13):
+            _ack_file(srv, run1[f"DSC0{i:04d}.JPG"], photos[i])
+        srv.stop()                                             # OFF
+        srv.start()                                            # ON
+        check("all_delivered_nothing_queued", srv.settled_manifest(timeout=40) == {},
+              repr(srv.names()))
+        make_photo(card, 13, "JPG", 3013)
+        got = wait_until(lambda: srv.names() or None, timeout=15)
+        check("all_delivered_new_shot_found", got == ["DSC00013.JPG"], repr(got))
+    finally:
+        srv.close()
+
+
+def run_legacy_state(server_exe: Path) -> None:
+    """ON with the state an older build leaves in /tmp_bt (state.txt, no
+    delivered.bin), then with a torn delivered.bin: the old acked_index floor
+    applies, nothing acknowledged is sent twice, and new shots are found."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-legacy-"))
+    card, state = tmp / "card", tmp / "state"
+    card.mkdir()
+    state.mkdir()
+    photos = {i: make_photo(card, i, "JPG", 3000 + i) for i in range(1, 13)}
+    srv = HostServer(server_exe, card, OUT / "server-backfill.log", "--camera-cfg", "--state-dir", str(state))
+    try:
+        srv.start()
+        run1 = srv.settled_manifest()
+        for i in (1, 2, 3, 8):
+            _ack_file(srv, run1[f"DSC0{i:04d}.JPG"], photos[i])
+        srv.stop()
+        record = (state / "delivered.bin").read_bytes()
+        (state / "delivered.bin").unlink()                     # as left by the upstream build
+        srv.start()
+        names = sorted(int(n[4:8]) for n in srv.settled_manifest())
+        check("legacy_state_old_floor", names == [9, 10, 11, 12], repr(names))
+        make_photo(card, 13, "JPG", 3013)
+        check("legacy_state_new_shot", bool(wait_until(lambda: "DSC00013.JPG" in srv.names(), timeout=15)))
+        srv.stop()
+        (state / "delivered.bin").write_bytes(record[:100])    # torn write
+        srv.start()
+        names = sorted(int(n[4:8]) for n in srv.settled_manifest())
+        check("torn_record_old_floor", names and min(names) > 8 and not set(names) & {1, 2, 3, 8},
+              repr(names))
+    finally:
+        srv.close()
 
 
 def _start_with_cfg(server_exe: Path, card: Path, cfg: Path, log) -> subprocess.Popen:

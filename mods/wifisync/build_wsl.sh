@@ -56,6 +56,15 @@ if arm-linux-gnueabi-objdump -d "$OUT/wifisync.elf" | grep -qE "<(__aeabi_[a-z0-
 fi
 
 arm-linux-gnueabi-objdump -d "$OUT/wifisync.elf" > "$OUT/wifisync.dis"
+
+# A Thumb TBB/TBH jump table is a data region inside .text: pack_mod_v2
+# relocates any of its words that happens to look like a library address, and
+# the loader would then rewrite the table (a switch statement once did this).
+if grep -qE "[[:space:]]tb[bh][[:space:]]" "$OUT/wifisync.dis"; then
+  echo "wifisync.elf contains a TBB/TBH jump table; rewrite the switch without one" >&2
+  grep -nE "[[:space:]]tb[bh][[:space:]]" "$OUT/wifisync.dis" >&2 || true
+  exit 1
+fi
 arm-linux-gnueabi-nm -n "$OUT/wifisync.elf" > "$OUT/wifisync.sym"
 
 # The mod embeds sizeof(struct ws_mod_state) as a 4-byte rodata word. The ELF is
@@ -91,5 +100,13 @@ python3 -m tools.research.pack_mod_v2 \
   --submenu-item "AP Width:0:80 MHz|40 MHz|20 MHz" \
   --submenu-item "AP Channel:0:Ch 36|Ch 40|Ch 44|Ch 48" \
   --out "$OUT/WiFiSync.mod" | tee "$OUT/pack.json"
+
+# Mod Loader v2 refuses a module whose code + bss exceed 1 MiB
+# (tools/native_camera/mlv2/core.c, SMOD v2 header check).
+CODE=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["code_bytes"])' "$OUT/pack.json")
+if [ $((CODE + BSS_ALIGNED)) -gt $((1024 * 1024)) ]; then
+  echo "code ($CODE) + bss ($BSS_ALIGNED) exceed the loader's 1 MiB limit" >&2
+  exit 1
+fi
 
 sha256sum "$OUT/WiFiSync.mod" > "$OUT/WiFiSync.mod.sha256"
