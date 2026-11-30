@@ -1,0 +1,82 @@
+{
+  "schema": "wifisync-hook-profile/1",
+  "id": "ilce6400-fw200-8257",
+  "label": "ILCE-6400 FW 2.00, Sony CE Linux 8.2.5.7 (Sony public updater)",
+  "targets": [
+    "ilce_6400_8257"
+  ],
+  "im_elf": {
+    "size": 21868,
+    "sha256": "866729eb0bc1e6f5aba04d8bf8e45491985afe89a078ccb106a1ce2476865225",
+    "type": "ET_EXEC",
+    "first_load": "0x00008000"
+  },
+  "log_id": 2254907883,
+  "ranges": [
+    {
+      "name": "suspend_fn",
+      "addr": "0x000093d8",
+      "len": 92,
+      "fnv1a32": "0x30bc56df"
+    },
+    {
+      "name": "path",
+      "addr": "0x0000bf5e",
+      "len": 17,
+      "fnv1a32": "0xed5e4459"
+    },
+    {
+      "name": "open_plt",
+      "addr": "0x00008e6c",
+      "len": 12,
+      "fnv1a32": "0x379a950d"
+    },
+    {
+      "name": "close_plt",
+      "addr": "0x00009024",
+      "len": 12,
+      "fnv1a32": "0xfcd32f4e"
+    }
+  ],
+  "got": {
+    "open": "0x00014c20",
+    "close": "0x00014cac"
+  },
+  "evidence": {
+    "suspend_fn_bounds": ".ARM.exidx",
+    "path_load": "0x000093e2",
+    "open_call": "0x000093e4",
+    "plt_calls": [
+      "close",
+      "open",
+      "write"
+    ],
+    "written": [
+      "warm",
+      "mem"
+    ],
+    "caller": {
+      "call_site": "0x00009c60",
+      "function": "0x00009a5c",
+      "case": "0x00009c48",
+      "message": "0x0092014f"
+    },
+    "direct_callers": 1,
+    "function_pointers": 0,
+    "superset_artefacts": 0
+  },
+  "tool": {
+    "name": "tools/wifisync_hook_profile.py",
+    "version": 1
+  },
+  "method": [
+    "Every occurrence of the bytes 'power/state' in the file is listed; the candidates are the NUL-terminated '/sys/power/state' strings inside a loaded segment.",
+    "References to a candidate address S are searched exhaustively in all loaded bytes and all executable sections: (1) every 32-bit little-endian word equal to S at any byte offset of a loaded segment; (2) a Thumb decode at every 2-byte offset (superset disassembly): LDR/LDRD literal whose word is S, ADR (16- and 32-bit), MOVW (+MOVT), MOV.W/MVN immediates, and ADD Rd, PC; (3) an ARM decode at every 4-byte offset: LDR/LDRD literal, ADR (ADD/SUB Rd, PC, #imm), MOVW (+MOVT), MOV/MVN immediates, and ADD Rd, PC, Rm.",
+    "An ADD Rd, PC is resolved from the LDR literal or MOVW/MOVT that sets Rd in the 12 instructions before it; when none is found, the constant it would need (S - PC) is searched as a word at every byte offset and as a MOVW immediate: absent means the add cannot reach S.",
+    "Every hit must sit in one function, the suspend function, whose bounds come from .ARM.exidx (start of its entry to the start of the next). A hit elsewhere that is not on an instruction boundary of a linear sweep of its function is listed as a superset artefact; any other hit means the function is not the only one and no profile is written.",
+    "The suspend function is swept linearly (literal-pool words referenced by its own PC loads are skipped). S must be loaded into r0 and open@plt called next, with no branch, call or other write to r0 in between; write@plt and close@plt must follow.",
+    "PLT stubs are decoded (add ip, pc, #a; add ip, ip, #b; ldr pc, [ip, #c]!, optional Thumb veneer bx pc; nop): the GOT word they jump through must be the R_ARM_JUMP_SLOT of the same symbol in .rel.plt.",
+    "Callers of the suspend function: Thumb BL and ARM BLX at every offset, words equal to its address with the Thumb bit. The upm message of each direct call is the literal compared (LDR rA, =M; CMP rB, rA) closest before it.",
+    "Each range the mod checks is hashed with 32-bit FNV-1a, the hash the mod computes at ON. The profile holds addresses, lengths and hashes only, never firmware bytes."
+  ]
+}
