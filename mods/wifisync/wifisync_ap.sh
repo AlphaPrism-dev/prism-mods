@@ -81,7 +81,12 @@ down() {
   echo 'state=OFF' > "$STATE" 2>/dev/null
   return 0
 }
+# /tmp_bt is a 1 MiB tmpfs: each `up` starts a new ap.log and wpa.log and
+# keeps the previous one (the mod also empties them past 64 KiB).
+rotate() { [ -f "$1" ] && mv -f "$1" "$1.1"; return 0; }
 up() {
+  rotate "$LOG"
+  rotate "$DIR/wpa.log"
   ssid=$(val ssid) || ssid=A6400-5G-SYNC
   psk=$(val psk) || psk=a6400-wifisync
   chan=$(val channel) || chan=36

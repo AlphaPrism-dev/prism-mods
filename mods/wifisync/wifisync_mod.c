@@ -209,6 +209,28 @@ static uint32_t file_len(const char *path) {
     return r < 0 ? 0u : (uint32_t)r;
 }
 
+/* /tmp_bt is a 1 MiB tmpfs shared with Sony: the logs the AP writes there
+ * (ap.sh's ap.log, wpa_supplicant's wpa.log) are emptied once past 64 KiB.
+ * Their writers append (O_APPEND), so they go on at the new end. No fork. */
+#ifndef WS_AP_LOG_MAX                      /* the host shim's files are small */
+#define WS_AP_LOG_MAX 65536u
+#endif
+static void ap_log_cap(const char *path) {
+    static const char note[] = "[wifisync] log emptied at 64 KiB\n";
+    if (file_len(path) > WS_AP_LOG_MAX) {
+        int fd = ml_open(path, O_WR_TRUNC);
+        if (fd >= 0) {
+            (void)ml_write_all(fd, note, (uint32_t)(sizeof(note) - 1u));
+            ml_close(fd);
+        }
+    }
+}
+
+static void ap_logs_cap(void) {
+    ap_log_cap("/tmp_bt/wifisync/ap.log");
+    ap_log_cap("/tmp_bt/wifisync/wpa.log");
+}
+
 /* ---- thread creation ---------------------------------------------------- */
 
 static int ml_clone(void (*fn)(void), uint32_t stack_top) {
@@ -1150,6 +1172,7 @@ static void ws_worker(void) {
         if ((uint32_t)(beat - last_health_ms) >= 5000u) {      /* every 5 s, no fork */
             uint32_t h = ap_health_bits();
             last_health_ms = beat;
+            ap_logs_cap();
             if (h != WS_STATE->srv.ap_health) platform_log("ap_health", h);
             WS_STATE->srv.ap_health = h;
         }
