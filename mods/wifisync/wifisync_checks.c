@@ -18,7 +18,7 @@ typedef struct ws_check_result {
     uint32_t pass;
 } ws_check_result;
 
-#define WS_MAX_CHECKS 128u
+#define WS_MAX_CHECKS 192u
 
 ws_check_result g_checks[WS_MAX_CHECKS];
 uint32_t g_check_count;
@@ -47,6 +47,7 @@ typedef struct fake_file {
 typedef struct fake_fs {
     fake_file f[FAKE_FILES];
     uint32_t  now;
+    uint32_t  stats;                 /* Fsys_Stat calls, to bound the sweep's cost */
     uint32_t  power_calls;
     uint32_t  last_power;
     uint32_t  log_lines;
@@ -119,6 +120,7 @@ static int fs_stat(void *ctx, const char *path, uint32_t *size, uint32_t *mtime)
     uint8_t ext;
     fake_file *f;
     (void)ctx;
+    g_fs.stats++;
     if (fake_parse(path, &index, &ext) != 0) return -1;
     f = fake_lookup(index, ext);
     if (!f) return -1;
@@ -742,6 +744,111 @@ static void run_cfg_checks(void) {
 
 }
 
+/* Folder listing: fake DCIM with named folders holding DSC0<lo..hi>.JPG. */
+typedef struct fake_dcim {
+    const char *folder;              /* "A:/DCIM/102MSDCF" holds photos lo..hi */
+    uint32_t lo, hi, gap_lo, gap_hi; /* stems gap_lo..gap_hi are absent */
+    int configured_missing;          /* the configured folder cannot be listed */
+} fake_dcim;
+static fake_dcim g_dcim;
+
+static int fd_list(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg) {
+    uint32_t i;
+    char name[WS_NAME_MAX];
+    (void)ctx;
+    if (!g_dcim.folder) return -1;                       /* no DCIM at all */
+    if (!ws_streq(dir, g_dcim.folder)) return g_dcim.configured_missing ? -1 : 0;   /* empty */
+    for (i = g_dcim.lo; i <= g_dcim.hi; i++) {
+        if (g_dcim.gap_hi && i >= g_dcim.gap_lo && i <= g_dcim.gap_hi) continue;
+        if (ws_build_name(i, WS_EXT_JPG, name) == 0) each(arg, name);
+    }
+    each(arg, "NOTADCF.TXT");
+    return 0;
+}
+
+static int fd_newest(void *ctx, char *out, uint32_t cap) {
+    uint32_t i = 0;
+    (void)ctx;
+    if (!g_dcim.folder) return -1;
+    while (g_dcim.folder[i] && i + 1u < cap) { out[i] = g_dcim.folder[i]; i++; }
+    out[i] = 0;
+    return 0;
+}
+
+static void run_folder_plan_checks(void) {
+    ws_dir_ops ops;
+    uint32_t files, k, stats0;
+    ops.ctx = 0; ops.list = fd_list; ops.newest_folder = fd_newest;
+
+    /* cfg folder=100MSDCF, the camera writes 102MSDCF/DSC00001..00613. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;              /* the camera's folder-mode values */
+    g_srv.cfg.probe_forward = 8;
+    g_srv.cfg.discover_miss_limit = 512;
+    ws_memset(&g_dcim, 0, sizeof(g_dcim));
+    g_dcim.folder = "A:/DCIM/102MSDCF"; g_dcim.lo = 1; g_dcim.hi = 613;
+    g_range_lo = 1; g_range_hi = 613;
+    chk("plan_wrong_folder_falls_back", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_FALLBACK &&
+                                        ws_streq(g_srv.cfg.dcim_dir, "A:/DCIM/102MSDCF") && files == 613u &&
+                                        g_srv.cfg.first_index == 1u && g_srv.present_hi == 613u);
+    stats0 = g_fs.stats;
+    sweep();
+    chk("plan_fallback_sweep_queues_folder", g_srv.q.head == 613u && g_srv.discovering == 0u &&
+                                             g_srv.next_index == 614u);
+    /* 2 stats per listed photo, plus the 8-stem watch window each tick:
+     * 24 photos a tick, 26 ticks, 1,226 + 416 stats. */
+    chk("plan_sweep_fsys_bounded", g_fs.stats - stats0 <= 2u * 613u + 2u * 8u * 26u);
+
+    /* The configured folder is missing: same fallback. */
+    reset_all();
+    g_dcim.configured_missing = 1;
+    chk("plan_missing_folder_falls_back", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_FALLBACK &&
+                                          ws_streq(g_srv.cfg.dcim_dir, "A:/DCIM/102MSDCF"));
+    /* No DCIM at all: nothing listed, the caller caps the blind sweep. */
+    reset_all();
+    g_dcim.folder = 0;
+    chk("plan_no_dcim_no_listing", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_NO_LISTING && files == 0u);
+    g_dcim.configured_missing = 0;
+
+    /* Photos numbered 5000-5100 in the configured folder: the sweep starts
+     * there, and a capture during the sweep is queued before it ends. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    ws_memset(&g_dcim, 0, sizeof(g_dcim));
+    g_dcim.folder = "A:/DCIM/100MSDCF"; g_dcim.lo = 5000; g_dcim.hi = 5100;
+    g_range_lo = 5000; g_range_hi = 5100;
+    chk("plan_high_numbers_range", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_FOLDER &&
+                                   g_srv.cfg.first_index == 5000u && g_srv.watch_index == 5101u);
+    stats0 = g_fs.stats;
+    g_srv.next_index = 0;
+    ws_scan(&g_srv);
+    chk("plan_first_tick_queues_at_5000", g_srv.q.head > 0u && g_srv.q.slot[0].index == 5000u &&
+                                          g_srv.discovering == 1u && g_fs.stats - stats0 <= 2u * 32u);
+    g_range_hi = 5101;                      /* a capture while the sweep runs */
+    ws_scan(&g_srv);
+    {
+        uint32_t seq, found = 0;
+        for (seq = 1; seq <= g_srv.q.head; seq++)
+            if (g_srv.q.slot[seq - 1u].index == 5101u) found = 1;
+        chk("plan_capture_queued_during_sweep", found && g_srv.discovering == 1u);
+    }
+    for (k = 0; k < 10u && g_srv.discovering; k++) ws_scan(&g_srv);
+    chk("plan_high_numbers_all_queued", g_srv.q.head == 102u && g_srv.next_index == 5102u);
+
+    /* A gap of 889 deleted shots costs no Fsys call. */
+    reset_all();
+    ws_memset(&g_dcim, 0, sizeof(g_dcim));
+    g_dcim.folder = "A:/DCIM/100MSDCF"; g_dcim.lo = 1; g_dcim.hi = 910; g_dcim.gap_lo = 11; g_dcim.gap_hi = 899;
+    g_range_lo = 1; g_range_hi = 10;
+    (void)ws_folder_plan(&g_srv, &ops, &files);
+    for (k = 900; k <= 910u; k++) fake_put(k, WS_EXT_JPG, 3000);
+    stats0 = g_fs.stats;
+    sweep();
+    chk("plan_gap_skipped_without_fsys", files == 21u && g_srv.q.head == 21u &&
+                                         g_fs.stats - stats0 <= 2u * 21u + 2u * 8u * 4u);
+    g_range_lo = g_range_hi = 0;
+}
+
 /* ws_wait_bounded with a fake child: exits after N polls, or never. */
 typedef struct fake_child {
     uint32_t polls, exit_after, killed, slept_ms;
@@ -1170,6 +1277,7 @@ int ws_run_checks(void) {
     chk("scan_budget_bounds_work", g_srv.cfg.scan_budget == 128u);
 
     run_backfill_checks();
+    run_folder_plan_checks();
 
     run_cfg_checks();
     run_wait_checks();

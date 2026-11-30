@@ -174,6 +174,10 @@ typedef struct ws_server {
     uint8_t     pad2[2];
     uint32_t    boot_id;
     char        fw[24];              /* firmware/kernel identity string */
+    uint32_t    watch_index;         /* during the first sweep: next stem above the listed
+                                      * range, probed every tick for new captures (0 = off) */
+    uint32_t    present_hi;          /* highest stem the folder listing found (0 = no listing) */
+    uint8_t     present[WS_DELIVERED_BYTES];  /* stems the listing found, up to present_hi */
     uint32_t    refused_index;       /* backfill cursor: next stem the full queue refused,
                                       * walked behind next_index as room appears (0 = none) */
     uint8_t     delivered[WS_DELIVERED_BYTES];  /* stems acknowledged this camera session */
@@ -221,6 +225,27 @@ void ws_queue_ack(ws_server *s, uint32_t seq);
  * (head), so the next ON never hands out again a seq a client saw in a
  * manifest, acknowledged or not (a reused seq could name another photo). */
 uint32_t ws_seq_floor(const ws_server *s);
+
+/* ---- folder mode: list the card once at ON ---------------------------- */
+typedef struct ws_dir_ops {
+    void *ctx;
+    /* Call each(arg, name) for every entry of `dir` ("A:/DCIM/<folder>").
+     * 0 when the directory could be read, < 0 when not (missing, no API). */
+    int (*list)(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg);
+    /* "A:/DCIM/<highest-named DCF folder>" into out; 0, or < 0 when none. May be NULL. */
+    int (*newest_folder)(void *ctx, char *out, uint32_t cap);
+} ws_dir_ops;
+#define WS_PLAN_FOLDER     0   /* the configured folder holds photos */
+#define WS_PLAN_FALLBACK   1   /* it held none: the newest DCF folder (with photos) is used */
+#define WS_PLAN_NO_PHOTO   2   /* listing worked, no photo anywhere: tiny first sweep */
+#define WS_PLAN_NO_LISTING (-1)  /* nothing could be listed: the caller caps the blind sweep */
+/* Folder mode at ON (after ws_init): list cfg.dcim_dir and mark the stems
+ * that have a .JPG or .ARW. When it holds none (empty or missing), switch
+ * cfg.dcim_dir to the newest DCF folder and list that. The first sweep then
+ * covers [lowest, highest] stem found, skips unlisted stems without probing,
+ * and new captures above the highest are watched from the first tick.
+ * *files gets the number of photos listed. Returns a WS_PLAN_* value. */
+int ws_folder_plan(ws_server *s, const ws_dir_ops *ops, uint32_t *files);
 
 /* ---- delivered stems (survive OFF/ON through the adapter) -------------- */
 int      ws_delivered_test(const ws_server *s, uint32_t index);

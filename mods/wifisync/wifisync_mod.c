@@ -993,6 +993,73 @@ static int discover_dcim_dir(ws_config *c, uint32_t *max_idx_out, uint32_t deadl
     return WS_WALK_DONE;
 }
 
+/* ---- folder mode: Fsys listing for ws_folder_plan() ---------------------- */
+
+static int fsys_list_dir(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg) {
+    char pat[WS_PATH_MAX + 4];
+    int rc;
+    /* The walk of the card-listing fix: find buffer on this thread's stack,
+     * stops at OFF or at the deadline of this ON's listing (ctx); a cut walk
+     * is no listing. */
+    dir_pattern(pat, sizeof(pat), dir);
+    rc = fsys_walk(pat, WS_LIST_STEPS, *(const uint32_t *)ctx, each, arg);
+    platform_log("folder_find_rc", (uint32_t)rc);
+    return (rc == WS_WALK_DONE) ? 0 : -1;
+}
+
+static int fsys_newest_folder(void *ctx, char *out, uint32_t cap) {
+    char best[24];
+    const char *pre = "A:/DCIM/";
+    uint32_t i = 0, j = 0;
+    best[0] = 0;
+    if (fsys_walk("A:/DCIM/*", 256u, *(const uint32_t *)ctx, newest_each, best) != WS_WALK_DONE)
+        return -1;
+    if (!best[0]) return -1;
+    while (pre[i] && i + 1u < cap) { out[i] = pre[i]; i++; }
+    while (best[j] && i + 1u < cap) out[i++] = best[j++];
+    out[i] = 0;
+    return 0;
+}
+
+/* "<tag>:<folder name>" into msg, for the log. */
+static void folder_msg(char *msg, uint32_t cap, const char *tag, const char *dir) {
+    uint32_t i = 0, j = 0, base = 0;
+    while (dir[j]) { if (dir[j] == '/') base = j + 1u; j++; }
+    while (*tag && i + 1u < cap) msg[i++] = *tag++;
+    if (i + 1u < cap) msg[i++] = ':';
+    for (j = base; dir[j] && i + 1u < cap; j++) msg[i++] = dir[j];
+    msg[i] = 0;
+}
+
+/* Folder mode at ON: list the folder (fall back to the newest DCF folder
+ * when the configured one has no photo) instead of sweeping from stem 1. */
+static void plan_folder(void) {
+    ws_dir_ops dops;
+    uint32_t files = 0;
+    char configured[WS_PATH_MAX], msg[48];
+    int plan;
+    uint32_t deadline;
+    ws_memcpy(configured, WS_STATE->srv.cfg.dcim_dir, sizeof(configured));
+    deadline = platform_now() + WS_LIST_BUDGET_MS;   /* all the listing of this ON */
+    dops.ctx = &deadline;
+    dops.list = fsys_list_dir;
+    dops.newest_folder = fsys_newest_folder;
+    plan = ws_folder_plan(&WS_STATE->srv, &dops, &files);
+    if (plan == WS_PLAN_FALLBACK || plan == WS_PLAN_NO_PHOTO) {
+        folder_msg(msg, sizeof(msg), "folder_empty", configured);
+        platform_log(msg, 0);
+    }
+    if (plan == WS_PLAN_FALLBACK) {
+        folder_msg(msg, sizeof(msg), "folder_fallback", WS_STATE->srv.cfg.dcim_dir);
+        platform_log(msg, files);
+    }
+    if (plan == WS_PLAN_NO_LISTING) WS_STATE->srv.cfg.discover_span = 512u;  /* cap a blind sweep */
+    if (plan == WS_PLAN_NO_PHOTO) WS_STATE->srv.cfg.discover_span = 64u;
+    platform_log("folder_files", files);
+    platform_log("folder_lo", WS_STATE->srv.cfg.first_index);
+    platform_log("folder_hi", WS_STATE->srv.present_hi);
+}
+
 
 static void maintenance(void) {
     uint32_t now = platform_now();
@@ -1503,6 +1570,7 @@ __attribute__((used)) void ws_on(int on) {
     } else {
         WS_STATE->disc_max_idx = 0;
     }
+    if (WS_STATE->custom_folder) cfg.scan_budget = 32u;   /* throttle Fsys in the first sweep */
     cfg.camera_id = 0xA6400000u | (uint32_t)(LIBFSYS_FNV4096 & 0x00FFFFFFu);
     write_effective_cfg(&cfg);
 
@@ -1554,6 +1622,8 @@ __attribute__((used)) void ws_on(int on) {
             copy_val(WS_STATE->srv.fw, sizeof(WS_STATE->srv.fw), "ILCE-6400", 9);
         }
     }
+    /* Before the restore: the delivered record is keyed by the folder in use. */
+    if (WS_STATE->custom_folder) plan_folder();
     {
         /* The worker is not running yet: the streaming buffer can hold the
          * record. Cap REC + 2 so an overlong file reads REC + 1 bytes and

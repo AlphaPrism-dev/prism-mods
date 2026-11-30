@@ -414,6 +414,88 @@ int ws_restore(ws_server *s, uint32_t saved_ack, uint32_t saved_acked_index,
     return applied;
 }
 
+/* ---------------------------------------------------- folder listing */
+
+static int listed_absent(const ws_server *s, uint32_t index) {
+    if (!s->present_hi || index > s->present_hi || index >= WS_DELIVERED_BYTES * 8u) return 0;
+    return !((s->present[index >> 3] >> (index & 7u)) & 1u);
+}
+
+/* "PPPPdddd.JPG" / ".ARW": 4-char prefix, stem 1..9999, extension in any case. */
+static int dcf_name(const char *name, uint32_t *index, char prefix[5]) {
+    uint32_t i, v = 0;
+    char e0, e1, e2;
+    if (!name) return 0;
+    for (i = 0; i < 12u; i++)
+        if (!name[i]) return 0;
+    if (name[12] || name[8] != '.') return 0;
+    for (i = 4; i < 8u; i++) {
+        if (name[i] < '0' || name[i] > '9') return 0;
+        v = v * 10u + (uint32_t)(name[i] - '0');
+    }
+    e0 = (char)(name[9] & ~0x20); e1 = (char)(name[10] & ~0x20); e2 = (char)(name[11] & ~0x20);
+    if (!((e0 == 'J' && e1 == 'P' && e2 == 'G') || (e0 == 'A' && e1 == 'R' && e2 == 'W'))) return 0;
+    if (!v) return 0;
+    *index = v;
+    for (i = 0; i < 4u; i++) prefix[i] = name[i];
+    prefix[4] = 0;
+    return 1;
+}
+
+typedef struct plan_acc {
+    ws_server *s;
+    uint32_t n, lo, hi;
+    char prefix[5];
+} plan_acc;
+
+static void plan_each(void *arg, const char *name) {
+    plan_acc *a = (plan_acc *)arg;
+    uint32_t idx;
+    char pfx[5];
+    if (!dcf_name(name, &idx, pfx)) return;
+    a->s->present[idx >> 3] = (uint8_t)(a->s->present[idx >> 3] | (1u << (idx & 7u)));
+    a->n++;
+    if (!a->lo || idx < a->lo) a->lo = idx;
+    if (idx >= a->hi) {
+        a->hi = idx;
+        ws_memcpy(a->prefix, pfx, sizeof(pfx));
+    }
+}
+
+static int plan_list(ws_server *s, const ws_dir_ops *ops, plan_acc *a) {
+    ws_memset(a, 0, sizeof(*a));
+    a->s = s;
+    ws_memset(s->present, 0, WS_DELIVERED_BYTES);
+    return ops->list(ops->ctx, s->cfg.dcim_dir, plan_each, a);
+}
+
+int ws_folder_plan(ws_server *s, const ws_dir_ops *ops, uint32_t *files) {
+    plan_acc a;
+    int rc, plan = WS_PLAN_FOLDER;
+    char dir[WS_PATH_MAX];
+    *files = 0;
+    rc = plan_list(s, ops, &a);
+    if (!a.n) {
+        /* Empty or missing: the camera writes elsewhere (e.g. 102MSDCF after 100). */
+        if (!ops->newest_folder || ops->newest_folder(ops->ctx, dir, sizeof(dir)) != 0)
+            return (rc < 0) ? WS_PLAN_NO_LISTING : WS_PLAN_NO_PHOTO;
+        if (ws_streq(dir, s->cfg.dcim_dir)) return WS_PLAN_NO_PHOTO;
+        ws_memcpy(s->cfg.dcim_dir, dir, sizeof(s->cfg.dcim_dir));
+        s->cfg.dcim_dir[sizeof(s->cfg.dcim_dir) - 1u] = 0;
+        rc = plan_list(s, ops, &a);
+        if (!a.n) return WS_PLAN_NO_PHOTO;
+        plan = WS_PLAN_FALLBACK;
+    }
+    (void)rc;
+    if (a.prefix[0]) ws_memcpy(s->cfg.prefix, a.prefix, sizeof(s->cfg.prefix));
+    s->cfg.first_index = a.lo;
+    s->cfg.discover_span = a.hi - a.lo + 1u;
+    s->present_hi = a.hi;
+    s->watch_index = (a.hi < 9999u) ? a.hi + 1u : 0u;
+    *files = a.n;
+    return plan;
+}
+
 void ws_queue_ack(ws_server *s, uint32_t seq) {
     if (seq > s->q.head) return;
     if (seq > s->q.ack) {
@@ -532,8 +614,31 @@ int ws_scan(ws_server *s) {
          * a nearly empty card early instead of walking all 9999 stems. A photo
          * already delivered, or refused for lack of queue room, belongs to the
          * run like one that is queued now. */
-        while (s->next_index < s->scan_end && budget--) {
+        if (s->watch_index) {
+            /* New captures land above the listed range: probe it every tick,
+             * so a new shot never waits for the backfill sweep. */
+            uint32_t fwd = s->cfg.probe_forward ? s->cfg.probe_forward : 64u;
+            uint32_t wstop = s->watch_index + fwd;
+            if (wstop > 10000u) wstop = 10000u;
+            for (p = s->watch_index; p < wstop && budget; p++) {
+                budget--;
+                r = smart_pick(s, p);
+                if (r == PICK_NO_ROOM) break;
+                if (r == PICK_QUEUED || r == PICK_KNOWN) {
+                    if (r == PICK_QUEUED) added++;
+                    s->watch_index = p + 1u;
+                    wstop = s->watch_index + fwd;
+                    if (wstop > 10000u) wstop = 10000u;
+                }
+            }
+        }
+        while (s->next_index < s->scan_end && budget) {
             i = s->next_index;
+            if (listed_absent(s, i)) {          /* the listing says no photo: no Fsys call */
+                s->next_index++;
+                continue;
+            }
+            budget--;
             if (cb_stop(s)) break;
             r = smart_pick(s, i);
             if (r == PICK_QUEUED || r == PICK_KNOWN || r == PICK_NO_ROOM) {
@@ -564,6 +669,8 @@ int ws_scan(ws_server *s) {
                  * the next capture ahead of the steady forward window. */
                 s->next_index -= s->miss_run;
             }
+            if (s->watch_index > s->next_index) s->next_index = s->watch_index;
+            s->watch_index = 0;
             cb_log(s, "discovery_done", s->next_index);
         }
     } else {
@@ -807,6 +914,14 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->next_index);
     buf_puts(w, ",\"discovering\":");
     buf_putu(w, s->discovering);
+    buf_puts(w, ",\"dcim_dir\":\"");          /* additive: the folder actually watched */
+    buf_puts(w, s->cfg.dcim_dir);
+    buf_puts(w, "\",\"sweep_lo\":");
+    buf_putu(w, s->cfg.first_index);
+    buf_puts(w, ",\"sweep_hi\":");
+    buf_putu(w, s->scan_end);
+    buf_puts(w, ",\"listed_hi\":");
+    buf_putu(w, s->present_hi);
     buf_puts(w, ",\"files_served\":");
     buf_putu(w, s->files_served);
     buf_puts(w, ",\"errors\":");

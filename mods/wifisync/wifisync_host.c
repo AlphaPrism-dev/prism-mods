@@ -10,6 +10,7 @@
 #endif
 #include "wifisync_core.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -262,12 +263,27 @@ static void load_state(void) {
 
 /* The folder-mode values the mod applies on the camera (wifisync_mod.c
  * cfg_defaults; discover_dcim_dir() only overrides them without folder=). */
+static int g_folder_mode;
+
+/* Folder mode lists the card at ON (ws_folder_plan). The host card is one
+ * flat directory: it is the configured folder, and there is no other. */
+static int host_list_dir(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg) {
+    DIR *d = opendir(g_root);
+    struct dirent *e;
+    (void)ctx; (void)dir;
+    if (!d) return -1;
+    while ((e = readdir(d)) != 0) each(arg, e->d_name);
+    closedir(d);
+    return 0;
+}
+
 static void camera_cfg(void) {
+    g_folder_mode = 1;
     g_cfg.probe_forward = 8;
     g_cfg.probe_back = 8;
     g_cfg.discover_span = 9999;
     g_cfg.discover_miss_limit = 512;
-    g_cfg.scan_budget = 128;
+    g_cfg.scan_budget = 32;
 }
 
 /* Parse a wifisync.cfg the way the mod's load_config() does: at most
@@ -352,6 +368,19 @@ int main(int argc, char **argv) {
     plat.should_stop = host_should_stop;
     ws_init(&g_srv, &g_cfg, &fs, &plat, g_io, sizeof(g_io));
     snprintf(g_srv.fw, sizeof(g_srv.fw), "host-ref");
+    if (g_folder_mode) {
+        ws_dir_ops dops;
+        uint32_t files = 0;
+        int plan;
+        dops.ctx = 0;
+        dops.list = host_list_dir;
+        dops.newest_folder = 0;
+        plan = ws_folder_plan(&g_srv, &dops, &files);
+        if (plan == WS_PLAN_NO_LISTING) g_srv.cfg.discover_span = 512u;
+        if (plan == WS_PLAN_NO_PHOTO) g_srv.cfg.discover_span = 64u;
+        fprintf(stderr, "wifisync: folder plan=%d files=%u lo=%u hi=%u\n", plan, files,
+                g_srv.cfg.first_index, g_srv.present_hi);
+    }
     load_state();
 
     listener = socket(AF_INET, SOCK_STREAM, 0);
