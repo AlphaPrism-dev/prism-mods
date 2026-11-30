@@ -254,6 +254,9 @@ typedef struct ws_child_ops {
     /* The exit code the child's wrapper wrote to a file: 1 and *rc when the
      * complete file is there, 0 when not (yet). May be NULL. */
     int  (*read_rc)(void *ctx, uint32_t *rc);
+    /* A clock (ms) for the cap. May be NULL: the cap then counts the sleeps
+     * asked for, which overruns when a sleep lasts longer than asked. */
+    uint32_t (*now_ms)(void *ctx);
 } ws_child_ops;
 /* Wait at most cap_ms (polling every step_ms) for child `pid`. Returns its
  * exit code 0..255 (128 + signal when killed by a signal) from wait4, or

@@ -724,6 +724,7 @@ static int run_ap(const char *action) {
     ops.kill_group = child_kill_group;
     ops.sleep_ms = child_sleep_ms;
     ops.read_rc = child_read_rc;
+    ops.now_ms = platform_now_cb;            /* the cap is time, whatever a sleep lasts */
     rc = ws_wait_bounded(&ops, pid, ap_cap_ms(action), 20u, &wait_err);
     WS_STATE->srv.ap_rc = rc;
     if (wait_err) platform_log("ap_wait_err", (uint32_t)(-wait_err));   /* 10 = ECHILD */

@@ -519,6 +519,8 @@ static int fc_read_rc(void *ctx, uint32_t *rc) {
 }
 static void fc_kill(void *ctx, int pid) { (void)pid; ((fake_child *)ctx)->killed = 1; }
 static void fc_sleep(void *ctx, uint32_t ms) { ((fake_child *)ctx)->slept_ms += ms; }
+/* A clock on which every sleep lasts half as long again as asked. */
+static uint32_t fc_slow_now(void *ctx) { return ((fake_child *)ctx)->slept_ms * 3u / 2u; }
 
 /* A clock that moves 10 ms per 1 ms sleep request (HZ=100 rounding). */
 typedef struct fake_clock { uint32_t now, sleeps, clear_after; volatile uint32_t flag; } fake_clock;
@@ -539,6 +541,7 @@ static void run_wait_checks(void) {
     ops.kill_group = fc_kill;
     ops.sleep_ms = fc_sleep;
     ops.read_rc = fc_read_rc;
+    ops.now_ms = 0;
     ws_memset(&f, 0, sizeof(f));
     ops.ctx = &f;
     f.exit_after = 3;
@@ -552,6 +555,12 @@ static void run_wait_checks(void) {
     ws_memset(&f, 0, sizeof(f));                         /* a hung ap.sh: never exits */
     chk("wait_hung_child_times_out", ws_wait_bounded(&ops, 42, 1000, 20, 0) == WS_WAIT_TIMED_OUT);
     chk("wait_hung_child_killed_within_cap", f.killed && f.slept_ms <= 1000u + 20u * 10u);
+    /* With a clock the cap is time, not a count of sleeps that each overrun. */
+    ws_memset(&f, 0, sizeof(f));
+    ops.now_ms = fc_slow_now;
+    chk("wait_cap_by_clock_not_sleeps", ws_wait_bounded(&ops, 42, 1000, 20, 0) == WS_WAIT_TIMED_OUT &&
+                                        fc_slow_now(&f) <= 1000u + 30u * 11u);
+    ops.now_ms = 0;
     /* im.elf reaped our child (ECHILD): the result file gives the code. */
     ws_memset(&f, 0, sizeof(f));
     f.exit_after = 2; f.reaped_elsewhere = 1; f.rc_file = 1; f.rc_value = 0;
