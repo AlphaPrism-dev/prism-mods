@@ -1124,6 +1124,11 @@ static int platform_set_power(void *ctx, uint32_t state) {
     }
     /* The dead-chip pass owns the AP; while suspending nothing may start. */
     if (WS_STATE->srv.chip_dead || WS_STATE->srv.suspending) return 0;
+    /* Without the suspend hook a camera sleep may go unseen (in the one mod
+     * log captured across a real sleep the clocks showed no gap), and the
+     * chip is then dead under the AP: a `wl` call on it is what blocked in D
+     * state in the captured crash. No `wl pm`: the AP stays at full power. */
+    if (WS_STATE->ap_up && WS_STATE->hook_unavail) return 0;
     if (state == WS_POWER_STANDBY) {
         if (WS_STATE->ap_up) (void)run_ap("standby");
         return 0;

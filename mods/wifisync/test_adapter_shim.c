@@ -748,6 +748,29 @@ static void t_hook_unavailable(void) {
         g_sh.nchildren == children && shim_called(54) == 0 && shim_called(2) == 0);
 }
 
+/* ---- without the hook a sleep may go unseen: no `wl pm` on that chip ---- */
+static uint32_t pm_children(int hook) {
+    uint32_t before;
+    fresh();
+    if (!hook) shim_im_fn[4] ^= 0xFFu;           /* another im.elf */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    before = g_sh.nchildren;
+    /* Idle, then a capture: on a body without the hook the camera may have
+     * slept in between with neither the clocks nor the kernel log saying so. */
+    (void)platform_set_power(0, WS_POWER_STANDBY);
+    (void)platform_set_power(0, WS_POWER_ACTIVE);
+    return WS_STATE->ap_up == 1u ? g_sh.nchildren - before : 99u;
+}
+static void t_no_pm_without_hook(void) {
+    chk("standby_and_active_spawn_nothing_without_hook", pm_children(0) == 0u &&
+                                                         !shim_log_has("ap_call_standby") &&
+                                                         !shim_log_has("ap_call_active"));
+    chk("standby_and_active_run_with_hook", pm_children(1) == 2u && shim_log_has("ap_call_standby") &&
+                                            shim_log_has("ap_call_active"));
+}
+
 /* ---- the suspend hook lost at install: ON undone ----------------------- */
 static void linker_takes_open_once(void) {
     if (shim_got[0] == (uint32_t)(uintptr_t)im_open_hook) {
@@ -831,6 +854,7 @@ int shim_run_all(void) {
     t_listings();
     t_stack_reused();
     t_hook_unavailable();
+    t_no_pm_without_hook();
     t_hook_lost();
     t_ap_logs_capped();
     t_cfg_written_whole();
