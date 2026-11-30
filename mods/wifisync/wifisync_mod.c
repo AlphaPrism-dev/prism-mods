@@ -1,4 +1,4 @@
-/* WiFiSync: 5 GHz background .JPG/.ARW transfer for Sony ILCE-6400 im.elf.
+/* WiFiSync: 5 GHz background .JPG/.ARW transfer for Sony ILCE-6400 and ILCE-6400A im.elf.
  *
  * SMOD v2 mod (RAM-only). Responsibilities:
  *   - one ON/OFF row in the MLV2 Mods tab plus a SMNU submenu for the AP
@@ -13,63 +13,55 @@
  *   - no /dev/mem, no flash access, no SD mount;
  *   - every written path is under /tmp_bt/wifisync/;
  *   - config and the AP script are read from A:/mods/ read-only;
- *   - Fsys entry points are identity-checked (library size + FNV + prologue);
+ *   - one package for several bodies and firmware builds: at ON the body is
+ *     read from /version.txt and the running libmpr.so and libInfraFsys.so
+ *     are fingerprinted (size + FNV-1a of the first 4 KiB); the first camera
+ *     profile of that body with those libraries is used
+ *     (camera_profiles/<id>.json -> wifisync_camera_profiles.h); with none,
+ *     ON is refused (camera_profile_none);
+ *   - Fsys entry points and the ConPutWriteStill site are identity-checked
+ *     (profile offsets, FNV-1a of the bytes there) before use;
  *   - any failed check leaves the mod OFF (fail-closed).
- *
- * ILCE-6400 2.00 reference layout (tools/native_camera/mlv2/reference_layout_ilce6400.txt):
- *   libmpr.so          base 0x07144000
- *   libInfraFsys.so    base 0x04cde000
  */
 #include <stdint.h>
 
 #include "wifisync_core.h"
+#include "wifisync_camera_profiles.h"
 
-/* ---------------------------------------------------------------- addresses */
+/* ------------------------------------------------------------ camera profiles */
 
-#define MPR_REF_BASE        0x07144000u
-#ifdef TARGET_ILCE6400_8257
-#define MPR_CON_PUT_WS_OFF  0x008791A4u   /* MprMonCtrl::ConPutWriteStill (public updater, 8.2.5.7) */
-#else
-#define MPR_CON_PUT_WS_OFF  0x00869D24u   /* MprMonCtrl::ConPutWriteStill (live camera) */
+#ifndef WS_CAMERA_PROFILES              /* the host shim points these at its own copies */
+#define WS_CAMERA_PROFILES ws_camera_profiles
 #endif
-#define MPR_REF_CON_PUT_WS  (MPR_REF_BASE + MPR_CON_PUT_WS_OFF + 1u)
+#define WS_CAMERA_PROFILE_N (sizeof(WS_CAMERA_PROFILES) / sizeof(WS_CAMERA_PROFILES[0]))
 
-#define FSY_REF_BASE        0x04CDE000u
-#define FSY_OPEN_OFF        0x0001BF84u
-#define FSY_READ_OFF        0x00018588u
-#define FSY_CLOSE_OFF       0x00018388u
-#define FSY_STAT_OFF        0x0001A544u
-#define FSY_FINDFIRST_OFF   0x00019478u
-#define FSY_FINDNEXT_OFF    0x00019634u
+#define LIBMPR_PATH  "/usr/lib/libmpr.so"
+#define LIBFSYS_PATH "/usr/lib/libInfraFsys.so"
+/* The root file system's version file, e.g. "38111_03.2019052701": the digits
+ * before "_" name the body (38111 ILCE-6400, 38115 ILCE-6100, 38117
+ * ILCE-6400A). Two bodies can share library fingerprints (the ILCE-6100 and
+ * ILCE-6400 8.2.6.0 do), so a profile is used only on its own body. */
+#define VERSION_PATH "/version.txt"
 
-/* What /status reports of the camera this package is for: all fixed at
- * build time. ON runs only once fsys_resolve() has found that build's
- * libraries (length and first 4 KiB hash), so "build" is checked on the
- * body; "model" and "firmware" (the menu version, 2.00 for both builds) are
- * not read from the camera. */
-#define WS_MODEL_NAME       "ILCE-6400"
-#define WS_MENU_FIRMWARE    "2.00"
-#ifdef TARGET_ILCE6400_8257
-#define WS_TARGET_NAME      "ilce_6400_8257"
-#define WS_SONY_BUILD       "8.2.5.7"
-#else
-#define WS_TARGET_NAME      "ilce_6400"
-#define WS_SONY_BUILD       "8.2.6.0"
+/* The capture trampolines of wifisync_hook.S, one per profile, in table order:
+ * ws_capture_hooks[i] is the offset of trampoline i from ws_capture_hooks
+ * (the assembler counts the Thumb bit in; | 1u keeps it either way). */
+#ifndef WS_CAPTURE_HOOK_ADDR
+extern const uint32_t ws_capture_hooks[] __attribute__((visibility("hidden")));
+#define WS_CAPTURE_HOOK_ADDR(i) (((uint32_t)ws_capture_hooks + ws_capture_hooks[i]) | 1u)
 #endif
 
-#ifdef TARGET_ILCE6400_8257
-/* Pinned identities of the public-updater ILCE-6400 2.00 libraries (Sony CE Linux 8.2.5.7). */
-#define LIBMPR_LEN          12740352u
-#define LIBMPR_FNV4096      0x7A4ED0D1u
-#define LIBFSYS_LEN         411548u
-#define LIBFSYS_FNV4096     0x61E41F02u
-#else
-/* Pinned identities of the live ILCE-6400 2.00 libraries. */
-#define LIBMPR_LEN          12665872u
-#define LIBMPR_FNV4096      0x409F7B77u
-#define LIBFSYS_LEN         411504u
-#define LIBFSYS_FNV4096     0xE1C5B626u
-#endif
+/* The 12 bytes of MprMonCtrl::ConPutWriteStill that the capture hook replaces
+ * and every trampoline replays: push.w {r4-r8, lr}; mov r5, r1; add r7, sp,
+ * #0; mov r4, r0; ldr r1, [pc, #0x100]. A profile is usable only when its
+ * capture site hashes as these (the header generator checks it; ON checks the
+ * running bytes against them), and OFF writes them back. */
+static const uint8_t ws_con_put_orig[12] = {
+    0x2d, 0xe9, 0xf0, 0x41, 0x0d, 0x46, 0x00, 0xaf, 0x04, 0x46, 0x40, 0x49 };
+/* The jump the capture hook writes there: ldr.w pc, [pc, #4]; nop; nop; then
+ * the trampoline's address (Mod Loader v2's 12-byte template, pack_mod_v2). */
+static const uint8_t ws_jump_head[8] = { 0xdf, 0xf8, 0x04, 0xf0, 0x00, 0xbf, 0x00, 0xbf };
+#define WS_CAPTURE_LEN 12u
 
 /* ------------------------------------------------------------ raw syscalls */
 
@@ -108,6 +100,10 @@
 #define SYS_recvfrom    292
 #define SYS_setsockopt  294
 #define SYS_getsockopt  295
+#define SYS_mprotect    125
+#define SYS_sched_setaffinity 241
+#define SYS_sched_getaffinity 242
+#define ARM_cacheflush  0x0F0002
 
 #define O_RDONLY        0
 #define O_WR_APPEND     0x441
@@ -426,7 +422,11 @@ struct ws_mod_state {
     volatile uint32_t susp_fd;      /* fd + 1 of im.elf's open /sys/power/state, 0 none */
     uint32_t   got_open_orig;       /* im.elf GOT words before our interposition */
     uint32_t   got_close_orig;
-    uint32_t   hook_profile;        /* 1 + index of the hook profile in use, 0 none */
+    uint32_t   hook_profile;        /* 1 + index of the camera profile whose suspend-hook
+                                     * section is in use, 0 none */
+    uint32_t   cam_profile;         /* 1 + index of the camera profile chosen at ON, 0 none */
+    uint32_t   mpr_base;            /* libmpr.so load base, set with the Fsys entry points */
+    uint32_t   capture_hook;        /* 1: our jump is at ConPutWriteStill (this ON wrote or found it) */
     /* Set by ON once it may start. Mod Loader v2 zeroes this whole state at
      * every ON (load_code), also under a worker that outlived the last OFF:
      * that worker sees session 0 and ends at its next stop check. */
@@ -612,60 +612,281 @@ static uint32_t fnv_file_prefix(const char *path, uint32_t bytes) {
     return total == bytes ? h : 0;
 }
 
-static int same_code(uint32_t address, const char *bytes, uint32_t n) {
-    const volatile uint8_t *p = (const volatile uint8_t *)(address & ~1u);
-    for (uint32_t i = 0; i < n; i++)
-        if (p[i] != (uint8_t)bytes[i]) return 0;
-    return 1;
+/* FNV-1a 32 of n bytes of this process at a; the caller knows them mapped. */
+static uint32_t fnv_mem(uint32_t a, uint32_t n) {
+    const volatile uint8_t *b = (const volatile uint8_t *)a;
+    uint32_t h = 2166136261u, i;
+    for (i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
+    return h;
 }
 
+static int hash_is(uint32_t h, uint32_t lo, uint32_t hi) {
+    return (h & 0xFFFFu) == lo && (h >> 16) == hi;
+}
+
+/* The camera profile in use (chosen at ON), or 0. */
+static const ws_camera_profile *camera_profile(void) {
+    uint32_t i = WS_STATE->cam_profile;
+    return (i && i <= WS_CAMERA_PROFILE_N) ? &WS_CAMERA_PROFILES[i - 1u] : 0;
+}
+
+/* 1 + index of the first profile of body `body_code` whose libInfraFsys.so
+ * and libmpr.so have these sizes and FNV-1a of their first 4096 bytes, 0
+ * none. A real function (noipa): the Unicorn check runs it on each
+ * firmware's own values. */
+static __attribute__((noipa, used)) uint32_t camera_profile_pick(uint32_t fsys_len, uint32_t fsys_fnv,
+                                                                  uint32_t mpr_len, uint32_t mpr_fnv,
+                                                                  uint32_t body_code) {
+    uint32_t i;
+    for (i = 0; i < WS_CAMERA_PROFILE_N; i++) {
+        const ws_camera_profile *p = &WS_CAMERA_PROFILES[i];
+        if (p->body_code == body_code && body_code &&
+            p->fsys.len == fsys_len && hash_is(fsys_fnv, p->fsys.fnv_lo, p->fsys.fnv_hi) &&
+            p->mpr.len == mpr_len && hash_is(mpr_fnv, p->mpr.fnv_lo, p->mpr.fnv_hi))
+            return i + 1u;
+    }
+    return 0;
+}
+
+/* The body code of /version.txt (its 1 to 7 leading digits, followed by
+ * "_"), 0 when the file cannot be read or does not look so. Read-only. */
+static __attribute__((noinline)) uint32_t body_code_read(void) {
+    char b[32];
+    uint32_t n = 0, i, code = 0;
+    if (read_file(VERSION_PATH, b, sizeof(b), &n) != 0) return 0;
+    for (i = 0; i < n && i < 8u && b[i] >= '0' && b[i] <= '9'; i++) code = code * 10u + (uint32_t)(b[i] - '0');
+    return (i >= 1u && i <= 7u && i < n && b[i] == '_') ? code : 0u;
+}
+
+/* The 12 bytes at a capture site: 0 ConPutWriteStill's own (the ones the
+ * trampolines replay), 1 our jump to the trampoline at `tramp`, 2 other. */
+static int capture_site_state(uint32_t site, uint32_t tramp) {
+    const volatile uint8_t *b = (const volatile uint8_t *)site;
+    uint32_t i;
+    int orig = 1, ours = 1;
+    for (i = 0; i < WS_CAPTURE_LEN; i++) {
+        uint8_t jump = i < 8u ? ws_jump_head[i] : (uint8_t)(tramp >> ((i - 8u) * 8u));
+        if (b[i] != ws_con_put_orig[i]) orig = 0;
+        if (b[i] != jump) ours = 0;
+    }
+    if (orig) return 0;
+    if (ours) return 1;
+    return 2;
+}
+
+/* The running code against profile p, its libraries at these bases: 0 each
+ * Fsys entry hashes as p says and ConPutWriteStill holds its own 12 bytes;
+ * 1 the same, with our jump to `tramp` there (an ON whose OFF did not run);
+ * 2 an Fsys entry differs; 3 the capture site holds something else; 4 p's
+ * capture site is not the 12 bytes the trampolines replay. Reads only at the
+ * profile's offsets, inside libraries whose size and first 4 KiB it matched.
+ * A real function (noipa): the Unicorn check runs it on the real libraries. */
+static __attribute__((noipa, used)) uint32_t camera_code_check(const ws_camera_profile *p, uint32_t fsys_base,
+                                                               uint32_t mpr_base, uint32_t tramp) {
+    uint32_t k;
+    for (k = 0; k < WS_FSYS_FNS; k++) {
+        const ws_lib_code *c = &p->fsys_fn[k];
+        if (!hash_is(fnv_mem(fsys_base + c->off, c->len), c->fnv_lo, c->fnv_hi)) return 2u;
+    }
+    if (p->capture.len != WS_CAPTURE_LEN || (p->capture.off & 3u) ||
+        !hash_is(fnv_mem((uint32_t)ws_con_put_orig, WS_CAPTURE_LEN), p->capture.fnv_lo, p->capture.fnv_hi))
+        return 4u;
+    switch (capture_site_state(mpr_base + p->capture.off, tramp)) {
+    case 0: return 0u;
+    case 1: return 1u;
+    default: return 3u;
+    }
+}
+
+/* Choose the camera profile (once per ON: the loader zeroes the state) and
+ * resolve the Fsys entry points from it. -2: no profile has these libraries
+ * (their fingerprint is logged for a new one, docs/WIFISYNC_PORTING.md);
+ * -1: a profile matched but its code checks failed; 0 ready. */
 static int fsys_resolve(void) {
-    uint32_t base, mpr_base;
+    const ws_camera_profile *p;
+    uint32_t base, mpr_base, why;
     if (WS_STATE->fsys.ready) return 0;
-    if (file_len("/usr/lib/libInfraFsys.so") != LIBFSYS_LEN ||
-        file_len("/usr/lib/libmpr.so") != LIBMPR_LEN) {
-        platform_log("lib_size_refused", 0);
-        return -1;
+    if (!camera_profile()) {
+        uint32_t fl = file_len(LIBFSYS_PATH), ml = file_len(LIBMPR_PATH);
+        uint32_t ff = fnv_file_prefix(LIBFSYS_PATH, 4096), mf = fnv_file_prefix(LIBMPR_PATH, 4096);
+        uint32_t body = body_code_read();
+        WS_STATE->cam_profile = camera_profile_pick(fl, ff, ml, mf, body);
+        if (!WS_STATE->cam_profile) {
+            platform_log("body_code", body);      /* 0: /version.txt unreadable or not as expected */
+            platform_log("lib_fsys_len", fl);
+            platform_log("lib_fsys_fnv", ff);
+            platform_log("lib_mpr_len", ml);
+            platform_log("lib_mpr_fnv", mf);
+            platform_log("camera_profile_none", (uint32_t)WS_CAMERA_PROFILE_N);
+            return -2;
+        }
+        platform_log("body_code", body);
     }
-    if (fnv_file_prefix("/usr/lib/libInfraFsys.so", 4096) != LIBFSYS_FNV4096 ||
-        fnv_file_prefix("/usr/lib/libmpr.so", 4096) != LIBMPR_FNV4096) {
-        platform_log("lib_prefix_refused", 0);
-        return -1;
-    }
-    base = find_lib_base("/usr/lib/libInfraFsys.so");
-    mpr_base = find_lib_base("/usr/lib/libmpr.so");
+    p = camera_profile();
+    platform_log("camera_profile", p->camera_id_lo | p->camera_id_hi << 16);
+    base = find_lib_base(LIBFSYS_PATH);
+    mpr_base = find_lib_base(LIBMPR_PATH);
     platform_log("fsys_base", base);
     platform_log("mpr_base", mpr_base);
     if (!base || !mpr_base) return -1;
-    WS_STATE->fsys.open       = (fsys_open_t)((base + FSY_OPEN_OFF) | 1u);
-    WS_STATE->fsys.read       = (fsys_read_t)((base + FSY_READ_OFF) | 1u);
-    WS_STATE->fsys.close      = (fsys_close_t)((base + FSY_CLOSE_OFF) | 1u);
-    WS_STATE->fsys.stat       = (fsys_stat_t)((base + FSY_STAT_OFF) | 1u);
-    WS_STATE->fsys.find_first = (fsys_findfirst_t)((base + FSY_FINDFIRST_OFF) | 1u);
-    WS_STATE->fsys.find_next  = (fsys_findnext_t)((base + FSY_FINDNEXT_OFF) | 1u);
-    if (!same_code((uint32_t)WS_STATE->fsys.open,       "\x2d\xe9\xf0\x4f\x89\x46", 6) ||
-        !same_code((uint32_t)WS_STATE->fsys.read,       "\x2d\xe9\xf0\x4f\x0e\x46", 6) ||
-        !same_code((uint32_t)WS_STATE->fsys.close,      "\x7a\x49\x2d\xe9\xf0\x41\x05\x46", 8) ||
-        !same_code((uint32_t)WS_STATE->fsys.stat,       "\x2d\xe9\xf0\x41\x0e\x46", 6) ||
-        !same_code((uint32_t)WS_STATE->fsys.find_first, "\x2d\xe9\xf0\x43\x88\x46", 6) ||
-        !same_code((uint32_t)WS_STATE->fsys.find_next,  "\x53\x49\x2d\xe9\xf8\x43", 6)) {
+    why = camera_code_check(p, base, mpr_base, WS_CAPTURE_HOOK_ADDR(WS_STATE->cam_profile - 1u));
+    if (why == 2u) {
         platform_log("fsys_prologue_refused", 0);
-        WS_STATE->fsys.open = 0; WS_STATE->fsys.read = 0; WS_STATE->fsys.close = 0; WS_STATE->fsys.stat = 0;
-        WS_STATE->fsys.find_first = 0; WS_STATE->fsys.find_next = 0;
         return -1;
     }
-    if (!same_code(mpr_base + MPR_CON_PUT_WS_OFF, "\x2d\xe9\xf0\x41\x0d\x46\x00\xaf", 8)) {
-        /* On ON the loader has already installed the 12-byte jump; accept that
-         * exact template shape and reject anything else. */
-        if (!same_code(mpr_base + MPR_CON_PUT_WS_OFF,
-                       "\xdf\xf8\x04\xf0\x00\xbf\x00\xbf", 8)) {
-            platform_log("mpr_hook_refused", 0);
-            return -1;
-        }
-        platform_log("mpr_hook_installed", 0);
+    if (why > 2u) {
+        platform_log("mpr_hook_refused", why);
+        return -1;
     }
+    if (why == 1u) platform_log("mpr_hook_installed", 0);
+    WS_STATE->mpr_base = mpr_base;
+    WS_STATE->fsys.open       = (fsys_open_t)((base + p->fsys_fn[WS_FSYS_OPEN].off) | 1u);
+    WS_STATE->fsys.read       = (fsys_read_t)((base + p->fsys_fn[WS_FSYS_READ].off) | 1u);
+    WS_STATE->fsys.close      = (fsys_close_t)((base + p->fsys_fn[WS_FSYS_CLOSE].off) | 1u);
+    WS_STATE->fsys.stat       = (fsys_stat_t)((base + p->fsys_fn[WS_FSYS_STAT].off) | 1u);
+    WS_STATE->fsys.find_first = (fsys_findfirst_t)((base + p->fsys_fn[WS_FSYS_FINDFIRST].off) | 1u);
+    WS_STATE->fsys.find_next  = (fsys_findnext_t)((base + p->fsys_fn[WS_FSYS_FINDNEXT].off) | 1u);
     WS_STATE->fsys.ready = 1;
     return 0;
+}
+
+/* ---- the capture hook: ConPutWriteStill -> this profile's trampoline ------
+ * Single-build packages had Mod Loader v2 write it from their hook record
+ * before ON. One package for several builds cannot name one address, so the
+ * mod writes the same 12 bytes itself at ON, once fsys_resolve() has checked
+ * the site (page RWX, left so as the loader leaves it), and OFF writes the
+ * original bytes back.
+ *
+ * Other im.elf threads may enter ConPutWriteStill while the 12 bytes change
+ * (each still write calls it), and a core may still hold the old bytes in its
+ * instruction cache. So the bytes never change in one go (the loader writes
+ * its hooks byte by byte): see site_change(). */
+
+/* cacheflush maintains only the calling CPU on this kernel (4x Cortex-A5,
+ * 3.0.27): flush on each, as tools/native_camera/mlv2/mlv2_sys.h does. */
+static void flush_all_cpus(uint32_t beg, uint32_t end) {
+    uint32_t old = 0, mask, cpu;
+    (void)sc3(SYS_sched_getaffinity, 0, 4, (int)&old);
+    for (cpu = 0; cpu < 4u; cpu++) {
+        mask = 1u << cpu;
+        if (sc3(SYS_sched_setaffinity, 0, 4, (int)&mask) == 0)
+            (void)sc3(ARM_cacheflush, (int)beg, (int)end, 0);
+    }
+    if (old) (void)sc3(SYS_sched_setaffinity, 0, 4, (int)&old);
+}
+
+static void delay_ms(uint32_t ms);
+
+/* "bx lr; nop" as one word: a thread entering ConPutWriteStill returns to its
+ * caller at once. Harmless there, read in the three libmpr.so builds:
+ * ConPutWriteStill only prints a write-still callback to Sony's monitor
+ * console (it prints nothing while the console is off), it has one caller
+ * (one BL in libmpr.so, no other module imports it, no pointer to it), and
+ * that caller ignores r0 and uses only callee-saved registers after the call.
+ * A capture that falls in that moment is not noted by the hook; the worker's
+ * card scan still finds it. */
+#define WS_STUB_WORD       0xBF004770u
+#define WS_PATCH_GRACE_MS  30u   /* for a thread inside the old first 12 bytes to leave them */
+
+static uint32_t le32(const uint8_t *b) {
+    return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+}
+
+/* One step: the words of `w` that `mask` names (bit k = bytes 4k..4k+3), each
+ * as one aligned 32-bit store, a barrier, then every CPU's caches. */
+static void site_step(uint32_t site, const uint32_t *w, uint32_t mask) {
+    uint32_t k;
+    for (k = 0; k < 3u; k++)
+        if (mask & (1u << k)) ((volatile uint32_t *)site)[k] = w[k];
+    WS_DMB();
+    flush_all_cpus(site, site + WS_CAPTURE_LEN);
+}
+
+/* The 12 bytes at `site` (4-aligned) become `to`, in three steps, so that a
+ * thread entering at any moment runs either the old code, the new code, or
+ * the stub (a return), never a mix:
+ *   1. the first word becomes the stub; every core's caches are flushed, so
+ *      none still runs the old first word; then a pause (WS_PATCH_GRACE_MS)
+ *      for a thread already past the entry to leave the 12 bytes;
+ *   2. the words at +4 and +8 become the new ones: behind the stub nobody
+ *      runs them (the jump reads +8 as data, which is coherent); flushed;
+ *   3. the first word becomes the new one; flushed.
+ * ON goes original -> jump, OFF jump -> original, the same way. Left: a
+ * thread preempted inside the old 12 bytes for longer than the pause, at ON
+ * (the original prologue) or at OFF (none: the jump is one instruction that
+ * leaves the site), and the architecture's rule that changing code other
+ * threads run is only defined for a few instructions (ARMv7 ARM, concurrent
+ * modification and execution); each step changes whole aligned words. */
+static int site_change(uint32_t site, const uint8_t *to) {
+    uint32_t beg = site & ~0xFFFu, end = (site + WS_CAPTURE_LEN + 0xFFFu) & ~0xFFFu;
+    uint32_t w[3], stub[3];
+    if (sc3(SYS_mprotect, (int)beg, (int)(end - beg), 7 /* RWX */) < 0) return -1;
+    w[0] = le32(to); w[1] = le32(to + 4); w[2] = le32(to + 8);
+    stub[0] = WS_STUB_WORD; stub[1] = stub[2] = 0;
+    site_step(site, stub, 1u);
+    delay_ms(WS_PATCH_GRACE_MS);
+    site_step(site, w, 6u);
+    site_step(site, w, 1u);
+    return 0;
+}
+
+/* The chosen profile's capture site in the running libmpr.so, and the address
+ * of its trampoline; 0 before fsys_resolve() has checked them. */
+static uint32_t capture_site(uint32_t *tramp) {
+    const ws_camera_profile *p = camera_profile();
+    if (!p || !WS_STATE->mpr_base) return 0;
+    *tramp = WS_CAPTURE_HOOK_ADDR(WS_STATE->cam_profile - 1u);
+    return WS_STATE->mpr_base + p->capture.off;
+}
+
+/* 0 the hook is in place, -1 refused (nothing written, or the write did not
+ * read back as ours). */
+static int capture_hook_install(void) {
+    uint8_t jump[WS_CAPTURE_LEN];
+    uint32_t tramp = 0, site = capture_site(&tramp), i;
+    int st;
+    if (!site) return -1;
+    st = capture_site_state(site, tramp);
+    if (st == 1) {                          /* still ours from an ON whose OFF did not run */
+        WS_STATE->capture_hook = 1;
+        platform_log("capture_hook", 2);
+        return 0;
+    }
+    if (st != 0) {
+        platform_log("capture_hook_refused", 1);
+        return -1;
+    }
+    for (i = 0; i < 8u; i++) jump[i] = ws_jump_head[i];
+    for (i = 0; i < 4u; i++) jump[8u + i] = (uint8_t)(tramp >> (i * 8u));
+    if (site_change(site, jump) != 0) {
+        platform_log("capture_hook_refused", 2);
+        return -1;
+    }
+    if (capture_site_state(site, tramp) != 1) {
+        platform_log("capture_hook_refused", 3);
+        return -1;
+    }
+    WS_STATE->capture_hook = 1;
+    platform_log("capture_hook", 1);
+    return 0;
+}
+
+/* OFF: the original bytes back, only over our own jump. */
+static void capture_hook_remove(void) {
+    uint32_t tramp = 0, site = capture_site(&tramp);
+    int st;
+    if (!site) return;
+    st = capture_site_state(site, tramp);
+    if (st == 1) {
+        if (site_change(site, ws_con_put_orig) != 0 || capture_site_state(site, tramp) != 0) {
+            platform_log("capture_hook_restore_failed", 0);
+            return;
+        }
+        platform_log("capture_hook_removed", 0);
+    } else if (st == 2 && WS_STATE->capture_hook) {
+        platform_log("capture_hook_lost", 0);   /* not ours any more: left as it is */
+    }
+    WS_STATE->capture_hook = 0;
 }
 
 /* Each Fsys entry point is read once: Mod Loader v2 zeroes this state at
@@ -1739,30 +1960,28 @@ static void ap_recover(void) {
  * writes "warm" (mode 0x27) or "mem", then close@plt. The write returns once
  * Linux has resumed. Same chain as E0799 (ILCE-7M3 4.04). In the ILCE-6400
  * 2.00 (8.2.5.7) im.elf the function is 0x93D8, called at 0x9C60 in the
- * 0x0092014F case at 0x9C48. Where these pieces sit differs per build: a hook
- * profile (mods/wifisync/hook_profiles/<build>.json, written by
- * tools/wifisync_hook_profile.py, compiled into wifisync_hook_profiles.h;
- * see docs/WIFISYNC_PORTING.md) gives the address, length and FNV-1a of the
+ * 0x0092014F case at 0x9C48. Where these pieces sit differs per build: the
+ * suspend-hook section of a camera profile (camera_profiles/<id>.json, its
+ * im.elf part written by tools/wifisync_hook_profile.py; see
+ * docs/WIFISYNC_PORTING.md) gives the address, length and FNV-1a of the
  * function, its path string and both PLT stubs, and the two GOT words. ON
- * uses the first profile whose ranges are mapped and hash the same here.
- * Only those two im.elf GOT words change, in RAM; OFF puts them back. The
- * hooks do not chain to libc: open and close are raw syscalls (im.elf's own
- * code never reads errno: no __errno_location import, checked by the tool). */
-#include "wifisync_hook_profiles.h"
-#ifndef WS_HOOK_PROFILES                 /* the host shim points these at its own copies */
-#define WS_HOOK_PROFILES ws_hook_profiles
-#endif
-#define WS_HOOK_PROFILE_N (sizeof(WS_HOOK_PROFILES) / sizeof(WS_HOOK_PROFILES[0]))
+ * tries the section of the profile its libraries matched first, then the
+ * other profiles' in table order, and uses the first whose ranges are mapped
+ * and hash the same here. Only those two im.elf GOT words change, in RAM;
+ * OFF puts them back. The hooks do not chain to libc: open and close are raw
+ * syscalls (im.elf's own code never reads errno: no __errno_location import,
+ * checked by the tool). */
 
 #define PRESUSPEND_SETTLE_MS 3000u   /* for the worker's cut ap.sh call to be gone */
 #define OFF_SETTLE_MS        3000u   /* the same at OFF, on the menu thread */
 
 static void presuspend(void);
 
-/* The hook profile in use (chosen at ON), or 0. */
+/* The suspend-hook section in use (chosen at ON), or 0. */
 static const ws_hook_profile *hook_profile_in_use(void) {
     uint32_t i = WS_STATE->hook_profile;
-    return (i && i <= WS_HOOK_PROFILE_N) ? &WS_HOOK_PROFILES[i - 1u] : 0;
+    return (i && i <= WS_CAMERA_PROFILE_N && WS_CAMERA_PROFILES[i - 1u].has_suspend)
+        ? &WS_CAMERA_PROFILES[i - 1u].suspend : 0;
 }
 
 __attribute__((used)) static int im_open_hook(const char *path, int flags, int mode) {
@@ -1788,14 +2007,6 @@ __attribute__((used)) static int im_close_hook(int fd) {
     return sc3(SYS_close, fd, 0, 0) < 0 ? -1 : 0;
 }
 
-/* FNV-1a 32 of n bytes of this process at a; the caller checked the mapping. */
-static uint32_t fnv_mem(uint32_t a, uint32_t n) {
-    const volatile uint8_t *b = (const volatile uint8_t *)a;
-    uint32_t h = 2166136261u, i;
-    for (i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
-    return h;
-}
-
 /* 1 when every range of p hashes as p says. Reads p's ranges only. A real
  * function (noipa): the Unicorn check calls it against an im.elf image. */
 static __attribute__((noipa, used)) int hook_ranges_match(const ws_hook_profile *p) {
@@ -1808,16 +2019,27 @@ static __attribute__((noipa, used)) int hook_ranges_match(const ws_hook_profile 
     return 1;
 }
 
-/* 1 + index of the first profile whose ranges are mapped readable and match
- * here and whose GOT words are mapped writable; 0 none. Nothing is read
- * where /proc/self/maps shows no mapping, so the profile of another build
- * cannot fault im.elf. Not inlined: maps_covers()'s buffers stay off ws_on's
- * frame (see worker_stack_get). */
+/* 1 + index of the camera profile whose suspend-hook section is used: the
+ * chosen profile's first, then the others in table order; the first whose
+ * ranges are mapped readable and match here and whose GOT words are mapped
+ * writable; 0 none. Nothing is read where /proc/self/maps shows no mapping,
+ * so the section of another build cannot fault im.elf. Not inlined:
+ * maps_covers()'s buffers stay off ws_on's frame (see worker_stack_get). */
 static __attribute__((noinline)) uint32_t hook_profile_find(void) {
-    uint32_t i, k;
-    for (i = 0; i < WS_HOOK_PROFILE_N; i++) {
-        const ws_hook_profile *p = &WS_HOOK_PROFILES[i];
-        int ok = maps_covers(p->open_got, 4u, 1) && maps_covers(p->close_got, 4u, 1);
+    uint32_t n, i, k, own = WS_STATE->cam_profile;
+    for (n = 0; n <= WS_CAMERA_PROFILE_N; n++) {
+        const ws_hook_profile *p;
+        int ok;
+        if (n == 0u) {
+            if (!own) continue;
+            i = own - 1u;
+        } else {
+            i = n - 1u;
+            if (i + 1u == own) continue;
+        }
+        if (!WS_CAMERA_PROFILES[i].has_suspend) continue;
+        p = &WS_CAMERA_PROFILES[i].suspend;
+        ok = maps_covers(p->open_got, 4u, 1) && maps_covers(p->close_got, 4u, 1);
         for (k = 0; ok && k < WS_HOOK_RANGES; k++)
             ok = maps_covers(p->range[k].addr, p->range[k].len, 0);
         if (ok && hook_ranges_match(p)) return i + 1u;
@@ -2238,6 +2460,13 @@ static int load_config(ws_config *c) {
     } else {
         platform_log("config_default", 0);
     }
+    /* The radio file: wifisync.cfg's nvram= when set, else the camera
+     * profile's (the body's radio: high/bcm4339_H_14.txt on the ILCE-6400). */
+    if (!c->nvram[0] && camera_profile()) {
+        const ws_camera_profile *p = camera_profile();
+        for (i = 0; i + 1u < sizeof(c->nvram) && i < sizeof(p->nvram) && p->nvram[i]; i++) c->nvram[i] = p->nvram[i];
+        c->nvram[i] = 0;
+    }
     return folder;
 }
 
@@ -2255,7 +2484,7 @@ static void cfg_append_u2(char *out, uint32_t *o, uint32_t cap, uint32_t v) {
 }
 
 static void write_effective_cfg(const ws_config *c) {
-    char out[256];
+    char out[384];
     uint32_t o = 0;
     cfg_append(out, &o, sizeof(out), "ssid=");
     cfg_append(out, &o, sizeof(out), c->ssid);
@@ -2267,6 +2496,15 @@ static void write_effective_cfg(const ws_config *c) {
     cfg_append_u2(out, &o, sizeof(out), c->width);
     cfg_append(out, &o, sizeof(out), "\nstandby=");
     cfg_append(out, &o, sizeof(out), c->standby_mode ? "deep" : "low");
+    /* ap.sh's own keys, which it reads only from this file. */
+    if (c->nvram[0]) {
+        cfg_append(out, &o, sizeof(out), "\nnvram=");
+        cfg_append(out, &o, sizeof(out), c->nvram);
+    }
+    cfg_append(out, &o, sizeof(out), "\ncountry=");
+    cfg_append(out, &o, sizeof(out), c->country);
+    cfg_append(out, &o, sizeof(out), "\nallow_2g=");
+    cfg_append(out, &o, sizeof(out), c->allow_2g ? "1" : "0");
     cfg_append(out, &o, sizeof(out), "\n");
     /* Whole or not at all: ap.sh `up` (run by the worker on a wake or a
      * recovery) may read it at any time, and a file caught empty makes it
@@ -2404,6 +2642,7 @@ __attribute__((used)) void ws_on(int on) {
             }
         }
         WS_STATE->ready = 0;
+        capture_hook_remove();                 /* last, as the loader reverted its hooks after off() */
         platform_log("mod_off", 0);
         return;
     }
@@ -2468,15 +2707,25 @@ __attribute__((used)) void ws_on(int on) {
      * never 0: a worker of an earlier ON that the checks above could not see
      * (its file unwritten or unreadable) must not take this state for its own. */
     WS_STATE->session = platform_now() | 1u;
-    if (fsys_resolve() != 0) {
-        platform_log("on_refused_fsys", 0);
-        return;
+    {
+        /* The camera profile of this body and build, its Fsys entry points and
+         * capture site checked. No profile: this package does not know this
+         * firmware, nothing of it is used. */
+        int rc = fsys_resolve();
+        if (rc == -2) {
+            platform_log("on_refused_profile", 0);
+            return;
+        }
+        if (rc != 0) {
+            platform_log("on_refused_fsys", 0);
+            return;
+        }
     }
     {
         /* The suspend hook needs an im.elf one of its hook profiles matches
-         * (hook_profiles/, docs/WIFISYNC_PORTING.md; 8.2.5.7's, and no
-         * 8.2.6.0 one yet). With another im.elf this ON runs
-         * without it: a camera sleep is then seen at wake (the sleep clock
+         * (camera_profiles/, docs/WIFISYNC_PORTING.md; the three profiles
+         * have one). With another im.elf this ON runs without it:
+         * a camera sleep is then seen at wake (the sleep clock
          * ran ahead, or the kernel log shows SDIO failures) and handled as
          * a dead chip: our daemons get SIGKILL by pidfile, no ioctl, no
          * unload, restart_needed, Wi-Fi off until the camera restarts.
@@ -2491,6 +2740,10 @@ __attribute__((used)) void ws_on(int on) {
             return;
         }
         WS_STATE->hook_unavail = why;
+    }
+    if (capture_hook_install() != 0) {
+        platform_log("on_refused_capture_hook", 0);
+        return;
     }
     WS_STATE->custom_folder = (uint32_t)load_config(&cfg);
     WS_STATE->relist_left = 0;
@@ -2509,7 +2762,7 @@ __attribute__((used)) void ws_on(int on) {
         WS_STATE->disc_max_idx = 0;
     }
     if (WS_STATE->custom_folder) cfg.scan_budget = 32u;   /* throttle Fsys in the first sweep */
-    cfg.camera_id = 0xA6400000u | (uint32_t)(LIBFSYS_FNV4096 & 0x00FFFFFFu);
+    cfg.camera_id = camera_profile()->camera_id_lo | camera_profile()->camera_id_hi << 16;   /* /status camera_id */
     write_effective_cfg(&cfg);
 
     /* Optional SD override of the AP script (read-only), else the embedded one. */
@@ -2545,10 +2798,18 @@ __attribute__((used)) void ws_on(int on) {
     plat.yield = platform_yield;
     ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
     WS_STATE->srv.standby_deep = WS_STATE->standby_deep;
-    copy_val(WS_STATE->srv.target, sizeof(WS_STATE->srv.target), WS_TARGET_NAME, sizeof(WS_TARGET_NAME) - 1u);
-    copy_val(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), WS_SONY_BUILD, sizeof(WS_SONY_BUILD) - 1u);
-    copy_val(WS_STATE->srv.model, sizeof(WS_STATE->srv.model), WS_MODEL_NAME, sizeof(WS_MODEL_NAME) - 1u);
-    copy_val(WS_STATE->srv.firmware, sizeof(WS_STATE->srv.firmware), WS_MENU_FIRMWARE, sizeof(WS_MENU_FIRMWARE) - 1u);
+    {
+        /* What /status reports of the camera: the chosen profile's. ON runs
+         * only once its libraries (size and first 4 KiB hash) were found, so
+         * "build" is checked on the body; "model" and "firmware" (the menu
+         * version) are the profile's, not read from the camera. */
+        const ws_camera_profile *cp = camera_profile();
+        copy_val(WS_STATE->srv.target, sizeof(WS_STATE->srv.target), cp->target, sizeof(cp->target));
+        copy_val(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), cp->build, sizeof(cp->build));
+        copy_val(WS_STATE->srv.model, sizeof(WS_STATE->srv.model), cp->model, sizeof(cp->model));
+        copy_val(WS_STATE->srv.firmware, sizeof(WS_STATE->srv.firmware), cp->firmware, sizeof(cp->firmware));
+        copy_val(WS_STATE->srv.profile, sizeof(WS_STATE->srv.profile), cp->id, sizeof(cp->id));
+    }
     WS_STATE->srv.suspend_unavail = WS_STATE->hook_unavail;
     WS_STATE->srv.listing_abandoned = listing_cut;
     if (listing_cut) platform_log("dcim_listing_abandoned", 0);
@@ -2566,7 +2827,8 @@ __attribute__((used)) void ws_on(int on) {
             while (i + 1u < sizeof(WS_STATE->srv.fw) && kv[i] && kv[i] != '\n') { WS_STATE->srv.fw[i] = kv[i]; i++; }
             WS_STATE->srv.fw[i] = 0;
         } else {
-            copy_val(WS_STATE->srv.fw, sizeof(WS_STATE->srv.fw), "ILCE-6400", 9);
+            copy_val(WS_STATE->srv.fw, sizeof(WS_STATE->srv.fw), camera_profile()->model,
+                     sizeof(camera_profile()->model));
         }
     }
     /* Before the restore: the delivered record is keyed by the folder in use. */

@@ -168,6 +168,13 @@ typedef struct ws_config {
     uint8_t  standby_mode;           /* 0 = low-power Wi-Fi, 1 = deep sleep */
     uint8_t  reserved;
     uint32_t camera_id;              /* stable identity reported by /status */
+    /* For ap.sh only (the mod passes them on in its effective cfg): the radio
+     * (NVRAM) file under /usr/share/network/nvram, the `wl country` string
+     * (empty: leave Sony's) and 1 to go on at 2.4 GHz without 5 GHz. */
+    char     nvram[48];
+    char     country[8];
+    uint8_t  allow_2g;
+    uint8_t  reserved2[3];
 } ws_config;
 
 #define WS_PEND_MAX 4u               /* process groups of ours tracked until they are gone */
@@ -208,12 +215,14 @@ typedef struct ws_server {
                                       * saw with a .JPG alone is then looked up as .ARW too */
     uint32_t    boot_id;
     char        fw[24];              /* firmware/kernel identity string */
-    /* The camera this package was built for, set by the adapter (empty on
-     * the host): build target, Sony CE Linux build, model, menu firmware. */
+    /* The camera this ON runs on, from the camera profile the adapter chose
+     * (empty on the host): build target, Sony CE Linux build, model, menu
+     * firmware, and the profile's id (camera_profiles/<id>.json). */
     char        target[16];
     char        build[8];
     char        model[12];
     char        firmware[8];
+    char        profile[24];
     uint32_t    watch_index;         /* during the first sweep: next stem above the listed
                                       * range, probed every tick for new captures (0 = off) */
     uint32_t    present_hi;          /* highest stem the folder listing found (0 = no listing) */

@@ -72,6 +72,7 @@ typedef struct shim_state {
     char       recv_data[512];
     uint32_t   recv_len, recv_pos, recvs;
     int        recv_flags;
+    int        mprotect_rc;      /* what mprotect returns (0, or -errno) */
     int        mmap_prot;
     void      *mmap_area;
     uint32_t   clones, dmbs;
