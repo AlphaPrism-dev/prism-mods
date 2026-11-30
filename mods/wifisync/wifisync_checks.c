@@ -1791,6 +1791,146 @@ static void run_scan_share_checks(void) {
     g_range_lo = g_range_hi = 0;
 }
 
+/* A listing that names only part of the folder (it ended early, or its
+ * entries are not in stem order): DSC0<stem>.ARW for the stems of g_part
+ * (.JPG for a stem with PART_JPG), then junk names up to WS_LIST_VERIFY_MIN
+ * entries, so the listing is one that gets checked. */
+#define PART_JPG 0x8000u
+static const uint16_t *g_part;
+static uint32_t g_part_n;
+static int part_list(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg) {
+    uint32_t i;
+    char name[WS_NAME_MAX];
+    (void)ctx; (void)dir;
+    for (i = 0; i < g_part_n; i++)
+        if (ws_build_name(g_part[i] & 0x7FFFu, (g_part[i] & PART_JPG) ? WS_EXT_JPG : WS_EXT_ARW, name) == 0)
+            each(arg, name);
+    for (i = g_part_n; i < WS_LIST_VERIFY_MIN; i++) each(arg, "NOTADCF.TXT");
+    return 0;
+}
+
+static const ws_entry *queued_entry(uint32_t stem) {
+    uint32_t seq;
+    for (seq = g_srv.q.ack + 1u; seq <= g_srv.q.head; seq++) {
+        const ws_entry *e = &g_srv.q.slot[(seq - 1u) % WS_QUEUE_CAP];
+        if (e->seq == seq && e->ready && e->index == stem) return e;
+    }
+    return 0;
+}
+
+/* What the listing did not name is still looked up under both extensions. */
+static void run_listed_lookup_checks(void) {
+    static const uint16_t named[3] = { 1u, 2u, 20u };
+    static const uint16_t named_jpg[3] = { 1u | PART_JPG, 2u | PART_JPG, 20u | PART_JPG };
+    static const uint16_t named_split[3] = { 1u, 2u | PART_JPG, 20u };
+    ws_dir_ops ops;
+    uint32_t files = 0, k, stats0;
+    const ws_entry *e;
+
+    /* RAW photos 1, 2, 10, 11 (with its .JPG) and 20; the listing names 1, 2
+     * and 20 only. The check of the listing must offer 10 and 11 as .ARW. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    g_srv.cfg.discover_miss_limit = 512;
+    fake_put(1, WS_EXT_ARW, 200000);
+    fake_put(2, WS_EXT_ARW, 200000);
+    fake_put(10, WS_EXT_ARW, 200000);
+    fake_put(11, WS_EXT_ARW, 200000);
+    fake_put(11, WS_EXT_JPG, 3000);
+    fake_put(20, WS_EXT_ARW, 200000);
+    g_part = named; g_part_n = 3;
+    ops.ctx = 0; ops.list = part_list; ops.newest_folder = 0;
+    chk("listed_part_plan", ws_folder_plan(&g_srv, &ops, &files) == WS_PLAN_FOLDER && files == 3u &&
+                            g_srv.present_hi == 20u && g_srv.verify_index == 1u);
+    g_srv.next_index = 0;
+    for (k = 0; k < 40u && (k == 0u || g_srv.discovering || g_srv.verify_index); k++) {
+        g_fs.now += 1000u;
+        ws_scan(&g_srv);
+    }
+    e = queued_entry(10);
+    chk("listing_check_finds_unnamed_arw", g_srv.verify_index == 0u && e && e->ext == WS_EXT_ARW);
+    e = queued_entry(11);
+    chk("listing_check_prefers_unnamed_arw", e && e->ext == WS_EXT_ARW && g_srv.q.head == 5u);
+
+    /* A named stem still costs one lookup (its .ARW), a delivered one none. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    fake_put(1, WS_EXT_ARW, 200000);
+    fake_put(2, WS_EXT_ARW, 200000);
+    fake_put(20, WS_EXT_ARW, 200000);
+    g_part = named; g_part_n = 3;
+    (void)ws_folder_plan(&g_srv, &ops, &files);
+    g_srv.verify_index = 0;                  /* the sweep alone */
+    mark_delivered(2, 2);
+    g_srv.window_ms = g_fs.now;              /* no whole window pass in this scan */
+    g_srv.next_index = 0;
+    stats0 = g_fs.stats;
+    ws_scan(&g_srv);
+    /* stem 1: one stat; stem 2: none; stem 20 (the highest): two; the
+     * window's first stem (21): two. */
+    chk("listed_named_stem_one_lookup", g_srv.q.head == 2u && g_fs.stats - stats0 == 5u);
+
+    /* A folder of .JPG only: one lookup a stem too (no .ARW was named, none
+     * is looked for below the highest stem). */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    fake_put(1, WS_EXT_JPG, 3000);
+    fake_put(2, WS_EXT_JPG, 3000);
+    fake_put(20, WS_EXT_JPG, 3000);
+    g_part = named_jpg; g_part_n = 3;
+    (void)ws_folder_plan(&g_srv, &ops, &files);
+    g_srv.verify_index = 0;
+    g_srv.window_ms = g_fs.now;
+    g_srv.next_index = 0;
+    stats0 = g_fs.stats;
+    ws_scan(&g_srv);
+    chk("listed_jpg_folder_one_lookup", g_srv.listed_arw == 0u && g_srv.q.head == 3u && g_fs.stats - stats0 == 6u);
+
+    /* A folder with RAW files where the listing named the .JPG of a pair and
+     * not its .ARW (a listing that ended early, entries not in stem order):
+     * the .ARW is still the file sent. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    fake_put(1, WS_EXT_ARW, 200000);
+    fake_put(2, WS_EXT_ARW, 200000);
+    fake_put(2, WS_EXT_JPG, 3000);
+    fake_put(20, WS_EXT_ARW, 200000);
+    g_part = named_split; g_part_n = 3;
+    (void)ws_folder_plan(&g_srv, &ops, &files);
+    g_srv.verify_index = 0;
+    sweep();
+    e = queued_entry(2);
+    chk("listed_jpg_alone_in_raw_folder_sends_arw", g_srv.listed_arw == 1u && e && e->ext == WS_EXT_ARW &&
+                                                    g_srv.q.head == 3u);
+
+    /* A shot that lands on a number the listing did not name, behind the
+     * mark (numbers used again after a deletion): the resync behind the mark
+     * finds it as .ARW. */
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    g_srv.cfg.probe_back = 8;
+    fake_put(1, WS_EXT_ARW, 200000);
+    fake_put(2, WS_EXT_ARW, 200000);
+    fake_put(20, WS_EXT_ARW, 200000);
+    g_part = named; g_part_n = 3;
+    (void)ws_folder_plan(&g_srv, &ops, &files);
+    g_srv.verify_index = 0;
+    sweep();
+    fake_put(15, WS_EXT_ARW, 200000);
+    ws_note_capture(&g_srv);
+    for (k = 0; k < 4u; k++) {
+        g_fs.now += 1000u;
+        ws_scan(&g_srv);
+    }
+    e = queued_entry(15);
+    chk("resync_finds_unnamed_arw_behind_mark", e && e->ext == WS_EXT_ARW);
+}
+
 
 /* ---- per-file acknowledgements ---------------------------------------- */
 
@@ -2597,6 +2737,7 @@ int ws_run_checks(void) {
     run_ring_skip_checks();
     run_folder_plan_checks();
     run_scan_share_checks();
+    run_listed_lookup_checks();
     run_cfg_checks();
     run_status_progress_checks();
     run_wait_checks();

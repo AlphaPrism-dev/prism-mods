@@ -453,7 +453,7 @@ static int dcf_name(const char *name, uint32_t *index, char prefix[5]) {
 
 typedef struct plan_acc {
     ws_server *s;
-    uint32_t n, lo, hi, seen;
+    uint32_t n, lo, hi, seen, arw;
     char prefix[5];
 } plan_acc;
 
@@ -464,8 +464,10 @@ static void plan_each(void *arg, const char *name) {
     a->seen++;
     if (!dcf_name(name, &idx, pfx)) return;
     a->s->present[idx >> 3] = (uint8_t)(a->s->present[idx >> 3] | (1u << (idx & 7u)));
-    if ((name[9] & ~0x20) == 'A')
+    if ((name[9] & ~0x20) == 'A') {
         a->s->present_arw[idx >> 3] = (uint8_t)(a->s->present_arw[idx >> 3] | (1u << (idx & 7u)));
+        a->arw++;
+    }
     a->n++;
     if (!a->lo || idx < a->lo) a->lo = idx;
     if (idx >= a->hi) {
@@ -507,6 +509,7 @@ int ws_folder_plan(ws_server *s, const ws_dir_ops *ops, uint32_t *files) {
     s->cfg.first_index = a.lo;
     s->cfg.discover_span = a.hi - a.lo + 1u;
     s->present_hi = a.hi;
+    s->listed_arw = a.arw ? 1u : 0u;
     s->watch_index = (a.hi < 9999u) ? a.hi + 1u : 0u;
     s->verify_index = (a.seen >= WS_LIST_VERIFY_MIN) ? 1u : 0u;
     *files = a.n;
@@ -515,6 +518,7 @@ abandoned:
     /* A listing cut part way says nothing about the stems it did not reach:
      * keep none of it (the blind, capped sweep then applies). */
     ws_memset(s->present, 0, WS_DELIVERED_BYTES);
+    ws_memset(s->present_arw, 0, WS_DELIVERED_BYTES);
     return WS_PLAN_NO_LISTING;
 }
 
@@ -603,19 +607,31 @@ static int probe_file(ws_server *s, uint32_t index, uint8_t ext,
 static int smart_pick_in(ws_server *s, uint32_t index, uint32_t floor) {
     uint32_t arw_size = 0, arw_mtime = 0, jpg_size = 0, jpg_mtime = 0;
     int has_arw, has_jpg;
+    /* Below the highest listed stem: what the listing says applies. */
+    int below = s->present_hi && index < s->present_hi && index < WS_DELIVERED_BYTES * 8u;
     char name[WS_NAME_MAX];
     uint32_t size, mtime;
     uint8_t ext;
     pace(s, 0);                     /* a sweep is many Fsys calls: pause like a file loop */
-    if (s->present_hi && index < s->present_hi && index < WS_DELIVERED_BYTES * 8u) {
-        /* Below the highest listed stem the listing says which files exist
-         * (the highest may still be being written): a photo the floor or the
-         * delivered bitmap already covers costs no lookup, and only the
-         * listed extension is looked up (.ARW when one was listed, as the
-         * Smart rule sends it, else .JPG). A lookup of a missing name
-         * searches the whole directory. */
-        if (index <= floor || ws_delivered_test(s, index)) return PICK_KNOWN;
-        has_arw = ((s->present_arw[index >> 3] >> (index & 7u)) & 1u)
+    if (below && (index <= floor || ws_delivered_test(s, index))) {
+        /* Below the highest listed stem (the highest may still be being
+         * written) a photo the floor or the delivered bitmap already covers
+         * costs no lookup. */
+        return PICK_KNOWN;
+    }
+    if (below && !listed_absent(s, index)) {
+        /* The listing named this stem: only the extension it saw is looked
+         * up (.ARW when one was listed, as the Smart rule sends it, else
+         * .JPG). A lookup of a missing name searches the whole directory.
+         * Two limits, so the listing never hides a RAW file:
+         * - a stem the listing did not name gets both lookups: the check of
+         *   a big listing and the resync behind the mark exist for photos
+         *   the listing does not know, whatever their extension;
+         * - in a folder where the listing named a .ARW (the camera writes
+         *   RAW there), a stem seen with its .JPG alone is looked up as
+         *   .ARW too: a listing that ended early, or whose entries are not
+         *   in stem order, can name one file of a pair and not the other. */
+        has_arw = (s->listed_arw || ((s->present_arw[index >> 3] >> (index & 7u)) & 1u))
                   ? probe_file(s, index, WS_EXT_ARW, &arw_size, &arw_mtime) : 0;
         has_jpg = has_arw ? 0 : probe_file(s, index, WS_EXT_JPG, &jpg_size, &jpg_mtime);
     } else {

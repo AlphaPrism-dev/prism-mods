@@ -204,7 +204,8 @@ typedef struct ws_server {
     uint8_t     window_added;        /* 1 when the current window saw an existing photo
                                       * (queued, or already delivered) */
     uint8_t     floor_set;           /* 1 once sweep_floor holds this ON's floor */
-    uint8_t     pad2[1];
+    uint8_t     listed_arw;          /* 1 when the folder listing named a .ARW: a stem it
+                                      * saw with a .JPG alone is then looked up as .ARW too */
     uint32_t    boot_id;
     char        fw[24];              /* firmware/kernel identity string */
     /* The camera this package was built for, set by the adapter (empty on
