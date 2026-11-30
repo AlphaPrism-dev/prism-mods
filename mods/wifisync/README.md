@@ -101,6 +101,25 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 | `/ack/<seq>` | POST | Body `{"size":N,"crc32":"hex"}`; verifies and acknowledges that one file; the watermark `ack` in the answer moves over the run of acknowledged files from the bottom; idempotent. The size on the card is read again first: a file that changed since it was served (still being written) answers `409` `file_changed`, and the next `/file` sends the whole photo |
 | `/preview/<seq>` | GET | Embedded JPEG of a queued `.ARW` (`image/jpeg`, exact `Content-Length`, `X-Preview-Offset`); `404` for a `.JPG`, an unknown seq or no preview; `422` with an error code for a malformed file; read-only, the queue is not touched |
 
+### Transfer timing
+
+Summed over every `/file` stream since ON, aborted ones included, so a slow
+transfer can be split into card reads and network sends:
+
+| Field | Meaning |
+| --- | --- |
+| `xfer_kib` | body bytes sent by `/file`, in KiB |
+| `xfer_read_ms` | time in `Fsys_Read` while streaming (card read rate: `xfer_kib / xfer_read_ms`) |
+| `xfer_crc_ms` | time computing CRC-32 while streaming |
+| `xfer_send_ms` | time in `send`; it grows when the socket buffer is full, i.e. when the network is slower than the card |
+| `xfer_reads`, `xfer_read_max_ms` | `Fsys_Read` calls while streaming (cost per call: `xfer_read_ms / xfer_reads`) and the slowest one |
+| `xfer_skip_ms` | reading the prefix a `Range` skips (Fsys has no qualified seek) |
+| `xfer_precrc_ms` | the whole-file CRC pass a `Range` needs when the CRC is not known yet |
+| `tcp_sndbuf` | `SO_SNDBUF` the kernel granted on the last connection (the mod asks for 512 KiB) |
+
+The RAM log (`/log`) keeps the same split per file (`serve_read_ms`,
+`serve_crc_ms`, `serve_send_ms`, `serve_ms`) for the last few files.
+
 The PC client resumes with `Range: bytes=<.part size>-`, verifies size + CRC-32,
 renames atomically and only then POSTs the ack.
 
