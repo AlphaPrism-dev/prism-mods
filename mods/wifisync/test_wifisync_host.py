@@ -239,6 +239,14 @@ def main() -> int:
         # first showed the ARW can still carry the JPG fetched one page earlier.
         names_now = {f["name"] for f in client.manifest_all(0)["files"]}
         check("late_arw_supersedes_jpg", late_jpg not in names_now, repr(sorted(names_now)))
+        # The superseded .JPG still counts in queue_len; the progress fields
+        # match what the manifest lists.
+        files_now = client.manifest_all(0)["files"]
+        st = client.status()
+        check("status_queue_ready_matches_manifest",
+              st["queue_ready"] == len(files_now) and st["queue_len"] > st["queue_ready"], repr(st))
+        check("status_bytes_pending_matches_manifest",
+              st["bytes_pending"] == sum(f["size"] for f in files_now), repr(st))
 
         # --- 15-photo mixed burst ---------------------------------------
         st = client.status()
