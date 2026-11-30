@@ -1371,6 +1371,7 @@ static uint32_t exit_code_of(int status) {
 uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint32_t step_ms,
                          int *wait_err) {
     uint32_t waited = 0, i, rc;
+    uint32_t t0 = ops->now_ms ? ops->now_ms(ops->ctx) : 0u;
     int status = 0, r, gone = 0;
     if (wait_err) *wait_err = 0;
     if (!step_ms) step_ms = 20u;
@@ -1384,7 +1385,7 @@ uint32_t ws_wait_bounded(const ws_child_ops *ops, int pid, uint32_t cap_ms, uint
             }
         }
         if (gone && ops->read_rc && ops->read_rc(ops->ctx, &rc)) return rc & 0xFFu;
-        if (waited >= cap_ms) break;
+        if ((ops->now_ms ? (uint32_t)(ops->now_ms(ops->ctx) - t0) : waited) >= cap_ms) break;
         ops->sleep_ms(ops->ctx, step_ms);
         waited += step_ms;
     }

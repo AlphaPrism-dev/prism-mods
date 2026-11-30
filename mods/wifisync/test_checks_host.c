@@ -106,6 +106,7 @@ static int real_process_checks(void) {
     ops.poll_exit = real_poll;
     ops.kill_group = real_kill;
     ops.sleep_ms = real_sleep;
+    ops.now_ms = 0;
 
     /* 1. The race: the handler reaps the script, wait4 gets ECHILD. Without
      * the result file the code is lost (what broke ON in the emulator). */
