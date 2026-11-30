@@ -2633,9 +2633,9 @@ __attribute__((used)) void ws_on(int on) {
     }
     {
         /* The suspend hook needs an im.elf one of its hook profiles matches
-         * (camera_profiles/, docs/WIFISYNC_PORTING.md; 8.2.5.7's and the
-         * ILCE-6400A's, no 8.2.6.0 one yet). With another im.elf this ON runs
-         * without it: a camera sleep is then seen at wake (the sleep clock
+         * (camera_profiles/, docs/WIFISYNC_PORTING.md; the three profiles
+         * have one). With another im.elf this ON runs without it:
+         * a camera sleep is then seen at wake (the sleep clock
          * ran ahead, or the kernel log shows SDIO failures) and handled as
          * a dead chip: our daemons get SIGKILL by pidfile, no ioctl, no
          * unload, restart_needed, Wi-Fi off until the camera restarts.

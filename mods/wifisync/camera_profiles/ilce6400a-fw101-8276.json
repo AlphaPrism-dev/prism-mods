@@ -176,7 +176,7 @@
   },
   "method": [
     "files: libmpr.so and libInfraFsys.so, size, SHA-256 and 32-bit FNV-1a of the first 4096 bytes, the fingerprint the mod reads from /usr/lib at ON. The first profile with both fingerprints is used; with none, ON is refused.",
-    "sites, WiFiSync.CON_PUT: MprMonCtrl::ConPutWriteStill, the exported .dynsym symbol, else the 12 replayed bytes as a pattern with byte 10 (the ldr offset) wild, unique match only. patch: its 12 bytes, which must be the ones the trampoline replays; literal_word: the raw file word its 'ldr r1, [pc, #imm]' reads, which the trampoline loads in its place.",
+    "sites, WiFiSync.CON_PUT: MprMonCtrl::ConPutWriteStill, the exported .dynsym symbol, else the 12 replayed bytes as a pattern with byte 10 (the ldr offset) wild, unique match only. patch: its 12 bytes, which must be the ones the trampoline replays; literal_word: the raw file word its 'ldr r1, [pc, #imm]' reads, for the offline checks; the trampoline reads that word from the running library, through its address.",
     "sites, WiFiSync.FSYS_*: Fsys_Open, Fsys_Read, Fsys_Close, Fsys_Stat, Fsys_FindFirst, Fsys_FindNext, exported .dynsym symbols, else their identity bytes as a pattern, unique match only. identity: the bytes the mod hashes at each entry before calling it.",
     "Site values are offsets from the library's load base (first PT_LOAD at 0), without the Thumb bit. The profile holds sizes, offsets, one pointer-sized literal and hashes, never code bytes. Field names follow tools/fw_profiles where both describe the same thing.",
     "Every occurrence of the bytes 'power/state' in the file is listed; the candidates are the NUL-terminated '/sys/power/state' strings inside a loaded segment.",

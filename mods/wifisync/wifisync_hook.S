@@ -11,23 +11,25 @@
  *   +4  mov    r5, r1
  *   +6  add    r7, sp, #0
  *   +8  mov    r4, r0
- *   +a  ldr    r1, [pc, #0x100]  (the word at +0x10C: each profile's literal_word)
+ *   +a  ldr    r1, [pc, #0x100]  (the word at +0x10C)
  *   +c  mov    r8, r5            <- resume here (+0x0C)
  *
  * Each trampoline saves the caller-saved registers, calls ws_hook_note()
  * (O(1) capture counter + timestamp), replays the overwritten prologue
- * (+0..+b) including the PC-relative literal load, and resumes at +0x0C.
+ * (+0..+b) and resumes at +0x0C.
  *
- * The resume literal holds the reference-layout address with the Thumb bit;
- * Mod Loader v2's RLC1 table shifts it by (runtime libmpr base - reference),
- * which is right on every body: the loader finds libmpr.so by name.
+ * The PC-relative load is replayed as a load through the word's address:
+ * r1 gets the word at +0x10C as the running libmpr.so holds it. In the three
+ * libmpr.so files (DT_TEXTREL) that word carries R_ARM_RELATIVE: the dynamic
+ * linker added the load base to it, and it points at a log string that the
+ * callee reads when the MprMonCtrl byte at [this+8] is non-zero. The
+ * single-build packages and the first multi-profile one passed the raw file
+ * word (each profile's literal_word) instead, a wrong pointer in that case.
  *
- * The literal word is the raw file word. In the 8.2.5.7 and ILCE-6400A
- * libmpr.so (DT_TEXTREL) that word carries R_ARM_RELATIVE, so the original
- * instruction loads it plus the libmpr load base, while this trampoline
- * passes the raw value, as the single-target builds did; the 8.2.6.0 file was
- * not checked. The 8.2.5.7 callee reads it as a string when the MprMonCtrl
- * byte at [this+8] is non-zero.
+ * Both words of a trampoline hold reference-layout addresses (the resume
+ * address with the Thumb bit); Mod Loader v2's RLC1 table shifts them by
+ * (runtime libmpr base - reference), which is right on every body: the
+ * loader finds libmpr.so by name.
  *
  * The trampolines and their table come from wifisync_camera_profiles.h
  * (generated from camera_profiles/<id>.json); ws_capture_hooks lists their
@@ -39,7 +41,7 @@
 
 #include "wifisync_camera_profiles.h"
 
-.macro WS_CAPTURE_TRAMPOLINE idx, lit, resume
+.macro WS_CAPTURE_TRAMPOLINE idx, litaddr, resume
 .balign 4
 .global ws_capture_hook_\idx
 .hidden ws_capture_hook_\idx
@@ -53,9 +55,10 @@ ws_capture_hook_\idx:
     add     r7, sp, #0
     mov     r4, r0
     ldr     r1, 1f
+    ldr     r1, [r1]
     ldr.w   pc, 2f
 .balign 4
-1:  .word   \lit
+1:  .word   \litaddr
 2:  .word   \resume
 .endm
 

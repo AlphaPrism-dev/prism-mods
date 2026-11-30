@@ -113,20 +113,22 @@ if [ $((CODE + BSS_ALIGNED)) -gt $((1024 * 1024)) ]; then
 fi
 
 # No hook record: the mod writes the capture hook itself, at the chosen
-# profile's ConPutWriteStill. The only relocated words are the trampolines'
-# resume addresses, one per profile, all in libmpr.so.
+# profile's ConPutWriteStill. The only relocated words are the two of each
+# trampoline (the address of ConPutWriteStill's literal word and the resume
+# address), all in libmpr.so.
 python3 - "$OUT/pack.json" <<'PY'
 import json, sys
 sys.path.insert(0, ".")
-from tools.research.wifisync_camera_header import load_profiles, mpr_reference, resume_word
+from tools.research.wifisync_camera_header import load_profiles, mpr_reference, trampoline_words
 pack = json.load(open(sys.argv[1]))
 lo, _, _ = mpr_reference()
-want = sorted(resume_word(v, lo) for v in load_profiles())
+profiles = load_profiles()
+want = sorted(w for v in profiles for w in trampoline_words(v, lo))
 got = sorted(int(w["value"], 16) for w in pack.get("reloc_words", []))
 libs = {w["lib"] for w in pack.get("reloc_words", [])}
 if pack.get("hooks") != 0 or got != want or libs != {"libmpr.so"}:
     sys.exit(f"unexpected packaging: hooks={pack.get('hooks')} reloc={pack.get('reloc_words')} want {[hex(w) for w in want]}")
-print(f"profiles={len(want)} reloc_words={len(got)} (libmpr.so resume words)")
+print(f"profiles={len(profiles)} reloc_words={len(got)} (libmpr.so: a literal address and a resume word each)")
 PY
 
 sha256sum "$OUT/WiFiSync.mod" > "$OUT/WiFiSync.mod.sha256"

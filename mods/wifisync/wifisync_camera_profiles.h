@@ -10,14 +10,15 @@
 #define WIFISYNC_CAMERA_PROFILES_H
 
 #ifdef __ASSEMBLER__
-/* One capture trampoline per profile, in table order (wifisync_hook.S): the raw file word
- * that ConPutWriteStill's "ldr r1, [pc, #0x100]" reads, and where to resume: libmpr.so's
- * base in tools/native_camera/mlv2/reference_layout_ilce6400.txt (0x07144000) + offset + 0x0C, Thumb bit
- * set. pack_mod_v2 lists each resume word for relocation by the live libmpr.so base. */
+/* One capture trampoline per profile, in table order (wifisync_hook.S): the address of the
+ * word that ConPutWriteStill's "ldr r1, [pc, #0x100]" reads (offset + 0x10C), and where to
+ * resume (offset + 0x0C, Thumb bit set), both from libmpr.so's base in
+ * tools/native_camera/mlv2/reference_layout_ilce6400.txt (0x07144000). pack_mod_v2 lists
+ * both words for relocation by the live libmpr.so base. */
 #define WS_CAPTURE_TRAMPOLINES \
-    WS_CAPTURE_TRAMPOLINE 0, 0x00b2d17c, 0x079bd1b1 ; \
-    WS_CAPTURE_TRAMPOLINE 1, 0x00b1b624, 0x079add31 ; \
-    WS_CAPTURE_TRAMPOLINE 2, 0x00b1b8cc, 0x079adf25
+    WS_CAPTURE_TRAMPOLINE 0, 0x079bd2b0, 0x079bd1b1 ; \
+    WS_CAPTURE_TRAMPOLINE 1, 0x079ade30, 0x079add31 ; \
+    WS_CAPTURE_TRAMPOLINE 2, 0x079ae024, 0x079adf25
 /* Offsets of the trampolines from ws_capture_hooks, in table order. */
 #define WS_CAPTURE_OFFSETS \
     .word ws_capture_hook_0 - ws_capture_hooks ; \
