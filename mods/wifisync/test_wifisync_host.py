@@ -306,6 +306,11 @@ def main() -> int:
         check("manifest_empty_after_ack", m["files"] == [], repr(m["files"]))
         st = client.status()
         check("status_queue_drained", st["queue_len"] == 0 and st["ack"] == st["queue_head"])
+        # Transfer timing: the streams above are counted, the socket buffer is read back.
+        check("status_transfer_timing", st["xfer_kib"] > 0 and st["xfer_reads"] > 0 and
+              st["tcp_sndbuf"] > 0 and all(isinstance(st[k], int) for k in (
+                  "xfer_read_ms", "xfer_crc_ms", "xfer_send_ms", "xfer_read_max_ms",
+                  "xfer_skip_ms", "xfer_precrc_ms")), repr(st))
 
         # --- repeated scan adds nothing ---------------------------------
         time.sleep(2.0)

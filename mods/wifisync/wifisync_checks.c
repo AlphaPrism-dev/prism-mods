@@ -53,6 +53,7 @@ typedef struct fake_fs {
     uint32_t  power_calls;
     uint32_t  last_power;
     uint32_t  log_lines;
+    uint32_t  read_cost_ms;          /* clock advance per fs_read call (transfer timing) */
 } fake_fs;
 
 static fake_fs g_fs;
@@ -166,6 +167,7 @@ static int fs_read(void *ctx, void *handle, void *buf, uint32_t len) {
     uint32_t i;
     (void)ctx;
     if (!f) return -1;
+    g_fs.now += g_fs.read_cost_ms;
     if (g_read_fail_at && f->pos >= g_read_fail_at) return -1;
     if (g_read_eof_at && f->pos >= g_read_eof_at) return 0;
     if (g_read_eof_at && len > g_read_eof_at - f->pos) len = g_read_eof_at - f->pos;
@@ -1307,6 +1309,10 @@ static void run_status_widest_checks(void) {
     /* per-file acks: 24 records acked above the watermark (acked_ahead 2
      * digits; queue_ready stays at 4 digits with the 1000 still pending) */
     for (i = 1; i <= 24u; i++) g_srv.q.slot[(g_srv.q.ack + i - 1u) % WS_QUEUE_CAP].done = 1;
+    /* transfer timing counters */
+    g_srv.xfer_bytes = (uint64_t)0xFFFFFFFFu << 10;  /* xfer_kib 4294967295 */
+    g_srv.xfer_read_ms = g_srv.xfer_crc_ms = g_srv.xfer_send_ms = g_srv.xfer_reads = 0xFFFFFFFFu;
+    g_srv.xfer_read_max_ms = g_srv.xfer_skip_ms = g_srv.xfer_precrc_ms = g_srv.tcp_sndbuf = 0xFFFFFFFFu;
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
     k = conn_ops(&g_conn);
     body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;
@@ -1650,6 +1656,54 @@ static void run_per_file_ack_checks(void) {
     g_range_lo = g_range_hi = 0;
 }
 
+/* Transfer timing in /status: every fs.read of a /file stream costs 3 ms on
+ * the fake clock; the 4 KiB io buffer makes 49 reads for 200,000 bytes. */
+static void run_timing_checks(void) {
+    ws_conn k;
+    reset_all();
+    fake_put(1, WS_EXT_ARW, 200000);
+    ws_scan(&g_srv);
+    g_fs.read_cost_ms = 3;
+    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("timing_full_file", g_srv.xfer_bytes == 200000u && g_srv.xfer_reads == 49u &&
+                            g_srv.xfer_read_ms == 147u && g_srv.xfer_read_max_ms == 3u &&
+                            g_srv.xfer_skip_ms == 0u && g_srv.xfer_precrc_ms == 0u);
+    /* A Range with the CRC unknown: one whole-file CRC pass first (49 reads),
+     * then the skipped prefix (25 reads), then the 100,000 bytes sent. */
+    g_srv.q.slot[0].crc_state = WS_CRC_PENDING;
+    conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\nRange: bytes=100000-\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("timing_range_costs", g_srv.xfer_precrc_ms == 147u && g_srv.xfer_skip_ms == 75u &&
+                              g_srv.xfer_bytes == 300000u && g_srv.xfer_reads == 49u + 25u);
+    g_srv.tcp_sndbuf = 1048576u;
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("timing_status_fields", contains(g_conn.resp, "\"xfer_kib\":292,") &&
+                                contains(g_conn.resp, "\"xfer_read_ms\":222,") &&
+                                contains(g_conn.resp, "\"xfer_reads\":74,") &&
+                                contains(g_conn.resp, "\"xfer_skip_ms\":75,") &&
+                                contains(g_conn.resp, "\"xfer_precrc_ms\":147,") &&
+                                contains(g_conn.resp, "\"tcp_sndbuf\":1048576}"));
+    /* Widest values still fit the status buffer. */
+    g_srv.xfer_bytes = 0xFFFFFFFFFFFFFFFFull;
+    g_srv.xfer_read_ms = g_srv.xfer_crc_ms = g_srv.xfer_send_ms = 0xFFFFFFFFu;
+    g_srv.xfer_reads = g_srv.xfer_read_max_ms = g_srv.xfer_skip_ms = 0xFFFFFFFFu;
+    g_srv.xfer_precrc_ms = g_srv.tcp_sndbuf = g_srv.errors = g_srv.files_served = 0xFFFFFFFFu;
+    g_srv.capture_count = g_srv.next_index = g_srv.scan_end = g_srv.present_hi = 0xFFFFFFFFu;
+    g_srv.cfg.first_index = 0xFFFFFFFFu;
+    { uint32_t i; for (i = 0; i + 1u < sizeof(g_srv.cfg.dcim_dir); i++) g_srv.cfg.dcim_dir[i] = 'D'; }
+    { uint32_t i; for (i = 0; i + 1u < sizeof(g_srv.fw); i++) g_srv.fw[i] = 'F'; }
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("timing_status_widest_fits", ws_http_serve(&g_srv, &k) == 0 &&
+                                     contains(g_conn.resp, "\"tcp_sndbuf\":4294967295}"));
+    g_fs.read_cost_ms = 0;
+}
+
 int ws_run_checks(void);
 
 int ws_run_checks(void) {
@@ -1864,6 +1918,7 @@ int ws_run_checks(void) {
     run_preview_http_checks();
     run_preview_io_checks();
     run_per_file_ack_checks();
+    run_timing_checks();
     run_folder_plan_checks();
     run_cfg_checks();
     run_status_progress_checks();
