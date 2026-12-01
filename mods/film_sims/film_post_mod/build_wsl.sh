@@ -14,6 +14,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 TARGET="ilce_6400"
 OUT_DIR_ARG=""
+FOLLOW_FILMSIM=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -25,8 +26,12 @@ while [[ $# -gt 0 ]]; do
             TARGET="${1#--target=}"
             shift
             ;;
+        --follow-filmsim)
+            FOLLOW_FILMSIM=1
+            shift
+            ;;
         -h|--help)
-            echo "Usage: $0 [out_dir] [--target ilce_6400|ilce_6400a|ilce_6400_8257|ilce_6400_8257_qemu]"
+            echo "Usage: $0 [out_dir] [--target ilce_6400|ilce_6400a|ilce_6400_8257|ilce_6400_8257_qemu] [--follow-filmsim]"
             exit 0
             ;;
         *)
@@ -136,6 +141,13 @@ CFLAGS=(
 
 if [[ -n "$TARGET_CFLAGS" ]]; then
     CFLAGS+=("$TARGET_CFLAGS")
+fi
+
+if [[ "$FOLLOW_FILMSIM" -eq 1 ]]; then
+    # Qualification build only: the Live Picker payload has no per-recipe cfg yet, so Follow has to
+    # be asked for explicitly (see film_post_mod.c). Never overwrite the tracked artifact.
+    CFLAGS+=(-DFP_FOLLOW_FILMSIM=1 -DFP_FOLLOW_ACK_STOCK_PRODUCER=1)
+    FINAL_COPY="$OUT_DIR/FilmPost_follow.mod"
 fi
 
 echo "[2/5] Compiling Thumb-2 objects..."

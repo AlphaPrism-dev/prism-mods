@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""End-to-end ARM Thumb-2 Unicorn verification for FilmPost.mod (SMOD v2 + SMNU + RLC1)."""
+"""End-to-end ARM Thumb-2 Unicorn verification for FilmPost.mod (SMOD v2 + SMNU + RLC1).
+
+The M4 recipe-IPC consumer has two builds: Manual (the shipped default, never opens the state
+file) and Follow FilmSim (a qualification build, `build_macos.sh --follow-filmsim`, which consumes
+a valid `/tmp_bt/mods/fuji_recipe_state.bin` record and fails closed to Manual otherwise).
+`run_suite` detects the compiled mode from the `fp_mode` log line, and `TestConsumerModeUnicorn`
+covers the Manual/Follow x valid/stale matrix on both builds.
+"""
 from __future__ import annotations
 
 import argparse
@@ -7,8 +14,11 @@ import hashlib
 import io
 import math
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import unittest
 
 from PIL import Image, ImageCms
@@ -107,6 +117,9 @@ STACK_BASE = 0x40000000
 STACK_SIZE = 0x00040000
 ASLR_SLIDE = 0x01234000
 ORIG_RET_SENTINEL = 0x12345678
+BUILD_SCRIPT = Path(__file__).resolve().parent / "build_macos.sh"
+FOLLOW_MODE = "follow"
+MANUAL_MODE = "manual"
 
 
 def parse_mod_sections(raw: bytes) -> dict:
@@ -262,6 +275,7 @@ class ModHarness:
         self.maps_eof = False
         self.frs_blob = None  # M4: valid 32-byte fuji_recipe_state.bin, or None
         self.frs_pos = 0
+        self.fr_opens = 0  # M4: how often the consumer opened the state file (Manual must be 0)
         self.orig_calls: list[dict[str, int]] = []
 
         self.uc.hook_add(UC_HOOK_INTR, self._on_intr)
@@ -336,6 +350,8 @@ class ModHarness:
         elif nr == 5:  # open
             path_ptr = uc.reg_read(UC_ARM_REG_R0)
             path_raw = bytes(uc.mem_read(path_ptr, 64)).split(b"\x00", 1)[0]
+            if b"fuji_recipe_state.bin" in path_raw:
+                self.fr_opens += 1
             if b"/proc/self/maps" in path_raw:
                 self.maps_eof = False
                 uc.reg_write(UC_ARM_REG_R0, 4)
@@ -539,17 +555,36 @@ def run_suite(build_dir: Path, target: str) -> None:
     # so the halation/grain pixel checks below stay meaningful.
     h.set_cfg(0, 0, 0, 0)
 
-    # M4 Follow FilmSim IPC: a valid state record switches cfg[2] to the Fuji five-mode table
-    # (here Weak Small) and logs frs_follow; a corrupt record fails closed to the manual SMNU bytes.
+    # M4 recipe IPC consumer (Fix 1): Manual is the shipped default and never opens the state file,
+    # so a valid record cannot override the SMNU bytes; the Follow qualification build consumes the
+    # record's cfg (cfg[2] = Fuji Weak Small) and logs frs_follow. Both builds must fail closed on a
+    # corrupt record.
+    mode = "follow" if any("fp_mode follow" in line for line in h.logs) else MANUAL_MODE
     h.frs_blob = frs_record(3, (4, 0, 1, 0))  # Halation Off, 100%, Weak Small, High
     jpg_follow = encode_test_jpeg(src_im, subsampling=1, quality=95)
     still_addr, buf_addr = setup_still_info(h.uc, 0x50000000, jpg_follow, thumb_jpg=thumb_jpg,
                                             slot_off=0x90)
+    opens_before = h.fr_opens
     assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
     assert not h.active_mmaps
     _, follow_sz = struct.unpack("<2I", h.uc.mem_read(still_addr + 0x08 + 0x90, 8))
     assert follow_sz <= len(jpg_follow)
-    assert any("frs_follow 00000003 cfg=04000100" in line for line in h.logs), h.logs
+    follow_stats = region_stats(
+        Image.open(io.BytesIO(bytes(h.uc.mem_read(buf_addr, follow_sz)))).convert("RGB"))
+    base_stats_ipc = region_stats(Image.open(io.BytesIO(jpg_follow)).convert("RGB"))
+    if mode == "follow":
+        assert any("frs_follow 00000003 cfg=04000100" in line for line in h.logs), h.logs
+        assert h.fr_opens > opens_before, "Follow must read the record"
+        # The record says Halation Off, so the manual 35mm halo must NOT appear.
+        assert follow_stats["halo_r"] <= follow_stats["halo_b"] + 1.0, follow_stats
+        assert abs(follow_stats["halo_r"] - base_stats_ipc["halo_r"]) < 5.0, follow_stats
+        assert follow_stats["mid_std"] > 1.0, "Fuji Weak Small grain expected"
+    else:
+        assert not any("frs_follow" in line for line in h.logs), h.logs
+        assert h.fr_opens == opens_before == 0, "Manual must never open the state file"
+        # The manual SMNU cfg (35mm halation) stays in force despite the valid record.
+        assert follow_stats["halo_r"] > base_stats_ipc["halo_r"] + 3.0, follow_stats
+        assert follow_stats["halo_r"] > follow_stats["halo_b"] + 3.0, follow_stats
     follow_logs = len([line for line in h.logs if "frs_follow" in line])
     h.frs_blob = b"\x00" * 32  # invalid magic/checksum -> manual cfg, no frs_follow
     still_addr, buf_addr = setup_still_info(h.uc, 0x50000000, jpg_follow, thumb_jpg=thumb_jpg,
@@ -735,6 +770,93 @@ def main() -> int:
     args = ap.parse_args()
     run_suite(args.build_dir, args.target)
     return 0
+
+
+def build_filmpost(out_dir: Path, *, follow: bool) -> Path:
+    """Build FilmPost for the retail 8.2.5.7 body into out_dir; return the mod path."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = ["bash", str(BUILD_SCRIPT), str(out_dir), "--target", "ilce_6400_8257"]
+    if follow:
+        cmd.append("--follow-filmsim")
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    mods = sorted(out_dir.glob("FilmPost*.mod"))
+    if len(mods) != 1:
+        raise AssertionError(f"expected one packed mod in {out_dir}, found {mods}")
+    shutil.copy(mods[0], out_dir / "FilmPost.mod")
+    return out_dir / "FilmPost.mod"
+
+
+class TestConsumerModeUnicorn(unittest.TestCase):
+    """M4 Fix 1: Manual is the shipped default and ignores the record entirely; the Follow
+    qualification build consumes a valid record and fails closed to Manual on a stale one."""
+
+    MANUAL_CFG = (0, 0, 0, 0)   # 35mm halation + 35mm ISO 250 grain
+    RECORD = (4, 0, 1, 0)       # Halation Off, 100%, Fuji Weak Small grain, quality High
+    STALE = b"\x00" * 32        # valid length, unknown magic/checksum -> fail closed
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("unicorn is not installed")
+        for tool in ("/opt/homebrew/opt/llvm@22/bin/clang", "/opt/homebrew/opt/lld@22/bin/ld.lld"):
+            if not Path(tool).is_file():
+                raise unittest.SkipTest(f"{tool} missing (brew install llvm@22 lld@22)")
+        cls.tmp = Path(tempfile.mkdtemp(prefix="filmpost-mode-"))
+        cls.manual_mod = build_filmpost(cls.tmp / "manual", follow=False)
+        cls.follow_mod = build_filmpost(cls.tmp / "follow", follow=True)
+        cls.src_im = make_test_image(160, 160)
+        cls.thumb_jpg = encode_test_jpeg(cls.src_im.resize((64, 64)), subsampling=1, quality=85)
+
+    def capture(self, mod_path: Path, blob):
+        """One WriteStill capture with the given state-file content; returns (harness, stats)."""
+        h = ModHarness(mod_path, TARGETS["ilce_6400_8257"])
+        h.call_thumb(h.parsed["on_off"], 1)
+        h.set_cfg(*self.MANUAL_CFG)
+        h.frs_blob = blob
+        jpg = encode_test_jpeg(self.src_im, subsampling=1, quality=95)
+        still_addr, buf_addr = setup_still_info(
+            h.uc, 0x50000000, jpg, thumb_jpg=self.thumb_jpg, slot_off=0x90)
+        self.assertEqual(h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3), ORIG_RET_SENTINEL)
+        self.assertFalse(h.active_mmaps)
+        _, size = struct.unpack("<2I", h.uc.mem_read(still_addr + 0x08 + 0x90, 8))
+        out = bytes(h.uc.mem_read(buf_addr, size))
+        return h, region_stats(Image.open(io.BytesIO(out)).convert("RGB"))
+
+    def test_manual_is_the_shipped_default(self):
+        h, _stats = self.capture(self.manual_mod, None)
+        self.assertIn("fp_mode manual", "".join(h.logs))
+
+    def test_manual_keeps_the_manual_config_with_a_valid_record(self):
+        h, stats = self.capture(self.manual_mod, frs_record(3, self.RECORD))
+        self.assertEqual(h.fr_opens, 0, "Manual must never open the state file")
+        self.assertNotIn("frs_follow", "".join(h.logs))
+        # The record asks for Halation Off; Manual still applies the SMNU 35mm halo.
+        self.assertGreater(stats["halo_r"], stats["halo_b"] + 3.0, stats)
+
+    def test_manual_keeps_the_manual_config_with_a_stale_record(self):
+        for blob in (self.STALE, b"\x00" * 12):
+            with self.subTest(length=len(blob)):
+                h, stats = self.capture(self.manual_mod, blob)
+                self.assertEqual(h.fr_opens, 0)
+                self.assertNotIn("frs_follow", "".join(h.logs))
+                self.assertGreater(stats["halo_r"], stats["halo_b"] + 3.0, stats)
+
+    def test_follow_consumes_a_valid_record(self):
+        h, stats = self.capture(self.follow_mod, frs_record(3, self.RECORD))
+        self.assertIn("fp_mode follow", "".join(h.logs))
+        self.assertIn("frs_follow 00000003 cfg=04000100", "".join(h.logs))
+        self.assertGreaterEqual(h.fr_opens, 1)
+        self.assertLessEqual(stats["halo_r"], stats["halo_b"] + 1.0,
+                            "the record's Halation Off must win over the manual cfg")
+        self.assertGreater(stats["mid_std"], 1.0, "Fuji Weak Small grain expected")
+
+    def test_follow_falls_back_to_manual_on_a_stale_record(self):
+        h, stats = self.capture(self.follow_mod, self.STALE)
+        self.assertNotIn("frs_follow", "".join(h.logs))
+        self.assertGreater(stats["halo_r"], stats["halo_b"] + 3.0,
+                           "a stale record must keep the SMNU halation")
 
 
 class TestUpdaterLibmprPrologues(unittest.TestCase):

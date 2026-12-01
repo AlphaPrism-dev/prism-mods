@@ -392,18 +392,32 @@ static void verify_cc_write(uint16_t want) {
     }
 }
 
-/* IPC producer (M4): publish the selected slot to /tmp_bt/mods/fuji_recipe_state.bin with the
- * atomic write+rename contract in fuji_recipe_state.h. Failure is silent and fail-closed: the
- * preset still applies in ISP RAM, and FilmPost keeps its manual SMNU configuration. The record's
- * `film_post_cfg` is the shipped Fuji default (Halation Off, grain Off, quality High); per-recipe
- * grain/halation values are the open FujiRecipeOverlay ->
- * picker-payload item, so nothing is guessed here. */
+/* IPC producer (M4): DISABLED until the packed look carries per-recipe grain/halation config.
+ *
+ * The LVL1 payload (`film_sim_live_payload.h`, `struct live_payload`) has no `film_post_cfg` field,
+ * so the only record this producer could write is the shipped default {4,0,0,0}. Publishing that
+ * would claim a per-recipe configuration the packer cannot express and would make the four non-Off
+ * Fuji grain modes reachable only through a fake record, so apply_preset publishes nothing.
+ *
+ * Feature claim (narrowed, M4 review): the five-mode grain table and the atomic publish/validate
+ * contract are host-verifiable end to end in Unicorn, but integrated reachability awaits a
+ * per-recipe producer config. Re-enable in one change: add the payload field, fill
+ * `LP->film_post_cfg[slot]` from the selected recipe in `bionz-preset`'s packer, then set this to 1.
+ *
+ * Failure stays silent and fail-closed: the preset still applies in ISP RAM and FilmPost keeps its
+ * manual SMNU configuration (its consumer defaults to Manual, `film_post_mod.c`). */
+#define LIVE_PUBLISH_FILM_POST_CFG 0
+
 static void publish_state(uint32_t slot) {
+#if LIVE_PUBLISH_FILM_POST_CFG
     uint8_t cfg[4];
     frs_default_cfg(cfg);
     if (frs_publish(FRS_DEFAULT_PATH, slot, cfg) == 0) {
         log_line("frs_pub", slot);
     }
+#else
+    (void)slot;
+#endif
 }
 
 static void write_refadr(int fd, int on, const volatile uint8_t *lut, uint16_t cc_off) {
@@ -436,8 +450,10 @@ static void apply_preset(uint32_t idx) {
     uint16_t cc_off = s->cc_stock_valid ? s->cc_stock : 0xffffu;
     uint16_t cc_want = cc_off;
     update_status(LIVE_STATE, idx);
-    /* M4: the selection is published even if a later /dev/mem write fails, because the recipe
-     * choice itself is valid and FilmPost must follow it (fail-closed writes only drop tables). */
+    /* M4: the selection hand-off is a no-op until the payload carries a per-recipe film_post_cfg
+     * (see publish_state); it stays on this path so the producer is re-enabled in one place. The
+     * preset itself is applied below even if a later /dev/mem write fails, because the recipe
+     * choice is valid and fail-closed writes only drop tables. */
     publish_state(idx);
     int fd = (int)sc3(5, (long)"/dev/mem", 0x101002, 0);
     if (fd < 0) return;

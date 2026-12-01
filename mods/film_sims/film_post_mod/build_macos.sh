@@ -21,13 +21,19 @@ cd "$REPO_ROOT"
 TARGET="ilce_6400_8257"
 OUT_DIR_ARG=""
 AUTO_ON=0
+FOLLOW_FILMSIM=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --target) TARGET="${2:?missing value for --target}"; shift 2 ;;
         --target=*) TARGET="${1#--target=}"; shift ;;
         --auto-on) AUTO_ON=1; shift ;;
+        --follow-filmsim) FOLLOW_FILMSIM=1; shift ;;
         -h|--help)
-            echo "Usage: $0 [out_dir] [--target ilce_6400_8257|ilce_6400_8257_qemu] [--auto-on]"
+            echo "Usage: $0 [out_dir] [--target ilce_6400_8257|ilce_6400_8257_qemu] [--auto-on] [--follow-filmsim]"
+            echo ""
+            echo "  --follow-filmsim  QUALIFICATION/TEST VARIANT: compile the consumer in"
+            echo "                    Follow FilmSim mode (-DFP_FOLLOW_FILMSIM=1 plus the explicit"
+            echo "                    stock-producer acknowledgement). The default build is Manual."
             exit 0 ;;
         -*) echo "Unknown option: $1" >&2; exit 2 ;;
         *)
@@ -56,6 +62,14 @@ case "$TARGET" in
         exit 2 ;;
 esac
 RELOC_LAYOUT="$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce6400.txt"
+
+if [[ "$FOLLOW_FILMSIM" -eq 1 ]]; then
+    # Follow FilmSim is a qualification build until the picker payload carries a per-recipe cfg;
+    # the acknowledgement define is what keeps a production build from following the shipped
+    # default {4,0,0,0} record silently (see film_post_mod.c).
+    TARGET_CFLAGS+=(-DFP_FOLLOW_FILMSIM=1 -DFP_FOLLOW_ACK_STOCK_PRODUCER=1)
+    MOD_NAME="${MOD_NAME}_follow"
+fi
 
 if [[ -n "$OUT_DIR_ARG" ]]; then
     if [[ "$OUT_DIR_ARG" = /* ]]; then OUT="$OUT_DIR_ARG"; else OUT="$REPO_ROOT/$OUT_DIR_ARG"; fi

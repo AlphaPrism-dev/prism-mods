@@ -14,12 +14,26 @@
  *   cfg[2] Film Grain   : 0=35mm ISO 250, 1=35mm ISO 500, 2=16mm ISO 250, 3=8mm ISO 500, 4=Off
  *   cfg[3] JPEG Quality : 0=High (92), 1=Very High (96), 2=Medium (85)
  *
- * M4 Follow FilmSim (fuji_recipe_state.h): when the Live Picker has published a valid 32-byte
- * `/tmp_bt/mods/fuji_recipe_state.bin`, its `film_post_cfg[4]` replaces the SMNU bytes and
- * cfg[2] is read as Fujifilm's five grain modes (0=Off, 1=Weak Small, 2=Weak Large,
- * 3=Strong Small, 4=Strong Large) indexing `fuji_grain[4]`. Halation keeps the same enum, so
- * the shipped record's cfg[0]=4 is the explicit `Halation = Off` default. An absent or invalid
- * record falls back to the manual SMNU path above (fail closed).
+ * M4 recipe IPC (fuji_recipe_state.h): the Live Picker publishes a 32-byte
+ * `/tmp_bt/mods/fuji_recipe_state.bin` record. The consumer mode is a build-time constant here
+ * (`FP_FOLLOW_FILMSIM`, default Manual) because MASTER_PLAN §M4 item 4 / §4.2 D1 name the user
+ * choice `Follow FilmSim | Manual` but do not fix its storage, and this round must not invent an
+ * SMNU field; the SMNU item plus Mods-menu wiring stay future work.
+ *   Manual (default): the state file is never opened; the SMNU bytes above are authoritative, so
+ *                     stock/manual behavior is preserved even when a valid record exists (including
+ *                     the producer's shipped default {4,0,0,0}).
+ *   Follow:           a valid record's `film_post_cfg[4]` replaces the SMNU bytes, with cfg[2] read
+ *                     as Fujifilm's five grain modes (0=Off, 1=Weak Small, 2=Weak Large,
+ *                     3=Strong Small, 4=Strong Large) indexing `fuji_grain[4]`. Halation keeps the
+ *                     same enum, so the default record's cfg[0]=4 is the explicit `Halation = Off`.
+ *                     Any absent/short/invalid record falls back to Manual for that capture.
+ *
+ * Feature claim (narrowed, M4 review): the five-mode Fuji grain table (`fuji_grain[4]`,
+ * `frs_grain_index`, the 32-byte record and the publish/validate contract) is host-verifiable end
+ * to end in Unicorn, but integrated reachability awaits a per-recipe producer config. The Live
+ * Picker payload has no grain/halation field (`film_sim_live_payload.h`, `struct live_payload`), so
+ * the producer publishes nothing (`film_sim_live_template.c`, `LIVE_PUBLISH_FILM_POST_CFG`) and
+ * the default Manual consumer never reads the file.
  *
  * Log: /tmp_bt/mods/film_post.log
  */
@@ -34,6 +48,21 @@
 #define FP_TILE_DIM      256
 #define FP_TILE_SIZE     (FP_TILE_DIM * FP_TILE_DIM)
 #define FP_LOG_PATH      "/tmp_bt/mods/film_post.log"
+
+/* M4 consumer mode (see the header comment). Follow is never a silent default: because the Live
+ * Picker cannot publish a per-recipe config yet, a Follow build also has to acknowledge that it
+ * consumes the shipped default record. */
+#define FP_CONSUMER_MANUAL 0
+#define FP_CONSUMER_FOLLOW 1
+#ifndef FP_FOLLOW_FILMSIM
+#define FP_FOLLOW_FILMSIM FP_CONSUMER_MANUAL
+#endif
+#if FP_FOLLOW_FILMSIM != FP_CONSUMER_MANUAL && FP_FOLLOW_FILMSIM != FP_CONSUMER_FOLLOW
+#error "FP_FOLLOW_FILMSIM must be 0 (Manual) or 1 (Follow FilmSim)"
+#endif
+#if FP_FOLLOW_FILMSIM == FP_CONSUMER_FOLLOW && !defined(FP_FOLLOW_ACK_STOCK_PRODUCER)
+#error "Follow FilmSim needs -DFP_FOLLOW_ACK_STOCK_PRODUCER: the Live Picker has no per-recipe cfg"
+#endif
 
 struct fp_bss_state {
     uint32_t magic;
@@ -987,11 +1016,13 @@ static void process_still_info(uint8_t *still_info) {
     struct fp_bss_state *s = FP_BSS;
     if (!s->active || s->magic != FP_MAGIC) return;
 
-    /* M4 IPC consumer: a valid `/tmp_bt/mods/fuji_recipe_state.bin` means "Follow FilmSim" and
-     * its packed film_post_cfg replaces the manual SMNU cfg. Any absent/short/corrupt/unknown
-     * record fails closed: the SMNU bytes stay authoritative ("Manual"). `frs_follow` is logged
-     * only when a record is actually used, so the manual path's log stays unchanged. */
+    /* M4 recipe IPC consumer: Manual (the default) never opens the state file, so the SMNU bytes
+     * stay authoritative even when a valid record exists. Follow consumes a valid record's packed
+     * `film_post_cfg`; any absent/short/corrupt/unknown record fails closed to the SMNU bytes for
+     * this capture. `frs_follow` is logged only when a record is actually used, so the manual
+     * path's log stays unchanged. */
     uint8_t cfg[4];
+#if FP_FOLLOW_FILMSIM == FP_CONSUMER_FOLLOW
     struct frs_state frs;
     int follow = (frs_load(FRS_DEFAULT_PATH, &frs) == 0);
     if (follow) {
@@ -999,6 +1030,10 @@ static void process_still_info(uint8_t *still_info) {
     } else {
         for (int i = 0; i < 4; i++) cfg[i] = s->cfg[i];
     }
+#else
+    int follow = 0;
+    for (int i = 0; i < 4; i++) cfg[i] = s->cfg[i];
+#endif
 
     uint8_t hal_idx   = cfg[0];
     uint8_t hal_mix   = cfg[1];
@@ -1007,6 +1042,7 @@ static void process_still_info(uint8_t *still_info) {
     int hal_on = (hal_idx < 4u);
     int grain_on = follow ? (frs_grain_index(grain_idx) >= 0) : (grain_idx < 4u);
     if (!hal_on && !grain_on) return;
+#if FP_FOLLOW_FILMSIM == FP_CONSUMER_FOLLOW
     if (follow) {
         lbuf_t fl;
         fl.n = 0;
@@ -1020,6 +1056,7 @@ static void process_still_info(uint8_t *still_info) {
         lb_ch(&fl, '\n');
         lb_flush(&fl);
     }
+#endif
 
     int si_ok = (still_info && (((uintptr_t)still_info & 3u) == 0u) &&
                  fp_range_mapped((uintptr_t)still_info, 0xC4u));
@@ -1530,6 +1567,14 @@ void fp_on(int on) {
 
     lbuf_t l;
     l.n = 0;
+    /* The consumer mode is a build constant (M4); log it once so a receipt shows which build ran. */
+    lb_str(&l, "fp_mode ");
+#if FP_FOLLOW_FILMSIM == FP_CONSUMER_FOLLOW
+    lb_str(&l, "follow");
+#else
+    lb_str(&l, "manual");
+#endif
+    lb_ch(&l, '\n');
     lb_str(&l, "fp_on cfg=");
     for (int i = 0; i < 4; ++i) lb_ch(&l, (char)('0' + (s->cfg[i] & 7u)));
     lb_ch(&l, '\n');

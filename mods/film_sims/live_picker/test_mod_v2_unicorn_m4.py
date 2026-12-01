@@ -8,9 +8,16 @@ as:
 What it covers, all in Unicorn against the committed Live Picker skeleton plus a small probe compiled
 from the same shared header:
 
-  * the locked 32-byte `/tmp_bt/mods/fuji_recipe_state.bin` record: the Live Picker producer writes
-    it with one 32-byte write to `.tmp` and one `rename`, the consumer probe reads it back, and every
-    absent/short/unknown/corrupt record fails closed;
+  * the locked 32-byte `/tmp_bt/mods/fuji_recipe_state.bin` record and its publish contract: one
+    32-byte write to `<path>.tmp<pid>` + fsync + close + one `rename`, every syscall result checked
+    (a failed write/fsync/close/rename unlinks the temporary file and never publishes), and a unique
+    per-process temporary name. The producer is exercised through the compiled probe because the
+    shipped picker publishes nothing (see the next bullet); the consumer probe reads valid records
+    back and every absent/short/unknown/corrupt record fails closed;
+  * producer honesty: the LVL1 payload has no per-recipe `film_post_cfg`, so `apply_preset` must not
+    publish the shipped default {4,0,0,0}. Feature claim: the five-mode grain table is
+    host-verifiable end to end here, but integrated reachability awaits a per-recipe producer config
+    and a Follow-mode consumer build (`film_post_mod.c`, `FP_FOLLOW_FILMSIM`; default Manual);
   * the five Fujifilm grain modes (`Off`, `Weak/Strong x Small/Large`), `frs_grain_index()` and the
     generated `fuji_grain[4]` table (luma-first, shadow-weighted envelope), plus the `cfg[4]`
     packing and the explicit `Halation = Off` default (cfg[0] = 4);
@@ -44,7 +51,7 @@ LIVE_MAX_LOOKS = 20
 LIVE_MAX_SLOTS = LIVE_MAX_LOOKS + 1
 LIVE_MAGIC = 0x46534C31
 STATE_PATH = "/tmp_bt/mods/fuji_recipe_state.bin"
-TMP_PATH = STATE_PATH + ".tmp"
+TMP_PREFIX = STATE_PATH + ".tmp"
 FRS_MAGIC = 0x31435246
 FRS_SIZE = 32
 
@@ -67,13 +74,6 @@ KEY_RIGHT_PRESS = 0x15010082
 KEY_POWER_OFF = 0x15010012
 
 
-def fnv1a(data: bytes) -> int:
-    h = 2166136261
-    for b in data:
-        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
-    return h
-
-
 def load_assets(assets: Path = ASSETS):
     mod = (assets / "film_sim_live_template.mod").read_bytes()
     record = json.loads((assets / "film_sim_live_template.json").read_text())
@@ -93,6 +93,13 @@ class Fs:
         self.next_fd = 16
         self.ops = []
         self.fail_rename = False
+        self.fail_fsync = False
+        self.fail_close = False
+        self.fail_write = False
+        self.pid = 4242
+
+    def tmp_path(self):
+        return f"{TMP_PREFIX}{self.pid}"
 
     def open(self, path, flags):
         self.ops.append(("open", path, flags))
@@ -127,6 +134,8 @@ class Fs:
         path, pos, mode = self.fds[fd]
         if mode != "w":
             return -9
+        if self.fail_write:
+            return 0  # short write: nothing lands
         buf = bytearray(self.files.get(path, b""))
         if pos > len(buf):
             buf.extend(b"\0" * (pos - len(buf)))
@@ -137,7 +146,14 @@ class Fs:
         return len(data)
 
     def close(self, fd):
-        self.fds.pop(fd, None)
+        entry = self.fds.pop(fd, None)
+        # A failed close is only meaningful for the record write; the read path ignores it.
+        if entry is not None and entry[2] == "w" and self.fail_close:
+            return -5
+        return 0
+
+    def fsync(self, fd):
+        return -5 if self.fail_fsync else 0
 
     def rename(self, old, new):
         self.ops.append(("rename", old, new))
@@ -186,10 +202,11 @@ class _SyscallMixin:
                 return len(data)
             return self.fs.write(r[0], data)
         if nr == 6:  # close
-            self.fs.close(r[0])
-            return 0
+            return self.fs.close(r[0])
         if nr == 118:  # fsync
-            return 0
+            return self.fs.fsync(r[0])
+        if nr == 20:  # getpid: the publish temporary name is `<path>.tmp<pid>`
+            return self.fs.pid
         if nr == 38:  # rename
             old = bytes(mu.mem_read(r[0], 96)).split(b"\0")[0].decode(errors="replace")
             new = bytes(mu.mem_read(r[1], 96)).split(b"\0")[0].decode(errors="replace")
@@ -392,6 +409,14 @@ class ProbeHarness(_SyscallMixin):
         ok = self.call("probe_pack", (seq, slot, cfg_at, out_at))
         return ok, bytes(self.m.mem_read(out_at, FRS_SIZE))
 
+    def publish(self, slot, cfg, path=STATE_PATH):
+        """Run the compiled `frs_publish` (Fix 3/4); returns 0 on success, -1 on any failure."""
+        path_at = self._cstr(self.scratch + 0x600, path)
+        cfg_at = self.scratch + 0x680
+        self.m.mem_write(cfg_at, bytes(cfg))
+        ret = self.call("probe_publish", (path_at, slot, cfg_at))
+        return ret - (1 << 32) if ret & 0x80000000 else ret
+
     def u32(self, name, args=()):
         return self.call(name, args)
 
@@ -468,15 +493,6 @@ class M4Base(unittest.TestCase):
     def probe(self, fs):
         return ProbeHarness(self.probe_code, self.probe_symbols, fs)
 
-    @staticmethod
-    def record_fields(blob):
-        magic, seq, slot = struct.unpack_from("<III", blob, 0)
-        cfg = blob[12:16]
-        sharp, nr, clar = struct.unpack_from("<bbb", blob, 16)
-        reserved = blob[19:28]
-        check = struct.unpack_from("<I", blob, 28)[0]
-        return magic, seq, slot, cfg, sharp, nr, clar, reserved, check
-
 
 class TestIpc(M4Base):
     def test_skeleton_is_in_sync_with_the_source(self):
@@ -488,63 +504,36 @@ class TestIpc(M4Base):
         p = self.probe(Fs())
         self.assertEqual(p.u32("probe_frs_size"), FRS_SIZE)
 
-    def test_producer_publishes_the_locked_record(self):
+    def test_picker_does_not_publish_without_per_recipe_config(self):
+        """Fix 2: the LVL1 payload has no film_post_cfg (film_sim_live_payload.h), so apply_preset
+        must not publish the shipped default {4,0,0,0} as if it were the selected recipe."""
         h = self.harness()
         h.live_life(1)
-        blob = h.state_file()
-        self.assertIsNotNone(blob, "the producer must publish on the first arm")
-        self.assertEqual(len(blob), FRS_SIZE)
-        magic, seq, slot, cfg, sharp, nr, clar, reserved, check = self.record_fields(blob)
-        self.assertEqual((magic, seq, slot), (FRS_MAGIC, 1, 1))
-        self.assertEqual(cfg, bytes([4, 0, 0, 0]), "Halation Off, mix 100%, grain Off, quality High")
-        self.assertEqual((sharp, nr, clar), (0, 0, 0))
-        self.assertEqual(reserved, b"\0" * 9)
-        self.assertEqual(check, fnv1a(blob[:28]))
-        self.assertNotIn(TMP_PATH, h.fs.files, "the temporary file is renamed away")
+        h.event(KEY_RIGHT_PRESS)
+        h.event(KEY_LEFT_PRESS)
+        self.assertIsNone(h.state_file(), "no record may be published")
+        touching = [op for op in h.fs.ops
+                    if any(isinstance(x, str) and x.startswith(STATE_PATH) for x in op[1:])]
+        self.assertEqual(touching, [], "the picker must not even open the state file")
+        self.assertNotIn("frs_pub", "".join(h.log))
 
-    def test_producer_cycles_slots_and_increments_seq(self):
+    def test_cycling_slots_applies_presets_without_publishing(self):
         h = self.harness()
         h.live_life(1)
-        seen = []
-        for key, want_slot in ((KEY_RIGHT_PRESS, 2), (KEY_LEFT_PRESS, 1), (KEY_LEFT_PRESS, 0)):
+        for key in (KEY_RIGHT_PRESS, KEY_LEFT_PRESS):
             h.event(key)
-            _m, seq, slot, _cfg, *_rest = self.record_fields(h.state_file())
-            seen.append((seq, slot))
-            self.assertEqual(slot, want_slot)
-        self.assertEqual(seen, [(2, 2), (3, 1), (4, 0)], "seq is monotonic and the slot follows the UI")
-        self.assertGreaterEqual("".join(h.log).count("frs_pub"), 4)
+        self.assertIsNone(h.state_file())
+        self.assertNotIn("frs_pub", "".join(h.log))
+        self.assertIn("cc_verify_ok", "".join(h.log), "the preset path still runs")
 
-    def test_producer_is_one_write_plus_one_rename(self):
-        h = self.harness()
-        h.live_life(1)
-        h.fs.ops.clear()
-        h.event(KEY_RIGHT_PRESS)
-        writes = [op for op in h.fs.ops if op[0] == "write" and op[1] == TMP_PATH]
-        renames = [op for op in h.fs.ops if op[0] == "rename" and op[1] == TMP_PATH]
-        self.assertEqual(writes, [("write", TMP_PATH, FRS_SIZE)],
-                         "exactly one 32-byte write to the temporary file")
-        self.assertEqual(renames, [("rename", TMP_PATH, STATE_PATH)],
-                         "exactly one atomic rename publishes it")
-        self.assertEqual([op for op in h.fs.ops if op[0] == "write" and op[1] == STATE_PATH], [])
-
-    def test_failed_publication_keeps_the_previous_record(self):
-        h = self.harness()
-        h.live_life(1)
-        before = h.state_file()
-        h.fs.fail_rename = True
-        h.event(KEY_RIGHT_PRESS)
-        self.assertEqual(h.state_file(), before, "a failed rename leaves the published record untouched")
-        self.assertNotIn(TMP_PATH, h.fs.files, "the temporary file is unlinked on failure")
-
-    def test_consumer_reads_the_producer_record(self):
-        h = self.harness()
-        h.live_life(1)
-        p = self.probe(h.fs)
-        ok, slot, cfg = p.load()
-        self.assertEqual((ok, slot, cfg), (1, 1, bytes([4, 0, 0, 0])))
-        h.event(KEY_RIGHT_PRESS)
-        ok, slot, cfg = p.load()
-        self.assertEqual((ok, slot), (1, 2), "a later publication is what the consumer sees")
+    def test_consumer_reads_a_published_record(self):
+        fs = Fs()
+        p = self.probe(fs)
+        self.assertEqual(p.publish(3, bytes([4, 2, 4, 1])), 0)
+        self.assertEqual(p.load(), (1, 3, bytes([4, 2, 4, 1])))
+        self.assertEqual(p.publish(5, bytes([4, 0, 1, 0])), 0)
+        self.assertEqual(p.load(), (1, 5, bytes([4, 0, 1, 0])),
+                         "a later publication is what the consumer sees")
 
     def test_consumer_fails_closed_on_every_bad_record(self):
         p = self.probe(Fs())
@@ -577,6 +566,85 @@ class TestIpc(M4Base):
         ok, blob = self.probe(Fs()).pack(seq, slot, cfg)
         self.assertEqual(ok, 1)
         return blob
+
+
+class TestPublishContract(M4Base):
+    """Fix 3/4: `frs_publish` is one 32-byte write + fsync + close + one rename, every syscall
+    result is checked, and a failure never renames. The shipped picker no longer publishes (TestIpc),
+    so the contract is exercised from the compiled shared header via the probe."""
+
+    def seeded(self):
+        fs = Fs()
+        p = self.probe(fs)
+        self.assertEqual(p.publish(3, bytes([4, 0, 0, 0])), 0)
+        return fs, p, fs.files[STATE_PATH]
+
+    def test_publish_is_one_write_fsync_close_and_one_rename(self):
+        fs = Fs()
+        p = self.probe(fs)
+        fs.ops.clear()
+        self.assertEqual(p.publish(3, bytes([4, 2, 3, 1])), 0)
+        tmp = fs.tmp_path()
+        self.assertEqual(tmp, f"{STATE_PATH}.tmp{fs.pid}", "the temp name carries the pid")
+        self.assertEqual([op for op in fs.ops if op[0] == "write"], [("write", tmp, FRS_SIZE)])
+        self.assertEqual([op for op in fs.ops if op[0] == "rename"], [("rename", tmp, STATE_PATH)])
+        self.assertEqual([op for op in fs.ops if op[0] == "unlink"], [])
+        self.assertNotIn(tmp, fs.files, "the temporary file is renamed away")
+        _ok, blob = p.pack(1, 3, bytes([4, 2, 3, 1]))
+        self.assertEqual(fs.files[STATE_PATH], blob)
+
+    def test_failed_rename_keeps_the_previous_record(self):
+        fs, p, before = self.seeded()
+        fs.fail_rename = True
+        self.assertEqual(p.publish(2, bytes([4, 0, 1, 0])), -1)
+        self.assertEqual(fs.files[STATE_PATH], before, "a failed rename publishes nothing")
+        self.assertNotIn(fs.tmp_path(), fs.files, "the temporary file is unlinked on failure")
+
+    def test_failed_fsync_never_renames(self):
+        fs, p, before = self.seeded()
+        fs.ops.clear()
+        fs.fail_fsync = True
+        self.assertEqual(p.publish(4, bytes([4, 0, 2, 0])), -1,
+                         "an unsynced record must report failure")
+        self.assertEqual(fs.files[STATE_PATH], before, "an unsynced record must not be published")
+        self.assertEqual([op for op in fs.ops if op[0] == "rename"], [], "no rename after fsync failure")
+        self.assertIn(("unlink", fs.tmp_path()), fs.ops, "the temporary file is removed")
+        self.assertNotIn(fs.tmp_path(), fs.files)
+
+    def test_failed_close_never_renames(self):
+        fs, p, before = self.seeded()
+        fs.ops.clear()
+        fs.fail_close = True
+        self.assertEqual(p.publish(4, bytes([4, 3, 4, 2])), -1, "a failed close must report failure")
+        self.assertEqual(fs.files[STATE_PATH], before)
+        self.assertEqual([op for op in fs.ops if op[0] == "rename"], [], "no rename after close failure")
+        self.assertIn(("unlink", fs.tmp_path()), fs.ops)
+        self.assertNotIn(fs.tmp_path(), fs.files)
+
+    def test_failed_write_never_renames(self):
+        fs, p, before = self.seeded()
+        fs.ops.clear()
+        fs.fail_write = True
+        self.assertEqual(p.publish(4, bytes([4, 1, 1, 0])), -1, "a short write must report failure")
+        self.assertEqual(fs.files[STATE_PATH], before)
+        self.assertEqual([op for op in fs.ops if op[0] == "rename"], [])
+        self.assertNotIn(fs.tmp_path(), fs.files)
+
+    def test_tmp_name_is_per_process(self):
+        """Fix 4: publishers with different pids cannot rename each other's temporary file. A true
+        two-process interleave is not exercised: D1 makes the picker the single producer, and the
+        Unicorn harness stubs `clone` to -ENOSYS, so there is no second publisher to race."""
+        fs = Fs()
+        p = self.probe(fs)
+        for pid in (1111, 2222, 98765):
+            with self.subTest(pid=pid):
+                fs.pid = pid
+                fs.ops.clear()
+                self.assertEqual(p.publish(1, bytes([4, 0, 0, 0])), 0)
+                self.assertEqual([op for op in fs.ops if op[0] == "rename"],
+                                 [("rename", f"{STATE_PATH}.tmp{pid}", STATE_PATH)])
+                self.assertEqual([k for k in fs.files if k.startswith(TMP_PREFIX)], [],
+                                 "no temporary file survives a successful publish")
 
 
 class TestGrainModes(M4Base):

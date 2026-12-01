@@ -38,6 +38,12 @@ void probe_default_cfg(uint8_t *out) {
     frs_default_cfg(out);
 }
 
+/* The shipped Live Picker no longer publishes (its payload carries no per-recipe cfg), so the
+ * atomic write/fsync/close/rename contract is exercised directly from this compiled probe. */
+int probe_publish(const char *path, uint32_t slot, const uint8_t *cfg) {
+    return frs_publish(path, slot, cfg);
+}
+
 uint32_t probe_cfg_valid(const uint8_t *cfg) {
     return (uint32_t)frs_cfg_valid(cfg);
 }

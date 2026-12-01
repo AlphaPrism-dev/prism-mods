@@ -29,17 +29,28 @@
  * The guest kernel is a 32-bit ARM Linux (no 64-bit atomics are assumed). No guest atomic
  * primitive for this file is defined in the evidence, so the contract is POSIX file semantics:
  *   1. the producer writes the whole 32-byte record with ONE `write(2)` to
- *      `<path>.tmp` (opened O_WRONLY|O_CREAT|O_TRUNC), then `fsync(2)`, then `close(2)`;
- *   2. it publishes with ONE `rename(2)` of `<path>.tmp` over `<path>`, which atomically
+ *      `<path>.tmp<pid>` (opened O_WRONLY|O_CREAT|O_TRUNC), then `fsync(2)`, then `close(2)`;
+ *   2. it publishes with ONE `rename(2)` of `<path>.tmp<pid>` over `<path>`, which atomically
  *      replaces the directory entry (POSIX.1 `rename`): a reader that re-opens the path sees
  *      either the complete old record or the complete new record, never a mix;
  *   3. the reader opens `<path>`, reads exactly 32 bytes with ONE `read(2)`, closes, and then
  *      validates magic + ranges + reserved-zero + FNV-1a. Any short read, unknown magic,
  *      out-of-range field, non-zero reserved byte or checksum mismatch fails closed: the
- *      consumer keeps its manual configuration and changes nothing.
+ *      consumer keeps its manual configuration and changes nothing;
+ *   4. every step is checked: a failed `write`, `fsync` or `close` unlinks the temporary file and
+ *      returns -1 WITHOUT renaming, so a record that may be short or not durable is never
+ *      published and the previous record stays in force.
  * `seq` additionally lets a consumer detect a duplicate/older publication when it tracks the
  * last seen value; a value of 0 is invalid. The producer derives `seq` from the record it is
  * replacing (old seq + 1), so a fresh boot that cannot read the file publishes seq 1.
+ *
+ * Residual concurrency invariant (deliberately NOT claimed as fixed): the `.tmp<pid>` name makes
+ * two publishers unable to rename each other's temporary file, but the read-old-seq / +1 / rename
+ * pair is still not atomic across simultaneous publishers, so two of them can publish the same
+ * `seq` and the later rename wins. The design (MASTER_PLAN §4.2 D1) is ONE producer per boot: the
+ * Photo picker and the Movie picker are mutually exclusive through this same state file. A
+ * multi-producer future needs an exclusive lock or a compare-and-swap on `seq`, which the evidence
+ * does not define and this header does not invent.
  *
  * Fail-closed boundaries (deliberately not guessed):
  *   - `slot_idx` is bounded by FRS_MAX_SLOTS (21 = LIVE_MAX_LOOKS 20 + Stock). A consumer that
@@ -49,6 +60,15 @@
  *     them. Nothing else is accepted.
  *   - `sharpness_step`/`nr_step`/`clarity_step` semantics belong to StillDetail, which is not in
  *     this round; the header only bounds and transports them.
+ *
+ * FEATURE CLAIM (narrowed by the M4 review): the 32-byte record, the five Fuji grain modes
+ * (`frs_grain_index`, `fuji_grain[4]`) and this publish/validate contract are host-verifiable end
+ * to end in Unicorn, but integrated reachability awaits a per-recipe producer config: the Live
+ * Picker payload (`film_sim_live_payload.h`, `struct live_payload`) carries no grain/halation
+ * field, so the producer publishes nothing today (`film_sim_live_template.c`,
+ * `LIVE_PUBLISH_FILM_POST_CFG`) and the FilmPost consumer defaults to Manual
+ * (`film_post_mod.c`, `FP_FOLLOW_FILMSIM`). No shipped record is therefore read in normal
+ * operation.
  *
  * No libc: every helper is `static inline` and issues ARM EABI syscalls directly, so the header
  * can be compiled into both freestanding mods.
@@ -222,17 +242,37 @@ static inline int frs_load(const char *path, struct frs_state *out) {
     return frs_parse(buf, out);
 }
 
-/* Publish one record atomically (single 32-byte write to .tmp + fsync + rename). Returns 0 on
- * success; on any failure the previous published record is left untouched and 0 is returned. */
+/* Append `v` in decimal; returns the number of bytes written (1..10). */
+static inline uint32_t frs_dec(char *dst, uint32_t v) {
+    char rev[10];
+    uint32_t n = 0;
+    do {
+        rev[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u);
+    for (uint32_t i = 0; i < n; i++) dst[i] = rev[n - 1u - i];
+    return n;
+}
+
+/* Publish one record atomically (one 32-byte write to `<path>.tmp<pid>` + fsync + close + rename).
+ * Returns 0 on success. On any failure -1 is returned, the previous published record is left
+ * untouched, and the temporary file is removed: a failed write, fsync or close never renames. */
 static inline int frs_publish(const char *path, uint32_t slot_idx, const uint8_t cfg[4]) {
     if (!path || !path[0] || slot_idx >= FRS_MAX_SLOTS || !frs_cfg_valid(cfg)) return -1;
     uint32_t len = 0;
     while (path[len] && len < FRS_PATH_MAX) len++;
+    /* Keep the previous path bound (FRS_PATH_MAX - 5); the buffer also holds ".tmp", up to 10 pid
+     * digits and the NUL. */
     if (len == 0u || len > FRS_PATH_MAX - 5u) return -1;
-    char tmp[FRS_PATH_MAX + 5u];
+    char tmp[FRS_PATH_MAX + 16u];
     for (uint32_t i = 0; i < len; i++) tmp[i] = path[i];
     tmp[len] = '.'; tmp[len + 1u] = 't'; tmp[len + 2u] = 'm'; tmp[len + 3u] = 'p';
-    tmp[len + 4u] = '\0';
+    /* Per-process name: concurrent publishers (even ones racing on the same path) cannot write
+     * into or rename each other's temporary file. See the residual single-producer invariant in
+     * the ATOMICITY CONTRACT above: this fixes tmp-name collisions, not the seq race. */
+    long pid = frs_sc1(20 /* getpid */, 0);
+    uint32_t plen = frs_dec(tmp + len + 4u, pid > 0 ? (uint32_t)pid : 0u);
+    tmp[len + 4u + plen] = '\0';
 
     uint32_t seq = 1u;
     struct frs_state prev;
@@ -246,9 +286,9 @@ static inline int frs_publish(const char *path, uint32_t slot_idx, const uint8_t
     long fd = frs_sc3(5 /* open */, (long)tmp, 0x241 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
     if (fd < 0) return -1;
     long w = frs_sc3(4 /* write */, fd, (long)&st, (long)FRS_SIZE);
-    frs_sc1(118 /* fsync */, fd);
-    frs_sc3(6 /* close */, fd, 0, 0);
-    if (w != (long)FRS_SIZE) {
+    long fs = frs_sc1(118 /* fsync */, fd);
+    long cl = frs_sc3(6 /* close */, fd, 0, 0);
+    if (w != (long)FRS_SIZE || fs != 0 || cl != 0) {
         frs_sc1(10 /* unlink */, (long)tmp);
         return -1;
     }
