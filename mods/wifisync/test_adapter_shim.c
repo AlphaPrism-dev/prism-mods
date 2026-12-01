@@ -107,6 +107,10 @@ static uint32_t g_ff_stat_ms;  /* clock each Fsys_Stat of a missing name costs *
 /* Optional: stems 1..g_ff_photos have a 200,000-byte .JPG (a found name costs
  * g_ff_hit_ms); every other name is missing. */
 static uint32_t g_ff_photos, g_ff_hit_ms;
+/* The stat buffer as PrFILE_fstat fills it (see fsys_cat_stat): +0x0E the
+ * write time, +0x10 the access date; g_ff_stat_hi sets the size's high word. */
+static uint16_t g_ff_stat_wtime, g_ff_stat_adate;
+static uint8_t g_ff_stat_hi;
 static int ff_stat_hit(const char *path, void *st) {
     const char *b = strrchr(path, '/');
     uint32_t n = 0, i;
@@ -116,6 +120,10 @@ static int ff_stat_hit(const char *path, void *st) {
     if (n < 1u || n > g_ff_photos) return 0;
     memset(st, 0, 32);
     ((uint8_t *)st)[0] = 0x40; ((uint8_t *)st)[1] = 0x0D; ((uint8_t *)st)[2] = 0x03;   /* 200,000 */
+    ((uint8_t *)st)[4] = g_ff_stat_hi;
+    ((uint8_t *)st)[0x0C] = 0x7E; ((uint8_t *)st)[0x0D] = 0x5D;                        /* 2026-11-30 */
+    ((uint8_t *)st)[0x0E] = (uint8_t)g_ff_stat_wtime; ((uint8_t *)st)[0x0F] = (uint8_t)(g_ff_stat_wtime >> 8);
+    ((uint8_t *)st)[0x10] = (uint8_t)g_ff_stat_adate; ((uint8_t *)st)[0x11] = (uint8_t)(g_ff_stat_adate >> 8);
     ((uint8_t *)st)[0x18] = 1;
     return 1;
 }
@@ -294,6 +302,8 @@ static void fresh(void) {
     g_ff_dcim = g_ff_in_dcim = g_ff_in_empty = 0;
     g_ff_first_err = g_ff_next_err = g_ff_next_err_pos = 0;
     g_ff_err_pat = 0;
+    g_ff_stat_wtime = g_ff_stat_adate = 0;
+    g_ff_stat_hi = 0;
     g_ff_on_next = 0;
     g_ff_buf = 0;
     memset(__smod_bss, 0, sizeof(struct ws_mod_state));
@@ -2090,6 +2100,7 @@ static void t_catalog(void) {
     fresh();
     server_up();
     WS_STATE->srv.cat.list = fsys_cat_list;
+    WS_STATE->srv.cat.stat = fsys_cat_stat;
     g_ff_entries = 3000;
     g_ff_dcim = 1;
     g_ff_next_ms = 1;
@@ -2174,14 +2185,26 @@ static uint32_t log_lines_with(const char *line) {
     return n;
 }
 static void count_name(void *arg, const char *name) { (void)name; (*(uint32_t *)arg)++; }
+static uint32_t crc_of_5a(uint32_t n) {
+    uint32_t c = 0xFFFFFFFFu, i, b;
+    for (i = 0; i < n; i++) {
+        c ^= 0x5Au;
+        for (b = 0; b < 8u; b++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
 /* Fsys codes in the catalog's walks: only 2 is "no (more) entry"; every
  * other code is a cut (503), never an empty card or a short folder. The
- * queue's walks keep taking any code as the end. */
+ * queue's walks keep taking any code as the end. And the catalog's change
+ * stamp from Fsys_Stat. */
 static void t_catalog_fsys_codes(void) {
-    uint32_t n, deadline;
+    uint32_t n, deadline, size = 0, st1 = 0, st2 = 0, st3 = 0;
+    char want[64];
     fresh();
     server_up();
     WS_STATE->srv.cat.list = fsys_cat_list;
+    WS_STATE->srv.cat.stat = fsys_cat_stat;
     g_ff_entries = 30;
     g_ff_dcim = 1;
     chk("catalog_code_2_ends_listing", cat_req("GET /catalog?limit=100 HTTP/1.1\r\n\r\n") == 0 &&
@@ -2216,6 +2239,29 @@ static void t_catalog_fsys_codes(void) {
     chk("queue_walk_error_unchanged", fsys_list_dir(&deadline, "A:/DCIM/100MSDCF", count_name, &n) == 0 && n == 10u);
     g_ff_next_err = 0;
 
+    /* The change stamp: the creation and write dates and times of Fsys_Stat's
+     * buffer, not the access date; 4 GiB and more is not found. */
+    g_ff_photos = 5;
+    chk("cat_stat_size", fsys_cat_stat(0, "A:/DCIM/100MSDCF/DSC00003.JPG", &size, &st1) == 0 && size == 200000u);
+    g_ff_stat_wtime = 0x6000u;
+    (void)fsys_cat_stat(0, "A:/DCIM/100MSDCF/DSC00003.JPG", &size, &st2);
+    g_ff_stat_adate = 0x5D7Eu;
+    (void)fsys_cat_stat(0, "A:/DCIM/100MSDCF/DSC00003.JPG", &size, &st3);
+    chk("cat_stat_stamp_write_time", st2 != st1 && st3 == st2);
+    g_ff_stat_hi = 1;
+    chk("cat_stat_4gib_not_found", fsys_cat_stat(0, "A:/DCIM/100MSDCF/DSC00003.JPG", &size, &st3) != 0);
+    g_ff_stat_hi = 0;
+    /* Over the adapter: a whole /cfile keeps its CRC (two Fsys_Stat calls
+     * give the same stamp), /cinfo gives it; a new write time drops it. */
+    g_ff_file = 1;
+    snprintf(want, sizeof(want), "\"crc32\":\"%08x\"}", crc_of_5a(200000u));
+    chk("cfile_over_fsys_crc_kept", cat_req("GET /cfile/100MSDCF/DSC00003.JPG HTTP/1.1\r\n\r\n") == 0 &&
+                                    strstr(g_mc_out, "200 OK") && strstr(g_mc_out, "X-CRC32: pending") &&
+                                    cat_req("GET /cinfo/100MSDCF/DSC00003.JPG HTTP/1.1\r\n\r\n") == 0 &&
+                                    strstr(g_mc_out, want));
+    g_ff_stat_wtime = 0x6001u;
+    chk("cinfo_over_fsys_new_write_time_null", cat_req("GET /cinfo/100MSDCF/DSC00003.JPG HTTP/1.1\r\n\r\n") == 0 &&
+                                               strstr(g_mc_out, "\"crc32\":null}"));
 }
 
 int shim_run_all(void) {

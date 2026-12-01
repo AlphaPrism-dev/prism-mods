@@ -1174,7 +1174,8 @@ def _get_range(port: int, path: str, rng: str) -> tuple[int, dict, bytes]:
 
 def run_catalog_guards(server_exe: Path) -> None:
     """The catalog's guards over TCP: a folder that cannot be read is a 503,
-    never an empty card or the end of the catalog."""
+    never an empty card or the end of the catalog; a file written again with
+    the same name and size does not keep its old CRC."""
     tmp = Path(tempfile.mkdtemp(prefix="wifisync-catguard-"))
     card = tmp / "card"
     f100 = card / "DCIM" / "100MSDCF"
@@ -1222,6 +1223,21 @@ def run_catalog_guards(server_exe: Path) -> None:
             status, _, body = _get(port, "/catalog?after=100MSDCF")
             check("catalog_readable_again", status == 200 and json.loads(body)["done"] is True, f"{status}")
 
+        # A file written again under the same name and size: no stale CRC.
+        target = f100 / "DSC00002.JPG"
+        old = target.read_bytes()
+        _get(port, "/cfile/100MSDCF/DSC00002.JPG")
+        info = json.loads(_get(port, "/cinfo/100MSDCF/DSC00002.JPG")[2])
+        check("ccrc_kept_after_stream", info["crc32"] == format(zlib.crc32(old), "08x"), repr(info))
+        new = bytes((b ^ 0x5A) for b in old)
+        target.write_bytes(new)
+        st_, hdr, body = _get(port, "/cfile/100MSDCF/DSC00002.JPG")
+        info = json.loads(_get(port, "/cinfo/100MSDCF/DSC00002.JPG")[2])
+        check("ccrc_rewritten_same_size_not_stale", st_ == 200 and body == new and hdr.get("x-crc32") == "pending" and
+              info["crc32"] == format(zlib.crc32(new), "08x"), f"{hdr.get('x-crc32')} {info}")
+        target.write_bytes(old)
+        info = json.loads(_get(port, "/cinfo/100MSDCF/DSC00002.JPG?crc=1")[2])
+        check("cinfo_crc1_reads_again", info["crc32"] == format(zlib.crc32(old), "08x"), repr(info))
     finally:
         for proc in procs:
             proc.terminate()

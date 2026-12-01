@@ -217,6 +217,10 @@ typedef struct ws_cat_ops {
      * cut listing is used. */
     int (*list)(void *ctx, const char *dir, uint32_t deadline,
                 int (*each)(void *arg, const ws_cat_item *it), void *arg);
+    /* Optional: the size of a file and a change stamp, a value that changes
+     * when the file is written again (its dates and times). 0 found, else not
+     * found. NULL: ws_fs_ops.stat, its mtime as the stamp. */
+    int (*stat)(void *ctx, const char *path, uint32_t *size, uint32_t *stamp);
 } ws_cat_ops;
 
 /* "NNNXXXXX": a DCF folder, 100..999 then five of A-Z, 0-9, '_'. */
@@ -365,12 +369,14 @@ typedef struct ws_server {
     uint32_t    cfiles_served;       /* /cfile streams that reached their end */
     uint32_t    cpreviews_served;    /* /cpreview 200 answers */
     /* CRC-32 of the last /cfile streams that read their file to the end, for
-     * /cinfo: key "<folder>/<name>", the size streamed. */
+     * /cinfo: key "<folder>/<name>", with the size and change stamp the file
+     * had before and after that read (ws_cat_ops.stat). */
     struct {
         char     key[WS_CAT_KEY_MAX];
         uint8_t  used;
         uint8_t  pad;
         uint32_t size;
+        uint32_t stamp;
         uint32_t crc;
     } ccrc[WS_CRC_CACHE];
     uint32_t    ccrc_next;

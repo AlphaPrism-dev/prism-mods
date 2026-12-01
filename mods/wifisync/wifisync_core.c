@@ -2409,11 +2409,24 @@ static int serve_catalog(ws_server *s, ws_conn *c, const char *query) {
     return send_json(c, o.p, o.len);
 }
 
-/* CRC-32 of /cfile streams that read their file to the end: by key and size. */
-static int ccrc_get(const ws_server *s, const char *key, uint32_t size, uint32_t *crc) {
+/* A photo of the catalog by path: its size and change stamp (ws_cat_ops.stat,
+ * else the fs ops' stat and its mtime). 0 found. */
+static int cat_stat(ws_server *s, const char *path, uint32_t *size, uint32_t *stamp) {
+    int (*st)(void *, const char *, uint32_t *, uint32_t *) = WS_ONCE(s->cat.stat);
+    *size = 0;
+    *stamp = 0;
+    if (st) return st(s->cat.ctx, path, size, stamp);
+    return fs_stat_(s, path, size, stamp);
+}
+
+/* CRC-32 of the files read to their end by /cfile or /cinfo?crc=1, by key,
+ * size and change stamp: a file written again under the same name, even
+ * with the same size, does not match. */
+static int ccrc_get(const ws_server *s, const char *key, uint32_t size, uint32_t stamp, uint32_t *crc) {
     uint32_t i;
     for (i = 0; i < WS_CRC_CACHE; i++) {
-        if (s->ccrc[i].used && s->ccrc[i].size == size && ws_streq(s->ccrc[i].key, key)) {
+        if (s->ccrc[i].used && s->ccrc[i].size == size && s->ccrc[i].stamp == stamp &&
+            ws_streq(s->ccrc[i].key, key)) {
             *crc = s->ccrc[i].crc;
             return 1;
         }
@@ -2421,29 +2434,43 @@ static int ccrc_get(const ws_server *s, const char *key, uint32_t size, uint32_t
     return 0;
 }
 
-static void ccrc_put(ws_server *s, const char *key, uint32_t size, uint32_t crc) {
+static void ccrc_put(ws_server *s, const char *key, uint32_t size, uint32_t stamp, uint32_t crc) {
     uint32_t i, slot = s->ccrc_next & (WS_CRC_CACHE - 1u);
     for (i = 0; i < WS_CRC_CACHE; i++)
         if (s->ccrc[i].used && ws_streq(s->ccrc[i].key, key)) slot = i;
     if (slot == (s->ccrc_next & (WS_CRC_CACHE - 1u))) s->ccrc_next++;
     ws_memcpy(s->ccrc[slot].key, key, WS_CAT_KEY_MAX);
     s->ccrc[slot].size = size;
+    s->ccrc[slot].stamp = stamp;
     s->ccrc[slot].crc = crc;
     s->ccrc[slot].used = 1;
 }
 
+/* After a read of the whole file: the CRC is kept only if the file has the
+ * size and change stamp it had before that read (it was not being written). */
+static int ccrc_keep(ws_server *s, const char *key, const char *path, uint32_t size, uint32_t stamp,
+                     uint32_t crc) {
+    uint32_t sz2 = 0, st2 = 0;
+    if (cat_stat(s, path, &sz2, &st2) != 0 || sz2 != size || st2 != stamp) {
+        cb_log(s, "ccrc_file_changed", size);
+        return 0;
+    }
+    ccrc_put(s, key, size, stamp, crc);
+    return 1;
+}
+
 /* GET /cfile/<folder>/<name>: the whole file, or a Range of it, with the
- * headers of /file/<seq>. X-CRC32 is known when an earlier stream of the same
- * file (same size) read it to the end, else "pending": this stream computes
- * it when it reaches the end, and /cinfo then gives it. */
+ * headers of /file/<seq>. X-CRC32 is known when an earlier read of the same
+ * file (same size and change stamp) went to its end, else "pending": this
+ * stream computes it when it reaches the end, and /cinfo then gives it. */
 static int serve_cfile(ws_server *s, ws_conn *c, const char *rel, uint8_t have_range,
                        uint32_t range_start, uint32_t range_end, uint8_t have_end) {
     char key[WS_CAT_KEY_MAX], path[WS_PATH_MAX];
-    uint32_t sz = 0, mt = 0;
+    uint32_t sz = 0, stamp = 0;
     ws_sfile f;
     int rc;
     if (cat_path(rel, key, path) != 0) return send_error(c, 400, "Bad Request", "{\"error\":\"bad_path\"}");
-    if (fs_stat_(s, path, &sz, &mt) != 0) return send_error(c, 404, "Not Found", "{\"error\":\"not_found\"}");
+    if (cat_stat(s, path, &sz, &stamp) != 0) return send_error(c, 404, "Not Found", "{\"error\":\"not_found\"}");
     f.path = path;
     f.name = key + WS_FOLDER_LEN + 1u;
     f.served = "cfile_served";
@@ -2451,10 +2478,10 @@ static int serve_cfile(ws_server *s, ws_conn *c, const char *rel, uint8_t have_r
     f.crc = 0;
     f.id = 0;
     f.ext = cat_ext(f.name);
-    f.crc_known = (uint8_t)ccrc_get(s, key, sz, &f.crc);
+    f.crc_known = (uint8_t)ccrc_get(s, key, sz, stamp, &f.crc);
     f.crc_done = 0;
     rc = stream_file(s, c, &f, &s->cfiles_served, have_range, range_start, range_end, have_end);
-    if (f.crc_done) ccrc_put(s, key, sz, f.crc);
+    if (f.crc_done) (void)ccrc_keep(s, key, path, sz, stamp, f.crc);
     return rc;
 }
 
@@ -2462,10 +2489,10 @@ static int serve_cfile(ws_server *s, ws_conn *c, const char *rel, uint8_t have_r
  * thumbnail of a .JPG; the answers of /preview/<seq>. */
 static int serve_cpreview(ws_server *s, ws_conn *c, const char *rel) {
     char key[WS_CAT_KEY_MAX], path[WS_PATH_MAX];
-    uint32_t sz = 0, mt = 0;
+    uint32_t sz = 0, stamp = 0;
     ws_sfile f;
     if (cat_path(rel, key, path) != 0) return send_error(c, 400, "Bad Request", "{\"error\":\"bad_path\"}");
-    if (fs_stat_(s, path, &sz, &mt) != 0) return send_error(c, 404, "Not Found", "{\"error\":\"not_found\"}");
+    if (cat_stat(s, path, &sz, &stamp) != 0) return send_error(c, 404, "Not Found", "{\"error\":\"not_found\"}");
     f.path = path;
     f.name = key + WS_FOLDER_LEN + 1u;
     f.served = "cpreview_served";
@@ -2479,21 +2506,22 @@ static int serve_cpreview(ws_server *s, ws_conn *c, const char *rel) {
 }
 
 /* GET /cinfo/<folder>/<name>[?crc=1]: its size now and the CRC-32 of the
- * last /cfile stream that read it whole (null when none); with crc=1 a
- * missing CRC is computed first (one paced read of the file). */
+ * last whole read of it (null when none, or when the file changed since);
+ * with crc=1 the file is read now, always (one paced read), and its CRC
+ * answered and kept, unless the file changed during that read (409). */
 static int serve_cinfo(ws_server *s, ws_conn *c, const char *rel) {
     char key[WS_CAT_KEY_MAX], path[WS_PATH_MAX], rel2[WS_CAT_KEY_MAX + 1u], out[160], v[4];
     const char *q = rel;
-    uint32_t sz = 0, mt = 0, crc = 0, i = 0;
+    uint32_t sz = 0, stamp = 0, crc = 0, i = 0;
     int have;
     ws_buf o;
     while (*q && *q != '?' && i < WS_CAT_KEY_MAX) rel2[i++] = *q++;
     rel2[i] = 0;
     if ((*q && *q != '?') || cat_path(rel2, key, path) != 0)
         return send_error(c, 400, "Bad Request", "{\"error\":\"bad_path\"}");
-    if (fs_stat_(s, path, &sz, &mt) != 0) return send_error(c, 404, "Not Found", "{\"error\":\"not_found\"}");
-    have = ccrc_get(s, key, sz, &crc);
-    if (!have && *q == '?' && query_value(q + 1, "crc", v, sizeof(v)) == 1 && v[0] == '1') {
+    if (cat_stat(s, path, &sz, &stamp) != 0) return send_error(c, 404, "Not Found", "{\"error\":\"not_found\"}");
+    have = ccrc_get(s, key, sz, stamp, &crc);
+    if (*q == '?' && query_value(q + 1, "crc", v, sizeof(v)) == 1 && v[0] == '1') {
         uint32_t c0 = now_ms(s);
         int rc = compute_path_crc(s, path, sz, c, &crc);
         s->xfer_precrc_ms += now_ms(s) - c0;
@@ -2502,7 +2530,8 @@ static int serve_cinfo(ws_server *s, ws_conn *c, const char *rel) {
             s->errors++;
             return send_error(c, 503, "Service Unavailable", "{\"error\":\"read_failed\"}");
         }
-        ccrc_put(s, key, sz, crc);
+        if (!ccrc_keep(s, key, path, sz, stamp, crc))
+            return send_error(c, 409, "Conflict", "{\"error\":\"file_changed\"}");
         have = 1;
     }
     buf_init(&o, out, sizeof(out));

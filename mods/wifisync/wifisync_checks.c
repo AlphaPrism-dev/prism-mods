@@ -42,6 +42,7 @@ typedef struct fake_file {
     uint8_t  used;
     const uint8_t *data;             /* optional real bytes; zeros past data_len */
     uint32_t data_len;
+    uint32_t gen;                    /* rewrites of the file: part of the mtime Fsys_Stat gives */
 } fake_file;
 
 #define FAKE_FILES 16u
@@ -148,7 +149,7 @@ static int fs_stat(void *ctx, const char *path, uint32_t *size, uint32_t *mtime)
     f = fake_lookup(index, ext);
     if (!f) return -1;
     *size = f->size;
-    *mtime = 0x20260000u + index;
+    *mtime = 0x20260000u + index + (f->gen << 16);
     return 0;
 }
 
@@ -170,6 +171,7 @@ static uint8_t pattern_byte(uint32_t index, uint32_t pos) {
 }
 
 static uint32_t g_zero_at_read;   /* zero the whole server inside that fs.read (0 = never) */
+static uint32_t g_rewrite_at_read; /* the file being read is written again at that fs.read (0 = never) */
 static int fs_read(void *ctx, void *handle, void *buf, uint32_t len) {
     fake_file *f = (fake_file *)handle;
     uint8_t *out = (uint8_t *)buf;
@@ -180,6 +182,7 @@ static int fs_read(void *ctx, void *handle, void *buf, uint32_t len) {
     g_fs.reads++;
     if (g_zero_at_read && g_fs.reads == g_zero_at_read)
         ws_memset(&g_srv, 0, sizeof(g_srv));     /* Mod Loader v2 load_code() at an ON */
+    if (g_rewrite_at_read && g_fs.reads == g_rewrite_at_read) f->gen++;
     g_fs.now += g_fs.pace_read_ms;
     if (g_read_fail_at && f->pos >= g_read_fail_at) return -1;
     if (g_read_eof_at && f->pos >= g_read_eof_at) return 0;
@@ -392,6 +395,7 @@ static void reset_all(void) {
     plat.ctx = &g_fs; plat.now_ms = now_ms; plat.log = plog; plat.set_power = set_power;
     plat.should_stop = fake_should_stop;
     g_stop_at_read = 0;
+    g_rewrite_at_read = 0;
     g_cat_entries = 0;
     plat.yield = fake_yield;
     ws_init(&g_srv, &cfg, &fs, &plat, g_io, sizeof(g_io));
@@ -2136,11 +2140,70 @@ static void run_catalog_file_checks(void) {
         k = conn_ops(&c);
         chk("cinfo_crc_computed", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, hex) && g_fs.reads > reads);
         reads = g_fs.reads;
-        conn_init(&c, &g_srv, "GET /cinfo/101MSDCF/DSC00006.ARW?crc=1 HTTP/1.1\r\n\r\n");
+        conn_init(&c, &g_srv, "GET /cinfo/101MSDCF/DSC00006.ARW HTTP/1.1\r\n\r\n");
         k = conn_ops(&c);
         chk("cinfo_crc_cached", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, hex) && g_fs.reads == reads);
+        conn_init(&c, &g_srv, "GET /cinfo/101MSDCF/DSC00006.ARW?crc=1 HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("cinfo_crc1_always_reads", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, hex) && g_fs.reads > reads);
     }
 
+    /* The kept CRC follows the file, not only its name and size: a file
+     * written again with the same size gets pending and null, not the old
+     * CRC; ?crc=1 reads it again. */
+    {
+        static uint8_t a[5000], b2[5000];
+        char hexa[9], hexb[9];
+        fake_file *ff;
+        for (i = 0; i < 5000u; i++) { a[i] = (uint8_t)(i * 3u); b2[i] = (uint8_t)(i * 7u + 1u); }
+        fake_put_data(9, WS_EXT_JPG, 5000, a, 5000);
+        hex8(ref_crc32(a, 5000), hexa);
+        hex8(ref_crc32(b2, 5000), hexb);
+        conn_init(&c, &g_srv, "GET /cfile/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        (void)ws_http_serve(&g_srv, &k);
+        conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("ccrc_setup_kept", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, hexa));
+        ff = fake_lookup(9, WS_EXT_JPG);
+        ff->data = b2;                               /* same name, same size, new content */
+        ff->gen++;
+        conn_init(&c, &g_srv, "GET /cfile/100MSDCF/DSC00009.JPG HTTP/1.1\r\nRange: bytes=0-99\r\n\r\n");
+        k = conn_ops(&c);
+        chk("ccrc_rewritten_file_pending", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "X-CRC32: pending") &&
+                                           !contains(c.resp, hexa));
+        conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("ccrc_rewritten_file_null", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "\"crc32\":null}"));
+        conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG?crc=1 HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("ccrc_rewritten_file_crc1_new", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, hexb) &&
+                                            !contains(c.resp, hexa));
+        /* Written again during a whole stream: that CRC is not kept (the
+         * file is looked at again once read: two Fsys_Stat calls). */
+        {
+            uint32_t stats = g_fs.stats;
+            ff->gen++;
+            g_rewrite_at_read = g_fs.reads + 1u;
+            conn_init(&c, &g_srv, "GET /cfile/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
+            k = conn_ops(&c);
+            chk("ccrc_stat_again_after_stream", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "X-CRC32: pending") &&
+                                                g_fs.stats == stats + 2u);
+        }
+        conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("ccrc_changed_during_stream_null", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "\"crc32\":null}"));
+        /* ... and during a ?crc=1 read: 409 file_changed, nothing kept. */
+        g_rewrite_at_read = g_fs.reads + 1u;
+        conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG?crc=1 HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("cinfo_crc1_changed_409", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "409 Conflict") &&
+                                      ws_streq(resp_body(c.resp), "{\"error\":\"file_changed\"}"));
+        g_rewrite_at_read = 0;
+        conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("cinfo_crc1_changed_not_kept", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "\"crc32\":null}"));
+    }
 
     /* Names: case folded, everything else refused before Fsys sees it. */
     conn_init(&c, &g_srv, "GET /cfile/100msdcf/dsc00005.jpg HTTP/1.1\r\n\r\n");

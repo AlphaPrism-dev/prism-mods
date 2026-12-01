@@ -377,6 +377,31 @@ static int host_cat_list(void *ctx, const char *dir, uint32_t deadline,
     }
 }
 
+/* The catalog's change stamp under --card: the modification time to the
+ * nanosecond, the inode and the size mixed (a file written again under the
+ * same name and size within the same second still changes it). */
+static int host_cat_stat(void *ctx, const char *path, uint32_t *size, uint32_t *stamp) {
+    struct stat st;
+    char full[640];
+    uint64_t v[4];
+    uint32_t h = 2166136261u, i;
+    (void)ctx;
+    host_path(full, sizeof(full), path);
+    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > 0xFFFFFFFFu) return -1;
+    v[0] = (uint64_t)st.st_mtime;
+#ifdef __APPLE__
+    v[1] = (uint64_t)st.st_mtimespec.tv_nsec;
+#else
+    v[1] = (uint64_t)st.st_mtim.tv_nsec;
+#endif
+    v[2] = (uint64_t)st.st_ino;
+    v[3] = (uint64_t)st.st_size;
+    for (i = 0; i < sizeof(v); i++) h = (h ^ ((const uint8_t *)v)[i]) * 16777619u;
+    *size = (uint32_t)st.st_size;
+    *stamp = h;
+    return 0;
+}
+
 static void camera_cfg(void) {
     g_folder_mode = 1;
     g_cfg.probe_forward = 8;
@@ -479,6 +504,7 @@ int main(int argc, char **argv) {
     if (g_card[0]) {                       /* the card catalog: /catalog, /cpreview, /cfile, /cinfo */
         g_srv.cat.ctx = 0;
         g_srv.cat.list = host_cat_list;
+        g_srv.cat.stat = host_cat_stat;
     }
     if (g_folder_mode) {
         ws_dir_ops dops;

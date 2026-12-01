@@ -1691,6 +1691,31 @@ static int fsys_cat_list(void *ctx, const char *dir, uint32_t deadline,
     return 1;
 }
 
+/* ws_cat_ops.stat: Fsys_Stat's size, and as the change stamp an FNV-1a of
+ * the file's creation and write dates and times. Read statically in
+ * 8.2.5.7: Fsys_Stat hands the caller's 32-byte buffer to PrFILE_fstat
+ * (its PLT slot), which fills +0x00 the size (64 bits), +0x08/+0x0A the
+ * creation date and time, +0x0C/+0x0E the write date and time, +0x10 the
+ * access date, +0x14 the creation 10 ms count, +0x1E the attributes, and
+ * exFAT-only fields elsewhere (0 on FAT). The access date is left out (a
+ * read must not change the stamp). A file written again under the same
+ * name and size then does not keep the old CRC. A file of 4 GiB or more is
+ * not one of the catalog's. */
+static int fsys_cat_stat(void *ctx, const char *path, uint32_t *size, uint32_t *stamp) {
+    uint8_t st[32];
+    fsys_stat_t f = WS_ONCE(WS_STATE->fsys.stat);
+    uint32_t h = 2166136261u, i;
+    (void)ctx;
+    if (!f || f(path, st) != 0) return -1;
+    if (st[4] | st[5] | st[6] | st[7]) return -1;
+    *size = (uint32_t)st[0] | ((uint32_t)st[1] << 8) | ((uint32_t)st[2] << 16) | ((uint32_t)st[3] << 24);
+    for (i = 0x08u; i < 0x10u; i++) h = (h ^ st[i]) * 16777619u;
+    h = (h ^ st[0x14]) * 16777619u;
+    h = (h ^ st[0x15]) * 16777619u;
+    *stamp = h;
+    return 0;
+}
+
 static int fsys_newest_folder(void *ctx, char *out, uint32_t cap) {
     char best[24];
     const char *pre = "A:/DCIM/";
@@ -2352,6 +2377,7 @@ static void old_worker_callbacks(void) {
     s->fs.read = wfs_read;
     s->fs.close = wfs_close;
     s->cat.list = fsys_cat_list;
+    s->cat.stat = fsys_cat_stat;
     (void)fsys_resolve();       /* wfs_* answer -1 until the Fsys entry points are back */
 }
 
@@ -2930,6 +2956,7 @@ __attribute__((used)) void ws_on(int on) {
     ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
     WS_STATE->srv.cat.ctx = 0;
     WS_STATE->srv.cat.list = fsys_cat_list;          /* the card catalog */
+    WS_STATE->srv.cat.stat = fsys_cat_stat;
     WS_STATE->srv.standby_deep = WS_STATE->standby_deep;
     {
         /* What /status reports of the camera: the chosen profile's. ON runs
