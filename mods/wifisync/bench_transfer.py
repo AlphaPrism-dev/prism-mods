@@ -305,7 +305,7 @@ def scenario(tmp: Path, card: Path, files: int, name: str, radio_mbps: float | N
         assert "ready" in proc.stdout.readline()
         deadline = time.monotonic() + 20
         while True:                                     # discovery queues the files
-            code, body = http(port, "GET", "/status")
+            _, body = http(port, "GET", "/status")
             st = json.loads(body)
             if st.get("queue_len", 0) >= files or time.monotonic() > deadline:
                 break

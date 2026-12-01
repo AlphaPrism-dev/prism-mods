@@ -79,6 +79,13 @@ static int host_open(void *ctx, const char *path, void **handle) {
     return 0;
 }
 
+static void sleep_us(uint64_t us) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(us / 1000000u);
+    ts.tv_nsec = (long)(us % 1000000u) * 1000L;
+    nanosleep(&ts, 0);
+}
+
 static int host_read(void *ctx, void *handle, void *buf, uint32_t len) {
     host_file *hf = (host_file *)handle;
     ssize_t n;
@@ -86,22 +93,13 @@ static int host_read(void *ctx, void *handle, void *buf, uint32_t len) {
     if (!hf) return -1;
     n = read(hf->fd, buf, len);
     if (n < 0) return -1;
-    if (g_emu_read_us_per_kib && n > 0) {
-        uint64_t us = (uint64_t)g_emu_read_us_per_kib * (uint64_t)n / 1024u;
-        struct timespec ts;
-        ts.tv_sec = (time_t)(us / 1000000u);
-        ts.tv_nsec = (long)(us % 1000000u) * 1000L;
-        nanosleep(&ts, 0);
-    }
+    if (g_emu_read_us_per_kib && n > 0) sleep_us((uint64_t)g_emu_read_us_per_kib * (uint64_t)n / 1024u);
     return (int)n;
 }
 
 static void host_yield(void *ctx) {
-    struct timespec ts;
     (void)ctx;
-    ts.tv_sec = (time_t)(g_emu_yield_us / 1000000u);
-    ts.tv_nsec = (long)(g_emu_yield_us % 1000000u) * 1000L;
-    nanosleep(&ts, 0);
+    sleep_us(g_emu_yield_us);
 }
 
 static int host_close(void *ctx, void *handle) {

@@ -109,12 +109,10 @@ set_bw_cap() {
   [ "$cur" = "$want" ] && { say "bw_cap 5g $cur"; return 0; }
   if ! wl -i "$IFACE" bw_cap 5g "$want" 2>>"$LOG"; then
     wl -i "$IFACE" down 2>>"$LOG"
-    if ! wl -i "$IFACE" bw_cap 5g "$want" 2>>"$LOG"; then
-      wl -i "$IFACE" up 2>>"$LOG"
-      say "bw_cap_failed ${cur:-unknown} $want"
-      return 0
-    fi
+    wl -i "$IFACE" bw_cap 5g "$want" 2>>"$LOG"
+    rc=$?
     wl -i "$IFACE" up 2>>"$LOG"
+    [ "$rc" = 0 ] || { say "bw_cap_failed ${cur:-unknown} $want"; return 0; }
   fi
   say "bw_cap 5g ${cur:-unknown} to $want"
 }
