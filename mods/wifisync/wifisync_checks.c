@@ -2307,6 +2307,42 @@ static void run_catalog_file_checks(void) {
 #undef c
 }
 
+/* /manifest names each entry's DCF folder, last in the entry (additive):
+ * the folder the scan found it in, kept when dcim_dir switches later; null
+ * when dcim_dir does not end in a DCF folder. /cfile then reaches the same
+ * photo by <folder>/<name>. */
+static void run_manifest_folder_checks(void) {
+    ws_conn k;
+    reset_all();
+    fake_put(1, WS_EXT_JPG, 5000);
+    (void)ws_scan(&g_srv);
+    conn_init(&g_conn, &g_srv, "GET /manifest?since=0 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("manifest_entry_folder", ws_http_serve(&g_srv, &k) == 0 &&
+                                 contains(g_conn.resp, "{\"seq_id\":1,\"name\":\"DSC00001.JPG\",\"ext\":\"JPG\","
+                                                       "\"size\":5000,") &&
+                                 contains(g_conn.resp, ",\"crc32\":null,\"folder\":\"100MSDCF\"}]}"));
+    conn_init(&g_conn, &g_srv, "GET /cfile/100MSDCF/DSC00001.JPG HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("manifest_folder_names_cfile", ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "200 OK") &&
+                                       ws_streq(g_last_stat_path, "A:/DCIM/100MSDCF/DSC00001.JPG"));
+    ws_memcpy(g_srv.cfg.dcim_dir, "A:/DCIM/101MSDCF", 17);
+    fake_put(2, WS_EXT_JPG, 5000);
+    (void)ws_scan(&g_srv);
+    conn_init(&g_conn, &g_srv, "GET /manifest?since=0 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("manifest_folder_kept_after_switch", ws_http_serve(&g_srv, &k) == 0 &&
+                                             contains(g_conn.resp, "\"folder\":\"100MSDCF\"},{\"seq_id\":2,") &&
+                                             contains(g_conn.resp, "\"folder\":\"101MSDCF\"}]}"));
+    ws_memcpy(g_srv.cfg.dcim_dir, "A:/DCIM/PHOTOS", 15);
+    fake_put(3, WS_EXT_JPG, 5000);
+    (void)ws_scan(&g_srv);
+    conn_init(&g_conn, &g_srv, "GET /manifest?since=2 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("manifest_folder_null_not_dcf", ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "\"seq_id\":3,") &&
+                                        contains(g_conn.resp, "\"folder\":null}]}"));
+}
+
 /* /status with every field at its widest: a full ring of 4 GiB files,
  * every counter at 4294967295, the longest folder, fw string and action.
  * It must be served, with WS_STATUS_MARGIN bytes to spare for new fields. */
@@ -3577,6 +3613,7 @@ int ws_run_checks(void) {
     run_catalog_name_checks();
     run_catalog_page_checks();
     run_catalog_file_checks();
+    run_manifest_folder_checks();
     run_request_deadline_checks();
     run_zeroed_state_checks();
 

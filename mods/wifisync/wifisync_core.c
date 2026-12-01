@@ -266,6 +266,17 @@ static ws_entry *ws_find_unacked(ws_server *s, uint32_t index, uint8_t ext) {
     return 0;
 }
 
+/* The DCF folder of dcim_dir ("A:/DCIM/100MSDCF" -> "100MSDCF") into
+ * out (WS_FOLDER_LEN bytes, no NUL); zeros when its last part is not one. */
+static void dcim_folder(const ws_server *s, char out[WS_FOLDER_LEN]) {
+    const char *d = s->cfg.dcim_dir, *last = d;
+    uint32_t i;
+    for (i = 0; i < sizeof(s->cfg.dcim_dir) && d[i]; i++)
+        if (d[i] == '/') last = d + i + 1u;
+    ws_memset(out, 0, WS_FOLDER_LEN);
+    if (ws_cat_folder_ok(last)) ws_memcpy(out, last, WS_FOLDER_LEN);
+}
+
 uint32_t ws_queue_push(ws_server *s, uint32_t index, uint8_t ext,
                        const char *name, uint32_t size, uint32_t mtime) {
     uint32_t slot;
@@ -312,6 +323,7 @@ uint32_t ws_queue_push(ws_server *s, uint32_t index, uint8_t ext,
     e->mtime = mtime;
     e->ext = ext;
     e->ready = 1;
+    dcim_folder(s, e->folder);
     e->crc_state = WS_CRC_PENDING;
     {
         uint32_t i = 0;
@@ -1362,6 +1374,16 @@ static int send_manifest(ws_server *s, ws_conn *c, uint32_t since) {
             buf_puts(w, "\"");
             buf_puthex8(w, e->crc32);
             buf_puts(w, "\"");
+        } else {
+            buf_puts(w, "null");
+        }
+        /* Additive, last: the DCF folder the scan found it in, so a client
+         * can name it as the card catalog does (<folder>/<name>). */
+        buf_puts(w, ",\"folder\":");
+        if (e->folder[0]) {
+            buf_putc(w, '"');
+            for (uint32_t k = 0; k < WS_FOLDER_LEN; k++) buf_putc(w, e->folder[k]);
+            buf_putc(w, '"');
         } else {
             buf_puts(w, "null");
         }

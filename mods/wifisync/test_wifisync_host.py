@@ -1153,6 +1153,14 @@ def run_catalog(server_exe: Path) -> None:
         check("catalog_leaves_queue", st1["ack"] == 0 and m["files"] and "seq_id" in m["files"][0] and
               st1["catalog_pages"] > 0 and st1["cfiles_served"] >= 4 and st1["cpreviews_served"] == 2,
               repr({k: st1[k] for k in ("ack", "catalog_pages", "cfiles_served", "cpreviews_served")}))
+        # Each /manifest entry names its DCF folder (additive, last): with
+        # its name it reaches the same photo through /cfile.
+        e0 = m["files"][0]
+        st_f, _, by_seq = _get(port, f"/file/{e0['seq_id']}")
+        st_c, _, by_name = _get(port, f"/cfile/{e0.get('folder')}/{e0['name']}")
+        check("manifest_folder_names_the_photo", all(f.get("folder") == "100MSDCF" for f in m["files"]) and
+              list(e0)[-1] == "folder" and st_f == 200 and st_c == 200 and by_seq == by_name,
+              f"{e0} {st_f} {st_c}")
     finally:
         proc.terminate()
         try:

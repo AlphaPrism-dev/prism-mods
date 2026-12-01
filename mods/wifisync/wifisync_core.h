@@ -16,6 +16,7 @@
 
 #define WS_QUEUE_CAP        1024u
 #define WS_NAME_MAX         13u          /* "DSC01234.ARW" + NUL */
+#define WS_FOLDER_LEN       8u           /* a DCF folder: "100MSDCF" */
 #define WS_PATH_MAX         72u
 #define WS_CHUNK_DEFAULT    (256u * 1024u)
 #define WS_REQ_MAX          2048u
@@ -92,6 +93,8 @@ typedef struct ws_entry {
     char     name[WS_NAME_MAX];
     uint8_t  done;                   /* 1 = acknowledged by its own /ack (it may sit above
                                       * the watermark until the older records are acked) */
+    char     folder[WS_FOLDER_LEN];  /* the DCF folder the scan found it in (the end of
+                                      * dcim_dir then), no NUL; zeros when not a DCF folder */
 } ws_entry;
 
 typedef struct ws_queue {
@@ -183,7 +186,6 @@ typedef struct ws_config {
  * card and fetches previews or files by name. Built from directory listings
  * only (no file content is read for it), bounded in time like the folder
  * listings. */
-#define WS_FOLDER_LEN       8u           /* "100MSDCF" */
 #define WS_CAT_KEY_MAX      22u          /* "100MSDCF/DSC00001.ARW" + NUL */
 #define WS_CAT_LIMIT_DEFAULT 100u        /* entries of a page when limit= is absent or 0 */
 #define WS_CAT_LIMIT_MAX    500u         /* a larger limit= is clamped */
