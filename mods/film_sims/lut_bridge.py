@@ -9,7 +9,7 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -156,6 +156,8 @@ def fit_cube_to_isp(
     name: str | None = None,
     edge_compression: float = 0.0,
     movie_ec: bool = False,
+    lint_waivers: Sequence[str] | None = None,
+    lint_domain: str = "photo",
 ) -> FittedISPTables:
     """Fit a Cube into EC/FC gamma, A0/A1/B2 matrices, and 1215-byte RefAdr[0]."""
     preset = None if edge_compression != 0.0 else _rust_preset(cube)
@@ -166,6 +168,8 @@ def fit_cube_to_isp(
         edge_compression=edge_compression,
         preset=preset,
         movie_ec=movie_ec,
+        lint_waivers=lint_waivers,
+        lint_domain=lint_domain,
     )
 
 
@@ -198,6 +202,8 @@ def _fit_cube_python(
     edge_compression: float = 0.0,
     preset=None,
     movie_ec: bool = False,
+    lint_waivers: Sequence[str] | None = None,
+    lint_domain: str = "photo",
 ) -> FittedISPTables:
     label = name or cube.title or "Custom LUT"
     if preset is None:
@@ -217,6 +223,11 @@ def _fit_cube_python(
             "at_rail_nodes": int(((shaped == lo) | (shaped == hi)).any(axis=-1).sum()),
         }
         source = "bionz_isp"
+    lint = None
+    if lint_waivers is not None:
+        from mods.film_sims.look_lint import check_look
+
+        lint = check_look(preset, a6400_profile, lint_waivers, lint_domain)
     ec_sim, fc_sim = _apply_fitted_gamma_to_stock(stock, preset.gamma)
     if movie_ec:
         ec_sim = apply_movie_gamma(preset.gamma)
@@ -244,6 +255,7 @@ def _fit_cube_python(
         "clamped_nodes": int(decomp_report["clamped_nodes"]),
         "at_rail_nodes": int(decomp_report["at_rail_nodes"]),
         "source": source,
+        "lint": lint.as_dict() if lint is not None else None,
     }
     return FittedISPTables(
         name=label,
@@ -286,12 +298,16 @@ def fit_fuji_cube_to_isp(
     kelvin_body: str | None = None,
     text: str | None = None,
     name: str | None = None,
+    lint_waivers: Sequence[str] | None = None,
+    lint_domain: str = "photo",
 ) -> FittedISPTables:
     """Detect a Fujifilm .cube, re-base it onto S-Log3, then fit the ISP tables.
 
     Detection and the bridge live in ``lut_core.aces_fuji``; this function is
     the film-sims entry point.  The returned report keeps the detected space,
     EV variant and the exact stage matrices so a packed look is auditable.
+    ``lint_waivers`` enables the M2 five-gate lint on the converted look; an
+    unwaived failure raises before any table is returned.
     """
     bridged = bridge_cube(cube, target=target, ev=ev, source=source,
                           kelvin_body=kelvin_body, text=text)
@@ -299,6 +315,8 @@ def fit_fuji_cube_to_isp(
         bridged.cube,
         stock,
         name=name or cube.title or "Fujifilm LUT",
+        lint_waivers=lint_waivers,
+        lint_domain=lint_domain,
     )
     report = dict(fitted.report)
     report["fuji_bridge"] = bridged.report
@@ -323,6 +341,8 @@ def fit_fuji_cube_file_to_isp(
     ev: float = 0.0,
     source_key: str | None = None,
     kelvin_body: str | None = None,
+    lint_waivers: Sequence[str] | None = None,
+    lint_domain: str = "photo",
 ) -> FittedISPTables:
     """Load a Fujifilm .cube from disk and fit the bridged Sony S-Log3 look."""
     cube, space = load_fuji_cube(cube_path, override=source_key)
@@ -334,6 +354,27 @@ def fit_fuji_cube_file_to_isp(
         source=space,
         kelvin_body=kelvin_body,
         name=cube.title or cube_path.stem,
+        lint_waivers=lint_waivers,
+        lint_domain=lint_domain,
+    )
+
+
+def convert_fuji_look(
+    cube: Cube,
+    stock: dict[str, list[int]],
+    *,
+    waivers: Sequence[str] = (),
+    domain: str = "photo",
+    **bridge: Any,
+) -> FittedISPTables:
+    """M1 ``aces_fuji`` conversion gated by the M2 five-gate lint.
+
+    Every gate is enforced unless ``waivers`` names it, so an unwaived ``fail``
+    raises :class:`mods.film_sims.look_lint.LookLintError` (fail closed); a
+    ``warn`` proceeds and is disclosed in ``report["lint"]``.
+    """
+    return fit_fuji_cube_to_isp(
+        cube, stock, lint_waivers=waivers, lint_domain=domain, **bridge
     )
 
 

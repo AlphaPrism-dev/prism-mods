@@ -436,6 +436,27 @@ def overall_status(results: Sequence[GateResult]) -> str:
     return worst
 
 
+class LookLintError(ValueError):
+    """A look failed an unwaived gate: the conversion is refused (fail closed)."""
+
+
+def check_look(
+    preset, profile, waivers: Sequence[str] = (), domain: str = "photo"
+) -> LintReport:
+    """Lint one look and gate a conversion on the five gates.
+
+    A gate named in ``waivers`` reports ``waived`` and proceeds
+    (``RecipeLint.swift:87-98``); ``warn`` proceeds and is disclosed by the
+    returned report.  Any other ``fail`` raises :class:`LookLintError`, the same
+    fail-closed style as the rest of this module.
+    """
+    report = lint_preset(preset, profile, waivers, domain=domain)
+    if report.verdict == FAIL:
+        failed = ", ".join(f"{r.gate}={r.value:.4g}" for r in report.results if r.status == FAIL)
+        raise LookLintError(f"look failed an unwaived look gate: {failed}")
+    return report
+
+
 # ---------------------------------------------------------------------------
 # The `.bzlook` container (stdlib): waivers, intent recipe and each compiled
 # table's stock provenance.  The BZLK layout is `bionz-preset`'s
