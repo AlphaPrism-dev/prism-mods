@@ -59,7 +59,7 @@ typedef struct shim_state {
     int        exit_code;
     char       exec_path[64], exec_cmd[256];
     char       kmsg[1024];
-    uint32_t   gpio_mode;
+    uint32_t   gpio_mode, gpio_group, gpio_bit;   /* the last WL_REG_ON request */
     int        poll_script[64];
     uint32_t   poll_script_n, poll_i, polls;
     int        poll_default;

@@ -137,6 +137,12 @@ request #1020, where both describe the same thing):
 * `radio`: `nvram`, the body's radio file under `/usr/share/network/nvram` that `ap.sh`
   loads unless `wifisync.cfg` names one (`high/bcm4339_H_14.txt` in the seven profiles here;
   that file when a profile leaves it out);
+* `wl_reg_on`: `group` and `bit`, the Wi-Fi chip's power pin (WL_REG_ON) that the mod drives
+  through `/dev/gpio`, the two values Sony reads from Backup `0x00F905ED` and `0x00F905EE`.
+  Left out, the ILCE-6400's group 9, bit 18; `null` when the body's values are not known,
+  and then the mod refuses ON on that body (`on_refused_wl_reg_on`) before it writes
+  anything. At ON the log gives the pin as `wl_reg_on` (group times 256 plus bit: `2322` for
+  9 and 18);
 * `files`: size, SHA-256 and FNV-1a of the first 4096 bytes of `libmpr.so` and
   `libInfraFsys.so`;
 * `sites`: `WiFiSync.CON_PUT`, `MprMonCtrl::ConPutWriteStill` (`value`, the offset; `patch`,

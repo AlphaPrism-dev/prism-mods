@@ -13,6 +13,7 @@
   "radio": {
     "nvram": "2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt"
   },
+  "wl_reg_on": null,
   "files": {
     "libmpr.so": {
       "size": 13021036,
@@ -178,7 +179,8 @@
     "OFFLINE PROOF ONLY: no camera has run WiFiSync with this profile. Recomputed offline from a read-only ZV-E10 dump; system version 30110_05.2025031501 (the root file system's version.txt).",
     "libInfraFsys.so is Fsys family B, the library generation of the ILCE-7C and the ZV-E10: the six entries, Sony's Fsys layer and the PrFILE_* functions are the same code on both bodies once addresses are masked; the ZV-E10 file (8.2.7.6) has a later revision of the FAT driver under them, with the same results on every call the contract test makes. Fsys_Open and Fsys_Close are thin wrappers whose bodies moved into internal functions, so the first bytes of Fsys_Open, Fsys_Close and Fsys_FindNext differ from family A: the identities above are this library's own bytes. The calling contract the mod relies on was checked offline against family A (docs/WIFISYNC_PORTING.md, 'Fsys family B: offline proof only'): same arguments, buffer extents, return codes, handle limit and locking; one difference in the names Fsys_FindFirst/Fsys_FindNext return for entries whose long name is not their 8.3 name, which never applies to the camera's own DCF files.",
     "Radio file: 2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt. This body has no high/ folder: its libWlanResource.so names the per-band folders 2_4GHz_high_5GHz_high, 2_4GHz_low_5GHz_high and 2_4GHz_low_5GHz_low (26 radio files each, where the ILCE-6400 has 15 in high/ and low/). That file is the ILCE-6400's high/bcm4339_H_14.txt with one line more, ed_thresh5g=-90 (a 5 GHz energy-detect threshold): the same ccode=XR, regrev=88 and 5 GHz entries, at the same index 14. The mod passes it to wifisync_ap.sh as nvram= unless A:/mods/wifisync.cfg names one.",
-    "Not ready for a camera. WL_REG_ON is not known for this body: the dump has no settings partition, and the mod drives group 9, bit 18 on every body. wpa_cli is absent: wifisync_ap.sh checks the access point without it (ap_seen()). Mod Loader v2 has no ZV-E10 target in this repository (tools/native_camera/mlv2/package.py), so nothing can load the package on this body yet."
+    "WL_REG_ON not known (wl_reg_on null), so the mod refuses ON on this body (on_refused_wl_reg_on): the image had its settings partition removed, and no ZV-E10 updater was read. No value is assumed, because the ILCE-7C's pin is not the ILCE-6400's (group 7, bit 5 against 9, 18). Its initializePort_bcm4339 is the ILCE-6400A's and reads Backup 0x00F905ED and 0x00F905EE: those two units, from a ZV-E10's settings or Sony's updater presets, settle it.",
+    "Not ready for a camera. wpa_cli is absent: wifisync_ap.sh checks the access point without it (ap_seen()). Mod Loader v2 has no ZV-E10 target in this repository (tools/native_camera/mlv2/package.py), so nothing can load the package on this body yet: a first session needs one running on a real ZV-E10."
   ],
   "tool": {
     "name": "tools/wifisync_hook_profile.py",

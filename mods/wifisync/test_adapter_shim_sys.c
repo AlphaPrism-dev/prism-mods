@@ -242,7 +242,9 @@ int ws_shim_svc(int n, int a, int b, int c, int d, int e, int f) {
         shim_file_del((const char *)P(a));
         return 0;
     }
-    case 54:    /* ioctl (WL_REG_ON GPIO) */
+    case 54:    /* ioctl (WL_REG_ON GPIO): group at +4, bit at +8, mode at +12 */
+        g_sh.gpio_group = *((const uint8_t *)P(c) + 4);
+        g_sh.gpio_bit = *((const uint8_t *)P(c) + 8);
         g_sh.gpio_mode = *(const uint32_t *)((const uint8_t *)P(c) + 12);
         return 0;
     case 57: case 97: case 156: case 172: return 0;   /* setpgid, setpriority, sched_setscheduler, prctl */
