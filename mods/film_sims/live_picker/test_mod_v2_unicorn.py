@@ -659,6 +659,20 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual(h2.state_u32(0), 0, "LVT1 refuses mismatched ORIL")
         self.assertIn("oril_mismatch", "".join(h2.log))
 
+        # Extended bank_idx > 0 with bank_off == 0 must fail closed (never fall back to bank 0)
+        h3 = self.harness(oril=(0x644D3380, 0x000CEE64))
+        h3.set_field("tgt_magic", 0x4C565431)
+        h3.set_field("n_targets", 2)
+        h3.set_field("n_banks", 2)
+        row1_bad_bank = struct.pack("<12I", 0x644D3380, 0x000CEE64, ec_8257, PA["fc"], PA["a0"], PA["a1"], PA["b2"], cc_8257, ref_8257, OSD_A_PA, OSD_B_PA, 1)
+        h3.m.mem_write(BASE + h3.payload + h3.fields["targets"], row0 + row1_bad_bank)
+        h3.m.mem_write(BASE + h3.payload + h3.fields["bank_off"], struct.pack("<4I", 0, 0, 0, 0))
+        h3.m.mem_write(BASE + h3.state + 48, struct.pack("<I", 1))
+        h3.live_life(1)
+        self.assertEqual(h3.state_u32(0), 0, "LVT1 refuses bank_idx > 0 with bank_off == 0")
+        self.assertIn("tgt_bad", "".join(h3.log))
+        self.assertEqual(bytes(h3.page(ec_8257)[ec_8257 & 0xFFF : (ec_8257 & 0xFFF) + 384]), b"Z" * 384)
+
 
 # --------------------------------------------------------------------------------------------------
 # MovieFilmSims container (BM-3.5). Built by `build_movie_macos.sh`; the suite skips loudly when the

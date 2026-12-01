@@ -506,6 +506,7 @@ static void apply_preset(uint32_t idx) {
     uint32_t cc_pa = tgt ? tgt->cc_tuning_pa : LP->cc_tuning_pa;
     uint32_t ref_pa = tgt ? tgt->refadr0_pa : LP->refadr0_pa;
     const volatile struct live_sensor_bank *eb = active_ext_bank(s);
+    if (s->bank_idx != 0u && !eb) { sc3(6, fd, 0, 0); return; }
     if (idx == 0u) {
         write_table(fd, ec_pa, 96, 4, eb ? eb->ec_stock : LP->ec_stock);
         write_table(fd, fc_pa, 96, 2, eb ? eb->fc_stock : LP->fc_stock);
@@ -765,7 +766,8 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
     }
     if (is_universal_payload()) {
         const volatile struct live_target_desc *t = active_target(s);
-        if (!t || t->bank_idx >= LP->n_banks || t->bank_idx >= LIVE_MAX_BANKS) {
+        if (!t || t->bank_idx >= LP->n_banks || t->bank_idx >= LIVE_MAX_BANKS ||
+            (t->bank_idx != 0u && LP->bank_off[t->bank_idx] == 0u)) {
             s->magic = 0u;
             log_line("tgt_bad", s->target_idx);
             return;
