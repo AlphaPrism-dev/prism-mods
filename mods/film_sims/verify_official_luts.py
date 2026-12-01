@@ -93,15 +93,29 @@ from lut_core.aces_fuji import (  # noqa: E402
     bridge_cube,
     detect_fuji_space,
 )
-from lut_core.color import delta_e00, delta_e76, display_rgb_to_lab  # noqa: E402
+from lut_core.color import (  # noqa: E402
+    COLORCHECKER_SRGB,
+    delta_e00,
+    delta_e76,
+    display_rgb_to_lab,
+    srgb_eotf,
+    typical_mask,
+)
 from lut_core.cube import Cube, parse_cube  # noqa: E402
 from lut_core.decompose import decompose  # noqa: E402
 from lut_core.metrics import validation_samples  # noqa: E402
 from lut_core.model import apply_ycc, simulate_8bit  # noqa: E402
 from lut_profiles.a6400 import a6400_profile  # noqa: E402
 
-from mods.film_sims.film_recipes_3d import list_recipes_3d  # noqa: E402
-from mods.film_sims.look_lint import LookLintError, lint_preset  # noqa: E402
+from mods.film_sims.film_recipes_3d import (  # noqa: E402
+    build_recipe_cube,
+    list_recipes_3d,
+)
+from mods.film_sims.look_lint import (  # noqa: E402
+    LookLintError,
+    lint_log_preset,
+    read_container,
+)
 # ``_compose_stock_matrix`` is the fit's own Q10 composition helper, so the
 # sanity gate reuses identical arithmetic instead of re-deriving fixed point.
 from mods.film_sims.lut_bridge import (  # noqa: E402
@@ -923,8 +937,9 @@ def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
                               f"({', '.join(matrix['replaced'])}); pass "
                               "--allow-live-matrices to fit against them",
                     "note": "no metrics are computed without the image's matrices"}
+    source_label = f"S-Log3 / {target}"
     try:
-        task.preset, decomp = decompose(task.bridged, a6400_profile, source=None,
+        task.preset, decomp = decompose(task.bridged, a6400_profile, source=source_label,
                                         edge_compression=0.0, interpolation="trilinear")
     except INPUT_ERRORS as exc:
         _clear_fit(task, f"fit+lint status unavailable: decompose: "
@@ -943,7 +958,8 @@ def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
     metrics_allowed = gate_source == MEASURED_PRESET_SOURCE
     stage: dict[str, Any] = {
         "status": "ok", "stage": "fit+lint", "target": stock.target,
-        "domain": domain, "ev": ev, "bridge_target": target, "waivers": [],
+        "domain": domain, "ev": ev, "bridge_target": target,
+        "fit_source": source_label, "waivers": [],
         "decompose": decomp,
         "avcam": stock.identity,
         "sanity": {"ok": (stock.sanity or {}).get("ok"),
@@ -964,9 +980,9 @@ def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
                                    target=target, ev=ev, source=task.space,
                                    text=task.text, name=task.path.stem)
     except LookLintError as exc:
-        # The gate report is recomputed from the identical preset so the finding
-        # keeps its full per-gate evidence; nothing is waived or rewritten.
-        gate = (lint_preset(task.preset, a6400_profile, (), domain=domain).as_dict()
+        # The gate report is recomputed in the same log domain as convert_fuji_look
+        # so the finding keeps its full per-gate evidence; nothing is waived or rewritten.
+        gate = (lint_log_preset(task.preset, a6400_profile, source_label, ()).as_dict()
                 if task.preset is not None else None)
         stage.update({"status": "lint-fail", "error": str(exc), "report": gate})
         task.fit_report = gate
@@ -989,8 +1005,16 @@ def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
     return stage
 
 
+def _de_summary(values: np.ndarray) -> dict[str, float]:
+    return {
+        "mean": float(values.mean()),
+        "p95": float(np.percentile(values, 95)),
+        "max": float(values.max()),
+    }
+
+
 def measure(task: CubeWork, source: str = PROFILE_SOURCE) -> dict[str, Any]:
-    """33^3 comparison of the bridged cube against the fitted pipeline."""
+    """Scene-valid (``typical_mask`` + ColorChecker + skin) and full-grid comparison."""
     if task.bridged is None or task.preset is None:
         return {"status": "unavailable", "stage": "metrics",
                 "reason": "no fitted preset: fit+lint was unavailable or refused the look"}
@@ -1005,8 +1029,12 @@ def measure(task: CubeWork, source: str = PROFILE_SOURCE) -> dict[str, Any]:
                         a6400_profile, "full")
     lab_ref = display_rgb_to_lab(ref, a6400_profile.output_space)
     lab_app = display_rgb_to_lab(app, a6400_profile.output_space)
-    de76 = delta_e76(lab_ref, lab_app)
-    de00 = delta_e00(lab_ref, lab_app)
+    de76_grid = delta_e76(lab_ref, lab_app)
+    de00_grid = delta_e00(lab_ref, lab_app)
+
+    tm = typical_mask(u, source)
+    de76_typ = de76_grid[tm] if tm.any() else de76_grid
+    de00_typ = de00_grid[tm] if tm.any() else de00_grid
 
     samples = validation_samples(source)
 
@@ -1017,7 +1045,13 @@ def measure(task: CubeWork, source: str = PROFILE_SOURCE) -> dict[str, Any]:
         return (display_rgb_to_lab(patch_ref, a6400_profile.output_space),
                 display_rgb_to_lab(patch_app, a6400_profile.output_space))
 
+    cc_ref, cc_app = pair(samples["colorchecker"])
+    cc_de76 = delta_e76(cc_ref, cc_app)
+    cc_de00 = delta_e00(cc_ref, cc_app)
+
     skin_ref, skin_app = pair(samples["skin_tones"])
+    skin_de76 = delta_e76(skin_ref, skin_app)
+    skin_de00 = delta_e00(skin_ref, skin_app)
     hue_ref = np.degrees(np.arctan2(skin_ref[..., 2], skin_ref[..., 1]))
     hue_app = np.degrees(np.arctan2(skin_app[..., 2], skin_app[..., 1]))
     hue_err = np.abs((hue_app - hue_ref + 180.0) % 360.0 - 180.0)
@@ -1031,11 +1065,23 @@ def measure(task: CubeWork, source: str = PROFILE_SOURCE) -> dict[str, Any]:
         "interpolation": "trilinear", "video_range": "full",
         "output_space": a6400_profile.output_space,
         "sample_source": source,
-        "samples": int(de76.size),
-        "de76": {"mean": float(de76.mean()), "p95": float(np.percentile(de76, 95)),
-                 "max": float(de76.max())},
-        "de00": {"mean": float(de00.mean()), "p95": float(np.percentile(de00, 95)),
-                 "max": float(de00.max())},
+        "samples": int(de76_typ.size),
+        "grid_samples": int(de76_grid.size),
+        "typical_fraction": float(tm.mean()),
+        "de76": _de_summary(de76_typ),
+        "de00": _de_summary(de00_typ),
+        "grid_de76": _de_summary(de76_grid),
+        "grid_de00": _de_summary(de00_grid),
+        "colorchecker": {
+            "patches": int(cc_de76.size),
+            "de76": _de_summary(cc_de76),
+            "de00": _de_summary(cc_de00),
+        },
+        "skin_tones": {
+            "patches": int(skin_de76.size),
+            "de76": _de_summary(skin_de76),
+            "de00": _de_summary(skin_de00),
+        },
         "skin_hue": {"patches": int(hue_err.size),
                      "mean_abs_deg": float(hue_err.mean()),
                      "p95_abs_deg": float(np.percentile(hue_err, 95)),
@@ -1062,14 +1108,269 @@ def normalize_name(value: str) -> str:
 
 
 def map_presets(name: str) -> dict[str, Any]:
-    """Candidate preset/recipe matches by normalised substring; never a delta E."""
+    """Candidate preset/recipe matches by normalised name + official aliases."""
     norm = normalize_name(name)
-    presets = sorted((p for p in FUJI_PRESETS if normalize_name(p) in norm),
-                     key=len, reverse=True)
-    recipes = sorted((r for r in list_recipes_3d() if normalize_name(r) in norm),
-                     key=len, reverse=True)
+    if "eternabb" in norm or "eternableachbypass" in norm:
+        presets = ["eterna-bleach-bypass"]
+        recipes = ["Eterna Bleach Bypass"]
+    elif "pronegstd" in norm:
+        presets = []
+        recipes = []
+    else:
+        presets = sorted((p for p in FUJI_PRESETS if normalize_name(p) in norm),
+                         key=len, reverse=True)
+        recipes = sorted((r for r in list_recipes_3d() if normalize_name(r) in norm),
+                         key=len, reverse=True)
     return {"normalized": norm, "presets": presets, "recipes_3d": recipes,
             "matched": bool(presets or recipes)}
+
+
+# ---------------------------------------------------------------------------
+# Domain-matched preset vs official Fujifilm comparison (FUJI-CP-3)
+# ---------------------------------------------------------------------------
+
+COLORCHECKER_NAMES = (
+    "Dark Skin", "Light Skin", "Blue Sky", "Foliage", "Blue Flower", "Bluish Green",
+    "Orange", "Purplish Blue", "Moderate Red", "Purple", "Yellow Green", "Orange Yellow",
+    "Blue", "Green", "Red", "Yellow", "Magenta", "Cyan",
+    "White", "Neutral 8", "Neutral 6.5", "Neutral 5", "Neutral 3.5", "Black",
+)
+
+COMPARISON_SPECS: tuple[tuple[str, str, str | None, str], ...] = (
+    ("provia", "PROVIA", None, "exact"),
+    ("velvia", "Velvia", "velvia", "exact"),
+    ("astia", "Astia", "astia", "exact"),
+    ("classic-chrome", "Classic Chrome", "classic-chrome", "exact"),
+    ("classic-neg", "Classic Neg", "classic-neg", "exact"),
+    ("eterna", "ETERNA", "eterna", "exact"),
+    ("eterna-bb", "Eterna Bleach Bypass", "eterna-bleach-bypass", "exact"),
+    ("reala-ace", "Reala Ace", "reala-ace", "exact"),
+    ("acros", "Acros", "acros", "exact"),
+    ("pro-neg", "Pro Negative", "pro-negative", "official PRO-Neg.Std vs our Pro Negative"),
+    ("pro-neg", "PRO Neg. Hi", None, "official PRO-Neg.Std vs our PRO Neg. Hi"),
+)
+
+
+def _pick_reference_cube(
+    cubes: Sequence[CubeWork],
+    token: str,
+    *,
+    preferred_space: str = "flog2-rec2020",
+) -> CubeWork | None:
+    """Pick the best official simulation cube for ``token`` (65grid + F-Log2 preferred)."""
+    matches: list[tuple[int, CubeWork]] = []
+    for task in cubes:
+        if task.bridged is None or task.space is None:
+            continue
+        if simulation_token(task.path.name) != token:
+            continue
+        if "709" in task.path.name.lower() and token not in ("eterna", "eterna-bb"):
+            continue
+        score = 0
+        if task.space.key == preferred_space:
+            score += 4
+        if (task.source or {}).get("grid") == "65grid":
+            score += 2
+        if "gfx-eterna-55" in str(task.path):
+            score += 1
+        matches.append((score, task))
+    if not matches:
+        return None
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return matches[0][1]
+
+
+def _bzlook_parity(preset_slug: str | None, recipe_name: str) -> dict[str, Any] | None:
+    if not preset_slug:
+        return None
+    path = ROOT / "mods/film_sims/presets" / f"{preset_slug}.bzlook"
+    if not path.is_file():
+        return {"present": False, "path": _rel(path)}
+    try:
+        container = read_container(path)
+    except Exception as exc:  # noqa: BLE001
+        return {"present": True, "path": _rel(path), "error": f"{type(exc).__name__}: {exc}"}
+    from mods.film_sims.film_recipes_3d import RECIPES_3D
+
+    target = RECIPES_3D[recipe_name]
+    diffs: dict[str, dict[str, Any]] = {}
+    for key, val in container.recipe.items():
+        if hasattr(target, key):
+            cur = getattr(target, key)
+            cur_cmp: Any = list(cur) if isinstance(cur, tuple) else cur
+            if cur_cmp != val:
+                diffs[key] = {"bzlook": val, "recipes_3d": cur_cmp}
+    return {"present": True, "path": _rel(path), "matches_recipes_3d": not diffs,
+            "diffs": diffs}
+
+
+def compare_shipped_presets(cubes: Sequence[CubeWork], source: str = PROFILE_SOURCE) -> dict[str, Any]:
+    """Domain-matched comparison of RECIPES_3D / .bzlook presets vs official Fuji LUTs.
+
+    Because our display-referred recipes sit on top of a neutral rendering (PROVIA /
+    Sony Standard), feeding the official ``PROVIA`` output of the ColorChecker/skin/grey
+    samples into each recipe (and its BIONZ X ISP-fitted preset) isolates the creative
+    film-simulation transform on the exact same scene-referred input as ``Official_Sim``.
+    """
+    provia = _pick_reference_cube(cubes, "provia")
+    if provia is None or provia.bridged is None:
+        return {
+            "status": "unavailable",
+            "reason": "no official PROVIA baseline LUT in drop folder",
+        }
+
+    samples = validation_samples(source)
+    cc_in = samples["colorchecker"]
+    skin_in = samples["skin_tones"]
+    gray_in = samples["gray_gradient"]
+
+    base_cc = np.clip(provia.bridged.sample(cc_in), 0.0, 1.0)
+    base_skin = np.clip(provia.bridged.sample(skin_in), 0.0, 1.0)
+    base_gray = np.clip(provia.bridged.sample(gray_in), 0.0, 1.0)
+    lab_base_cc = display_rgb_to_lab(base_cc, a6400_profile.output_space)
+
+    rows: list[dict[str, Any]] = []
+    for token, recipe_name, preset_slug, note in COMPARISON_SPECS:
+        off_task = _pick_reference_cube(cubes, token)
+        if off_task is None or off_task.bridged is None:
+            continue
+        off_cc = np.clip(off_task.bridged.sample(cc_in), 0.0, 1.0)
+        off_skin = np.clip(off_task.bridged.sample(skin_in), 0.0, 1.0)
+        off_gray = np.clip(off_task.bridged.sample(gray_in), 0.0, 1.0)
+
+        rcube = build_recipe_cube(recipe_name, size=33)
+        isp_preset, _ = decompose(rcube, a6400_profile, source=None,
+                                  edge_compression=0.0, interpolation="trilinear")
+
+        our_cc = np.clip(rcube.sample(base_cc), 0.0, 1.0)
+        our_skin = np.clip(rcube.sample(base_skin), 0.0, 1.0)
+        our_gray = np.clip(rcube.sample(base_gray), 0.0, 1.0)
+
+        isp_cc = simulate_8bit(apply_ycc(isp_preset, a6400_profile, base_cc, "trilinear"),
+                               a6400_profile, "full")
+        isp_skin = simulate_8bit(apply_ycc(isp_preset, a6400_profile, base_skin, "trilinear"),
+                                 a6400_profile, "full")
+
+        lab_off_cc = display_rgb_to_lab(off_cc, a6400_profile.output_space)
+        lab_our_cc = display_rgb_to_lab(our_cc, a6400_profile.output_space)
+        lab_isp_cc = display_rgb_to_lab(isp_cc, a6400_profile.output_space)
+
+        cc_de00 = delta_e00(lab_off_cc, lab_our_cc)
+        cc_de76 = delta_e76(lab_off_cc, lab_our_cc)
+        isp_de00 = delta_e00(lab_off_cc, lab_isp_cc)
+        shift_de00 = delta_e00(lab_off_cc, lab_base_cc)
+
+        lab_off_skin = display_rgb_to_lab(off_skin, a6400_profile.output_space)
+        lab_our_skin = display_rgb_to_lab(our_skin, a6400_profile.output_space)
+        lab_isp_skin = display_rgb_to_lab(isp_skin, a6400_profile.output_space)
+        skin_de00 = delta_e00(lab_off_skin, lab_our_skin)
+        isp_skin_de00 = delta_e00(lab_off_skin, lab_isp_skin)
+        hue_off = np.degrees(np.arctan2(lab_off_skin[..., 2], lab_off_skin[..., 1]))
+        hue_our = np.degrees(np.arctan2(lab_our_skin[..., 2], lab_our_skin[..., 1]))
+        skin_hue = np.abs((hue_our - hue_off + 180.0) % 360.0 - 180.0)
+
+        lab_our_gray = display_rgb_to_lab(our_gray, a6400_profile.output_space)
+        lab_off_gray = display_rgb_to_lab(off_gray, a6400_profile.output_space)
+        gray_chroma_our = float(np.hypot(lab_our_gray[..., 1], lab_our_gray[..., 2]).mean())
+        gray_chroma_off = float(np.hypot(lab_off_gray[..., 1], lab_off_gray[..., 2]).mean())
+
+        dL = lab_our_cc[..., 0] - lab_off_cc[..., 0]
+        c_our = np.hypot(lab_our_cc[..., 1], lab_our_cc[..., 2])
+        c_off = np.hypot(lab_off_cc[..., 1], lab_off_cc[..., 2])
+        dC = c_our - c_off
+
+        worst_idx = np.argsort(-cc_de00)[:3]
+        worst = [
+            {
+                "patch": int(i),
+                "name": COLORCHECKER_NAMES[int(i)],
+                "de00": float(cc_de00[i]),
+                "dL": float(dL[i]),
+                "dC": float(dC[i]),
+            }
+            for i in worst_idx
+        ]
+
+        rows.append({
+            "official_token": token,
+            "official_cube": off_task.path.name,
+            "official_space": off_task.space.key if off_task.space else None,
+            "recipe": recipe_name,
+            "preset": preset_slug,
+            "note": note,
+            "bzlook_parity": _bzlook_parity(preset_slug, recipe_name),
+            "official_shift_from_provia_de00": _de_summary(shift_de00),
+            "recipe_colorchecker_de00": _de_summary(cc_de00),
+            "recipe_colorchecker_de76": _de_summary(cc_de76),
+            "isp_colorchecker_de00": _de_summary(isp_de00),
+            "recipe_skin_de00": _de_summary(skin_de00),
+            "isp_skin_de00": _de_summary(isp_skin_de00),
+            "skin_hue_deg_mean": float(skin_hue.mean()),
+            "delta_L_mean": float(dL.mean()),
+            "delta_C_mean": float(dC.mean()),
+            "neutral_chroma_our_mean": gray_chroma_our,
+            "neutral_chroma_off_mean": gray_chroma_off,
+            "top_3_worst_patches": worst,
+        })
+
+    # Cross-space consistency (F-Log2 vs F-Log2 C on GFX ETERNA 55)
+    cross_space: list[dict[str, Any]] = []
+    for token in SIMULATION_TOKENS:
+        t2 = _pick_reference_cube(cubes, token, preferred_space="flog2-rec2020")
+        t2c = _pick_reference_cube(cubes, token, preferred_space="flog2c-fgamutc")
+        if (t2 is None or t2c is None or t2.bridged is None or t2c.bridged is None
+                or not t2.space or not t2c.space
+                or t2.space.key != "flog2-rec2020" or t2c.space.key != "flog2c-fgamutc"):
+            continue
+        out2 = np.clip(t2.bridged.sample(cc_in), 0.0, 1.0)
+        out2c = np.clip(t2c.bridged.sample(cc_in), 0.0, 1.0)
+        d00 = delta_e00(display_rgb_to_lab(out2, a6400_profile.output_space),
+                        display_rgb_to_lab(out2c, a6400_profile.output_space))
+        d76 = delta_e76(display_rgb_to_lab(out2, a6400_profile.output_space),
+                        display_rgb_to_lab(out2c, a6400_profile.output_space))
+        cross_space.append({
+            "token": token,
+            "flog2_cube": t2.path.name,
+            "flog2c_cube": t2c.path.name,
+            "colorchecker_de00": _de_summary(d00),
+            "colorchecker_de76": _de_summary(d76),
+        })
+
+    # Cross-body consistency for ETERNA / ETERNA-BB in F-Log2
+    cross_body: list[dict[str, Any]] = []
+    for token in ("eterna", "eterna-bb"):
+        ref = _pick_reference_cube(cubes, token, preferred_space="flog2-rec2020")
+        if ref is None or ref.bridged is None:
+            continue
+        ref_cc = np.clip(ref.bridged.sample(cc_in), 0.0, 1.0)
+        ref_lab = display_rgb_to_lab(ref_cc, a6400_profile.output_space)
+        for task in cubes:
+            if task is ref or task.bridged is None or task.space is None:
+                continue
+            if task.space.key != "flog2-rec2020":
+                continue
+            if simulation_token(task.path.name) != token:
+                continue
+            if (task.source or {}).get("grid") != "33grid":
+                continue
+            other_cc = np.clip(task.bridged.sample(cc_in), 0.0, 1.0)
+            d00 = delta_e00(ref_lab, display_rgb_to_lab(other_cc, a6400_profile.output_space))
+            cross_body.append({
+                "token": token,
+                "reference_cube": ref.path.name,
+                "other_cube": task.path.name,
+                "colorchecker_de00": _de_summary(d00),
+            })
+
+    return {
+        "status": "ok" if rows else "unavailable",
+        "method": "Recipe(Official_PROVIA(S-Log3)) vs Official_Sim(S-Log3) on ColorChecker/skin/gray",
+        "baseline_cube": provia.path.name,
+        "baseline_space": provia.space.key if provia.space else None,
+        "presets": rows,
+        "cross_space_flog2_vs_flog2c": cross_space,
+        "cross_body_flog2": cross_body,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1123,6 +1424,7 @@ def git_identity() -> dict[str, Any]:
 def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target: str = "a6400",
                  avcam_path: Path | None = None, avcam_sha256: str | None = None,
                  allow_live_matrices: bool = False,
+                 include_dynamic: bool = False,
                  now: datetime | None = None) -> dict[str, Any]:
     drop = Path(drop)
     # Fail before the first write: every extraction lands below this root.
@@ -1319,7 +1621,14 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
                 "lint refusal is \"lint-fail\", a finding and not an error",
     }
 
-    return {
+    preset_comparison = compare_shipped_presets(cubes)
+    dynamic_eval_report = None
+    if include_dynamic:
+        from mods.film_sims.dynamic_eval import evaluate_all_presets
+
+        dynamic_eval_report = evaluate_all_presets(cubes, target=preferred_target)
+
+    out_report: dict[str, Any] = {
         "schema": SCHEMA,
         "generated_at": (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
                                 .strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1339,12 +1648,7 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
         "cubes": entries,
         "errors_summary": errors_summary,
         "preset_mapping_matrix": preset_mapping_matrix,
-        "preset_comparison": {
-            "status": "not computed in this checkpoint",
-            "reason": "input-domain equivalence of a photographic recipe/preset and "
-                      "an official log LUT is unproven; name matches below are "
-                      "candidates only (FUJI-CP-3)",
-        },
+        "preset_comparison": preset_comparison,
         "boundaries": [
             "selection is filename based: the archive cannot tell a 33-grid BT.709 "
             "build from a 17-grid one",
@@ -1359,7 +1663,8 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
             "the offset sanity gate is the deciding check: a non-monotone or "
             "out-of-range curve, or a stock matrix row that does not compose at Q10 "
             "unity, leaves fit+lint and metrics unavailable",
-            "no preset-vs-LUT delta E is computed here (unproven input domains)",
+            "preset comparison feeds the official PROVIA output into each display-referred "
+            "recipe and its ISP-fitted preset to isolate the creative look on the same scene",
             "official LUTs stay in the gitignored drop folder; never committed",
             "metrics are reported only when the fit stage returned exactly \"ok\" and "
             "the M2 gate linted the same preset the metrics measure; otherwise the "
@@ -1370,6 +1675,9 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
         "license": "Fujifilm personal noncommercial use only; local measurement "
                    "input, never redistributed",
     }
+    if dynamic_eval_report is not None:
+        out_report["dynamic_eval"] = dynamic_eval_report
+    return out_report
 
 
 # ---------------------------------------------------------------------------
@@ -1428,20 +1736,22 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("")
     lines.append("## Cubes")
     lines.append("")
-    lines.append("| cube | space | size | bridge | fit+lint | dE76 mean | dE00 mean |")
-    lines.append("| :--- | :--- | ---: | :--- | :--- | ---: | ---: |")
+    lines.append("| cube | space | size | bridge | fit+lint | typ dE76 | typ dE00 | CC dE00 |")
+    lines.append("| :--- | :--- | ---: | :--- | :--- | ---: | ---: | ---: |")
     for entry in report["cubes"]:
         classify = entry["classify"]
         space = classify.get("space") or f"ERROR ({classify.get('error')})"
         fit = entry["fit"] or {}
         metrics = entry["metrics"] or {}
-        de76 = (metrics.get("de76") or {}).get("mean") if metrics.get("status") == "ok" else None
-        de00 = (metrics.get("de00") or {}).get("mean") if metrics.get("status") == "ok" else None
+        ok_m = metrics.get("status") == "ok"
+        de76 = (metrics.get("de76") or {}).get("mean") if ok_m else None
+        de00 = (metrics.get("de00") or {}).get("mean") if ok_m else None
+        cc00 = ((metrics.get("colorchecker") or {}).get("de00") or {}).get("mean") if ok_m else None
         lines.append(f"| `{entry['file']}` | {space} | {classify.get('size', '-')} | "
                      f"{(entry['bridge'] or {}).get('status', '-')} | "
-                     f"{fit.get('status', '-')} | {_fmt(de76)} | {_fmt(de00)} |")
+                     f"{fit.get('status', '-')} | {_fmt(de76)} | {_fmt(de00)} | {_fmt(cc00)} |")
     if not report["cubes"]:
-        lines.append("| (no cube passed selection) | - | - | - | - | - | - |")
+        lines.append("| (no cube passed selection) | - | - | - | - | - | - | - |")
     lines.append("")
     lines.append("## Per-file provenance")
     lines.append("")
@@ -1506,10 +1816,60 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(f"- `{entry['file']}`: presets {mapping['presets'] or '[]'}, "
                      f"recipes {mapping['recipes_3d'] or '[]'}")
     lines.append("")
+    comp = report.get("preset_comparison") or {}
+    if comp.get("status") == "ok":
+        lines.append("## Preset vs Official Fujifilm Comparison")
+        lines.append("")
+        lines.append(f"- Baseline: `{comp['baseline_cube']}` (`{comp['baseline_space']}`)")
+        lines.append(f"- Method: {comp['method']}")
+        lines.append("")
+        lines.append("| recipe | preset | official | recipe CC dE00 | ISP CC dE00 | skin dE00 | dL mean | dC mean | base shift | note |")
+        lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
+        for row in comp.get("presets") or []:
+            lines.append(
+                f"| {row['recipe']} | `{row['preset'] or '-'}` | `{row['official_token']}` | "
+                f"{_fmt(row['recipe_colorchecker_de00']['mean'])} | "
+                f"{_fmt(row['isp_colorchecker_de00']['mean'])} | "
+                f"{_fmt(row['recipe_skin_de00']['mean'])} | "
+                f"{row['delta_L_mean']:+.2f} | {row['delta_C_mean']:+.2f} | "
+                f"{_fmt(row['official_shift_from_provia_de00']['mean'])} | {row['note']} |"
+            )
+        lines.append("")
+        cs = comp.get("cross_space_flog2_vs_flog2c") or []
+        if cs:
+            lines.append("### Cross-Space Consistency (F-Log2 vs F-Log2 C)")
+            lines.append("")
+            lines.append("| token | CC dE00 mean | CC dE00 max | CC dE76 mean |")
+            lines.append("| :--- | ---: | ---: | ---: |")
+            for item in cs:
+                lines.append(
+                    f"| `{item['token']}` | {_fmt(item['colorchecker_de00']['mean'])} | "
+                    f"{_fmt(item['colorchecker_de00']['max'])} | {_fmt(item['colorchecker_de76']['mean'])} |"
+                )
+            lines.append("")
+        cb = comp.get("cross_body_flog2") or []
+        if cb:
+            lines.append("### Cross-Body Consistency (F-Log2)")
+            lines.append("")
+            lines.append("| token | reference | other body | CC dE00 mean | CC dE00 max |")
+            lines.append("| :--- | :--- | :--- | ---: | ---: |")
+            for item in cb:
+                lines.append(
+                    f"| `{item['token']}` | `{item['reference_cube']}` | `{item['other_cube']}` | "
+                    f"{_fmt(item['colorchecker_de00']['mean'])} | {_fmt(item['colorchecker_de00']['max'])} |"
+                )
+            lines.append("")
+
+    dyn = report.get("dynamic_eval")
+    if dyn is not None:
+        from mods.film_sims.dynamic_eval import render_dynamic_markdown
+
+        lines.append(render_dynamic_markdown(dyn))
+
     lines.append("## Boundaries")
     lines.append("")
-    lines.append(f"- Preset comparison: {report['preset_comparison']['status']} "
-                 f"({report['preset_comparison']['reason']})")
+    lines.append(f"- Preset comparison: {comp.get('status', '-')} "
+                 f"({comp.get('reason') or comp.get('method') or ''})")
     for item in report["boundaries"]:
         lines.append(f"- {item}")
     lines.append("")
@@ -1575,11 +1935,12 @@ published or redistributed.
 
 ## Which members are used
 
-- Keep `.cube` members whose file name carries `33grid` or `65grid` **and** a
-  BT.709 marker (`709`).
+- Keep `.cube` members whose file name carries `33grid` or `65grid` **and**
+  either a BT.709 marker (`709`) or a known Fujifilm simulation token
+  (`SIMULATION_TOKENS`, D-015).
 - Skip (recorded with an explicit reason): `17grid` (too coarse), `HLG` and
   `WDR` variants (not BT.709 display transforms), members without a grid
-  marker or without a BT.709 marker, and anything that is not a `.cube`.
+  marker or without a BT.709/simulation marker, and anything that is not a `.cube`.
 
 ## Run
 
@@ -1642,6 +2003,7 @@ def run(*, drop: Path = DROP_DIR, out_dir: Path = REPORT_DIR,
         json_path: Path | None = None, markdown_path: Path | None = None,
         preferred_target: str = "a6400", avcam_path: Path | None = None,
         avcam_sha256: str | None = None, allow_live_matrices: bool = False,
+        include_dynamic: bool = False,
         now: datetime | None = None) -> int:
     drop = Path(drop)
     try:
@@ -1667,7 +2029,8 @@ def run(*, drop: Path = DROP_DIR, out_dir: Path = REPORT_DIR,
         return 2
     report = build_report(sources, drop=drop, preferred_target=preferred_target,
                           avcam_path=avcam_path, avcam_sha256=avcam_sha256,
-                          allow_live_matrices=allow_live_matrices, now=now)
+                          allow_live_matrices=allow_live_matrices,
+                          include_dynamic=include_dynamic, now=now)
     json_target, md_target = write_reports(report, out_dir=out_dir, json_path=json_path,
                                            markdown_path=markdown_path, now=now)
     warn_on_errors(report)
@@ -1708,6 +2071,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--allow-live-matrices", action="store_true",
                         help="fit against stock A0/A1/B2 matrices that a live JSON "
                              "override replaced; refused by default")
+    parser.add_argument("--dynamic", action="store_true",
+                        help="run Layer 1-2 dynamic scene-referred evaluation on "
+                             "compiled .bzlook presets")
     args = parser.parse_args(argv)
 
     try:
@@ -1722,7 +2088,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run(drop=args.drop, out_dir=args.out_dir, json_path=args.json,
                    markdown_path=args.markdown, preferred_target=args.target,
                    avcam_path=args.avcam, avcam_sha256=args.avcam_sha256,
-                   allow_live_matrices=args.allow_live_matrices)
+                   allow_live_matrices=args.allow_live_matrices,
+                   include_dynamic=args.dynamic)
     except WriteConfinementError as exc:
         return _refuse_write("write path", exc)
 
