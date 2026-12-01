@@ -98,4 +98,14 @@ int        shim_called_with(int nr, int a);
 int        shim_log_has(const char *msg);
 int        shim_run_all(void);    /* the tests; returns the number of failures */
 
+/* A crash inside a check (a missing refusal can let ON run into the shim's
+ * stand-in libraries, whose entry points are data: SIGSEGV or SIGBUS) still
+ * ends with a FAIL line. stdout is line buffered, so every earlier line is
+ * out, and test_adapter_shim_sys.c's handler prints FAIL with shim_step (the
+ * risky step running, set by the test) or the last check's name, then the
+ * counts, and exits 1. chk() keeps these up to date. */
+extern const char *volatile shim_step;
+extern const char *volatile shim_last_check;
+extern volatile int shim_checks, shim_fails;
+
 #endif

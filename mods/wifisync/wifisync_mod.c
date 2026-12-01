@@ -2741,9 +2741,13 @@ __attribute__((used)) void ws_on(int on) {
     {
         /* The Wi-Fi chip's power pin is the body's own (camera_profiles/,
          * wl_reg_on); a profile that does not know it gets no ON, before
-         * anything is written: another body's pin may drive something else. */
+         * any GPIO, module or hook write: another body's pin may drive
+         * something else. Its Fsys entries are not used either: fsys.ready
+         * back to 0, so a later submenu change (ws_cfg) does not read
+         * wifisync.cfg through them. */
         uint32_t group, bit;
         if (!wl_reg_pin(camera_profile(), &group, &bit)) {
+            WS_STATE->fsys.ready = 0;
             platform_log("on_refused_wl_reg_on", 0);
             return;
         }

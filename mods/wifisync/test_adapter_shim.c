@@ -66,13 +66,19 @@ static void chk(const char *name, int cond) {
     g_checks++;
     if (!cond) g_fail++;
     printf("%s %s\n", cond ? "PASS" : "FAIL", name);
+    shim_step = 0;                       /* the crash guard's names (test_adapter_shim.h) */
+    shim_last_check = name;
+    shim_checks = g_checks;
+    shim_fails = g_fail;
 }
 
 /* ---- fake Sony Fsys: no SD file (the adapter's ON reads none it needs) --- */
 static int  g_ff_file;                 /* 1: Fsys_Open works and Fsys_Read gives bytes */
 static void (*g_ff_on_read)(void);     /* called once, inside the first Fsys_Read */
+static uint32_t g_ff_opens;            /* Fsys_Open calls */
 static int ff_open(const char *path, uint32_t *handle, int flags) {
     (void)path; (void)flags;
+    g_ff_opens++;
     if (!g_ff_file) return -1;
     *handle = 77u;
     return 0;
@@ -254,6 +260,7 @@ static void fresh(void) {
     g_ff_file = 0;
     g_ff_text = 0;
     g_ff_on_read = 0;
+    g_ff_opens = 0;
     g_ff_entries = g_ff_pos = g_ff_nexts = g_ff_next_ms = g_ff_next_hook = g_ff_stat_ms = 0;
     g_ff_photos = g_ff_hit_ms = 0;
     g_ff_empty = 0;
@@ -1655,12 +1662,15 @@ static void t_wl_reg_on(void) {
     chk("wl_reg_on_none_out_of_range", gpio_mode(GPIO_MODE_OUT_LOW) == -1 && shim_called(54) == ioctls);
 
     /* ON with such a profile: refused once the profile is chosen, before the
-     * suspend hook, the capture hook, the AP or the pin. */
+     * suspend hook, the capture hook, the AP or the pin. Its resolved Fsys
+     * entries are the stand-in library's bytes (data): a missing refusal
+     * crashes here, which the crash guard reports as this check's FAIL. */
     profile_fresh();
     shim_profiles[1].wl_reg_group = WS_WL_REG_UNKNOWN;
     shim_profiles[1].wl_reg_bit = WS_WL_REG_UNKNOWN;
     snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
     g_sh.next_child.polls_to_exit = 1;
+    shim_step = "wl_reg_on_unknown_refuses_on";
     ws_on(1);
     chk("wl_reg_on_unknown_refuses_on", shim_log_has("camera_profile") && shim_log_has("on_refused_wl_reg_on") &&
                                         !shim_log_has("wl_reg_on") && !shim_log_has("mod_active") &&
@@ -1668,6 +1678,19 @@ static void t_wl_reg_on(void) {
                                         site_is_orig() && shim_called(125) == 0 && shim_called(54) == 0 &&
                                         shim_called(281) == 0 && g_sh.nchildren == 0u &&
                                         shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0);
+    /* The refusal leaves the profile's Fsys unused: fsys.ready is 0, so a
+     * submenu change (the menu still shows ON) reads no wifisync.cfg through
+     * it and writes no effective config. The entry points are pointed at the
+     * counting fake to see a call instead of a crash. */
+    WS_STATE->fsys.open = ff_open;  WS_STATE->fsys.read = ff_read;
+    WS_STATE->fsys.close = ff_close; WS_STATE->fsys.stat = ff_stat;
+    WS_STATE->fsys.find_first = ff_first; WS_STATE->fsys.find_next = ff_next;
+    g_ff_opens = 0;
+    shim_step = "wl_reg_on_unknown_cfg_uses_no_fsys";
+    ws_cfg(1);
+    chk("wl_reg_on_unknown_cfg_uses_no_fsys", WS_STATE->fsys.ready == 0u && g_ff_opens == 0u &&
+                                              !shim_log_has("cfg_changed") && !shim_log_has("config_default") &&
+                                              shim_file_get("/tmp_bt/wifisync/wifisync.cfg") == 0);
     ws_on(0);
     chk("wl_reg_on_unknown_off_writes_nothing", site_is_orig() && shim_called(125) == 0 &&
                                                 shim_called(54) == 0 && shim_log_has("mod_off"));
