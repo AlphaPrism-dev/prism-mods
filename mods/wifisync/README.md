@@ -2,7 +2,7 @@
 
 | | |
 | :--- | :--- |
-| **Status** | **Proof of concept.** Test builds of this code ran on one ILCE-6400 (`8.2.5.7`) in supervised sessions: AP up on 36/80, `ap_health` 15; a camera suspend with the driver loaded rebooted the camera, which the suspend handling below addresses; build `b211c054`, with the same suspend handling, synced about 400 photos and resumed by itself after a real power-save sleep (owner's observation; its `/log` lines were not collected). This tree adds camera profiles: one package for the ILCE-6400 `8.2.5.7` and `8.2.6.0`, the ILCE-6400A 1.01, the ILCE-6100, the ILCE-6600 1.10 and the ILCE-7RM3A (`8.2.6.0`), and the ILCE-7M3 4.04 (`8.2.7.6`), and, on offline proof only, the ILCE-7C 2.00 and ZV-E10 2.02 (a newer Fsys library; on the ZV-E10 ON is refused until its Wi-Fi power pin is known). The package `3d9e46b3` (commit `0c0248f5`: the same code with the five profiles before the ILCE-6600's and the ILCE-7M3's) ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (owner's observation: Wi-Fi up after ON; a RAW+JPG burst taken during a sync arrived in full; the sync resumed by itself after a power-save sleep; no restart; no `/status` or log lines were collected). This revision's package (`2153f026`) adds the ILCE-6600 and ILCE-7M3 profiles and their trampolines, nothing else, and has not run on a camera or in an emulator. Not seen on hardware: OFF and the restore of the 12 bytes, OFF then ON, ON or OFF during a burst. No ILCE-6400 `8.2.6.0`, ILCE-6400A, ILCE-6100, ILCE-6600, ILCE-7RM3A, ILCE-7M3, ILCE-7C or ZV-E10 has run it (what backs each body: [Camera profiles](#camera-profiles)). It is verified offline (384 host checks (376 portable, 8 with real processes), 760 Unicorn checks with the files of the nine profiles, 355 Fsys contract checks on both library families, 168 end-to-end TCP checks, 160 adapter-shim checks, 61 profile-tool tests), and the package `3d9e46b3` ran in the ILCE-6400 `8.2.5.7` and ILCE-6400A 1.01 emulators (see [Camera profiles](#camera-profiles)); [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md) for the first version, [E2760](../../docs/evidence/2760-wifisync-power-save-suspend-dead-wifi-chip-and-pre-suspend-teardown.md) for the suspend crash |
+| **Status** | **Proof of concept.** Test builds of this code ran on one ILCE-6400 (`8.2.5.7`) in supervised sessions: AP up on 36/80, `ap_health` 15; a camera suspend with the driver loaded rebooted the camera, which the suspend handling below addresses; build `b211c054`, with the same suspend handling, synced about 400 photos and resumed by itself after a real power-save sleep (owner's observation; its `/log` lines were not collected). This tree adds camera profiles: one package for the ILCE-6400 `8.2.5.7` and `8.2.6.0`, the ILCE-6400A 1.01, the ILCE-6100, the ILCE-6600 1.10 and the ILCE-7RM3A (`8.2.6.0`), and the ILCE-7M3 4.04 (`8.2.7.6`), and, on offline proof only, the ILCE-7C 2.00 and ZV-E10 2.02 (a newer Fsys library; on the ZV-E10 ON is refused until its Wi-Fi power pin is known). The package `3d9e46b3` (commit `0c0248f5`: the five profiles before the ILCE-6600's, with the WL_REG_ON pin fixed at group 9, bit 18) ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (owner's observation: Wi-Fi up after ON; a RAW+JPG burst taken during a sync arrived in full; the sync resumed by itself after a power-save sleep; no restart; no `/status` or log lines were collected). This revision's package (`241b324c`) adds the ILCE-6600, ILCE-7M3, ILCE-7C and ZV-E10 profiles and their trampolines, and takes the WL_REG_ON pin from the profile; it has not run on a camera or in an emulator. Not seen on hardware: OFF and the restore of the 12 bytes, OFF then ON, ON or OFF during a burst. No ILCE-6400 `8.2.6.0`, ILCE-6400A, ILCE-6100, ILCE-6600, ILCE-7RM3A, ILCE-7M3, ILCE-7C or ZV-E10 has run it (what backs each body: [Camera profiles](#camera-profiles)). It is verified offline (384 host checks (376 portable, 8 with real processes), 760 Unicorn checks with the files of the nine profiles, 355 Fsys contract checks on both library families, 168 end-to-end TCP checks, 160 adapter-shim checks, 61 profile-tool tests), and the package `3d9e46b3` ran in the ILCE-6400 `8.2.5.7` and ILCE-6400A 1.01 emulators (see [Camera profiles](#camera-profiles)); [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md) for the first version, [E2760](../../docs/evidence/2760-wifisync-power-save-suspend-dead-wifi-chip-and-pre-suspend-teardown.md) for the suspend crash |
 | **Tested on** | One ILCE-6400 `8.2.5.7`: the package `3d9e46b3` and earlier test builds (see Status); no other body or build |
 | **Known issues** | None reported. The physical 5 GHz gate stays open: the AP came up on that camera, but no throughput was measured and no clean OFF was seen |
 | **Not tested yet** | On a camera: OFF and the restore of the capture hook's 12 bytes, OFF then ON, ON or OFF during a burst, transfer speed, battery drain; any body or build but the ILCE-6400 `8.2.5.7` |
@@ -65,8 +65,8 @@ One package for every camera profile in `camera_profiles/` (see
 `ilce_6400a` (and `MOD_TARGET`) are still accepted and build the same file, so
 older commands keep working.
 
-The output is `artifacts/tests/wifisync-build/WiFiSync.mod` (73,252 bytes at
-this revision, SHA-256 `2153f026a4d4522a33326f2369561293f176285be5e2d420990205ea9a0a784c`,
+The output is `artifacts/tests/wifisync-build/WiFiSync.mod` (74,336 bytes at
+this revision, SHA-256 `241b324cabed0170d460c35efdbc1ab1df24a223a2d0467d672e20ab33f4b609`,
 reproduced by two builds in the Docker image of the checks) plus
 `pack.json`, the disassembly and the symbol map. The build enforces: no
 absolute/GOT relocations, no libc/`__aeabi_*` helpers, no TBB/TBH jump table,
@@ -226,7 +226,7 @@ it, which fits that byte being 0 there. The Unicorn suite now runs the start of
 each firmware's `ConPutWriteStill` as it is and through the jump and
 trampoline, and compares every register and the stack at `+0x0E`.
 
-The package `3d9e46b3` (the five profiles before the ILCE-6600's and the ILCE-7M3's) ran in both emulators on 2026-11-30, each with its
+The package `3d9e46b3` (the five profiles before the ILCE-6600's) ran in both emulators on 2026-11-30, each with its
 body's Mod Loader v2 build and the BCM4339 model: the ILCE-6400 `8.2.5.7` one (QEMU
 `sony-a6400`, public-updater inputs, a card of 1,508 `.JPG` and 1,488 `.ARW` files) and the
 ILCE-6400A 1.01 one (`sony-a6400a`, one owner's dump). On each, ON from the menu logged
@@ -259,10 +259,11 @@ One file for every body the package covers:
 
 | Bodies | File | Size (B) | SHA-256 |
 | :--- | :--- | ---: | :--- |
-| ILCE-6400 2.00 (`8.2.5.7`, `8.2.6.0`), ILCE-6400A 1.01, ILCE-6100, ILCE-6600 1.10, ILCE-7RM3A, ILCE-7M3 4.04 | [`mods/wifisync/WiFiSync.mod`](WiFiSync.mod) | `73,252` | `2153f026a4d4522a33326f2369561293f176285be5e2d420990205ea9a0a784c` |
+| ILCE-6400 2.00 (`8.2.5.7`, `8.2.6.0`), ILCE-6400A 1.01, ILCE-6100, ILCE-6600 1.10, ILCE-7RM3A, ILCE-7M3 4.04; ILCE-7C 2.00 and ZV-E10 2.02 on offline proof only | [`mods/wifisync/WiFiSync.mod`](WiFiSync.mod) | `74,336` | `241b324cabed0170d460c35efdbc1ab1df24a223a2d0467d672e20ab33f4b609` |
 
 This file is the one that ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (`3d9e46b3`, see
-Status) plus the ILCE-6600 and ILCE-7M3 profiles; it has not run on a camera itself. What backs each other
+Status) plus the ILCE-6600, ILCE-7M3, ILCE-7C and ZV-E10 profiles and the WL_REG_ON pin per
+profile; it has not run on a camera itself. What backs each other
 body is in [Camera profiles](#camera-profiles). On any other body ON is refused
 and nothing is written.
 
