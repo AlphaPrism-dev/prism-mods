@@ -24,11 +24,23 @@ Scope of one run, per selected cube, each stage recorded independently:
                ``unavailable`` with the exact path, identity and failed numbers.
                An unwaived gate failure is recorded with its full gate report:
                it is a finding, never suppressed or auto-waived.
-``metrics``    Only computed where the fit exists: 33^3 lattice comparison of
-               the bridged cube (reference) against the fitted pipeline
-               (``simulate_8bit(apply_ycc(...))``, the same comparison path
-               ``_fit_cube_python`` uses) plus skin-patch hue error and
-               neutral-axis chroma over the grey ramp.
+``metrics``    Only computed where the fit stage returned exactly ``ok`` and
+               the gate measured the same preset the metrics would measure:
+               33^3 lattice comparison of the bridged cube (reference) against
+               the fitted pipeline (``simulate_8bit(apply_ycc(...))``, the same
+               comparison path ``_fit_cube_python`` uses) plus skin-patch hue
+               error and neutral-axis chroma over the grey ramp.  Otherwise the
+               stage is recorded ``unavailable`` with the fit status and reason.
+
+Stage statuses are not interchangeable.  ``unavailable`` is input driven (no
+verified ``av-cam.bin``, an unbridgeable header, a declined live-matrix
+override); ``error`` means a stage ran and failed, including an unexpected
+internal exception, which is flagged ``internal: true`` and counted in the
+report's ``errors_summary``; ``lint-fail`` is a finding, not an error.  A run
+with recorded errors still exits ``0`` (the report is the receipt) and shouts
+on stderr.  Writes are confined to :data:`WRITE_ROOT` (``artifacts/``): a drop
+folder, report path or ``--init`` target outside it is refused with exit ``2``
+and an honest message, never silently written.
 
 Preset matching is report-only: candidate names among the ten shipped Fujifilm
 ``.bzlook`` presets and ``film_recipes_3d.RECIPES_3D`` are matched by
@@ -49,12 +61,14 @@ Usage (from the repository root)::
     python3 -m mods.film_sims.verify_official_luts --avcam PATH [--avcam-sha256 HEX]
 
 Exit codes: ``0`` report written (per-file errors live inside it), ``2`` drop
-folder missing or holding no ``.zip`` / ``.cube`` input (no report fabricated).
+folder missing or holding no ``.zip`` / ``.cube`` input, or a requested write
+path outside ``WRITE_ROOT`` (no report fabricated in either case).
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import platform
 import shutil
@@ -95,12 +109,20 @@ from mods.film_sims.lut_bridge import (  # noqa: E402
     convert_fuji_look,
 )
 from mods.film_sims.studio_core import (  # noqa: E402
+    STOCK_A0,
+    STOCK_A1,
+    STOCK_B2,
     TARGETS,
     get_target,
     load_stock_tables,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
+# Every write this harness performs - the drop folder, the extracted members,
+# the reports and the ``--init`` target - must resolve inside this root (the
+# documented boundary is "no writes outside ``artifacts/``").  Tests monkeypatch
+# the module attribute to a temporary directory.
+WRITE_ROOT = ROOT / "artifacts"
 DROP_DIR = ROOT / "artifacts/external/fujifilm-official-luts"
 REPORT_DIR = ROOT / "artifacts/analysis/fuji-official-luts"
 EXTRACTED_DIRNAME = "extracted"
@@ -130,6 +152,60 @@ METRICS_GRID = 33
 # both describe the same S-Log3 domain (spec: default ev 0.0, no Kelvin map).
 BRIDGE_TARGET = "S-Gamut3.Cine"
 BRIDGE_EV = 0.0
+
+# ``lut_bridge.fit_cube_to_isp`` fits and lints a Rust ``bionz_isp`` preset when
+# that module is importable, while this harness measures with the Python
+# ``lut_core.decompose`` preset.  The two fits are not the same object, so the
+# M2 gate and the metrics could describe different looks; when the Rust path is
+# active the harness records both sources and withholds metrics.
+GATE_PRESET_RUST = "bionz_isp"
+MEASURED_PRESET_SOURCE = "lut_core.decompose"
+GATE_PARITY_REASON = (
+    f"the M2 gate linted the {GATE_PRESET_RUST} preset while the metrics would "
+    f"measure the {MEASURED_PRESET_SOURCE} preset; different fits, so no delta E "
+    "is reported (metrics_parity)")
+
+# Expected input-domain failures.  Anything else raised inside a stage is an
+# internal regression: it is recorded as ``status: "error"`` with
+# ``internal: True`` and counted in ``errors_summary`` instead of masquerading
+# as an input problem.
+INPUT_ERRORS: tuple[type[BaseException], ...] = (
+    ValueError, TypeError, KeyError, IndexError, OSError,
+)
+
+
+class WriteConfinementError(ValueError):
+    """A requested write path resolves outside :data:`WRITE_ROOT`."""
+
+
+def write_root() -> Path:
+    """The resolved root every harness write must stay inside."""
+    return Path(WRITE_ROOT).resolve()
+
+
+def confine_write(path: Path, label: str) -> Path:
+    """Resolve ``path`` and refuse it unless it stays inside ``WRITE_ROOT``.
+
+    ``resolve()`` follows symlinks, so a link pointing out of the root is
+    refused as well.  A refusal never creates the directory or file.
+    """
+    root = write_root()
+    target = Path(path).resolve()
+    if target != root and not target.is_relative_to(root):
+        raise WriteConfinementError(
+            f"{label} {target} is outside the write root {root}: the harness "
+            "writes only below artifacts/")
+    return target
+
+
+def gate_preset_source() -> str:
+    """Which preset ``lut_bridge`` lints: the Rust module when it is importable."""
+    try:
+        available = importlib.util.find_spec(GATE_PRESET_RUST) is not None
+    except (ImportError, ValueError):  # pragma: no cover - broken finder only
+        available = False
+    return GATE_PRESET_RUST if available else MEASURED_PRESET_SOURCE
+
 
 _MEMBER_SKIP_REASONS = {
     "non-cube-member": "not a .cube file",
@@ -166,14 +242,17 @@ def select_member(name: str) -> Selection:
     The rules are filename based on purpose: the official packs name their
     variants explicitly (``33grid``/``65grid``, ``BT.709``, ``HLG``, ``WDR``,
     ``17grid``) and the cube content cannot tell a 33-grid BT.709 build from a
-    17-grid one.  Order matters and is reported in ``SELECTION_RULES``.
+    17-grid one.  Only the member **basename** is matched, so a parent
+    directory called ``65grid/`` can never decide a ``33grid`` file (and vice
+    versa); order matters and is reported in ``SELECTION_RULES``.
     """
-    parts = PurePosixPath(name.replace("\\", "/")).parts
-    if PurePosixPath(name.replace("\\", "/")).is_absolute() or ".." in parts:
+    posix = PurePosixPath(name.replace("\\", "/"))
+    parts = posix.parts
+    if posix.is_absolute() or ".." in parts:
         return Selection(False, "path-traversal", _MEMBER_SKIP_REASONS["path-traversal"])
     if name.endswith("/"):
         return Selection(False, "directory-entry", _MEMBER_SKIP_REASONS["directory-entry"])
-    lower = name.lower()
+    lower = posix.name.lower()
     if not lower.endswith(".cube"):
         return Selection(False, "non-cube-member", _MEMBER_SKIP_REASONS["non-cube-member"])
     for token in ("17grid", "hlg", "wdr"):
@@ -191,12 +270,14 @@ SELECTION_RULES = (
     "path-traversal members are rejected before anything is written",
     "ZIP directory entries are skipped",
     "only .cube members are considered",
+    "every marker is matched against the member basename only, never the "
+    "parent directory path",
     "17grid members are skipped (too coarse for accuracy measurement)",
     "HLG members are skipped (not a BT.709 display transform)",
     "WDR members are skipped (not a BT.709 display transform)",
-    "members without a 33grid/65grid marker are skipped",
-    "members without a BT.709 marker are skipped",
-    "33grid/65grid members with a BT.709 marker are kept",
+    "members whose basename carries no 33grid/65grid marker are skipped",
+    "members whose basename carries no BT.709 marker are skipped",
+    "a basename with 65grid wins over 33grid; 33grid/65grid BT.709 members are kept",
 )
 
 
@@ -278,15 +359,16 @@ def _inside(root: Path, candidate: Path) -> Path:
 def extract_member(archive: zipfile.ZipFile, member: str, dest_root: Path) -> Path:
     """Copy one archive member below ``dest_root``; never follow archive paths.
 
-    Two independent gates: the member name is rejected when it is absolute or
-    holds a ``..`` component, and the resolved destination is verified to stay
-    inside ``dest_root``.  The archive itself is only opened for reading.
+    Three independent gates: the member name is rejected when it is absolute or
+    holds a ``..`` component, ``dest_root`` itself must be inside
+    :data:`WRITE_ROOT`, and the resolved destination is verified to stay inside
+    ``dest_root``.  The archive itself is only opened for reading.
     """
     posix = PurePosixPath(member.replace("\\", "/"))
     parts = [part for part in posix.parts if part not in ("", ".")]
     if posix.is_absolute() or not parts or ".." in parts or member.endswith("/"):
         raise ExtractionPathError(f"member {member!r} does not name a safe relative file")
-    dest_root = Path(dest_root)
+    dest_root = confine_write(dest_root, "extraction root")
     dest = _inside(dest_root, dest_root.joinpath(*parts))
     dest.parent.mkdir(parents=True, exist_ok=True)
     with archive.open(member) as src, dest.open("wb") as out:
@@ -315,6 +397,37 @@ PACKAGED_AVCAM_SHA256 = "90d515cfec8b936f1ba9a69dcac462816b880297752a652474d67c4
 
 # Only the exact byte strings below are read, and only at their own offsets.
 STOCK_MATRIX_EVIDENCE = "mods/film_sims/studio_core.py STOCK_A0/A1/B2 (E0505)"
+
+
+def matrix_provenance(stock: dict[str, list[int]] | None, target: str) -> dict[str, Any]:
+    """Where the A0/A1/B2 stock matrices in ``stock`` actually came from.
+
+    ``studio_core.load_stock_tables`` silently replaces those three matrices with
+    ``data["live"]`` / ``matrix_table`` rows when the target's
+    ``live_json_path`` exists (``studio_core.py:388-392``), so a live file can
+    outvote the verified image.  This compares the returned rows with the
+    pinned constants: any difference marks the override as active, which the
+    fit stage refuses unless ``--allow-live-matrices`` is explicit.
+    """
+    profile = get_target(target)
+    bases = {"a0": STOCK_A0, "a1": STOCK_A1, "b2": STOCK_B2}
+    replaced: list[str] = []
+    for key, base in bases.items():
+        rows = (stock or {}).get(f"{key}_stock")
+        if rows is not None and list(rows) != list(base):
+            replaced.append(key)
+    active = bool(replaced)
+    return {
+        "source": "live-json-override" if active else "av-cam-stock-constants",
+        "active": active,
+        "replaced": replaced,
+        "live_json_path": _rel(profile.live_json_path),
+        "live_json_present": profile.live_json_path.is_file(),
+        "override_code": "mods/film_sims/studio_core.py:388-392 "
+                         "`if prof.live_json_path.is_file(): ... "
+                         "_load_matrix_row(live, \"A0\", STOCK_A0)`",
+        "evidence": STOCK_MATRIX_EVIDENCE,
+    }
 
 
 @dataclass(frozen=True)
@@ -369,6 +482,7 @@ class StockState:
     candidates: list[dict[str, Any]]
     identity: dict[str, Any] | None = None
     sanity: dict[str, Any] | None = None
+    matrix_source: dict[str, Any] | None = None
 
     @property
     def available(self) -> bool:
@@ -383,6 +497,7 @@ class StockState:
             "candidates": self.candidates,
             "identity": self.identity,
             "sanity": self.sanity,
+            "matrix_source": self.matrix_source,
         }
 
 
@@ -592,7 +707,7 @@ def resolve_stock(preferred: str = "a6400", avcam_path: Path | None = None,
                     "path": str(candidate.path), "source": candidate.expected_source,
                     "offset_profile": profile.key}
         return StockState(profile.target, candidate.path, stock, None, rows,
-                          identity, sanity)
+                          identity, sanity, matrix_provenance(stock, profile.target))
     reason = rows[-1].get("reason") if rows else "no av-cam.bin candidate resolved"
     return StockState(preferred, last.path if last else PACKAGED_AVCAM, None,
                       f"{reason} (checked {len(rows)} candidate(s))", rows)
@@ -615,11 +730,15 @@ class CubeWork:
     preset: Any = None
     fit_report: dict[str, Any] | None = None
     metrics: dict[str, Any] | None = None
+    metrics_allowed: bool = True
+    metrics_reason: str | None = None
 
 
 def _error(stage: str, exc: BaseException) -> dict[str, Any]:
+    """A stage failure, flagged when it is not an expected input-domain error."""
     return {"status": "error", "stage": stage,
-            "error": f"{type(exc).__name__}: {exc}"}
+            "error": f"{type(exc).__name__}: {exc}",
+            "internal": not isinstance(exc, INPUT_ERRORS)}
 
 
 def load_and_classify(path: Path) -> CubeWork:
@@ -660,25 +779,52 @@ def run_bridge(task: CubeWork, target: str = BRIDGE_TARGET, ev: float = BRIDGE_E
 
 
 def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
-            target: str = BRIDGE_TARGET, ev: float = BRIDGE_EV) -> dict[str, Any]:
+            target: str = BRIDGE_TARGET, ev: float = BRIDGE_EV,
+            allow_live_matrices: bool = False) -> dict[str, Any]:
     """M1 fit + M2 lint gate; requires identity-verified stock tables.
 
     ``convert_fuji_look`` takes the *Fujifilm-input* cube and bridges it itself
     with ``target``/``ev``/``source``, so the fitted tables live in the same
     S-Log3 domain as :func:`run_bridge`.  Passing the already bridged cube
     would detect its space a second time and is refused by design.
+
+    ``task.preset`` is cleared on **every** failure path, so :func:`measure` can
+    never report delta E for a look the gate refused or the conversion never
+    produced.  A failed fit always leaves ``metrics_allowed`` false.
     """
     if not stock.available:
         return {"status": "unavailable", "stage": "fit+lint",
                 "checked_path": str(stock.path), "target": stock.target,
                 "reason": stock.reason, "candidates": stock.candidates,
+                "matrix_source": stock.matrix_source,
                 "note": "no metrics are computed without this input"}
     assert task.cube is not None and task.space is not None
+    matrix = matrix_provenance(stock.stock, stock.target)
+    if matrix["active"]:
+        if not allow_live_matrices:
+            return {"status": "unavailable", "stage": "fit+lint",
+                    "target": stock.target, "matrix_source": matrix,
+                    "reason": "stock A0/A1/B2 matrices were replaced by the live "
+                              f"JSON override {matrix['live_json_path']} "
+                              f"({', '.join(matrix['replaced'])}); pass "
+                              "--allow-live-matrices to fit against them",
+                    "note": "no metrics are computed without the image's matrices"}
     try:
         task.preset, decomp = decompose(task.bridged, a6400_profile, source=None,
                                         edge_compression=0.0, interpolation="trilinear")
-    except Exception as exc:  # noqa: BLE001 - recorded, never hidden
-        return _error("fit+lint", exc)
+    except INPUT_ERRORS as exc:
+        task.preset = None
+        return {"status": "unavailable", "stage": "fit+lint", "target": stock.target,
+                "matrix_source": matrix, "internal": False,
+                "reason": f"decompose could not convert this cube: "
+                          f"{type(exc).__name__}: {exc}",
+                "error": f"{type(exc).__name__}: {exc}"}
+    except Exception as exc:  # noqa: BLE001 - recorded as an internal error
+        task.preset = None
+        return {**_error("fit+lint", exc), "target": stock.target,
+                "matrix_source": matrix}
+    gate_source = gate_preset_source()
+    metrics_allowed = gate_source == MEASURED_PRESET_SOURCE
     stage: dict[str, Any] = {
         "status": "ok", "stage": "fit+lint", "target": stock.target,
         "domain": domain, "ev": ev, "bridge_target": target, "waivers": [],
@@ -687,8 +833,16 @@ def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
         "sanity": {"ok": (stock.sanity or {}).get("ok"),
                    "profile": (stock.sanity or {}).get("profile"),
                    "checks": (stock.sanity or {}).get("checks")},
-        "preset_source": "lut_core.decompose (same parameters as fit_cube_to_isp)",
+        "gate_preset_source": gate_source,
+        "measured_preset_source": MEASURED_PRESET_SOURCE,
+        "metrics_allowed": metrics_allowed,
+        "matrix_source": matrix,
+        "preset_source": MEASURED_PRESET_SOURCE,
     }
+    if not metrics_allowed:
+        stage["metrics_reason"] = GATE_PARITY_REASON
+        task.metrics_allowed = False
+        task.metrics_reason = GATE_PARITY_REASON
     try:
         fitted = convert_fuji_look(task.cube, stock.stock, waivers=(), domain=domain,
                                    target=target, ev=ev, source=task.space,
@@ -696,14 +850,30 @@ def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
     except LookLintError as exc:
         # The gate report is recomputed from the identical preset so the finding
         # keeps its full per-gate evidence; nothing is waived or rewritten.
-        gate = lint_preset(task.preset, a6400_profile, (), domain=domain).as_dict()
+        gate = (lint_preset(task.preset, a6400_profile, (), domain=domain).as_dict()
+                if task.preset is not None else None)
         stage.update({"status": "lint-fail", "error": str(exc), "report": gate})
         task.fit_report = gate
         # The gate refused these tables, so there is no fitted look to measure.
         task.preset = None
+        task.metrics_allowed = False
+        task.metrics_reason = "the M2 gate refused this look; nothing to measure"
         return stage
-    except Exception as exc:  # noqa: BLE001 - recorded, never hidden
-        return _error("fit+lint", exc)
+    except INPUT_ERRORS as exc:
+        task.preset = None
+        task.metrics_allowed = False
+        task.metrics_reason = f"fit+lint status unavailable: {type(exc).__name__}: {exc}"
+        return {"status": "unavailable", "stage": "fit+lint", "target": stock.target,
+                "matrix_source": matrix, "internal": False,
+                "reason": f"convert_fuji_look could not convert this cube: "
+                          f"{type(exc).__name__}: {exc}",
+                "error": f"{type(exc).__name__}: {exc}"}
+    except Exception as exc:  # noqa: BLE001 - recorded as an internal error
+        task.preset = None
+        task.metrics_allowed = False
+        task.metrics_reason = f"fit+lint status error: {type(exc).__name__}: {exc}"
+        return {**_error("fit+lint", exc), "target": stock.target,
+                "matrix_source": matrix}
     task.fit_report = fitted.report
     stage["report"] = fitted.report
     return stage
@@ -714,6 +884,10 @@ def measure(task: CubeWork, source: str = PROFILE_SOURCE) -> dict[str, Any]:
     if task.bridged is None or task.preset is None:
         return {"status": "unavailable", "stage": "metrics",
                 "reason": "no fitted preset: fit+lint was unavailable or refused the look"}
+    if not task.metrics_allowed:
+        return {"status": "unavailable", "stage": "metrics",
+                "reason": task.metrics_reason or
+                          "metrics withheld: the gate and the metrics preset differ"}
     ax = np.linspace(0.0, 1.0, METRICS_GRID, dtype=np.float64)
     u = np.stack(np.meshgrid(ax, ax, ax, indexing="ij"), -1).reshape(-1, 3)
     ref = np.clip(task.bridged.sample(u), 0.0, 1.0)
@@ -838,9 +1012,11 @@ def git_identity() -> dict[str, Any]:
 
 def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target: str = "a6400",
                  avcam_path: Path | None = None, avcam_sha256: str | None = None,
+                 allow_live_matrices: bool = False,
                  now: datetime | None = None) -> dict[str, Any]:
     drop = Path(drop)
-    extracted_root = drop / EXTRACTED_DIRNAME
+    # Fail before the first write: every extraction lands below this root.
+    extracted_root = confine_write(drop / EXTRACTED_DIRNAME, "extraction root")
     stock = resolve_stock(preferred_target, avcam_path, avcam_sha256)
     cubes: list[CubeWork] = []
     member_rows: list[dict[str, Any]] = []
@@ -924,8 +1100,20 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
         if task.cube is not None and task.space is not None:
             entry["bridge"] = run_bridge(task)
             if entry["bridge"]["status"] == "ok":
-                entry["fit"] = run_fit(task, stock)
-                entry["metrics"] = measure(task)
+                entry["fit"] = run_fit(task, stock, allow_live_matrices=allow_live_matrices)
+                fit_status = entry["fit"].get("status")
+                if fit_status == "ok":
+                    entry["metrics"] = measure(task)
+                else:
+                    entry["metrics"] = {
+                        "status": "unavailable", "stage": "metrics",
+                        "fit_status": fit_status,
+                        "reason": f"fit+lint status {fit_status}: "
+                                  + str(entry["fit"].get("error")
+                                        or entry["fit"].get("reason")
+                                        or entry["fit"].get("metrics_reason")
+                                        or "no fitted look"),
+                    }
             else:
                 entry["fit"] = {"status": "unavailable", "stage": "fit+lint",
                                 "reason": "bridge failed, nothing to fit"}
@@ -939,6 +1127,25 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
             entry["metrics"] = {"status": "unavailable", "stage": "metrics",
                                 "reason": "classification failed"}
         entries.append(entry)
+
+    stage_errors: list[dict[str, Any]] = []
+    for entry in entries:
+        for stage_name in ("classify", "bridge", "fit", "metrics"):
+            stage = entry.get(stage_name) or {}
+            if stage.get("status") == "error":
+                stage_errors.append({"file": entry["file"], "stage": stage_name,
+                                     "internal": bool(stage.get("internal")),
+                                     "error": stage.get("error")})
+    member_errors = [row for row in member_rows if row.get("decision") == "error"]
+    errors_summary = {
+        "count": len(stage_errors) + len(member_errors),
+        "internal": sum(1 for item in stage_errors if item["internal"]),
+        "stage_errors": stage_errors,
+        "member_errors": len(member_errors),
+        "rule": "status \"error\" means a stage ran and failed (internal: true for an "
+                "unexpected exception); an input-driven gap is \"unavailable\"; a "
+                "lint refusal is \"lint-fail\", a finding and not an error",
+    }
 
     return {
         "schema": SCHEMA,
@@ -956,6 +1163,7 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
         "selection_rules": list(SELECTION_RULES),
         "stock_tables": stock.as_dict(),
         "cubes": entries,
+        "errors_summary": errors_summary,
         "preset_comparison": {
             "status": "not computed in this checkpoint",
             "reason": "input-domain equivalence of a photographic recipe/preset and "
@@ -975,6 +1183,11 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
             "unity, leaves fit+lint and metrics unavailable",
             "no preset-vs-LUT delta E is computed here (unproven input domains)",
             "official LUTs stay in the gitignored drop folder; never committed",
+            "metrics are reported only when the fit stage returned exactly \"ok\" and "
+            "the M2 gate linted the same preset the metrics measure; otherwise the "
+            "stage stays \"unavailable\" with the fit status and reason",
+            "writes are confined to artifacts/ (WRITE_ROOT): a drop folder, report "
+            "path or --init target outside it is refused with exit 2",
         ],
         "license": "Fujifilm personal noncommercial use only; local measurement "
                    "input, never redistributed",
@@ -1018,6 +1231,16 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(f"- Offset sanity: `{'pass' if sanity.get('ok') else 'fail'}` "
                      f"EC `{profile.get('ec_pa')}` FC `{profile.get('fc_pa')}` "
                      f"(base `{profile.get('image_base_pa')}`)")
+    matrix = stock.get("matrix_source") or {}
+    if matrix:
+        detail = ("override active: " + ", ".join(matrix.get("replaced") or [])
+                  if matrix.get("active") else "pinned constants")
+        lines.append(f"- Stock matrices: `{matrix.get('source')}` ({detail}; "
+                     f"live JSON present: `{matrix.get('live_json_present')}`)")
+    errors = report.get("errors_summary") or {}
+    if errors.get("count"):
+        lines.append(f"- Errors: `{errors['count']}` recorded "
+                     f"({errors.get('internal', 0)} internal)")
     lines.append("")
     lines.append("## Cubes")
     lines.append("")
@@ -1078,6 +1301,8 @@ def write_reports(report: dict[str, Any], *, out_dir: Path = REPORT_DIR,
     json_target = Path(json_path) if json_path else out_dir / f"report-{stamp}.json"
     md_target = Path(markdown_path) if markdown_path else out_dir / f"summary-{stamp}.md"
     for path in (json_target, md_target):
+        confine_write(path, "report path")
+    for path in (json_target, md_target):
         path.parent.mkdir(parents=True, exist_ok=True)
     json_target.write_text(json.dumps(report, indent=2, sort_keys=False) + "\n", encoding="utf-8")
     md_target.write_text(render_markdown(report), encoding="utf-8")
@@ -1129,7 +1354,8 @@ python3 -m mods.film_sims.verify_official_luts
 - Reports: `artifacts/analysis/fuji-official-luts/report-<UTC>.json` and
   `summary-<UTC>.md`.
 - Exit code `2` means this folder is missing or still empty; no report is
-  written in that case.
+  written in that case. The same code means a requested write path resolves
+  outside `artifacts/`; the harness writes nowhere else.
 - The `fit+lint` and `metrics` stages need the hash-verified `av-cam.bin` stock
   tables. Without that input they are recorded as `unavailable` with the exact
   path that was checked; space classification and the M1 bridge still run.
@@ -1137,8 +1363,12 @@ python3 -m mods.film_sims.verify_official_luts
 
 
 def init_drop(drop: Path = DROP_DIR) -> Path:
-    """Create the drop folder with its README; keep an existing README."""
-    drop = Path(drop)
+    """Create the drop folder with its README; keep an existing README.
+
+    Refused (``WriteConfinementError``) when ``drop`` resolves outside
+    :data:`WRITE_ROOT`, before anything is created.
+    """
+    drop = confine_write(drop, "drop folder")
     drop.mkdir(parents=True, exist_ok=True)
     readme = drop / DROP_README
     if not readme.is_file():
@@ -1150,11 +1380,40 @@ def init_drop(drop: Path = DROP_DIR) -> Path:
 # Entry points
 # ---------------------------------------------------------------------------
 
+def warn_on_errors(report: dict[str, Any]) -> bool:
+    """Shout on stderr when the report holds any ``status: "error"`` entry."""
+    errors = report.get("errors_summary") or {}
+    if not errors.get("count"):
+        return False
+    print(f"WARNING: {errors['count']} recorded harness error(s) "
+          f"({errors.get('internal', 0)} internal) - see the report's "
+          "errors_summary; the 0/2 exit contract is unchanged", file=sys.stderr)
+    return True
+
+
+def _refuse_write(label: str, exc: WriteConfinementError) -> int:
+    print(f"refusing {label}: {exc}", file=sys.stderr)
+    print(f"writes are confined to {write_root()}; nothing was written. "
+          "Pass a path below it (the harness never writes into the source "
+          "archives or emulators/).", file=sys.stderr)
+    return 2
+
+
 def run(*, drop: Path = DROP_DIR, out_dir: Path = REPORT_DIR,
         json_path: Path | None = None, markdown_path: Path | None = None,
         preferred_target: str = "a6400", avcam_path: Path | None = None,
-        avcam_sha256: str | None = None, now: datetime | None = None) -> int:
+        avcam_sha256: str | None = None, allow_live_matrices: bool = False,
+        now: datetime | None = None) -> int:
     drop = Path(drop)
+    try:
+        drop = confine_write(drop, "--drop folder")
+        out_dir = confine_write(out_dir, "--out-dir")
+        if json_path is not None:
+            json_path = confine_write(json_path, "--json path")
+        if markdown_path is not None:
+            markdown_path = confine_write(markdown_path, "--markdown path")
+    except WriteConfinementError as exc:
+        return _refuse_write("write path", exc)
     if not drop.is_dir():
         print(f"no drop folder at {_rel(drop)}", file=sys.stderr)
         print("run `--init` and add the official Fujifilm ZIPs from "
@@ -1168,9 +1427,11 @@ def run(*, drop: Path = DROP_DIR, out_dir: Path = REPORT_DIR,
               "no report was written", file=sys.stderr)
         return 2
     report = build_report(sources, drop=drop, preferred_target=preferred_target,
-                          avcam_path=avcam_path, avcam_sha256=avcam_sha256, now=now)
+                          avcam_path=avcam_path, avcam_sha256=avcam_sha256,
+                          allow_live_matrices=allow_live_matrices, now=now)
     json_target, md_target = write_reports(report, out_dir=out_dir, json_path=json_path,
                                            markdown_path=markdown_path, now=now)
+    warn_on_errors(report)
     print(f"report: {_rel(json_target)}")
     print(f"summary: {_rel(md_target)}")
     print(f"kept cubes: {report['inputs']['kept_cubes']} of "
@@ -1205,19 +1466,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--avcam-sha256", default=None,
                         help="expected SHA-256 for --avcam (defaults to the "
                              "TargetProfile pin or the packaged-image manifest)")
+    parser.add_argument("--allow-live-matrices", action="store_true",
+                        help="fit against stock A0/A1/B2 matrices that a live JSON "
+                             "override replaced; refused by default")
     args = parser.parse_args(argv)
 
-    if args.init:
-        readme = init_drop(args.drop)
-        print(f"drop folder: {_rel(args.drop)}")
-        print(f"readme: {_rel(readme)}")
-        print("next: download the official packs into the drop folder, then "
-              "re-run without --init")
-        return 0
+    try:
+        if args.init:
+            readme = init_drop(args.drop)
+            print(f"drop folder: {_rel(args.drop)}")
+            print(f"readme: {_rel(readme)}")
+            print("next: download the official packs into the drop folder, then "
+                  "re-run without --init")
+            return 0
 
-    return run(drop=args.drop, out_dir=args.out_dir, json_path=args.json,
-               markdown_path=args.markdown, preferred_target=args.target,
-               avcam_path=args.avcam, avcam_sha256=args.avcam_sha256)
+        return run(drop=args.drop, out_dir=args.out_dir, json_path=args.json,
+                   markdown_path=args.markdown, preferred_target=args.target,
+                   avcam_path=args.avcam, avcam_sha256=args.avcam_sha256,
+                   allow_live_matrices=args.allow_live_matrices)
+    except WriteConfinementError as exc:
+        return _refuse_write("write path", exc)
 
 
 if __name__ == "__main__":  # pragma: no cover
