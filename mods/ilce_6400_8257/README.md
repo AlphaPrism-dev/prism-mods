@@ -10,10 +10,10 @@ build as firmware 2.00, like the captured `8.2.6.0` build that `mods/open_gate/`
 | :--- | :--- | ---: | :--- |
 | `OpenGate32.mod` | `Open Gate 3:2` | `9,780` | `dd06fa2671da5d7b1c4693f9d18e4b12a659aeee40b514f54a26f33b46af2de4` |
 | `OpenGateSensor.mod` | `Open Gate Sensor` | `6,672` | `ae4d498b4f628db50e9a1478136d8a1d97393ca4a2f25f8928391509fbd57ee6` |
-| `BitrateBoost.mod` | `Bitrate Boost` | `4,288` | `e3fdd25087dfe734d834f74a1eac3443b495bab680095be942208912dc4fda32` |
-| `MovieNR.mod` | `Movie NR` | `3,880` | `c559e9be40163bab5789b786ecd1af6c0dbf3dcb377f8630bb92a6aa1909c433` |
-| `DcvSoft.mod` | `DCV Soft 50%` | `1,968` | `ac736c0454ed57fd0ea1c41a5d8176d2efdf0620ad43bd77cf163ea0cc9ed50f` |
-| `SLog3Ext.mod` | `S-Log3 Ext` | `1,456` | `dcb3656d7b3ad3774c94ccdc357ceb10a8ccce050765cf47f0844c775f9d2900` |
+| `BitrateBoost.mod` | `Bitrate Boost` | `4,488` | `04813cd26ed7a47d0accc7cf33eebdc0f3aa94f84514aa7982723cbacb5573a8` |
+| `MovieNR.mod` | `Movie NR` | `4,564` | `bbb0f391a3e147fd64d645087e163b4c317429cab3f8c5ee4524d465c0936f92` |
+| `DcvSoft.mod` | `DCV Soft 50%` | `2,344` | `481713ef0cf26278024125bd6a6a093a398564972813caed7a6595a55dca49c0` |
+| `SLog3Ext.mod` | `S-Log3 Ext` | `1,624` | `d7df39d4d9482d9d091527b3ccb6a1d788e08903222f4bf4ee0d70b073ba1f8b` |
 | `ModsTabLook.mod` | `Mods Tab Look` | `2,000` | `72c981e1b1749b9364166278f919c2a81c96cc26fe7b2d45de0b3af397894f34` |
 | [`WiFiSync.mod`](../wifisync/WiFiSync.mod) (in `mods/wifisync/`, one package for every body) | `WiFiSync` | `72,452` | `3d9e46b30c22ce664116b8aed41f9d51c38523173784fd2b1e06237a6175075d` |
 

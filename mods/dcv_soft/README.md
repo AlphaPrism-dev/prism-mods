@@ -33,28 +33,38 @@ The mod reads the stock file, checks its exact size and FNV-1a 32 against the re
 the half table, checks its FNV-1a 32 against the host generator
 (`tools/research/dcv_psf_table.py`), writes it to `/tmp_bt/mods/dcv_soft/` (tmpfs) and bind-mounts
 it over the `/usr/sabin` file. Then it re-reads the visible file and checks the hash again. Any
-mismatch leaves that table stock. OFF detaches each mount that shows the half table and checks the
-stock bytes are visible again (works after a lost mod state too).
+mismatch leaves that table stock. The staging directory must be a real directory (not a link) and a
+staging file must be absent or a regular file; it is opened with `O_NOFOLLOW`. OFF detaches a
+`/usr/sabin` path only when the mod's own staging file is mounted there (same `st_dev`/`st_ino`
+through `stat64`, so it works after a lost mod state too), checks the detach result and checks the
+stock bytes are visible again. A bind mount made by someone else is left alone, even when its bytes
+equal the half table.
 
 Nothing is written to av-cam memory, flash, `/setting` or the Backup RAM; the mounts and tmpfs files
 vanish at power-off.
 
 Log `/tmp_bt/mods/dcv_soft.log`: `DCV_ON  g=1/2 mov=C 4k=C bay=C` with `m` mounted, `a` already
-active, `x` file not the retail table (left alone), `r` read error, `w` write error, `v` verify
-failed (nothing left mounted), `e` mount error; OFF: `u` unmounted, `s` already stock.
+active (own mount), `f` a foreign mount shows the half table (left alone), `x` file not the retail
+table (left alone), `r` read error, `d` staging directory missing or not a real directory, `w`
+staging file refused (link or not a regular file) or write error, `v` verify failed and the rollback
+detach completed (nothing left mounted), `k` verify failed and the rollback detach failed (own mount
+may remain), `e` mount error (ON) or detach error (OFF, own mount remains); OFF: `u` unmounted, `s`
+already stock.
 
 ## Verified so far
 
-- Unicorn (`tests/test_dcv_soft_mod.py`, 11 tests): the mod's own code writes tables byte-identical to
-  the host generator, ON/OFF/idempotence/lost state, foreign or missing files left alone, a 3/5-gain
-  mutant mounts nothing.
-- QEMU (E0786 machine, Mod Loader v2, real Mods menu): ON logged `mov=m 4k=m bay=m`, the three binds
+- Unicorn (`tests/test_dcv_soft_mod.py`, 21 tests): the mod's own code writes tables byte-identical to
+  the host generator, ON/OFF/idempotence/lost state, foreign or missing files left alone, a foreign
+  bind with identical bytes kept by ON and OFF, failed detaches reported, stale staging links refused,
+  a 3/5-gain mutant mounts nothing.
+- QEMU (earlier package `ac736c04…`, before the ownership and staging checks; E0786 machine, Mod Loader v2, real Mods menu): ON logged `mov=m 4k=m bay=m`, the three binds
   appear in `/proc/mounts`, the visible files hash to the generator values; OFF logged `mov=u 4k=u
   bay=u` and removed every mount; a recording with the mod ON closed normally; eMMC and Backup RAM
   compared with a fail-closed control run: nothing persistent
   ([receipt](../../docs/evidence/external-dcv-soft-retail-200/README.md)).
-- **Not shown:** in the emulator Sony's loader never reads any `dcv_psf` table (load flag clear,
-  `movie.bin` chosen), so the emulator cannot show the new kernels reaching the ISP.
+- **Not shown:** in the sampled emulator runs (live view, an HD recording, ON/OFF) Sony's loader never
+  read any `dcv_psf` table (load flag clear, `movie.bin` chosen), so the emulator cannot show the new
+  kernels reaching the ISP.
 
 ## Expected effect (model, label C)
 
