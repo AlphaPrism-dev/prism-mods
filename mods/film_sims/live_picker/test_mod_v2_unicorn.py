@@ -850,8 +850,9 @@ KMOD_SOURCE = ROOT / "tools/native_camera/movie_cc_kmod.c"
 KMOD_TEXT = 0x5F400000          # inside the boot-reported module region
 KMOD_BSS = 0x5F410000
 KMOD_DISPATCH = 0x63D8FEC6      # LIRO movie CC dispatcher (E9280)
+KMOD_PATCH = KMOD_DISPATCH + 6   # the stock `bl 0x63ad4418` (E9285 redirect site)
 KMOD_CALLEE = 0x63AD4418        # decoded absolute stock callee
-KMOD_RESUME = 0x63D8FED3        # dispatch + 12, Thumb bit set
+KMOD_RESUME = 0x63D8FED4        # the stock `bl 0x63ad2178` (E9285 resume, code address)
 KMOD_STOCK = bytes.fromhex("70b505460c4644f5a4fa2846")
 KMOD_CTX = 0x60B9BD84           # dispatcher r1 in the E9280 live probe
 KMOD_CC_OUT = 0x643AFB84        # cc_out = *(ctx + 0x0c)
@@ -875,14 +876,14 @@ def _mem_word(instr):
 
 
 def movie_patch(tramp):
-    """The 12 bytes the loadable module computes for its own .text trampoline.
+    """The 8 bytes the loadable module writes over the stock `bl 0x63ad4418` (E9285).
 
-    The 3.0.27 ARM module loader has no R_ARM_THM_MOVW_ABS_NC ("unknown relocation: 47" on the
-    guest), so the module encodes MOVW/MOVT at load time from the ABS32 trampoline address.
+    The stock prologue (`push {r4,r5,r6,lr}; mov r5,r0; mov r4,r1`) stays in place so its push
+    saves the dispatcher's real entry LR; only the inner BL is redirected with a PC-relative
+    literal load whose word at Align(PC,4) is the trampoline address (Thumb bit set). The
+    trampoline then replays the stock callee and resumes at the next stock BL (0x63d8fed4).
     """
-    return (_mem_word(_mov_imm(tramp & 0xFFFF, 0)).to_bytes(4, "little")
-            + _mem_word(_mov_imm(tramp >> 16, 1)).to_bytes(4, "little")
-            + _mem_word(0x47E0BF00).to_bytes(4, "little"))
+    return b"\xdf\xf8\x00\xf0" + struct.pack("<I", tramp | 1)
 
 
 def _elf_sections(raw):
@@ -1001,6 +1002,7 @@ class TestKernelRoute(unittest.TestCase):
         h.callee_hits = 0
         h.resume = []
         h.entry = []
+        h.stack_seen = []
 
         def on_entry(mu, address, size, _u):
             h.entry.append((mu.reg_read(A.UC_ARM_REG_CPSR),
@@ -1012,14 +1014,16 @@ class TestKernelRoute(unittest.TestCase):
         def on_resume(mu, address, size, _u):
             h.resume.append((mu.reg_read(A.UC_ARM_REG_CPSR),
                              mu.reg_read(A.UC_ARM_REG_R4)))
+            h.stack_seen.append((mu.reg_read(A.UC_ARM_REG_SP),
+                                 struct.unpack("<I", mu.mem_read(mu.reg_read(A.UC_ARM_REG_SP) + 12, 4))[0]))
             mu.reg_write(A.UC_ARM_REG_PC, 0x63000002)
 
         h.m.hook_add(uc.UC_HOOK_CODE, on_entry, begin=KMOD_DISPATCH, end=KMOD_DISPATCH + 1)
         h.m.hook_add(uc.UC_HOOK_CODE, on_callee, begin=KMOD_CALLEE, end=KMOD_CALLEE + 1)
         h.m.hook_add(uc.UC_HOOK_CODE, on_resume, begin=KMOD_RESUME, end=KMOD_RESUME + 1)
-        # publish the module's 12 bytes over the stock entry (what init_module does)
+        # publish the module's redirect over the stock `bl` (what init_module does)
         h.patch = self.patch
-        h.m.mem_write(KMOD_DISPATCH, h.patch)
+        h.m.mem_write(KMOD_PATCH, h.patch)
         return h
 
     def start(self, h, r0=0x1111, r1=KMOD_CTX, sp=0x2FFFF000):
@@ -1033,25 +1037,23 @@ class TestKernelRoute(unittest.TestCase):
         h.m.emu_start(KMOD_DISPATCH | 1, 0x63000002, count=64)
 
     def test_patch_template_is_the_documented_sequence(self):
-        words = list(struct.unpack_from("<III", self.patch))
-        instr = [((w & 0xFFFF) << 16) | (w >> 16) for w in words]
-        self.assertEqual(instr[0] & 0xFBF08F00, 0xF2400C00, "MOVW r12")
-        self.assertEqual(instr[1] & 0xFBF08F00, 0xF2C00C00, "MOVT r12")
-        self.assertEqual(instr[2] >> 16, 0x47E0, "BLX r12")
-        self.assertEqual(instr[2] & 0xFFFF, 0xBF00, "NOP")
+        self.assertEqual(self.patch[:4], b"\xdf\xf8\x00\xf0",
+                         "redirect is `ldr.w pc, [pc, #0]` (reads 0x63d8fed0)")
+        literal = struct.unpack_from("<I", self.patch, 4)[0]
+        self.assertEqual(literal, KMOD_TEXT + (self.tramp & ~1) | 1,
+                         "the literal is Align(PC,4)+0 and carries the Thumb bit")
+
+    def test_patch_keeps_the_stock_prologue_and_link_word(self):
+        h = self.harness()
+        prologue = h.m.mem_read(KMOD_DISPATCH, 6)
+        self.assertEqual(prologue, b"\x70\xb5\x05\x46\x0c\x46",
+                         "push {r4,r5,r6,lr}; mov r5,r0; mov r4,r1 must stay stock")
 
     def test_patch_constant_resolves_to_the_module_trampoline(self):
         h = self.harness()
-        w0, w1 = struct.unpack_from("<II", h.patch, 0)
-
-        def imm(mem):
-            instr = ((mem & 0xFFFF) << 16) | (mem >> 16)
-            return (((instr >> 16) & 0xF) << 12) | (((instr >> 26) & 1) << 11) | \
-                   (((instr >> 12) & 7) << 8) | (instr & 0xFF)
-
-        moved = (imm(w1) << 16) | imm(w0)
-        self.assertEqual(moved & ~1, KMOD_TEXT + (self.tramp & ~1))
-        self.assertEqual(moved & 1, 1, "BLX r12 needs the Thumb bit")
+        literal = struct.unpack_from("<I", h.patch, 4)[0]
+        self.assertEqual(literal & ~1, KMOD_TEXT + (self.tramp & ~1))
+        self.assertEqual(literal & 1, 1, "the literal needs the Thumb bit")
 
     def test_trampoline_is_in_the_module_text_section(self):
         self.assertEqual(self.elf['symbols']['movie_cc_trampoline']['shndx'],
@@ -1064,12 +1066,28 @@ class TestKernelRoute(unittest.TestCase):
         self.assertEqual(len(h.entry), 1)
         self.assertEqual(h.entry[0][0] & 0x1F, 0x13, "the dispatcher runs in SVC")
         self.assertEqual(h.callee_hits, 1, "the absolute stock callee ran once")
-        self.assertEqual(len(h.resume), 1, "the trampoline resumed at dispatch + 12")
+        self.assertEqual(len(h.resume), 1, "the trampoline resumed at the next stock BL")
         self.assertTrue(h.resume[0][0] & 0x20, "resume is Thumb (literal has bit 0)")
         self.assertEqual(h.resume[0][1], KMOD_CTX, "r4 holds the ctx passed in r1")
         hits_off = self.elf['symbols']['movie_cc_hits']['value']
         self.assertEqual(struct.unpack_from("<I", h.m.mem_read(KMOD_BSS + hits_off, 4))[0], 1,
                          "the trampoline counted exactly one dispatch")
+
+    def test_trampoline_keeps_the_dispatcher_link_word(self):
+        """E9285 regression: the tail pop must still restore the caller's return.
+
+        The trampoline must not push a frame of its own and must not let a patched call's link
+        address become the dispatcher's saved LR. At the resume point the stack is exactly the
+        stock frame (entry SP - 16) and its [sp+12] slot still holds the entry LR.
+        """
+        h = self.harness()
+        self.start(h, sp=0x2FFFF000)
+        self.assertEqual(len(h.stack_seen), 1)
+        sp_at_resume, saved_lr = h.stack_seen[0]
+        self.assertEqual(sp_at_resume, 0x2FFFF000 - 16,
+                         "the stock push frame is the only frame on the stack")
+        self.assertEqual(saved_lr, 0x63000000,
+                         "the entry LR (caller return), not a dispatcher-window address")
 
     def test_counter_and_cc_out_records_match_the_guest_probe(self):
         h = self.harness()
@@ -1084,25 +1102,29 @@ class TestKernelRoute(unittest.TestCase):
 
     def test_source_precheck_uses_the_recorded_values(self):
         text = KMOD_SOURCE.read_text()
-        for word in ("0x4605b570", "0xf544460c", "0x4628faa4"):
+        for word in ("0xb570u", "0x4605u", "0x460cu", "0xfaa4f544u", "0x46214628u",
+                     "0xf000f8dfu"):
             self.assertIn(word, text)
-        self.assertIn("0x63d8fed3", text, "the resume literal carries the Thumb bit")
+        self.assertIn("0x63d8fed5u", text, "the resume literal carries the Thumb bit")
         self.assertIn("MODULE_TEXT_LO 0x5f000000", text)
         self.assertIn("MODULE_TEXT_HI 0x60000000", text)
 
     def test_resume_uses_an_aligned_free_bx_sequence(self):
-        """Guard the E9281 run-10 prefetch abort: no `ldr.w pc, [pc, #0]` resume.
+        """Guard the E9281 run-10 prefetch abort: the *resume* must not use a literal.
 
         The first build resumed with a PC-relative literal whose `.word` sat at
         literal-load-address + 2. Real ARM reads Thumb LDR literals from
         Align(PC, 4), so the guest loaded 0xfed3f000 and took an Oops at the first
         dispatch (E9281 run 10), while Unicorn 2.1.4 returned the unaligned word
-        and let the suite pass. The shipped trampoline must therefore reach the
-        resume with MOVW/MOVT + BX, whose target carries the Thumb bit.
+        and let the suite pass. The resume must therefore be MOVW/MOVT + BX to
+        0x63d8fed5; the redirect site itself uses the aligned literal at
+        Align(PC,4) = 0x63d8fed0, which is why it is safe there (E9285).
         """
         hook = (ROOT / "tools/native_camera/movie_cc_hook.S").read_text()
-        self.assertNotIn("\n    ldr.w pc", hook, "the resume instruction itself must be BX")
-        self.assertEqual(KMOD_RESUME & 1, 1)
+        self.assertFalse([ln for ln in hook.splitlines() if ln.strip().startswith("ldr.w pc")],
+                         "no literal-load resume instruction may be emitted")
+        self.assertEqual(KMOD_RESUME & 1, 0)
+        self.assertEqual(KMOD_RESUME | 1, 0x63D8FED5)
 
         text = self.elf['text']
         def imm(mem):
@@ -1117,8 +1139,8 @@ class TestKernelRoute(unittest.TestCase):
             movw = struct.unpack_from("<I", text, (halfword - 4) * 2)[0]
             movt = struct.unpack_from("<I", text, (halfword - 2) * 2)[0]
             found.append((imm(movt) << 16) | imm(movw))
-        self.assertIn(KMOD_RESUME, found,
-                      "the trampoline resume branch must resolve to 0x63d8fed3 by BX")
+        self.assertIn(KMOD_RESUME | 1, found,
+                      "the trampoline resume branch must resolve to 0x63d8fed5 by BX")
 
 
 if __name__ == "__main__":
