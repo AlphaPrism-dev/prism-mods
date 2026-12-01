@@ -1620,12 +1620,13 @@ static void t_camera_profiles(void) {
     const ws_camera_profile *p8260 = profile_by_id("ilce6400-fw200-8260");
     const ws_camera_profile *p6400a = profile_by_id("ilce6400a-fw101-8276");
     const ws_camera_profile *p6100 = profile_by_id("ilce6100-fwunk-8260");
+    const ws_camera_profile *p6600 = profile_by_id("ilce6600-fw110-8260");
     const ws_camera_profile *p7rm3a = profile_by_id("ilce7rm3a-fwunk-8260");
     int ok;
-    /* The generated table: five bodies and builds, every capture site the
+    /* The generated table: six bodies and builds, every capture site the
      * 12 bytes the trampolines replay, ids unique, and no two profiles with
      * the same fingerprints on the same body. */
-    ok = WS_CAMERA_PROFILE_COUNT == 5u;
+    ok = WS_CAMERA_PROFILE_COUNT == 6u;
     for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
         const ws_camera_profile *c = &ws_camera_profiles[i];
         uint32_t h = fnv_bytes(ws_con_put_orig, sizeof(ws_con_put_orig));
@@ -1637,30 +1638,32 @@ static void t_camera_profiles(void) {
                   c->mpr.fnv_lo != ws_camera_profiles[k].mpr.fnv_lo || c->fsys.fnv_lo != ws_camera_profiles[k].fsys.fnv_lo ||
                   c->body_code != ws_camera_profiles[k].body_code);
     }
-    chk("profile_table_five_builds_one_trampoline_shape", ok && g_profile_8257_found);
-    chk("profile_ids_of_the_five_builds",
-        p8257 && p8260 && p6400a && p6100 && p7rm3a &&
+    chk("profile_table_six_builds_one_trampoline_shape", ok && g_profile_8257_found);
+    chk("profile_ids_of_the_six_builds",
+        p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a &&
         p8257->has_suspend == 1u && p8260->has_suspend == 1u && p6400a->has_suspend == 1u &&
-        p6100->has_suspend == 1u && p7rm3a->has_suspend == 1u);
+        p6100->has_suspend == 1u && p6600->has_suspend == 1u && p7rm3a->has_suspend == 1u);
     /* The ILCE-6400 8.2.6.0 im.elf (8.2.5.7's section, its own id) is also the
-     * ILCE-6100 and ILCE-7RM3A one. */
+     * ILCE-6100, ILCE-6600 1.10 and ILCE-7RM3A one. */
     chk("profile_8260_suspend_section_is_8257s_with_its_own_id",
         p8257 && p8260 &&
         !memcmp(p8257->suspend.range, p8260->suspend.range, sizeof(p8257->suspend.range)) &&
         p8257->suspend.open_got == p8260->suspend.open_got &&
         p8257->suspend.close_got == p8260->suspend.close_got &&
         (p8260->suspend.id_lo | p8260->suspend.id_hi << 16) == 0xAB7EED01u);
-    chk("profile_6100_and_7rm3a_suspend_section_is_8260s",
-        p8260 && p6100 && p7rm3a &&
+    chk("profile_6100_6600_and_7rm3a_suspend_section_is_8260s",
+        p8260 && p6100 && p6600 && p7rm3a &&
         !memcmp(&p6100->suspend, &p8260->suspend, sizeof(p8260->suspend)) &&
+        !memcmp(&p6600->suspend, &p8260->suspend, sizeof(p8260->suspend)) &&
         !memcmp(&p7rm3a->suspend, &p8260->suspend, sizeof(p8260->suspend)));
     /* camera_id: the ILCE-6400 keeps the value its single-build packages
      * derived (0xA64 | libInfraFsys FNV); another body mixes its body code in,
-     * so the ILCE-6100 and ILCE-7RM3A (the 8.2.6.0 libInfraFsys.so) differ. */
+     * so the ILCE-6100, ILCE-6600 and ILCE-7RM3A (the 8.2.6.0 libInfraFsys.so)
+     * differ. */
     chk("profile_camera_ids_as_before",
         camera_id_of(p8257) == 0xA6E41F02u && camera_id_of(p8260) == 0xA6C5B626u &&
         camera_id_of(p6400a) == 0xA67AF9EFu && camera_id_of(p6100) == 0xA6442AD5u &&
-        camera_id_of(p7rm3a) == 0xA6E7A869u);
+        camera_id_of(p6600) == 0xA6442D46u && camera_id_of(p7rm3a) == 0xA6E7A869u);
     /* One camera_id per profile: the phone maps it to a body. */
     {
         uint32_t distinct = 1, radio = 1;
@@ -1672,10 +1675,10 @@ static void t_camera_profiles(void) {
         chk("profile_camera_ids_distinct", distinct);
         chk("profile_radio_files", radio);
     }
-    chk("profile_body_codes", p8257 && p8260 && p6400a && p6100 && p7rm3a &&
+    chk("profile_body_codes", p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a &&
                               p8257->body_code == 38111u && p8260->body_code == 38111u &&
                               p6400a->body_code == 38117u && p6100->body_code == 38115u &&
-                              p7rm3a->body_code == 37161u);
+                              p6600->body_code == 38114u && p7rm3a->body_code == 37161u);
     /* The ILCE-6100 has the ILCE-6400 8.2.6.0 fingerprints: only its body code
      * tells them apart (the Unicorn suite runs the mod's pick on this table). */
     chk("profile_6100_shares_8260s_fingerprints",
