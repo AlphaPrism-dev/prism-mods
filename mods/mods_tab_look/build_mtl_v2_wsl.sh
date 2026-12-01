@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build ModsTabLook (E0522 Mods tab artwork) as a relocatable SMOD v2 mod for Mod Loader v2.
-# Usage: build_mtl_v2_wsl.sh NEW_OUTPUT_DIR [--target ilce_6400|ilce_6400a]
+# Usage: build_mtl_v2_wsl.sh NEW_OUTPUT_DIR [--target ilce_6400|ilce_6400_8257|ilce_6400a]
 # Same C source and trampoline as the v1 standalone build; position-independent, the icon cache
 # stays in the code mapping (.text.mtl_state), the hook is the alcor index lookup.
 # The relocation table moves the hook and the two libObj return addresses for any process layout.
@@ -30,6 +30,12 @@ if [[ "$TARGET" == "ilce_6400a" ]]; then
   LAYOUT=tools/native_camera/mlv2/reference_layout_ilce6400a.txt
 elif [[ "$TARGET" == "ilce_6400" ]]; then
   HOOK_ADDR=0x064b54b6
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce6400.txt
+elif [[ "$TARGET" == "ilce_6400_8257" ]]; then
+  # ILCE-6400 2.00, public updater build 8.2.5.7: the same lookup 0x70 later (libObj.so + 0x79d526,
+  # MTL_HOOK_ADDR_FW200), same 12 original bytes; addresses stay in the ILCE-6400 reference layout.
+  target_defs=(-DTARGET_ILCE6400_8257=1)
+  HOOK_ADDR=0x064b5526
   LAYOUT=tools/native_camera/mlv2/reference_layout_ilce6400.txt
 else
   echo "Unsupported target: $TARGET" >&2; exit 2

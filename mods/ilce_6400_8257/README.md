@@ -14,6 +14,13 @@ build as firmware 2.00, like the captured `8.2.6.0` build that `mods/open_gate/`
 | `MovieNR.mod` | `Movie NR` | `3,880` | `c559e9be40163bab5789b786ecd1af6c0dbf3dcb377f8630bb92a6aa1909c433` |
 | `DcvSoft.mod` | `DCV Soft 50%` | `1,968` | `ac736c0454ed57fd0ea1c41a5d8176d2efdf0620ad43bd77cf163ea0cc9ed50f` |
 | `SLog3Ext.mod` | `S-Log3 Ext` | `1,456` | `dcb3656d7b3ad3774c94ccdc357ceb10a8ccce050765cf47f0844c775f9d2900` |
+| `ModsTabLook.mod` | `Mods Tab Look` | `2,000` | `72c981e1b1749b9364166278f919c2a81c96cc26fe7b2d45de0b3af397894f34` |
+| [`WiFiSync.mod`](../wifisync/WiFiSync.mod) (in `mods/wifisync/`, one package for every body) | `WiFiSync` | `72,452` | `3d9e46b30c22ce664116b8aed41f9d51c38523173784fd2b1e06237a6175075d` |
+
+`WiFiSync.mod` is not a port for this build: the one package carries a camera profile per body
+and build, this build's among them, and it ran on one ILCE-6400 `8.2.5.7` (owner's observation;
+[its README](../wifisync/README.md#install-ram-only)). The inputs and rebuild lines below are
+for the other files.
 
 Inputs: `av-cam.bin` `90d515cfec8b936f1ba9a69dcac462816b880297752a652474d67c4bba39125e`,
 `libmpr.so` `40a86215a4a03d30be0f12a492739898c509a5eb221586e774478c545b09bb12`.
@@ -26,6 +33,7 @@ bash mods/bitrate_boost/build_wsl.sh artifacts/tests/bitrate-boost
 bash mods/movie_nr/build_wsl.sh artifacts/tests/movie-nr
 bash mods/dcv_soft/build_wsl.sh artifacts/tests/dcv-soft
 bash mods/slog3_ext/build_wsl.sh artifacts/tests/slog3-ext
+bash mods/mods_tab_look/build_mtl_v2_wsl.sh artifacts/tests/mtl-8257 --target ilce_6400_8257
 ```
 
 Open Gate verification, method and limits: [external receipt](../../docs/evidence/external-open-gate-retail-200/README.md).
@@ -38,3 +46,26 @@ must be checked for this exact build before any RAM-only trial.
 `DcvSoft.mod` (DCV Soft 50%): verification, method and limits in its [external receipt](../../docs/evidence/external-dcv-soft-retail-200/README.md).
 `SLog3Ext.mod` (S-Log3 Ext): verification, method and limits in its [external receipt](../../docs/evidence/external-slog3-ext-retail-200/README.md).
 Emulator and Unicorn only; not tested on a camera.
+
+`ModsTabLook.mod` (Mods Tab Look): the MODS tab artwork. The alcor index lookup it hooks sits at
+`libObj.so + 0x79d526` here, `0x70` later than on `8.2.6.0` (`mods/mods_tab_look/ModsTabLook.mod`,
+`+0x79d4b6`); same 12 original bytes, and the two `libObj.so` addresses its trampoline uses are the
+`bl` target and the end of those bytes at this site. Both sites resolved by
+masked signature with the firmware profile tool. The Mods tab shows the artwork only with a Mod Loader
+v2 core that looks for the hook at this address too (`mtl_present()` in `core.c`); the core of
+release `mlv2-layout-build-5` looks only at the `8.2.6.0` address, so with it the mod switches on
+and hooks the lookup, but the tab keeps the sixth tab's icon. Unicorn only; not tested on a camera.
+
+## Same file or port
+
+A mod built for the captured `8.2.6.0` build needs no `8.2.5.7` package when every place it
+touches is the same in both builds. For a relocatable SMOD v2 file that means: each hook finds
+its original bytes at the same library offset, and each relocated word (a call target, a resume
+address) lands in the same code, with PLT calls and GOT reads bound to the same symbols. Mod
+Loader v2 checks the first point on the camera (a mismatch shows ERR and patches nothing); it
+does not check the second. `tools/research/check_mod_across_builds.py` checks both offline on
+the two firmware images.
+
+- Same file: `RearLcd60fps.mod` (`mods/rear_lcd_60fps/`, table in its README).
+- Ported here: `OpenGate32.mod` and `OpenGateSensor.mod` (`av-cam.bin` and `libmpr.so` moved), `ModsTabLook.mod` (its `libObj.so` lookup moved by `+0x70`).
+- Ported in the release: `MenuTouchFull.mod` (`mlv2-layout-build-5`; its `libObj.so` hooks moved by `+0x78`).
