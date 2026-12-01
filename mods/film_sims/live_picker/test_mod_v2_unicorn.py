@@ -835,6 +835,292 @@ class TestMovieContainer(unittest.TestCase):
         self.assertEqual(h.callee_hits, 0, "the true handler was never called by replayed bytes")
 
 
+
+
+# --------------------------------------------------------------------------------------------------
+# Kernel-space route (E9281). `tools/research/build_movie_cc_kmod.py` builds a real ARM module
+# (`tools/native_camera/movie_cc_kmod.c` + `movie_cc_hook.S`) whose .text is what the kernel's
+# module_alloc maps executable (`modules : 0x5f000000 - 0x60000000`, kernel boot log). The tests
+# below load that shipped .text at a synthetic module address, apply the module's own relocations,
+# and run the 12-byte dispatcher patch template at 0x63d8fec6 in SVC. They skip loudly when the
+# artifact is absent.
+
+KMOD = Path(os.environ.get("BIONZ_KMOD", ROOT / "artifacts/tests/qemu-cp41/kmod-bx/final/movie_cc_hook.ko"))
+KMOD_SOURCE = ROOT / "tools/native_camera/movie_cc_kmod.c"
+KMOD_TEXT = 0x5F400000          # inside the boot-reported module region
+KMOD_BSS = 0x5F410000
+KMOD_DISPATCH = 0x63D8FEC6      # LIRO movie CC dispatcher (E9280)
+KMOD_CALLEE = 0x63AD4418        # decoded absolute stock callee
+KMOD_RESUME = 0x63D8FED3        # dispatch + 12, Thumb bit set
+KMOD_STOCK = bytes.fromhex("70b505460c4644f5a4fa2846")
+KMOD_CTX = 0x60B9BD84           # dispatcher r1 in the E9280 live probe
+KMOD_CC_OUT = 0x643AFB84        # cc_out = *(ctx + 0x0c)
+
+R_ARM_ABS32 = 2
+
+
+def _mov_imm(imm, movt):
+    """MOVW/MOVT (T3) encoding, mirroring tools/native_camera/movie_cc_kmod.c."""
+    w = 0xF2C00000 if movt else 0xF2400000
+    w |= (imm & 0xF000) << 4
+    w |= ((imm >> 11) & 1) << 26
+    w |= ((imm & 0x0700) >> 8) << 12
+    w |= 0x0C00
+    w |= imm & 0xFF
+    return w
+
+
+def _mem_word(instr):
+    return ((instr & 0xFFFF) << 16) | (instr >> 16)
+
+
+def movie_patch(tramp):
+    """The 12 bytes the loadable module computes for its own .text trampoline.
+
+    The 3.0.27 ARM module loader has no R_ARM_THM_MOVW_ABS_NC ("unknown relocation: 47" on the
+    guest), so the module encodes MOVW/MOVT at load time from the ABS32 trampoline address.
+    """
+    return (_mem_word(_mov_imm(tramp & 0xFFFF, 0)).to_bytes(4, "little")
+            + _mem_word(_mov_imm(tramp >> 16, 1)).to_bytes(4, "little")
+            + _mem_word(0x47E0BF00).to_bytes(4, "little"))
+
+
+def _elf_sections(raw):
+    shoff = struct.unpack_from("<I", raw, 0x20)[0]
+    shentsize, shnum, shstr = struct.unpack_from("<HHH", raw, 0x2E)
+    sections = []
+    for i in range(shnum):
+        base = shoff + i * shentsize
+        fields = struct.unpack_from("<IIIIIIIIII", raw, base)
+        sections.append({'name_off': fields[0], 'type': fields[1], 'off': fields[4],
+                         'size': fields[5], 'link': fields[6], 'entsize': fields[9]})
+    strtab = sections[shstr]
+    for sec in sections:
+        start = strtab['off'] + sec['name_off']
+        sec['name'] = raw[start:raw.find(b"\0", start)].decode("latin1")
+    return sections
+
+
+def _elf_symbols(raw, sections):
+    for sec in sections:
+        if sec['name'] == '.symtab':
+            strings = sections[sec['link']]
+            symbols = []
+            for i in range(sec['size'] // 16):
+                off = sec['off'] + i * 16
+                name, value, size, info, _other, shndx = struct.unpack_from("<IIIBBH", raw, off)
+                begin = strings['off'] + name
+                symbols.append({'name': raw[begin:raw.find(b"\0", begin)].decode("latin1"),
+                                'value': value, 'shndx': shndx, 'type': info & 0xF})
+            return symbols
+    raise AssertionError("module has no .symtab")
+
+
+def _elf_relocations(raw, sections, name):
+    target = next(s for s in sections if s['name'] == name)
+    rel = next((s for s in sections if s['name'] == '.rel' + name), None)
+    if rel is None:
+        return []
+    out = []
+    for i in range(rel['size'] // 8):
+        offset, info = struct.unpack_from("<II", raw, rel['off'] + i * 8)
+        out.append((offset, info & 0xFF, info >> 8, target['off'] + offset))
+    return out
+
+
+def load_kmod():
+    if not KMOD.is_file():
+        raise unittest.SkipTest(
+            f"kernel hook module missing ({KMOD}); run tools.research.build_movie_cc_kmod")
+    raw = KMOD.read_bytes()
+    if raw[:4] != b"\x7fELF" or raw[4] != 1 or raw[5] != 1 or raw[18:20] != b"\x28\x00":
+        raise AssertionError("the kernel hook module is not a little-endian ARM ET_REL")
+    sections = _elf_sections(raw)
+    symbols = _elf_symbols(raw, sections)
+    by_name = {s['name']: s for s in symbols if s['name']}
+    for name in ('movie_cc_trampoline', 'init_module', 'cleanup_module',
+                 'movie_cc_hits', 'movie_cc_ctx', 'movie_cc_cc'):
+        if name not in by_name:
+            raise AssertionError(f"{name} is not defined in the module")
+    text = next(s for s in sections if s['name'] == '.text')
+    bss = next(s for s in sections if s['name'] == '.bss')
+    if by_name['movie_cc_trampoline']['shndx'] != sections.index(text):
+        raise AssertionError("the trampoline is not in .text")
+    # Synthetic section bases: the kernel loader would place .text in the module region and .bss
+    # in the same allocation; the offsets stay those of the linked image.
+    bases = {sections.index(text): KMOD_TEXT, sections.index(bss): KMOD_BSS}
+    for sec in sections:
+        if sec['name'] in ('.rodata', '.rodata.str1.1', '.data'):
+            bases[sections.index(sec)] = KMOD_TEXT + 0x10000
+    image = bytearray(raw[text['off']:text['off'] + text['size']])
+    for _offset, rtype, sym_index, file_off in _elf_relocations(raw, sections, '.text'):
+        sym = symbols[sym_index]
+        if sym['shndx'] == 0:
+            continue                      # undefined (printk): never executed by these tests
+        value = bases[sym['shndx']] + sym['value']
+        at = file_off - text['off']
+        if rtype == R_ARM_ABS32:
+            addend = struct.unpack_from("<I", image, at)[0]
+            struct.pack_into("<I", image, at, (value + addend) & 0xFFFFFFFF)
+        # Other types (R_ARM_CALL to printk, R_ARM_MOVW/MOVT in the module's C code and the
+        # exidx PREL31) are not applied: the executed trampoline only reads ABS32 literals. The
+        # guest load is the check for the rest.
+    return {'sections': sections, 'symbols': by_name, 'text': bytes(image),
+            'bss_size': bss['size'], 'text_index': sections.index(text)}
+
+
+class TestKernelRoute(unittest.TestCase):
+    """The shipped kernel module, executed at the kernel addresses it targets."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.elf = load_kmod()
+        cls.tramp = cls.elf['symbols']['movie_cc_trampoline']['value']
+        cls.patch = movie_patch(KMOD_TEXT + (cls.tramp & ~1) + 1)
+
+    def harness(self):
+        import unicorn as uc
+        from unicorn import arm_const as A
+
+        self.uc, self.A = uc, A
+        h = type("H", (), {})()
+        h.m = uc.Uc(uc.UC_ARCH_ARM, uc.UC_MODE_THUMB)
+        h.m.mem_map(KMOD_TEXT, (len(self.elf['text']) + 0xFFF) & ~0xFFF)
+        h.m.mem_write(KMOD_TEXT, self.elf['text'])
+        h.m.mem_map(KMOD_BSS, 0x1000)
+        h.m.mem_map(KMOD_DISPATCH & ~0xFFF, 0x1000)
+        h.m.mem_write(KMOD_DISPATCH, KMOD_STOCK)
+        h.m.mem_map(KMOD_CALLEE & ~0xFFF, 0x1000)
+        h.m.mem_write(KMOD_CALLEE, b"\x70\x47")                     # bx lr
+        h.m.mem_map(0x63000000, 0x1000)                             # parked after the call
+        h.m.mem_map(0x2FFFE000, 0x2000)                             # SVC stack
+        h.m.mem_map(KMOD_CTX & ~0xFFF, 0x1000)                      # dispatcher ctx (E9280 r1)
+        h.m.mem_write(KMOD_CTX + 0x0C, struct.pack("<I", KMOD_CC_OUT))
+        h.m.mem_map(KMOD_CC_OUT & ~0xFFF, 0x1000)                   # cc_out record
+        h.m.mem_write(KMOD_CC_OUT, struct.pack("<I", 0x00400500))
+        h.callee_hits = 0
+        h.resume = []
+        h.entry = []
+
+        def on_entry(mu, address, size, _u):
+            h.entry.append((mu.reg_read(A.UC_ARM_REG_CPSR),
+                            mu.reg_read(A.UC_ARM_REG_R0), mu.reg_read(A.UC_ARM_REG_R1)))
+
+        def on_callee(mu, address, size, _u):
+            h.callee_hits += 1                                      # stub `bx lr` returns
+
+        def on_resume(mu, address, size, _u):
+            h.resume.append((mu.reg_read(A.UC_ARM_REG_CPSR),
+                             mu.reg_read(A.UC_ARM_REG_R4)))
+            mu.reg_write(A.UC_ARM_REG_PC, 0x63000002)
+
+        h.m.hook_add(uc.UC_HOOK_CODE, on_entry, begin=KMOD_DISPATCH, end=KMOD_DISPATCH + 1)
+        h.m.hook_add(uc.UC_HOOK_CODE, on_callee, begin=KMOD_CALLEE, end=KMOD_CALLEE + 1)
+        h.m.hook_add(uc.UC_HOOK_CODE, on_resume, begin=KMOD_RESUME, end=KMOD_RESUME + 1)
+        # publish the module's 12 bytes over the stock entry (what init_module does)
+        h.patch = self.patch
+        h.m.mem_write(KMOD_DISPATCH, h.patch)
+        return h
+
+    def start(self, h, r0=0x1111, r1=KMOD_CTX, sp=0x2FFFF000):
+        A = self.A
+        h.m.mem_write(0x63000000, b"\x00\xbf\x00\xbf")
+        h.m.reg_write(A.UC_ARM_REG_SP, sp)
+        h.m.reg_write(A.UC_ARM_REG_LR, 0x63000000)
+        h.m.reg_write(A.UC_ARM_REG_R0, r0)
+        h.m.reg_write(A.UC_ARM_REG_R1, r1)
+        h.m.reg_write(A.UC_ARM_REG_CPSR, (h.m.reg_read(A.UC_ARM_REG_CPSR) & ~0x3F) | 0x13 | 0x20)
+        h.m.emu_start(KMOD_DISPATCH | 1, 0x63000002, count=64)
+
+    def test_patch_template_is_the_documented_sequence(self):
+        words = list(struct.unpack_from("<III", self.patch))
+        instr = [((w & 0xFFFF) << 16) | (w >> 16) for w in words]
+        self.assertEqual(instr[0] & 0xFBF08F00, 0xF2400C00, "MOVW r12")
+        self.assertEqual(instr[1] & 0xFBF08F00, 0xF2C00C00, "MOVT r12")
+        self.assertEqual(instr[2] >> 16, 0x47E0, "BLX r12")
+        self.assertEqual(instr[2] & 0xFFFF, 0xBF00, "NOP")
+
+    def test_patch_constant_resolves_to_the_module_trampoline(self):
+        h = self.harness()
+        w0, w1 = struct.unpack_from("<II", h.patch, 0)
+
+        def imm(mem):
+            instr = ((mem & 0xFFFF) << 16) | (mem >> 16)
+            return (((instr >> 16) & 0xF) << 12) | (((instr >> 26) & 1) << 11) | \
+                   (((instr >> 12) & 7) << 8) | (instr & 0xFF)
+
+        moved = (imm(w1) << 16) | imm(w0)
+        self.assertEqual(moved & ~1, KMOD_TEXT + (self.tramp & ~1))
+        self.assertEqual(moved & 1, 1, "BLX r12 needs the Thumb bit")
+
+    def test_trampoline_is_in_the_module_text_section(self):
+        self.assertEqual(self.elf['symbols']['movie_cc_trampoline']['shndx'],
+                         self.elf['text_index'])
+        self.assertTrue(0x5F000000 <= KMOD_TEXT < 0x60000000)
+
+    def test_dispatch_reaches_the_trampoline_in_svc_and_resumes_thumb(self):
+        h = self.harness()
+        self.start(h)
+        self.assertEqual(len(h.entry), 1)
+        self.assertEqual(h.entry[0][0] & 0x1F, 0x13, "the dispatcher runs in SVC")
+        self.assertEqual(h.callee_hits, 1, "the absolute stock callee ran once")
+        self.assertEqual(len(h.resume), 1, "the trampoline resumed at dispatch + 12")
+        self.assertTrue(h.resume[0][0] & 0x20, "resume is Thumb (literal has bit 0)")
+        self.assertEqual(h.resume[0][1], KMOD_CTX, "r4 holds the ctx passed in r1")
+        hits_off = self.elf['symbols']['movie_cc_hits']['value']
+        self.assertEqual(struct.unpack_from("<I", h.m.mem_read(KMOD_BSS + hits_off, 4))[0], 1,
+                         "the trampoline counted exactly one dispatch")
+
+    def test_counter_and_cc_out_records_match_the_guest_probe(self):
+        h = self.harness()
+        self.start(h, r0=0x2222)
+        sym = self.elf['symbols']
+        got_hits = struct.unpack_from("<I", h.m.mem_read(KMOD_BSS + sym['movie_cc_hits']['value'], 4))[0]
+        got_ctx = struct.unpack_from("<I", h.m.mem_read(KMOD_BSS + sym['movie_cc_ctx']['value'], 4))[0]
+        got_cc = struct.unpack_from("<I", h.m.mem_read(KMOD_BSS + sym['movie_cc_cc']['value'], 4))[0]
+        self.assertEqual(got_hits, 1)
+        self.assertEqual(got_ctx, KMOD_CTX)
+        self.assertEqual(got_cc, 0x00400500)
+
+    def test_source_precheck_uses_the_recorded_values(self):
+        text = KMOD_SOURCE.read_text()
+        for word in ("0x4605b570", "0xf544460c", "0x4628faa4"):
+            self.assertIn(word, text)
+        self.assertIn("0x63d8fed3", text, "the resume literal carries the Thumb bit")
+        self.assertIn("MODULE_TEXT_LO 0x5f000000", text)
+        self.assertIn("MODULE_TEXT_HI 0x60000000", text)
+
+    def test_resume_uses_an_aligned_free_bx_sequence(self):
+        """Guard the E9281 run-10 prefetch abort: no `ldr.w pc, [pc, #0]` resume.
+
+        The first build resumed with a PC-relative literal whose `.word` sat at
+        literal-load-address + 2. Real ARM reads Thumb LDR literals from
+        Align(PC, 4), so the guest loaded 0xfed3f000 and took an Oops at the first
+        dispatch (E9281 run 10), while Unicorn 2.1.4 returned the unaligned word
+        and let the suite pass. The shipped trampoline must therefore reach the
+        resume with MOVW/MOVT + BX, whose target carries the Thumb bit.
+        """
+        hook = (ROOT / "tools/native_camera/movie_cc_hook.S").read_text()
+        self.assertNotIn("\n    ldr.w pc", hook, "the resume instruction itself must be BX")
+        self.assertEqual(KMOD_RESUME & 1, 1)
+
+        text = self.elf['text']
+        def imm(mem):
+            instr = ((mem & 0xFFFF) << 16) | (mem >> 16)
+            return (((instr >> 16) & 0xF) << 12) | (((instr >> 26) & 1) << 11) | \
+                   (((instr >> 12) & 7) << 8) | (instr & 0xFF)
+
+        found = []
+        for halfword in range(4, len(text) // 2):
+            if struct.unpack_from("<H", text, halfword * 2)[0] != 0x4760:  # bx r12
+                continue
+            movw = struct.unpack_from("<I", text, (halfword - 4) * 2)[0]
+            movt = struct.unpack_from("<I", text, (halfword - 2) * 2)[0]
+            found.append((imm(movt) << 16) | imm(movw))
+        self.assertIn(KMOD_RESUME, found,
+                      "the trampoline resume branch must resolve to 0x63d8fed3 by BX")
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         TestLivePicker.assets = Path(sys.argv[1])
