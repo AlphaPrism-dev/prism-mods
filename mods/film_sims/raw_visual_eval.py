@@ -8,6 +8,7 @@ to ``artifacts/``.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -54,6 +55,17 @@ def find_bionz_cli() -> Path:
     )
 
 
+def _arw_cache_key(arw_path: Path) -> str:
+    """Stable short key distinguishing files with identical stems or modified bytes."""
+    p = Path(arw_path)
+    try:
+        st = p.stat()
+        token = f"{p.resolve()}|{st.st_size}|{st.st_mtime_ns}"
+    except OSError:
+        token = str(p)
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:10]
+
+
 def decode_arw_linear(
     arw_path: Path,
     cache_dir: Path,
@@ -64,7 +76,8 @@ def decode_arw_linear(
 ) -> np.ndarray:
     """Decode an ``.ARW`` to float32 linear sRGB ``[H, W, 3]`` via ``bionz-cli render``."""
     cache_dir = vol.mkdir_confined(cache_dir, "linear cache dir")
-    npy_path = vol.confine_write(cache_dir / f"{arw_path.stem}_ms{max_side}.npy", "linear npy")
+    key = _arw_cache_key(arw_path)
+    npy_path = vol.confine_write(cache_dir / f"{arw_path.stem}_{key}_ms{max_side}_ev{ev:+.2f}.npy", "linear npy")
     if not npy_path.is_file():
         exe = cli or find_bionz_cli()
         subprocess.run(
@@ -126,7 +139,8 @@ def render_bzlook_photo(
         capture_output=True,
         text=True,
     )
-    return np.asarray(Image.open(out_png).convert("RGB"), dtype=np.float64) / 255.0
+    with Image.open(out_png) as im:
+        return np.asarray(im.convert("RGB"), dtype=np.float64) / 255.0
 
 
 def render_official_fuji_lut(
@@ -271,7 +285,10 @@ def build_overview_grid(sheet_paths: Sequence[Path], out_path: Path, *, cols: in
     out_path = vol.confine_write(out_path, "overview grid")
     vol.mkdir_confined(out_path.parent, "overview grid dir")
 
-    imgs = [Image.open(p).convert("RGB") for p in sheet_paths]
+    imgs: list[Image.Image] = []
+    for p in sheet_paths:
+        with Image.open(p) as im:
+            imgs.append(im.convert("RGB"))
     cell_w = max(im.width for im in imgs)
     cell_h = max(im.height for im in imgs)
     rows = (len(imgs) + cols - 1) // cols
@@ -303,9 +320,6 @@ def _load_official_cubes(drop: Path) -> list[Any]:
                     task = vol.load_and_classify(written)
                     task.source = {"kind": "zip", "grid": vol.grid_marker(cand.name)}
                     cubes.append(task)
-    for task in cubes:
-        if task.cube is not None and task.space is not None:
-            vol.run_bridge(task)
     return cubes
 
 
@@ -329,9 +343,17 @@ def evaluate_raw_scenes(
     tok_by_slug = dict(de.PRESET_TO_OFFICIAL_TOKEN)
     cli = find_bionz_cli()
 
-    linear_by_scene: dict[str, np.ndarray] = {}
+    stem_counts: dict[str, int] = {}
     for arw in arw_paths:
-        linear_by_scene[arw.stem] = decode_arw_linear(arw, cache_dir, max_side=max_side, ev=ev, cli=cli)
+        stem_counts[arw.stem] = stem_counts.get(arw.stem, 0) + 1
+    scene_ids = [
+        f"{arw.stem}_{_arw_cache_key(arw)[:6]}" if stem_counts[arw.stem] > 1 else arw.stem
+        for arw in arw_paths
+    ]
+
+    linear_by_scene: dict[str, np.ndarray] = {}
+    for arw, scene_id in zip(arw_paths, scene_ids):
+        linear_by_scene[scene_id] = decode_arw_linear(arw, cache_dir, max_side=max_side, ev=ev, cli=cli)
 
     results: list[dict[str, Any]] = []
     overview_paths: dict[str, str] = {}
@@ -348,13 +370,13 @@ def evaluate_raw_scenes(
             continue
 
         preset_sheets: list[Path] = []
-        for arw in arw_paths:
-            lin = linear_by_scene[arw.stem]
+        for arw, scene_id in zip(arw_paths, scene_ids):
+            lin = linear_by_scene[scene_id]
             ref_rgb = render_official_fuji_lut(lin, off_task.cube, space_key=off_task.space.key)
             our_rgb = render_bzlook_photo(
                 arw,
                 preset_path,
-                renders_dir / f"{arw.stem}_{slug}.png",
+                renders_dir / f"{scene_id}_{slug}.png",
                 target=target,
                 max_side=max_side,
                 ev=ev,
@@ -365,14 +387,14 @@ def evaluate_raw_scenes(
                 ref_rgb,
                 our_rgb,
                 de_map,
-                title=f"{arw.stem} | {slug}",
+                title=f"{scene_id} | {slug}",
                 stats=stats,
-                out_path=sheets_dir / f"{arw.stem}_{slug}.png",
+                out_path=sheets_dir / f"{scene_id}_{slug}.png",
             )
             preset_sheets.append(sheet_path)
             results.append(
                 {
-                    "scene": arw.stem,
+                    "scene": scene_id,
                     "arw_path": str(arw),
                     "preset": slug,
                     "official_cube": off_task.path.name,
@@ -397,7 +419,9 @@ def evaluate_raw_scenes(
             "highlights_mean": float(np.mean([r["stats"]["highlights_mean"] for r in rows if r["stats"]["highlights_mean"] is not None]))
             if any(r["stats"]["highlights_mean"] is not None for r in rows)
             else None,
-            "midtones_mean": float(np.mean([r["stats"]["midtones_mean"] for r in rows if r["stats"]["midtones_mean"] is not None])),
+            "midtones_mean": float(np.mean([r["stats"]["midtones_mean"] for r in rows if r["stats"]["midtones_mean"] is not None]))
+            if any(r["stats"]["midtones_mean"] is not None for r in rows)
+            else None,
             "shadows_mean": float(np.mean([r["stats"]["shadows_mean"] for r in rows if r["stats"]["shadows_mean"] is not None]))
             if any(r["stats"]["shadows_mean"] is not None for r in rows)
             else None,

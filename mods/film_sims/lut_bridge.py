@@ -161,7 +161,7 @@ def fit_cube_to_isp(
     source: str | None = None,
 ) -> FittedISPTables:
     """Fit a Cube into EC/FC gamma, A0/A1/B2 matrices, and 1215-byte RefAdr[0]."""
-    preset = None if edge_compression != 0.0 else _rust_preset(cube)
+    preset = None if (edge_compression != 0.0 or source is not None) else _rust_preset(cube)
     return _fit_cube_python(
         cube,
         stock,

@@ -1109,9 +1109,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     task = vol.load_and_classify(written)
                     task.source = {"kind": "zip", "grid": vol.grid_marker(cand.name)}
                     cubes.append(task)
-    for task in cubes:
-        if task.cube is not None and task.space is not None:
-            vol.run_bridge(task)
+    provia = vol._pick_reference_cube(cubes, "provia")
+    if provia is not None and provia.cube is not None and provia.space is not None:
+        vol.run_bridge(provia)
 
     report = evaluate_all_presets(cubes, target=args.target)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
