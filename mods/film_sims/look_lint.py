@@ -654,6 +654,59 @@ def lint_preset(preset, profile, waivers: Sequence[str] = (), domain: str = "pho
     return lint(baseline, render, waivers)
 
 
+def render_log_preset(preset, profile, source: str) -> list[tuple[float, float, float]]:
+    """Render the chart through a scene-referred log-input look (e.g., S-Log3 -> BT.709).
+
+    Encodes the sRGB chart into ``source`` log codes via ``srgb_image_to_source``
+    before evaluating ``apply_preset``, so the input codes match the domain the
+    LUT was fitted for.
+    """
+    import sys
+    from pathlib import Path
+
+    import numpy as np
+
+    converter_root = str(Path(__file__).resolve().parents[2] / "apps/lut-converter")
+    if converter_root not in sys.path:
+        sys.path.insert(0, converter_root)
+
+    from lut_core.color import srgb_image_to_source
+    from lut_core.model import apply_preset
+
+    pixels = np.asarray(chart(), dtype=np.float64)
+    codes = srgb_image_to_source(pixels, source)
+    out = np.clip(apply_preset(preset, profile, codes), 0.0, 1.0)
+    return [tuple(float(v) for v in row) for row in out]
+
+
+def lint_log_preset(
+    preset,
+    profile,
+    source: str,
+    waivers: Sequence[str] = (),
+    baseline: Sequence[Sequence[float]] | None = None,
+) -> LintReport:
+    """Run the five gates on a log-input look against the sRGB chart (or explicit baseline)."""
+    base = list(baseline) if baseline is not None else chart()
+    render = render_log_preset(preset, profile, source)
+    return lint(base, render, waivers)
+
+
+def check_log_look(
+    preset,
+    profile,
+    source: str,
+    waivers: Sequence[str] = (),
+    baseline: Sequence[Sequence[float]] | None = None,
+) -> LintReport:
+    """Lint one log-input look and raise :class:`LookLintError` on any unwaived failure."""
+    report = lint_log_preset(preset, profile, source, waivers, baseline=baseline)
+    if report.verdict == FAIL:
+        failed = ", ".join(f"{r.gate}={r.value:.4g}" for r in report.results if r.status == FAIL)
+        raise LookLintError(f"look failed an unwaived look gate: {failed}")
+    return report
+
+
 def preset_for_recipe(recipe: Mapping[str, object], profile, size: int = 33):
     """Rebuild the look the shipped container was compiled from: recipe -> 33^3 cube -> fit."""
     import dataclasses

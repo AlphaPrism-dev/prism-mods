@@ -158,6 +158,7 @@ def fit_cube_to_isp(
     movie_ec: bool = False,
     lint_waivers: Sequence[str] | None = None,
     lint_domain: str = "photo",
+    source: str | None = None,
 ) -> FittedISPTables:
     """Fit a Cube into EC/FC gamma, A0/A1/B2 matrices, and 1215-byte RefAdr[0]."""
     preset = None if edge_compression != 0.0 else _rust_preset(cube)
@@ -170,6 +171,7 @@ def fit_cube_to_isp(
         movie_ec=movie_ec,
         lint_waivers=lint_waivers,
         lint_domain=lint_domain,
+        source=source,
     )
 
 
@@ -204,17 +206,18 @@ def _fit_cube_python(
     movie_ec: bool = False,
     lint_waivers: Sequence[str] | None = None,
     lint_domain: str = "photo",
+    source: str | None = None,
 ) -> FittedISPTables:
     label = name or cube.title or "Custom LUT"
     if preset is None:
         preset, decomp_report = decompose(
             cube,
             a6400_profile,
-            source=None,
+            source=source,
             edge_compression=edge_compression,
             interpolation="trilinear",
         )
-        source = "python"
+        fit_source = "python"
     else:
         lo, hi = a6400_profile.delta_range
         shaped = np.asarray(preset.delta)
@@ -222,12 +225,15 @@ def _fit_cube_python(
             "clamped_nodes": 0,
             "at_rail_nodes": int(((shaped == lo) | (shaped == hi)).any(axis=-1).sum()),
         }
-        source = "bionz_isp"
+        fit_source = "bionz_isp"
     lint = None
     if lint_waivers is not None:
-        from mods.film_sims.look_lint import check_look
+        from mods.film_sims.look_lint import check_log_look, check_look
 
-        lint = check_look(preset, a6400_profile, lint_waivers, lint_domain)
+        if source:
+            lint = check_log_look(preset, a6400_profile, source, lint_waivers)
+        else:
+            lint = check_look(preset, a6400_profile, lint_waivers, lint_domain)
     ec_sim, fc_sim = _apply_fitted_gamma_to_stock(stock, preset.gamma)
     if movie_ec:
         ec_sim = apply_movie_gamma(preset.gamma)
@@ -254,7 +260,7 @@ def _fit_cube_python(
         "nonzero_chroma_nodes": int(np.count_nonzero((delta[:, 1] != 0) | (delta[:, 2] != 0))),
         "clamped_nodes": int(decomp_report["clamped_nodes"]),
         "at_rail_nodes": int(decomp_report["at_rail_nodes"]),
-        "source": source,
+        "source": fit_source,
         "lint": lint.as_dict() if lint is not None else None,
     }
     return FittedISPTables(
@@ -311,14 +317,17 @@ def fit_fuji_cube_to_isp(
     """
     bridged = bridge_cube(cube, target=target, ev=ev, source=source,
                           kelvin_body=kelvin_body, text=text)
+    source_label = f"S-Log3 / {target}"
     fitted = fit_cube_to_isp(
         bridged.cube,
         stock,
         name=name or cube.title or "Fujifilm LUT",
         lint_waivers=lint_waivers,
         lint_domain=lint_domain,
+        source=source_label,
     )
     report = dict(fitted.report)
+    report["fit_source"] = source_label
     report["fuji_bridge"] = bridged.report
     report["fuji_bridge"]["effective_matrix"] = bridged.bridge.matrix().tolist()
     report["fuji_bridge"]["source_report"] = "scene-referred; no cam_to_srgb (E0682)"
