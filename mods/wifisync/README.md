@@ -143,10 +143,14 @@ request #1020, where both describe the same thing):
   have no `high/` folder; `high/bcm4339_H_14.txt` when a profile leaves it out);
 * `wl_reg_on`: `group` and `bit`, the Wi-Fi chip's power pin (WL_REG_ON) that the mod drives
   through `/dev/gpio`, the two values Sony reads from Backup `0x00F905ED` and `0x00F905EE`.
-  Left out, the ILCE-6400's group 9, bit 18; `null` when the body's values are not known,
-  and then the mod refuses ON on that body (`on_refused_wl_reg_on`) before it writes
-  anything. At ON the log gives the pin as `wl_reg_on` (group times 256 plus bit: `2322` for
-  9 and 18);
+  Required: every profile states its own (9 and 18 in seven profiles, 7 and 5 on the
+  ILCE-7C), and the generator refuses a profile without it. `null` when the body's values
+  are not known: the mod then refuses ON on that body (`on_refused_wl_reg_on`) before any
+  GPIO, module load or hook write. By then it has written only in `/tmp_bt` (RAM): its
+  folder `/tmp_bt/wifisync` and its log lines. As for every refused ON, the menu still
+  shows ON and there is no `/status`: the refusal is visible only in
+  `/tmp_bt/mods/wifisync.log`. At ON the log gives the pin as
+  `wl_reg_on` (group times 256 plus bit: `2322` for 9 and 18);
 * `files`: size, SHA-256 and FNV-1a of the first 4096 bytes of `libmpr.so` and
   `libInfraFsys.so`;
 * `sites`: `WiFiSync.CON_PUT`, `MprMonCtrl::ConPutWriteStill` (`value`, the offset; `patch`,
