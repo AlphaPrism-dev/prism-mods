@@ -22,7 +22,8 @@
     WS_CAPTURE_TRAMPOLINE 2, 0x079ade30, 0x079add31 ; \
     WS_CAPTURE_TRAMPOLINE 3, 0x079ae024, 0x079adf25 ; \
     WS_CAPTURE_TRAMPOLINE 4, 0x079bd9d8, 0x079bd8d9 ; \
-    WS_CAPTURE_TRAMPOLINE 5, 0x0798eb10, 0x0798ea11
+    WS_CAPTURE_TRAMPOLINE 5, 0x0799b180, 0x0799b081 ; \
+    WS_CAPTURE_TRAMPOLINE 6, 0x0798eb10, 0x0798ea11
 /* Offsets of the trampolines from ws_capture_hooks, in table order. */
 #define WS_CAPTURE_OFFSETS \
     .word ws_capture_hook_0 - ws_capture_hooks ; \
@@ -30,11 +31,12 @@
     .word ws_capture_hook_2 - ws_capture_hooks ; \
     .word ws_capture_hook_3 - ws_capture_hooks ; \
     .word ws_capture_hook_4 - ws_capture_hooks ; \
-    .word ws_capture_hook_5 - ws_capture_hooks
+    .word ws_capture_hook_5 - ws_capture_hooks ; \
+    .word ws_capture_hook_6 - ws_capture_hooks
 #else
 #include <stdint.h>
 
-#define WS_CAMERA_PROFILE_COUNT 6u
+#define WS_CAMERA_PROFILE_COUNT 7u
 
 /* The byte ranges of a suspend-hook section, in this order. */
 #define WS_HOOK_FN        0u   /* the function that writes /sys/power/state */
@@ -198,7 +200,28 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
         { 0x00008e6cu,   12u, 0x950du, 0x379au },   /* open_plt */
         { 0x00009024u,   12u, 0x2f4eu, 0xfcd3u },   /* close_plt */
       }, 0x00014c20u, 0x00014cacu } },
-    /* 5. ilce7rm3a-fwunk-8260: ILCE-7RM3A, menu version unknown, Sony CE Linux 8.2.6.0 (camera dump) */
+    /* 5. ilce7m3-fw404-8276: ILCE-7M3 FW 4.04, Sony CE Linux 8.2.7.6 */
+    { "ilce7m3-fw404-8276", "ilce_7m3", "8.2.7.6", "ILCE-7M3", "4.04",
+      "high/bcm4339_H_14.txt",
+      0x0571u, 0xa6e5u, 37114u,
+      { 12516292u, 0xc03au, 0x2e3cu },   /* libmpr.so */
+      { 411536u, 0xdf8eu, 0x86bau },   /* libInfraFsys.so */
+      { 0x00857074u, 12u, 0xb16fu, 0x955cu },   /* ConPutWriteStill */
+      {
+        { 0x0001bfe4u,  6u, 0xe8e5u, 0x7a7eu },   /* Fsys_Open */
+        { 0x000185e8u,  6u, 0x8b36u, 0x99beu },   /* Fsys_Read */
+        { 0x000183e8u,  8u, 0x947eu, 0xc97cu },   /* Fsys_Close */
+        { 0x0001a5a4u,  6u, 0x3b2cu, 0x536eu },   /* Fsys_Stat */
+        { 0x000194d8u,  6u, 0x8eccu, 0xebefu },   /* Fsys_FindFirst */
+        { 0x00019694u,  6u, 0xbc6au, 0x3713u },   /* Fsys_FindNext */
+      },
+      1u, { 0xc4b2u, 0xde26u, {   /* im.elf 23240 bytes, SHA-256 de26c4b208d9d452... */
+        { 0x00009548u,   92u, 0xc62au, 0x89cbu },   /* suspend_fn */
+        { 0x0000c22eu,   17u, 0x4459u, 0xed5eu },   /* path */
+        { 0x0000912cu,   12u, 0x20e9u, 0x6951u },   /* open_plt */
+        { 0x000090e4u,   12u, 0xb1b9u, 0xe126u },   /* close_plt */
+      }, 0x000151e8u, 0x000151d0u } },
+    /* 6. ilce7rm3a-fwunk-8260: ILCE-7RM3A, menu version unknown, Sony CE Linux 8.2.6.0 (camera dump) */
     { "ilce7rm3a-fwunk-8260", "ilce_7rm3a", "8.2.6.0", "ILCE-7RM3A", "unknown",
       "high/bcm4339_H_14.txt",
       0xa869u, 0xa6e7u, 37161u,
