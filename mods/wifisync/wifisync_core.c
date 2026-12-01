@@ -198,10 +198,38 @@ void ws_crc_init(ws_server *s) {
     s->crc_ready = 1;
 }
 
+/* Little-endian GCC/clang (the camera, the hosts): the words of an aligned
+ * buffer are read with one load each, a may_alias type for any buffer. The
+ * mod is built with -mno-unaligned-access, so a word is assembled from four
+ * byte loads otherwise: 5.5 Thumb instructions per byte that way, 3.75 this
+ * way (Cortex-A5, counted in Unicorn; mods/wifisync/bench_transfer.py, which
+ * builds the byte way with WS_CRC_NO_WORDS to compare). */
+#if defined(__GNUC__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
+    !defined(WS_CRC_NO_WORDS)
+#define WS_CRC_WORDS 1
+typedef uint32_t __attribute__((__may_alias__)) ws_crc_word;
+#endif
+
 uint32_t ws_crc32_update(const ws_server *s, uint32_t crc, const void *buf, uint32_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     const uint32_t *t0 = s->crc_table[0], *t1 = s->crc_table[1];
     const uint32_t *t2 = s->crc_table[2], *t3 = s->crc_table[3];
+#ifdef WS_CRC_WORDS
+    while (len && ((uintptr_t)p & 3u)) {
+        crc = t0[(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
+        len--;
+    }
+    {
+        const ws_crc_word *w = (const ws_crc_word *)(const void *)p;
+        while (len >= 4u) {
+            uint32_t x = crc ^ *w++;
+            crc = t3[x & 0xFFu] ^ t2[(x >> 8) & 0xFFu] ^
+                  t1[(x >> 16) & 0xFFu] ^ t0[x >> 24];
+            len -= 4u;
+        }
+        p = (const uint8_t *)(const void *)w;
+    }
+#endif
     while (len >= 4u) {
         uint32_t x = crc ^ ((uint32_t)p[0] | ((uint32_t)p[1] << 8) |
                             ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
