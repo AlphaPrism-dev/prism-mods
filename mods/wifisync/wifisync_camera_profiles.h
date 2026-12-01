@@ -206,7 +206,7 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
       }, 0x00014c20u, 0x00014cacu } },
     /* 5. ilce7c-fw200-8260: ILCE-7C FW 2.00, Sony CE Linux 8.2.6.0 (camera dump) */
     { "ilce7c-fw200-8260", "ilce_7c", "8.2.6.0", "ILCE-7C", "2.00",
-      "high/bcm4339_H_14.txt",
+      "2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt",
       0x765cu, 0xa6c9u, 39119u,
       { 13019972u, 0x9785u, 0xd514u },   /* libmpr.so */
       { 427984u, 0x2c42u, 0x01e0u },   /* libInfraFsys.so */
@@ -269,7 +269,7 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
       }, 0x00014c20u, 0x00014cacu } },
     /* 8. zve10-fw202-8276: ZV-E10 FW 2.02, Sony CE Linux 8.2.7.6 (camera dump) */
     { "zve10-fw202-8276", "zv_e10", "8.2.7.6", "ZV-E10", "2.02",
-      "high/bcm4339_H_14.txt",
+      "2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt",
       0xd6ceu, 0xa6eau, 30110u,
       { 13021036u, 0x908du, 0x9469u },   /* libmpr.so */
       { 428492u, 0xd18au, 0x6ad1u },   /* libInfraFsys.so */

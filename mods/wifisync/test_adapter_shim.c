@@ -1689,7 +1689,12 @@ static void t_camera_profiles(void) {
         for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
             for (k = 0; k < i; k++)
                 if (camera_id_of(&ws_camera_profiles[i]) == camera_id_of(&ws_camera_profiles[k])) distinct = 0;
-            if (strcmp(ws_camera_profiles[i].nvram, "high/bcm4339_H_14.txt")) radio = 0;
+            /* The ILCE-6400's radio file, but on the ILCE-7C and ZV-E10, which have
+             * no high/ folder: their 2.4+5 GHz high-power file at the same index. */
+            if (strcmp(ws_camera_profiles[i].nvram,
+                       (ws_camera_profiles[i].body_code == 39119u || ws_camera_profiles[i].body_code == 30110u)
+                           ? "2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt" : "high/bcm4339_H_14.txt"))
+                radio = 0;
         }
         chk("profile_camera_ids_distinct", distinct);
         chk("profile_radio_files", radio);
