@@ -2278,6 +2278,32 @@ static void run_catalog_file_checks(void) {
     chk("cpreview_absent_404", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "not_found"));
     chk("cpreview_counted", g_srv.cpreviews_served == 2u && g_srv.previews_served == 0u && g_srv.q.head == 0u);
 
+    /* A published passphrase (weak_passphrase): the four routes answer 403
+     * before any listing or Fsys call; /status and the queue as before. */
+    {
+        static const char routes[4][48] = { "/catalog?limit=5", "/cfile/100MSDCF/DSC00005.JPG",
+                                            "/cpreview/100MSDCF/DSC00070.ARW", "/cinfo/100MSDCF/DSC00005.JPG?crc=1" };
+        uint32_t ok = 0, stats = g_fs.stats, calls = g_fc.calls, reads = g_fs.reads;
+        g_srv.weak_passphrase = 1;
+        for (i = 0; i < 4u; i++) {
+            char req[96];
+            blite_init(&b, req, sizeof(req));
+            blite_puts(&b, "GET ");
+            blite_puts(&b, routes[i]);
+            blite_puts(&b, " HTTP/1.1\r\n\r\n");
+            conn_init(&c, &g_srv, req);
+            k = conn_ops(&c);
+            if (ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "HTTP/1.1 403 Forbidden") &&
+                ws_streq(resp_body(c.resp), "{\"error\":\"weak_passphrase\"}")) ok++;
+        }
+        chk("cat_weak_passphrase_403", ok == 4u && g_fs.stats == stats && g_fc.calls == calls && g_fs.reads == reads);
+        conn_init(&c, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("cat_weak_passphrase_status_served", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "200 OK") &&
+                                                 contains(c.resp, "\"weak_passphrase\":1,") &&
+                                                 contains(c.resp, "\"catalog\":1,"));
+        g_srv.weak_passphrase = 0;
+    }
 #undef c
 }
 

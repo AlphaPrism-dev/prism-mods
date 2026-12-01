@@ -2099,8 +2099,15 @@ static void t_catalog(void) {
      * assume): one page of 500 is one walk of the folder, paced. */
     fresh();
     server_up();
+    /* The mod's built-in passphrase is a published one: the catalog answers
+     * 403 until the owner sets one (here: as if wifisync.cfg had). */
     WS_STATE->srv.cat.list = fsys_cat_list;
     WS_STATE->srv.cat.stat = fsys_cat_stat;
+    chk("catalog_default_passphrase_403", WS_STATE->srv.weak_passphrase == 1u &&
+                                          cat_req("GET /catalog HTTP/1.1\r\n\r\n") == 0 &&
+                                          strstr(g_mc_out, "403 Forbidden") &&
+                                          strstr(g_mc_out, "{\"error\":\"weak_passphrase\"}"));
+    WS_STATE->srv.weak_passphrase = 0;
     g_ff_entries = 3000;
     g_ff_dcim = 1;
     g_ff_next_ms = 1;
@@ -2203,6 +2210,7 @@ static void t_catalog_fsys_codes(void) {
     char want[64];
     fresh();
     server_up();
+    WS_STATE->srv.weak_passphrase = 0;             /* an owner's passphrase */
     WS_STATE->srv.cat.list = fsys_cat_list;
     WS_STATE->srv.cat.stat = fsys_cat_stat;
     g_ff_entries = 30;
