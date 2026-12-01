@@ -39,13 +39,16 @@ class FilmRecipe3D:
     green_olive: float = 0.0        # + = greens shift warmer/olive
     blue_cyan: float = 0.0          # + = blues shift toward slate/cyan
     highlight_desat: float = 0.0    # 0..0.6 highlight chroma roll-off
+    shadow_desat: float = 0.0       # 0..0.6 shadow chroma roll-off (bleach bypass)
     # Nonlinear hue-sector sculpting (3D LUT domain: hue/luma/sat)
     sky_luma: float = 0.0           # negative darkens deep blue/cyan sky (dY < 0)
     sky_sat: float = 0.0            # negative desaturates blue/cyan
     foliage_luma: float = 0.0       # luma shift on greens
     foliage_sat: float = 0.0        # saturation shift on greens
     red_luma: float = 0.0           # luma shift on reds (e.g., B&W filter lift)
+    red_sat: float = 0.0            # saturation shift on reds
     red_highlight_hue: float = 0.0  # + pushes bright reds toward copper/orange
+    yellow_hue: float = 0.0         # + pushes yellows toward warm gold/amber
     skin_protect: float = 0.65      # 0..1 reduces hue twist / desat on skin tones
     # Luminance-dependent split toning (Cb/Cr style in opponent space)
     shadow_warmth: float = 0.0      # + warm amber shadows, - cool cyan/blue
@@ -85,24 +88,27 @@ RECIPES_3D: dict[str, FilmRecipe3D] = {
     ),
     "Classic Neg": FilmRecipe3D(
         name="Classic Neg",
-        shadow_toe=-0.3385,
-        mid_contrast=1.141,
+        shadow_toe=-0.3505,
+        mid_contrast=1.0945,
         crossover=0.3,
-        highlight_rolloff=0.735,
-        shoulder=0.4165,
-        saturation=0.891,
+        highlight_rolloff=0.673,
+        shoulder=0.3545,
+        saturation=0.9255,
         warmth=0.0139,
-        red_amber=0.061,
-        green_olive=0.2475,
-        blue_cyan=0.3,
-        highlight_desat=0.283,
-        sky_luma=0.0535,
-        sky_sat=-0.045,
-        foliage_luma=0.054,
-        foliage_sat=-0.0065,
-        red_luma=-0.0395,
-        red_highlight_hue=0.3,
-        skin_protect=0.58,
+        red_amber=0.1075,
+        green_olive=0.2895,
+        blue_cyan=0.2625,
+        highlight_desat=0.221,
+        shadow_desat=0.0775,
+        sky_luma=0.1,
+        sky_sat=-0.027,
+        foliage_luma=0.0495,
+        foliage_sat=-0.0005,
+        red_luma=0.007,
+        red_sat=0.0775,
+        red_highlight_hue=0.362,
+        yellow_hue=-0.0775,
+        skin_protect=0.65,
         shadow_warmth=-0.0059,
         shadow_tint=-0.025,
         highlight_warmth=0.0176,
@@ -212,24 +218,27 @@ RECIPES_3D: dict[str, FilmRecipe3D] = {
     ),
     "Eterna Bleach Bypass": FilmRecipe3D(
         name="Eterna Bleach Bypass",
-        shadow_toe=-0.015,
-        mid_contrast=1.095,
+        shadow_toe=-0.0615,
+        mid_contrast=1.0785,
         crossover=0.455,
-        highlight_rolloff=0.175,
-        shoulder=0.095,
-        saturation=0.745,
+        highlight_rolloff=0.237,
+        shoulder=0.157,
+        saturation=0.6985,
         warmth=-0.0037,
-        red_amber=0.255,
-        green_olive=0.095,
-        blue_cyan=0.255,
-        highlight_desat=0.255,
-        sky_luma=0.0015,
-        sky_sat=-0.255,
-        foliage_luma=0.012,
-        foliage_sat=-0.2535,
-        red_luma=-0.0285,
-        red_highlight_hue=0.255,
-        skin_protect=0.406,
+        red_amber=0.2415,
+        green_olive=0.1085,
+        blue_cyan=0.3015,
+        highlight_desat=0.233,
+        shadow_desat=0.0775,
+        sky_luma=0.048,
+        sky_sat=-0.273,
+        foliage_luma=-0.0135,
+        foliage_sat=-0.1915,
+        red_luma=0.018,
+        red_sat=-0.07,
+        red_highlight_hue=0.311,
+        yellow_hue=-0.0775,
+        skin_protect=0.356,
         shadow_warmth=-0.0026,
         shadow_tint=-0.0014,
         highlight_warmth=0.0031,
@@ -354,7 +363,7 @@ RECIPES_3D: dict[str, FilmRecipe3D] = {
         black_fade=0.010,
         white_ceiling=0.985,
         saturation=0.94,
-        warmth=0.06,
+        warmth=0.048,
         red_amber=0.18,
         green_olive=0.10,
         blue_cyan=0.15,
@@ -366,7 +375,7 @@ RECIPES_3D: dict[str, FilmRecipe3D] = {
         red_luma=0.04,
         red_highlight_hue=0.14,
         skin_protect=0.75,
-        highlight_warmth=0.060,
+        highlight_warmth=0.048,
         highlight_tint=0.025,
     ),
     "PROVIA": FilmRecipe3D(
@@ -634,6 +643,9 @@ def evaluate_recipe_3d(rgb: np.ndarray, r: FilmRecipe3D) -> np.ndarray:
     if r.highlight_desat > 0.0:
         hi_desat = r.highlight_desat * np.clip((y_out - 0.62) / 0.35, 0.0, 1.0)
         out = y_out[..., None] + (1.0 - hi_desat[..., None]) * (out - y_out[..., None])
+    if r.shadow_desat > 0.0:
+        sh_desat = r.shadow_desat * np.clip((0.38 - y_out) / 0.35, 0.0, 1.0)
+        out = y_out[..., None] + (1.0 - sh_desat[..., None]) * (out - y_out[..., None])
 
     # 2b. Chromatic warmth: luminance-tapered tint that peaks in the midtones and is zero at the
     # black and white anchors. Coefficients keep Rec.709 luma unchanged; skin protection scales it.
@@ -646,7 +658,7 @@ def evaluate_recipe_3d(rgb: np.ndarray, r: FilmRecipe3D) -> np.ndarray:
 
     # 3. Selective hue-vs-luma (dY) & hue-vs-sat
     dy = (r.sky_luma * w_sky + r.foliage_luma * w_foliage + r.red_luma * w_red) * (0.25 + 0.75 * np.sin(np.pi * np.clip(y_out, 0.0, 1.0)))
-    sat_adj = 1.0 + (r.sky_sat * w_sky + r.foliage_sat * w_foliage) * (1.0 - 0.7 * skin_w)
+    sat_adj = 1.0 + (r.sky_sat * w_sky + r.foliage_sat * w_foliage + r.red_sat * w_red) * (1.0 - 0.7 * skin_w)
     y_adj = np.clip(y_out + dy, 0.0, 1.0)
     out = y_adj[..., None] + sat_adj[..., None] * (out - y_out[..., None])
 
@@ -656,6 +668,13 @@ def evaluate_recipe_3d(rgb: np.ndarray, r: FilmRecipe3D) -> np.ndarray:
         twist = r.red_highlight_hue * hi_w
         out[..., 1] = np.clip(out[..., 1] + twist * 0.22 * (out[..., 0] - out[..., 1]), 0.0, 1.0)
         out[..., 2] = np.clip(out[..., 2] - twist * 0.12 * (out[..., 0] - out[..., 2]), 0.0, 1.0)
+
+    # 4b. Yellow -> warm gold/amber hue shift
+    if abs(r.yellow_hue) > 1e-6:
+        w_yellow = _hue_weight(hue_deg, 275.0, 40.0) * sat_mask * (1.0 - 0.5 * skin_w)
+        y_twist = r.yellow_hue * w_yellow
+        out[..., 0] = np.clip(out[..., 0] + y_twist * 0.15 * (out[..., 1] - out[..., 2]), 0.0, 1.0)
+        out[..., 1] = np.clip(out[..., 1] - y_twist * 0.10 * (out[..., 1] - out[..., 2]), 0.0, 1.0)
 
     # 5. Luminance-dependent split toning (shadows vs highlights)
     w_shad = np.clip(1.0 - y_adj / 0.45, 0.0, 1.0) ** 1.4
