@@ -11,14 +11,21 @@
  *      into the centre tap so each zone sum scales exactly. Header and pads are unchanged. The result
  *      must hash to the value the host generator (tools/research/dcv_psf_table.py) produces; only then
  *      it is written to /tmp_bt/mods/dcv_soft/ (tmpfs) and bind-mounted over the /usr/sabin file.
- * OFF: detaches every bind mount whose visible content is the corrected table and checks that the
- *      stock file is visible again.
+ *      The staging directory must be a real directory (lstat, not a link); a staging file must be absent
+ *      or a regular file and is opened with O_NOFOLLOW, so a stale link is refused, never followed.
+ * OFF: detaches a /usr/sabin path only when this mod's own staging file is what is mounted there
+ *      (same st_dev/st_ino through stat64, so this also works after a lost BSS state); another actor's
+ *      mount is left alone even when its bytes equal the corrected table. Every detach is checked.
  * RAM-only: tmpfs files and kernel mounts; nothing is written to flash, /setting or Backup RAM, and no
  * av-cam memory is touched. A power cycle removes the mounts.
  * Sony reloads the file when its Movie parameter calculation runs (E0609); enter Movie mode after ON.
  * Log: /tmp_bt/mods/dcv_soft.log "DCV_ON g=N/D mov=C 4k=C bay=C"
- *   m mounted, a already active, x stock file not recognised (left alone), r read, w write,
- *   v generated or visible content verify failed (nothing left mounted), e mount error,
+ *   m mounted, a already active (own mount), x stock file not recognised (left alone), r read,
+ *   f a foreign mount shows the corrected bytes (not ours: left alone), d staging directory missing or
+ *     not a real directory (nothing written), w staging file refused or write error,
+ *   v generated or visible content verify failed and the rollback detach completed (nothing left
+ *     mounted), k visible content verify failed and the rollback detach FAILED (own mount may remain),
+ *   e ON: mount error / OFF: detach error (own mount remains),
  *   OFF: u unmounted, s already stock.
  */
 #include <stdint.h>
@@ -118,9 +125,46 @@ static int read_file(const char *path, uint8_t *buf, uint32_t want) {
     return (rc == 0 && pos == want) ? 0 : -1;
 }
 
+/* struct stat64 (ARM EABI, 104 B): st_dev u64 @0, st_mode u32 @16, st_ino u64 @96 */
+#define S_IFMT 0170000u
+#define S_IFREG 0100000u
+#define S_IFDIR 0040000u
+#define O_NOFOLLOW_ARM 0100000 /* ARM value */
+
+static int stat_of(long nr, long arg, uint32_t *mode, uint32_t id[4]) {
+    uint32_t st[26];
+    if (sc3(nr, arg, (long)st, 0) < 0) return -1;
+    if (mode) *mode = st[4];
+    if (id) { id[0] = st[0]; id[1] = st[1]; id[2] = st[24]; id[3] = st[25]; }
+    return 0;
+}
+
+/* 1 when the file visible at dst is this mod's staging file (bind mount of src): same st_dev/st_ino */
+static int own_mount(int i) {
+    uint32_t a[4], b[4];
+    if (stat_of(195 /* stat64 */, (long)src_path(i), 0, a)) return 0;
+    if (stat_of(195 /* stat64 */, (long)dst_path(i), 0, b)) return 0;
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
+static int staging_dir_ok(void) {
+    long r = sc3(39 /* mkdir */, (long)"/tmp_bt/mods/dcv_soft", 0755, 0);
+    if (r < 0 && r != -17 /* EEXIST */) return 0;
+    uint32_t mode;
+    if (stat_of(196 /* lstat64 */, (long)"/tmp_bt/mods/dcv_soft", &mode, 0)) return 0;
+    return (mode & S_IFMT) == S_IFDIR;
+}
+
 static int write_file(const char *path, const uint8_t *buf, uint32_t len) {
-    long fd = sc3(5 /* open */, (long)path, 01 | 0100 | 01000 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
+    uint32_t mode;
+    if (stat_of(196 /* lstat64 */, (long)path, &mode, 0) == 0 && (mode & S_IFMT) != S_IFREG) return -1;
+    long fd = sc3(5 /* open */, (long)path, 01 | 0100 | 01000 | O_NOFOLLOW_ARM /* O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW */,
+                  0644);
     if (fd < 0) return -1;
+    if (stat_of(197 /* fstat64 */, fd, &mode, 0) || (mode & S_IFMT) != S_IFREG) {
+        sc3(6 /* close */, fd, 0, 0);
+        return -1;
+    }
     uint32_t pos = 0;
     int rc = 0;
     while (pos < len) {
@@ -178,16 +222,24 @@ static int visible_fnv(int i, uint8_t *buf, uint32_t *h) {
     return 0;
 }
 
-static char on_one(int i, uint8_t *buf) {
+static char on_one(int i, uint8_t *buf, int dir_ok) {
     uint32_t h;
     if (visible_fnv(i, buf, &h)) return 'r';
-    if (h == corr_fnv(i)) { ST->active_mask |= 1u << i; return 'a'; }
+    if (h == corr_fnv(i)) {
+        if (!own_mount(i)) return 'f';
+        ST->active_mask |= 1u << i;
+        return 'a';
+    }
     if (h != stock_fnv(i)) return 'x';
     if (scale_table(buf, i) || fnv1a(buf, want_size(i)) != corr_fnv(i)) return 'v';
+    if (!dir_ok) return 'd';
     if (write_file(src_path(i), buf, want_size(i))) return 'w';
     if (sc5(21 /* mount */, (long)src_path(i), (long)dst_path(i), 0, 4096 /* MS_BIND */, 0) < 0) return 'e';
-    if (visible_fnv(i, buf, &h) || h != corr_fnv(i)) {
-        sc3(52 /* umount2 */, (long)dst_path(i), 2 /* MNT_DETACH */, 0);
+    if (visible_fnv(i, buf, &h) || h != corr_fnv(i) || !own_mount(i)) {
+        if (sc3(52 /* umount2 */, (long)dst_path(i), 2 /* MNT_DETACH */, 0) < 0) {
+            ST->active_mask |= 1u << i;
+            return 'k';
+        }
         return 'v';
     }
     ST->active_mask |= 1u << i;
@@ -198,10 +250,10 @@ static char off_one(int i, uint8_t *buf) {
     uint32_t h;
     if (visible_fnv(i, buf, &h)) return 'r';
     if (h == stock_fnv(i)) { ST->active_mask &= ~(1u << i); return 's'; }
-    if (h != corr_fnv(i)) return 'x';
-    sc3(52 /* umount2 */, (long)dst_path(i), 2 /* MNT_DETACH */, 0);
-    if (visible_fnv(i, buf, &h) || h != stock_fnv(i)) return 'v';
+    if (!own_mount(i)) return h == corr_fnv(i) ? 'f' : 'x';
+    if (sc3(52 /* umount2 */, (long)dst_path(i), 2 /* MNT_DETACH */, 0) < 0) return 'e';
     ST->active_mask &= ~(1u << i);
+    if (visible_fnv(i, buf, &h) || h != stock_fnv(i)) return 'v';
     return 'u';
 }
 
@@ -215,11 +267,11 @@ static void dcv_apply(int on) {
     long buf = sc6(192 /* mmap2 */, 0, BUF_SZ, 3 /* RW */, 0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
     char c0 = 'o', c1 = 'o', c2 = 'o';
     if (!(buf < 0 && buf > -4096)) {
-        if (on) sc3(39 /* mkdir */, (long)"/tmp_bt/mods/dcv_soft", 0755, 0);
+        int dir_ok = on ? staging_dir_ok() : 0;
         uint8_t *b = (uint8_t *)buf;
-        c0 = on ? on_one(0, b) : off_one(0, b);
-        c1 = on ? on_one(1, b) : off_one(1, b);
-        c2 = on ? on_one(2, b) : off_one(2, b);
+        c0 = on ? on_one(0, b, dir_ok) : off_one(0, b);
+        c1 = on ? on_one(1, b, dir_ok) : off_one(1, b);
+        c2 = on ? on_one(2, b, dir_ok) : off_one(2, b);
         sc3(91 /* munmap */, buf, BUF_SZ, 0);
     }
     char line[32];
@@ -233,7 +285,7 @@ static void dcv_apply(int on) {
     line[29] = c2;
     ST->apply_count++;
     ST->last_codes = (uint32_t)(uint8_t)c0 | ((uint32_t)(uint8_t)c1 << 8) | ((uint32_t)(uint8_t)c2 << 16);
-    long fd = sc3(5, (long)"/tmp_bt/mods/dcv_soft.log", 01 | 0100 | 02000, 0644);
+    long fd = sc3(5, (long)"/tmp_bt/mods/dcv_soft.log", 01 | 0100 | 02000 | O_NOFOLLOW_ARM, 0644);
     if (fd >= 0) {
         sc3(4, fd, (long)line, 31);
         sc3(6, fd, 0, 0);

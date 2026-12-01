@@ -28,7 +28,7 @@ changed while ON (`nr_cfg`); OFF restores every word the mod saved.
   (`param+0x5E`) with halfword tables indexed by the bank (`param+0x5C`): `+0x1B00` and `+0x1B10`
   (`q < t`), `+0x1B20`, `+0x1B30`, `+0x1B40`, `+0x2FA0` (`q >= t`). `Off` writes `0` to the six
   switches, `0` to the two `q < t` tables and `0xFFFF` to the four `q >= t` tables (8 banks each), so
-  all twelve outputs are `0`: the state Sony's own `CamNrOnOff == 1` path writes (`0x63977F54`).
+  all twelve outputs are `0` for every query up to 65,534: the state Sony's own `CamNrOnOff == 1` path writes (`0x63977F54`).
   The hardware "set" sequence (`0x639A2514` → `0x63975B98` → `SetNrOnOff` `0x63975A4C`) then
   publishes enables `00 00 00 00 01 00`, as for Sony's off state.
 - ON saves every word it may write (2 + 26 words), per unit, then writes the state the options ask
@@ -52,12 +52,18 @@ changed while ON (`nr_cfg`); OFF restores every word the mod saved.
   the working copy, the id table holds `0x3002E` (NTSC) or `0x300D7` (PAL) for the flag at
   `0x6448FBB4`, and the working copy equals the Backup live copy byte for byte. OFF restores the
   words, then the slot, and leaves a slot it no longer owns (`cs_err=moved`).
+- Ownership and retries: every ON and option change re-reads the slot; if it no longer holds the
+  live copy, the saved words go back first and the ON is redone, or refused (`cs_lost`). OFF writes
+  every saved word back, past a failed one, and gives the slot back only once all are back; what
+  could not be restored stays pending, is retried by the next OFF or ON, and that OFF logs
+  `st=fail err=restore` / `st=fail err=cs_restore`, never `st=ok`. An ON never re-saves words while
+  a restore is pending.
 - ORIL build header and GOT slot value; block-1 bytes 0..5 must be `0`/`1` (`err=preflight`);
   block 2 is switched off only if its six saved switch bytes are `0`/`1` (otherwise `stl=x`, block 2
   stays stock). Read-back of each write; rollback to the saved words on a write error.
 - Log: `/tmp_bt/mods/movie_nr.log`, e.g.
   `NR_ON rsn=1 mov=o stl=o st=ok w=0000001a saved=01010101/01020001 now=00000000/01020000 a60=00000000/00000000 cs=62eb6448`
-  (`mov`/`stl`: `o` off, `s` stock, `x` refused; `w` = words written).
+  (`mov`/`stl`: `o` off, `s` stock, `x` refused; `w` = words written; `cs` = the slot value read now).
 
 ## Build and test
 

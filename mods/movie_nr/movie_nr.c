@@ -31,13 +31,20 @@
  * ON : checks the CamShadow id/pointer slot and that the working copy equals the Backup live copy
  *      (all 12,544 B, Backup RAM is only read), points the CamShadow slot at the live copy, saves
  *      every word it may write (2 + 26 words), then writes the state the options ask for.
- * Option change while ON: writes the new state from the saved words (no new save).
- * OFF: writes every saved word back, then points the CamShadow slot back at the working copy.
+ * Option change while ON: re-reads the CamShadow slot first; if it no longer holds the live copy
+ *      (something put it back while ON), the saved words are written back and the ON is redone
+ *      from the start (preflight, redirect, save) or refused (slot elsewhere: left alone, cs_tab).
+ *      Then writes the new state from the saved words (no new save). An ON does the same check.
+ * OFF: writes every saved word back (all of them, past a failed one), then, only if all are back,
+ *      points the CamShadow slot back at the working copy. Whatever could not be restored stays
+ *      pending (saved words kept, redirect kept) and is retried by the next OFF or ON; such an OFF
+ *      logs st=fail, never st=ok. An ON never saves words while a restore is pending.
  * Backup RAM is mapped read-only and never written by the mod.
  *
  * Safety: ORIL build header, GOT slot value, every on/off byte of a block must be 0 or 1 before
  * that block is switched off (fail-closed: block 1 refuses ON, block 2 stays stock), read-back of
- * each write, rollback to the saved words on a write error.
+ * each write, rollback to the saved words on a write error. Limit: block 2's four "q >= t" gates
+ * are closed with t = 0xFFFF, so a query of exactly 65,535 would still pass them.
  * Log: /tmp_bt/mods/movie_nr.log
  */
 #include <stdint.h>
@@ -83,9 +90,10 @@ struct nr_bss_state {
     uint32_t saved4;          /* stock bytes 4..7 */
     uint32_t apply_count;
     uint32_t last_error_code; /* 0 ok, 1 open, 2 oril_hdr, 3 got, 4 preflight, 5 write (rolled back), 6 write+rollback, 7 nothing saved,
-                                 8 cs_tab (CamShadow id/pointer slot), 9 cs_sync (working copy != Backup), 10 cs_pal, 11 cs_ptr (OFF: slot moved) */
+                                 8 cs_tab (CamShadow id/pointer slot), 9 cs_sync (working copy != Backup), 10 cs_pal, 11 cs_ptr (OFF: slot moved),
+                                 12 restore (saved words not all written back: pending), 13 cs_restore (slot not given back: pending) */
     uint32_t cs_live_va;      /* 0 = CamShadow slot not redirected; else the Backup live-copy VA written there */
-    uint32_t reserved;
+    uint32_t dirty;           /* 1 = saved words valid and not all written back yet (never re-saved while 1) */
     uint32_t s2_sw0;          /* block 2: stock +0xA60..+0xA63 */
     uint32_t s2_sw4;          /* block 2: stock +0xA64..+0xA67 */
     uint32_t s2_thr[S2_THR_WORDS]; /* block 2: stock gate tables */
@@ -258,6 +266,48 @@ static uint32_t want_word(const struct nr_bss_state *s, uint32_t k, int mov_off,
     return ((k - 4u) / 4u) < S2_THR_LT_TABLES ? 0u : 0xFFFFFFFFu;
 }
 
+/* write every saved word back, past any failure; returns how many could not be written */
+static uint32_t restore_words(long fd, const struct nr_bss_state *s, uint32_t work_pa, uint32_t *written) {
+    uint32_t fail = 0u;
+    for (uint32_t k = 0; k < NW; k++) {
+        uint32_t cur = 0u, want = saved_word(s, k);
+        if (phys_read_u32(fd, word_pa(work_pa, k), &cur) == 0 && cur == want) continue;
+        (*written)++;
+        if (phys_write_u32(fd, word_pa(work_pa, k), want) != 0) fail++;
+    }
+    return fail;
+}
+
+/* give CamShadow its working copy back (call only once every saved word is back):
+ * 0 done (or already back), 11 slot moved elsewhere (left alone, no longer ours),
+ * 13 slot still ours but could not be written (redirect kept, retried by the next OFF/ON) */
+static uint32_t cs_give_back(long fd, struct nr_bss_state *s) {
+    uint32_t ptr = 0u;
+    if (!s->cs_live_va) return 0u;
+    if (phys_read_u32(fd, CS_PTR_NR_PA, &ptr) != 0) return 13u;
+    if (ptr == NR_WORK_VA) {
+        s->cs_live_va = 0u;
+        return 0u;
+    }
+    if (ptr != s->cs_live_va) {
+        s->cs_live_va = 0u;
+        return 11u;
+    }
+    if (phys_write_u32(fd, CS_PTR_NR_PA, NR_WORK_VA) != 0) return 13u;
+    s->cs_live_va = 0u;
+    return 0u;
+}
+
+static void nr_refuse(long fd, struct nr_bss_state *s, lbuf_t *l, uint32_t code, int lost, const char *what) {
+    sc3(6 /* close */, fd, 0, 0);
+    s->last_error_code = code;
+    lb_str(l, "- ");
+    if (lost) lb_str(l, "cs_lost ");
+    lb_str(l, what);
+    lb_ch(l, '\n');
+    lb_flush(l);
+}
+
 static void nr_apply(int enable, int reason) {
     struct nr_bss_state *s = NR_BSS;
     if (s->magic != NR_STATE_MAGIC) {
@@ -308,100 +358,126 @@ static void nr_apply(int enable, int reason) {
         return;
     }
 
-    if (enable) {
-        if (!s->active) {
-            /* Before any write: point CamShadow's slot at the Backup live copy, so that a CamShadow
-             * save or load while ON cannot carry a cleared switch into Backup. */
-            uint32_t live_va = 0u;
-            uint32_t cs = s->cs_live_va ? 0u : cs_preflight(fd, &live_va);
-            if (cs) {
-                sc3(6 /* close */, fd, 0, 0);
-                s->last_error_code = cs;
-                lb_str(&l, cs == 8u ? "- err=cs_tab\n" : cs == 9u ? "- err=cs_sync\n" : "- err=cs_pal\n");
-                lb_flush(&l);
+    const int busy = s->active || s->dirty || s->cs_live_va; /* anything applied or still pending */
+    uint32_t written = 0u, pend = 0u, cs_err = 0u;
+    int lost = 0;
+    if (enable && s->active) {
+        /* every ON and option change re-reads CamShadow's slot: the redirect must still be ours */
+        uint32_t ptr = 0u;
+        if (phys_read_u32(fd, CS_PTR_NR_PA, &ptr) != 0 || ptr != s->cs_live_va) {
+            lost = 1;
+            s->active = 0u; /* start over below: words back, then preflight + redirect, or refuse */
+        }
+    }
+    if (s->dirty && (!enable || !s->active)) {
+        /* OFF, a lost redirect, or a restore still pending from an earlier call: words back first */
+        pend = restore_words(fd, s, work_pa, &written);
+        if (pend == 0u) s->dirty = 0u;
+    }
+
+    if (!enable) {
+        if (!busy) {
+            sc3(6 /* close */, fd, 0, 0);
+            s->last_error_code = 0u;
+            lb_str(&l, "- st=ok w=0 (not active)\n");
+            lb_flush(&l);
+            return;
+        }
+        if (pend == 0u) cs_err = cs_give_back(fd, s); /* the slot only once every word is back */
+        s->active = 0u;
+    } else if (pend) {
+        nr_refuse(fd, s, &l, 12u, lost, "st=fail err=restore");
+        return;
+    } else if (!s->active) {
+        /* Before any write: point CamShadow's slot at the Backup live copy, so that a CamShadow
+         * save or load while ON cannot carry a cleared switch into Backup. The slot is read now,
+         * never taken from memory of an earlier call. */
+        uint32_t ptr = 0u, live_va = 0u, cs = 0u;
+        if (phys_read_u32(fd, CS_PTR_NR_PA, &ptr) != 0) {
+            cs = 8u;
+        } else if (s->cs_live_va && ptr == s->cs_live_va) {
+            live_va = s->cs_live_va; /* still ours: an earlier OFF could not give it back */
+        } else {
+            s->cs_live_va = 0u;      /* not ours any more (put back, or moved elsewhere) */
+            cs = cs_preflight(fd, &live_va);
+        }
+        if (cs) {
+            nr_refuse(fd, s, &l, cs, lost, cs == 8u ? "err=cs_tab" : cs == 9u ? "err=cs_sync" : "err=cs_pal");
+            return;
+        }
+        /* save every word the options may write (unit values, not assumed); never while dirty */
+        for (uint32_t k = 0; k < NW; k++) {
+            uint32_t v = 0;
+            if (phys_read_u32(fd, word_pa(work_pa, k), &v) != 0) {
+                nr_refuse(fd, s, &l, 4u, lost, "err=save");
                 return;
             }
-            /* save every word the options may write (unit values, not assumed) */
-            for (uint32_t k = 0; k < NW; k++) {
-                uint32_t v = 0;
-                if (phys_read_u32(fd, word_pa(work_pa, k), &v) != 0) {
-                    sc3(6 /* close */, fd, 0, 0);
-                    s->last_error_code = 4u;
-                    lb_str(&l, "- err=save\n");
-                    lb_flush(&l);
-                    return;
-                }
-                save_word(s, k, v);
-            }
-            if (!s->cs_live_va) {
-                if (phys_write_u32(fd, CS_PTR_NR_PA, live_va) != 0) {
-                    phys_write_u32(fd, CS_PTR_NR_PA, NR_WORK_VA);
-                    sc3(6 /* close */, fd, 0, 0);
-                    s->last_error_code = 5u;
-                    lb_str(&l, "- err=cs_write\n");
-                    lb_flush(&l);
-                    return;
-                }
-                s->cs_live_va = live_va;
-            }
+            save_word(s, k, v);
         }
+        s->dirty = 1u;
+        if (!s->cs_live_va) {
+            if (phys_write_u32(fd, CS_PTR_NR_PA, live_va) != 0) {
+                phys_write_u32(fd, CS_PTR_NR_PA, NR_WORK_VA);
+                s->dirty = 0u; /* nothing written to the working copy */
+                nr_refuse(fd, s, &l, 5u, lost, "err=cs_write");
+                return;
+            }
+            s->cs_live_va = live_va;
+        }
+    }
+    if (enable) {
         /* block 2 is switched off only if its saved switches are plain 0/1 bytes */
         if (stl_off && !flags_ok(s->s2_sw0, s->s2_sw4)) stl_off = -1;
-    } else if (!s->active) {
-        sc3(6 /* close */, fd, 0, 0);
-        s->last_error_code = 0u;
-        lb_str(&l, "- st=ok w=0 (not active)\n");
-        lb_flush(&l);
-        return;
     }
     lb_ch(&l, !enable ? 's' : stl_off == 1 ? 'o' : stl_off < 0 ? 'x' : 's');
     if (stl_off < 0) stl_off = 0;
 
     int err = 0;
-    uint32_t written = 0;
-    for (uint32_t k = 0; k < NW && !err; k++) {
-        uint32_t want = enable ? want_word(s, k, mov_off, stl_off) : saved_word(s, k);
-        uint32_t cur = 0;
-        if (phys_read_u32(fd, word_pa(work_pa, k), &cur) != 0) { err = 1; break; }
-        if (cur != want) {
-            written++;
-            if (phys_write_u32(fd, word_pa(work_pa, k), want) != 0) err = 1;
+    if (enable) {
+        for (uint32_t k = 0; k < NW && !err; k++) {
+            uint32_t want = want_word(s, k, mov_off, stl_off);
+            uint32_t cur = 0;
+            if (phys_read_u32(fd, word_pa(work_pa, k), &cur) != 0) { err = 1; break; }
+            if (cur != want) {
+                written++;
+                if (phys_write_u32(fd, word_pa(work_pa, k), want) != 0) err = 1;
+            }
+        }
+        if (err) {
+            /* failed ON: roll back to the saved words; the slot only once every word is back */
+            pend = restore_words(fd, s, work_pa, &written);
+            if (pend == 0u) {
+                s->dirty = 0u;
+                cs_err = cs_give_back(fd, s);
+            }
         }
     }
-    int rb_err = 0;
-    if (err) {
-        for (uint32_t k = 0; k < NW; k++)
-            if (phys_write_u32(fd, word_pa(work_pa, k), saved_word(s, k)) != 0) rb_err = 1;
-    }
-    /* OFF (switches restored), or a failed ON (rolled back): give CamShadow its working copy back */
-    uint32_t cs_err = 0u;
-    if ((!enable || err) && s->cs_live_va && !rb_err) {
-        uint32_t ptr = 0;
-        if (phys_read_u32(fd, CS_PTR_NR_PA, &ptr) != 0 || ptr != s->cs_live_va) {
-            cs_err = 11u; /* slot no longer ours: leave it */
-        } else if (phys_write_u32(fd, CS_PTR_NR_PA, NR_WORK_VA) != 0) {
-            cs_err = 5u;
-        } else {
-            s->cs_live_va = 0u;
-        }
-    }
-    uint32_t n0 = 0, n4 = 0, a0 = 0, a4 = 0;
+    uint32_t n0 = 0, n4 = 0, a0 = 0, a4 = 0, slot = 0;
     phys_read_u32(fd, work_pa, &n0);
     phys_read_u32(fd, work_pa + 4u, &n4);
     phys_read_u32(fd, work_pa + S2_SW_OFF, &a0);
     phys_read_u32(fd, work_pa + S2_SW_OFF + 4u, &a4);
+    phys_read_u32(fd, CS_PTR_NR_PA, &slot);
     sc3(6 /* close */, fd, 0, 0);
 
     s->apply_count++;
-    if (!err) {
-        s->active = enable ? 1u : 0u;
-        s->last_error_code = cs_err;
-        lb_str(&l, cs_err == 11u ? " st=ok cs_err=moved" : cs_err ? " st=ok cs_err=write" : " st=ok");
+    if (!enable) {
+        /* st=ok only when every saved word and the slot are back (or the slot is someone else's) */
+        s->last_error_code = pend ? 12u : cs_err;
+        lb_str(&l, pend ? " st=fail err=restore" : cs_err == 13u ? " st=fail err=cs_restore" :
+                   cs_err == 11u ? " st=ok cs_err=moved" : " st=ok");
+    } else if (!err) {
+        s->active = 1u;
+        s->last_error_code = 0u;
+        lb_str(&l, " st=ok");
     } else {
         s->active = 0u;
-        s->last_error_code = rb_err ? 6u : 5u;
-        lb_str(&l, rb_err ? " st=write_err rb=fail" : " st=write_err rb=ok");
+        s->last_error_code = pend ? 6u : cs_err == 13u ? 13u : 5u;
+        lb_str(&l, pend ? " st=write_err rb=fail" : " st=write_err rb=ok");
+        if (cs_err == 13u) lb_str(&l, " cs_err=write");
+        if (cs_err == 11u) lb_str(&l, " cs_err=moved");
     }
+    if (lost) lb_str(&l, " cs_lost");
     lb_str(&l, " w=");
     lb_hex(&l, written);
     lb_str(&l, " saved=");
@@ -417,7 +493,7 @@ static void nr_apply(int enable, int reason) {
     lb_ch(&l, '/');
     lb_hex(&l, a4);
     lb_str(&l, " cs=");
-    lb_hex(&l, s->cs_live_va ? s->cs_live_va : NR_WORK_VA);
+    lb_hex(&l, slot); /* the slot value read now */
     lb_ch(&l, '\n');
     lb_flush(&l);
 }

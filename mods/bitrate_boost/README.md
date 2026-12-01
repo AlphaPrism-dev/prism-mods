@@ -24,14 +24,17 @@ together with HD 100 or a raised 4K tier; at a stock bitrate it costs detail. Al
 not offered: Sony's host code passes it unchecked, but whether the encoder firmware accepts it is
 unknown and the emulator cannot show it.
 H.264 High@L5.1 limits: VCL MaxBR 300 Mbit/s, VCL CPB 300 Mbit; every tier stays inside.
-Card need, video only: HD 100 ≈ 12.1 MB/s, 4K 150 = 18.75, 200 = 25, 240 = 30 MB/s. Use U3/V30
-cards (a V30 card has no margin at 240) and test 150 before 200 or 240.
+Card need at the peak rate plus LPCM audio (0.192 MB/s): HD 100 ≈ 12.7 MB/s, 4K 150 ≈ 18.9,
+200 ≈ 25.2, 240 ≈ 30.2 MB/s. 240 exceeds the V30 minimum (30 MB/s; SD Video Speed Class, context,
+not a limit): use V60/V90 cards for 200 and 240, and test 150 before 200 or 240.
 
 ## Safety
 
 - Checks the ORIL build header (`0x644D3380` / `0x000CEE64`); any other build: `err=oril_hdr`, nothing written.
 - Read-only preflight of 104 words before any write: every row's identity (stream type, size, frame-rate enum, quality enum, scale words) and every target and GOP word must be stock or a known patched value; otherwise `err=preflight idx=..`, nothing written.
-- Write with readback; on a write error every word is rolled back to stock (`st=write_err rb=ok`).
+- Write with readback; on a write error every word is restored to stock independently (one failed
+  restore write does not stop the others) and all 55 words are read back: `st=write_err rb=ok`, or
+  `rb=fail` with `rbf=` failed restore writes, `rbat=` the first, `bad=` words not stock afterwards.
 - OFF writes all 55 words back to stock; a power cycle reloads `av-cam.bin` from flash.
 - Log: `/tmp_bt/mods/bitrate_boost.log`, one line per ON/OFF/option change, e.g.
   `BB_ON rsn=2 cfg=0001 hd=100 4k=100 sl=4 gop=1 st=ok w=16 u=39 r10=00172068/00002fae/01336401 r0=00172068/00002fae/00060003`
