@@ -103,7 +103,7 @@ CFLAGS=(
     -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector
     -fomit-frame-pointer -fpie -fvisibility=hidden
     -Wall -Wextra -Werror
-    "${TARGET_CFLAGS[@]}"
+    ${TARGET_CFLAGS[@]+"${TARGET_CFLAGS[@]}"}
 )
 
 echo "[1/4] Compiling $TARGET with $("$CC" --version | head -1)"
