@@ -38,7 +38,7 @@ separate workstream.
 | File | Role |
 | --- | --- |
 | `WiFiSync.mod` | The package, as `build_wsl.sh` builds it from this tree (see [Install](#install-ram-only)); the Mod Manager and the phone app install this file. |
-| `wifisync_core.[ch]` | Portable, freestanding core: ring queue, discovery, Smart Single-Best, CRC-32 slice-by-4, HTTP/1.1 subset (`/status`, `/events`, `/manifest`, `/file`, `/ack`), Range, power state machine. No libc, no heap. |
+| `wifisync_core.[ch]` | Portable, freestanding core: ring queue, discovery, Smart Single-Best, CRC-32 slice-by-4 (one load per aligned word), HTTP/1.1 subset (`/status`, `/events`, `/manifest`, `/file`, `/ack`), Range, power state machine. No libc, no heap. |
 | `wifisync_mod.c` | in-`im.elf` adapter: raw syscalls, camera profile choice, Sony Fsys backend with identity checks, `ConPutWriteStill` interposition (written by the mod), WL_REG_ON GPIO ioctl, `/tmp_bt/wifisync/ap.sh` control, SMOD lifecycle. |
 | `wifisync_hook.S` | One 12-byte `ConPutWriteStill` interposition trampoline per camera profile (calls the counter, replays the prologue, resumes at `+0x0C`), and their offset table. |
 | `camera_profiles/*.json` | One camera profile per body and firmware build: library fingerprints, capture site, Fsys entry points, the `im.elf` suspend-hook section when there is one, what `/status` reports; offsets, sizes and hashes, no firmware code bytes. Written by `tools/wifisync_hook_profile.py analyze` ([porting guide](../../docs/WIFISYNC_PORTING.md)). |
@@ -47,8 +47,9 @@ separate workstream.
 | `wifisync.cfg` | Example `E:\mods\wifisync.cfg`. |
 | `build_wsl.sh` | Cross-build + pack (`SMOD v2`, exact `--bss`, RLC1 for `libmpr.so`): one package with every camera profile; `--target ilce_6400`, `ilce_6400_8257` and `ilce_6400a` are names of it. |
 | `build_checks_arm_wsl.sh` | Builds the Cortex-A5 check binary used by Unicorn. |
-| `wifisync_host.c` | x86-64 reference server (same core, real sockets/files); `--state-dir` stands in for OFF/ON, `--camera-cfg` applies the camera's folder-mode values. `--cfg` parses a `wifisync.cfg` like the mod, `--print-cfg` prints the result and exits. |
+| `wifisync_host.c` | x86-64 reference server (same core, real sockets/files); `--state-dir` stands in for OFF/ON, `--camera-cfg` applies the camera's folder-mode values. `--cfg` parses a `wifisync.cfg` like the mod, `--print-cfg` prints the result and exits. `--emu-read-us-per-kib`, `--emu-yield-us` and `--sndbuf` put the camera's measured card, CPU and socket costs back, for the benchmark. |
 | `test_wifisync_host.py` | Protocol matrix over TCP (discovery, Smart rule, resume, ack, events, burst). |
+| `bench_transfer.py` | Transfer speed benchmark: CRC-32 cost (Thumb instructions per byte on the Cortex-A5 in Unicorn, as before and as now) and RAW-sized files over loopback through the host server with the camera's measured costs and a radio-rate client (see [Transfer timing](#transfer-timing)). |
 | `test_wifisync_unicorn.py` | Runs the core on Cortex-A5 Thumb in Unicorn + strict `.mod` packaging checks + each camera profile against its firmware files (`--firmware-dir`). |
 | `test_checks_host.c`, `wifisync_checks.c` | 376 portable assertions shared by both runners; `test_checks_host.c` adds 8 host-only checks with real processes. |
 | `test_adapter_shim.c`, `test_adapter_shim_sys.c` | Host shim that executes `wifisync_mod.c` (built with `-DWS_ADAPTER_SHIM`: syscalls, clone and barriers go to an emulator): `run_ap` and its wrapper, the worker loop, `sock_send`, OFF, ON, `ap_health_bits`, the camera profile choice and the capture hook. Linux only. |
@@ -354,6 +355,23 @@ transfer can be split into card reads and network sends:
 
 The RAM log (`/log`) keeps the same split per file (`serve_read_ms`,
 `serve_crc_ms`, `serve_send_ms`, `serve_ms`) for the last few files.
+
+The one file timed on a camera so far (ILCE-6400 `8.2.5.7`, a 24,824,576-byte
+RAW, 5 GHz 36/80): `serve_ms` 9,745, of which `serve_read_ms` 2,172 (11.4 MB/s
+from the card), `serve_crc_ms` 732 and `serve_send_ms` 6,213: 2.55 MB/s, and
+the worker waited for the network 64% of the time. The socket buffer (1 MiB
+granted) holds far more than the 37 ms of card, CRC and pause between two sends,
+so the radio link set that speed; card, CRC and pauses alone would allow about
+7 MB/s. `python3 mods/wifisync/bench_transfer.py` replays this over loopback
+(the real HTTP path, those costs put back, a client at the radio's rate):
+
+| Scenario (3 RAWs of 24,824,576 bytes) | Radio | Result |
+| --- | --- | --- |
+| As measured | 2.55 MB/s | 9.75 s per RAW, as on the camera |
+| CRC with word loads (32% fewer instructions) | 2.55 MB/s | 9.75 s: no change while the radio is the limit |
+| Radio four times faster, CRC as before | 10.2 MB/s | 3.65 s per RAW (6.8 MB/s): card, CRC and pauses are the limit |
+| Same, CRC with word loads | 10.2 MB/s | 3.45 s per RAW (+5.5%) |
+| Three downloads asked at once | 2.55 MB/s | same total; the third waits 18.6 s for its first byte |
 
 The PC client resumes with `Range: bytes=<.part size>-`, verifies size + CRC-32,
 renames atomically and only then POSTs the ack.
@@ -939,6 +957,10 @@ python mods/wifisync/test_fsys_family_unicorn.py --firmware-dir PATH/fw-ilce6400
 WIFISYNC_FIRMWARE_DIRS=PATH/fw-ilce6400-2.00-8.2.5.7:PATH/fw-8260/usr:PATH/fw-ilce6400a-1.01/usr:PATH/fw-ilce6100/usr:PATH/fw-ilce7rm3a/usr:PATH/fw-ilce6600-1.10/usr:PATH/fw-ilce7m3-4.04/usr:PATH/fw-ilce7c-2.00:PATH/fw-zve10-2.02/usr \
     python -m unittest tests.test_wifisync_hook_profile
 python -m tools.research.wifisync_camera_header --check
+
+# transfer speed benchmark (~2 min; the Cortex-A5 part needs arm-linux-gnueabi-gcc and unicorn)
+# -> artifacts/tests/wifisync-bench/receipt.json
+python3 mods/wifisync/bench_transfer.py
 
 # Phase 0 firmware contracts (22 checks) -> artifacts/analysis/wifisync-contracts/manifest.json
 .\venv\Scripts\python.exe -m tools.research.wifisync_contracts
