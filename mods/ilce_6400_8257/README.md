@@ -14,6 +14,12 @@ build as firmware 2.00, like the captured `8.2.6.0` build that `mods/open_gate/`
 | `MovieNR.mod` | `Movie NR` | `3,880` | `c559e9be40163bab5789b786ecd1af6c0dbf3dcb377f8630bb92a6aa1909c433` |
 | `DcvSoft.mod` | `DCV Soft 50%` | `1,968` | `ac736c0454ed57fd0ea1c41a5d8176d2efdf0620ad43bd77cf163ea0cc9ed50f` |
 | `SLog3Ext.mod` | `S-Log3 Ext` | `1,456` | `dcb3656d7b3ad3774c94ccdc357ceb10a8ccce050765cf47f0844c775f9d2900` |
+| [`WiFiSync.mod`](../wifisync/WiFiSync.mod) (in `mods/wifisync/`, one package for every body) | `WiFiSync` | `72,452` | `3d9e46b30c22ce664116b8aed41f9d51c38523173784fd2b1e06237a6175075d` |
+
+`WiFiSync.mod` is not a port for this build: the one package carries a camera profile per body
+and build, this build's among them, and it ran on one ILCE-6400 `8.2.5.7` (owner's observation;
+[its README](../wifisync/README.md#install-ram-only)). The inputs and rebuild lines below are
+for the other files.
 
 Inputs: `av-cam.bin` `90d515cfec8b936f1ba9a69dcac462816b880297752a652474d67c4bba39125e`,
 `libmpr.so` `40a86215a4a03d30be0f12a492739898c509a5eb221586e774478c545b09bb12`.

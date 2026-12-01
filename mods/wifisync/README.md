@@ -36,6 +36,7 @@ separate workstream.
 
 | File | Role |
 | --- | --- |
+| `WiFiSync.mod` | The package, as `build_wsl.sh` builds it from this tree (see [Install](#install-ram-only)); the Mod Manager and the phone app install this file. |
 | `wifisync_core.[ch]` | Portable, freestanding core: ring queue, discovery, Smart Single-Best, CRC-32 slice-by-4, HTTP/1.1 subset (`/status`, `/events`, `/manifest`, `/file`, `/ack`), Range, power state machine. No libc, no heap. |
 | `wifisync_mod.c` | in-`im.elf` adapter: raw syscalls, camera profile choice, Sony Fsys backend with identity checks, `ConPutWriteStill` interposition (written by the mod), WL_REG_ON GPIO ioctl, `/tmp_bt/wifisync/ap.sh` control, SMOD lifecycle. |
 | `wifisync_hook.S` | One 12-byte `ConPutWriteStill` interposition trampoline per camera profile (calls the counter, replays the prologue, resumes at `+0x0C`), and their offset table. |
@@ -75,6 +76,11 @@ an exact `--bss` derived from `sizeof(struct ws_mod_state)` (312,856 bytes,
 (`tools/native_camera/mlv2/core.c`); the Unicorn packaging check keeps the
 file under 128 KiB and file + bss within that 1 MiB, as a tripwire for code
 growth. The embedded `ap.sh` leaves out comments and indentation.
+
+`mods/wifisync/WiFiSync.mod` is that output, committed as built. A change to the
+sources rebuilds it (twice, same SHA-256) and commits the new file with the change,
+with its size and SHA-256 in [Install](#install-ram-only) and in the phone app's pins
+(`apps/android/bionz_look_lab/tool/fetch_mods.py`).
 
 ## Camera profiles
 
@@ -234,8 +240,38 @@ identity bytes are now compared as length + FNV-1a.
 
 ## Install (RAM-only)
 
+One file for every body the package covers:
+
+| Bodies | File | Size (B) | SHA-256 |
+| :--- | :--- | ---: | :--- |
+| ILCE-6400 2.00 (`8.2.5.7`, `8.2.6.0`), ILCE-6400A 1.01, ILCE-6100, ILCE-7RM3A | [`mods/wifisync/WiFiSync.mod`](WiFiSync.mod) | `72,452` | `3d9e46b30c22ce664116b8aed41f9d51c38523173784fd2b1e06237a6175075d` |
+
+This is the file that ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (see Status); what backs
+each other body is in [Camera profiles](#camera-profiles). On any other body ON is refused
+and nothing is written.
+
+Where to get it:
+
+* **Mod Manager (Mac, Windows)**: tick "Show advanced options", open "Mods & Tweaks",
+  "Runtime Camera Mods": WiFiSync is listed for the ILCE-6400 and ILCE-6400A targets, and
+  the packaged Mod Manager bundles this file. Tick it, then "1-Click Install to Camera". It
+  is not in Guided Setup's "Recommended" choice, which takes only mods marked Verified and
+  on by default (today Menu Touch Full on the ILCE-6400).
+* **Look Lab phone app**: Mods tab, "Choose your mods", for an ILCE-6400 once the phone has
+  read the camera's build (both builds get this file). An ILCE-6400A is listed but installs
+  from the computer for now: no Mod Loader v2 build is published for it.
+* **By hand**: the steps below, with this file. This is the only way on an ILCE-6100 (Mod
+  Loader v2's `a6100` target; neither the Mod Manager nor the phone has that body yet; make
+  the first ON a supervised session). The ILCE-7RM3A has no Mod Loader v2 target, so the
+  package cannot be loaded there today.
+
+The Mod Manager and the phone copy only `WiFiSync.mod` into camera memory. `wifisync.cfg`
+goes on the card by hand (step 1). Without it the access point uses a published password
+(`/status` `weak_passphrase` 1): anyone nearby who knows it can join and fetch the photos.
+
 1. Copy to the card root:
-   - `WiFiSync.mod` → `E:\mods\WiFiSync.mod`
+   - `WiFiSync.mod` → `E:\mods\WiFiSync.mod` (not needed when the Mod Manager or the
+     phone installs it)
    - `wifisync.cfg` → `E:\mods\wifisync.cfg` (edit SSID/PSK first; `#` comments,
      blank lines and CRLF line ends are fine; up to 2,047 bytes are read. Builds
      before this fix froze the camera at ON as soon as the file had a comment, a
