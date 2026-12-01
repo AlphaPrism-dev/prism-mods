@@ -10,6 +10,7 @@
 #endif
 #include "wifisync_core.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -27,7 +28,9 @@
 static ws_server   g_srv;
 static ws_config   g_cfg;
 static char        g_root[512];
+static char        g_state_dir[512];
 static uint8_t     g_io[256u * 1024u];
+static int         g_no_crc_step;       /* --no-crc-step: like the mod, no background CRC */
 static volatile sig_atomic_t g_stop;
 
 typedef struct host_file {
@@ -138,6 +141,21 @@ static int sc_send(void *ctx, const void *buf, uint32_t len) {
     return 0;
 }
 
+/* ws_conn.gone: the client hung up (a poll that does not wait). */
+static int sc_gone(void *ctx) {
+    sock_conn *c = (sock_conn *)ctx;
+    struct pollfd p;
+    short ev = 0;
+#ifdef __linux__
+    ev = 0x2000;                       /* POLLRDHUP */
+#endif
+    p.fd = c->fd;
+    p.events = ev;
+    p.revents = 0;
+    if (poll(&p, 1, 0) <= 0) return 0;
+    return (p.revents & (POLLHUP | POLLERR | POLLNVAL | ev)) ? 1 : 0;
+}
+
 static int sc_wait(void *ctx, uint32_t timeout_ms) {
     sock_conn *c = (sock_conn *)ctx;
     struct pollfd p;
@@ -187,12 +205,129 @@ static void maintenance(void *ctx) {
     now = host_now(0);
     if ((uint32_t)(now - g_srv.last_scan_ms) >= 300u) {
         (void)ws_scan(&g_srv);
-        (void)ws_crc_step(&g_srv);
+        if (!g_no_crc_step) (void)ws_crc_step(&g_srv);
         ws_power_tick(&g_srv, now);
     }
 }
 
 static void idle_cb(void *ctx) { maintenance(ctx); }
+
+/* OFF/ON stand-in. On the camera, OFF writes /tmp_bt/wifisync/state.txt and
+ * delivered.bin (a tmpfs that lives until the camera powers off) and the next
+ * ON re-creates the server, restores the watermark and the delivered stems
+ * from them and runs discovery again (wifisync_mod.c save_state/load_state,
+ * ws_restore/ws_on). Here a process exit is OFF and a restart with the
+ * same --state-dir is ON; the file formats and the restore steps are the
+ * folder-mode ones of the mod. */
+static void state_path(char *out, size_t cap, const char *name) {
+    snprintf(out, cap, "%s/%s", g_state_dir, name);
+}
+
+static void save_state(void) {
+    char path[640];
+    FILE *f;
+    if (!g_state_dir[0]) return;
+    state_path(path, sizeof(path), "state.txt");
+    f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "ack=%u\nacked_index=%u\n", ws_saved_ack(&g_srv), ws_saved_floor(&g_srv));
+    fclose(f);
+    {
+        uint8_t rec[WS_DELIVERED_REC];
+        uint32_t n = ws_delivered_save(&g_srv, rec, sizeof(rec));
+        state_path(path, sizeof(path), "delivered.bin");
+        f = fopen(path, "wb");
+        if (!f) return;
+        fwrite(rec, 1, n, f);
+        fclose(f);
+    }
+}
+
+static void load_state(void) {
+    char path[640], buf[128];
+    unsigned ack = 0, acked = 0;
+    const char *p;
+    FILE *f;
+    size_t n;
+    if (!g_state_dir[0]) return;
+    state_path(path, sizeof(path), "state.txt");
+    f = fopen(path, "r");
+    if (f) {
+        n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        if (!strncmp(buf, "ack=", 4)) ack = (unsigned)strtoul(buf + 4, 0, 10);
+        p = strstr(buf, "acked_index=");
+        if (p) acked = (unsigned)strtoul(p + 12, 0, 10);
+    }
+    {
+        uint8_t rec[WS_DELIVERED_REC + 1u];
+        uint32_t rec_len = 0;
+        int applied;
+        state_path(path, sizeof(path), "delivered.bin");
+        f = fopen(path, "rb");
+        if (f) {
+            rec_len = (uint32_t)fread(rec, 1, sizeof(rec), f);
+            fclose(f);
+        }
+        /* The host is always a fixed folder: folder mode, no disc_max_idx. */
+        applied = ws_restore(&g_srv, ack, acked, rec, rec_len, 1, 0);
+        fprintf(stderr, "wifisync: restored ack=%u acked_index=%u delivered_record=%d\n",
+                ack, g_srv.acked_index, applied);
+    }
+}
+
+/* The folder-mode values the mod applies on the camera (wifisync_mod.c
+ * cfg_defaults; discover_dcim_dir() only overrides them without folder=). */
+static int g_folder_mode;
+
+/* Folder mode lists the card at ON (ws_folder_plan). The host card is one
+ * flat directory: it is the configured folder, and there is no other. */
+/* The listing as Sony's FindFirst/FindNext gives it: in name order (a FAT
+ * directory the camera wrote in order), or shuffled (--list-shuffle SEED:
+ * deleted and reused slots), and ending after --list-max entries ("." and
+ * ".." included) when a cap is set (the emulator's listing stopped at 1,024). */
+static unsigned g_list_max, g_list_shuffle;
+static int name_cmp(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+}
+static int host_list_dir(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg) {
+    static char names[12000][64];
+    unsigned n = 0, i;
+    DIR *d = opendir(g_root);
+    struct dirent *e;
+    (void)ctx; (void)dir;
+    if (!d) return -1;
+    /* "%.63s": a longer name is cut as before; gcc refuses a bare "%s" here
+     * (-Werror=format-truncation, d_name can hold 255 bytes). */
+    while (n < 12000u && (e = readdir(d)) != 0) snprintf(names[n++], 64, "%.63s", e->d_name);
+    closedir(d);
+    qsort(names, n, 64, name_cmp);
+    if (g_list_shuffle) {
+        unsigned seed = g_list_shuffle;
+        for (i = n; i > 1u; i--) {
+            unsigned j;
+            char tmp[64];
+            seed = seed * 1103515245u + 12345u;
+            j = (seed >> 8) % i;
+            memcpy(tmp, names[i - 1u], 64);
+            memcpy(names[i - 1u], names[j], 64);
+            memcpy(names[j], tmp, 64);
+        }
+    }
+    if (g_list_max && n > g_list_max) n = g_list_max;
+    for (i = 0; i < n; i++) each(arg, names[i]);
+    return 0;
+}
+
+static void camera_cfg(void) {
+    g_folder_mode = 1;
+    g_cfg.probe_forward = 8;
+    g_cfg.probe_back = 8;
+    g_cfg.discover_span = 9999;
+    g_cfg.discover_miss_limit = 512;
+    g_cfg.scan_budget = 32;
+}
 
 /* Parse a wifisync.cfg the way the mod's load_config() does: at most
  * WS_CFG_MAX - 1 bytes, NUL-terminated, through the core's ws_parse_cfg(). */
@@ -243,6 +378,7 @@ int main(int argc, char **argv) {
     int listener, one = 1;
     struct sockaddr_in addr;
     time_t start;
+    uint32_t saved_ack, saved_acks;
 
     defaults();
     for (int i = 1; i < argc; i++) {
@@ -252,6 +388,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--idle") && i + 1 < argc) g_cfg.idle_sec = (uint16_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--first") && i + 1 < argc) g_cfg.first_index = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--forward") && i + 1 < argc) g_cfg.probe_forward = (uint32_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--camera-cfg")) camera_cfg();
+        else if (!strcmp(argv[i], "--list-max") && i + 1 < argc) g_list_max = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--list-shuffle") && i + 1 < argc) g_list_shuffle = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--no-crc-step")) g_no_crc_step = 1;
+        else if (!strcmp(argv[i], "--state-dir") && i + 1 < argc) snprintf(g_state_dir, sizeof(g_state_dir), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--cfg") && i + 1 < argc) {
             if (load_cfg_file(argv[++i]) != 0) { fprintf(stderr, "cannot read %s\n", argv[i]); return 2; }
         }
@@ -261,7 +402,8 @@ int main(int argc, char **argv) {
         }
         else {
             fprintf(stderr, "usage: %s --root DIR [--port N] [--duration S] [--idle S] [--first N]"
-                            " [--forward N] [--cfg FILE [--print-cfg]]\n", argv[0]);
+                            " [--forward N] [--camera-cfg] [--no-crc-step] [--state-dir DIR]"
+                            " [--cfg FILE [--print-cfg]]\n", argv[0]);
             return 2;
         }
     }
@@ -273,6 +415,20 @@ int main(int argc, char **argv) {
     plat.should_stop = host_should_stop;
     ws_init(&g_srv, &g_cfg, &fs, &plat, g_io, sizeof(g_io));
     snprintf(g_srv.fw, sizeof(g_srv.fw), "host-ref");
+    if (g_folder_mode) {
+        ws_dir_ops dops;
+        uint32_t files = 0;
+        int plan;
+        dops.ctx = 0;
+        dops.list = host_list_dir;
+        dops.newest_folder = 0;
+        plan = ws_folder_plan(&g_srv, &dops, &files);
+        if (plan == WS_PLAN_NO_LISTING) g_srv.cfg.discover_span = 512u;
+        if (plan == WS_PLAN_NO_PHOTO) g_srv.cfg.discover_span = 64u;
+        fprintf(stderr, "wifisync: folder plan=%d files=%u lo=%u hi=%u\n", plan, files,
+                g_srv.cfg.first_index, g_srv.present_hi);
+    }
+    load_state();
 
     listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0) { perror("socket"); return 1; }
@@ -291,6 +447,8 @@ int main(int argc, char **argv) {
 
     start = time(0);
     ws_power_on(&g_srv);
+    saved_ack = g_srv.q.ack;
+    saved_acks = g_srv.acks;
     while (!g_stop) {
         struct pollfd p;
         p.fd = listener;
@@ -306,19 +464,31 @@ int main(int argc, char **argv) {
                 tv.tv_usec = 0;
                 setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
                 setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                {
+                    int got = 0;
+                    socklen_t glen = sizeof(got);
+                    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &got, &glen) == 0) g_srv.tcp_sndbuf = (uint32_t)got;
+                }
                 sc.fd = fd;
                 k.ctx = &sc;
                 k.recv = sc_recv;
                 k.send = sc_send;
                 k.wait = sc_wait;
                 k.idle = idle_cb;
+                k.gone = sc_gone;
                 (void)ws_http_serve(&g_srv, &k);
                 close(fd);
             }
         }
         maintenance(0);
+        if (g_srv.q.ack != saved_ack || g_srv.acks != saved_acks) {   /* same trigger as the mod's worker loop */
+            save_state();
+            saved_ack = g_srv.q.ack;
+            saved_acks = g_srv.acks;
+        }
         if (duration > 0 && (time(0) - start) > duration) break;
     }
+    save_state();                          /* OFF */
     close(listener);
     printf("wifisync-host done head=%u ack=%u pending=%u captures=%u files_served=%u bytes=%u errors=%u\n",
            g_srv.q.head, g_srv.q.ack, ws_queue_pending(&g_srv), g_srv.capture_count,

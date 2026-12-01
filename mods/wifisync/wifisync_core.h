@@ -25,8 +25,37 @@
 #define WS_MAX_RANGE        4096u        /* probe steps for the first catch-up */
 #define WS_LOG_LINES        32u          /* RAM log ring served at /log */
 #define WS_LOG_MSG          24u          /* message bytes kept per line, NUL included */
+#define WS_REQ_DEADLINE_MS  10000u       /* a request's head and /ack body, in all */
+#define WS_STATUS_MAX       1792u        /* /status body buffer (on the worker's stack) */
+#define WS_STATUS_MARGIN    256u         /* room the widest /status must leave for new fields */
 #define WS_CFG_MAX          2048u        /* wifisync.cfg bytes read, NUL included */
 #define WS_CFG_MAX_LINES    2048u        /* lines ws_parse_cfg() looks at, at most */
+/* Pacing of long file loops on the worker (read, CRC, skip, stream): the
+ * worker inherits a real-time class from the camera's menu thread, so it
+ * pauses (ws_platform.yield) at least this often while it keeps working. */
+#define WS_YIELD_MS         50u
+#define WS_YIELD_BYTES      (1024u * 1024u)
+#define WS_WINDOW_NET_MS    5000u        /* a whole new-capture window pass at least this often */
+#define WS_SCAN_SLICE_MS    150u         /* card work of one ws_scan at most: at one scan a second,
+                                          * background discovery keeps the CPU under ~20% */
+#define WS_SCAN_WALK_MS     50u          /* of that slice, what a walk waiting behind the
+                                          * new-capture window always gets (the first sweep, the
+                                          * backfill, the listing check): see scan_walk_part() */
+
+/* GET /preview/<seq>: the embedded JPEG of a queued .ARW. Every bound below is
+ * a hard limit; a file outside them gets a 4xx and is not parsed further. */
+#define WS_PREVIEW_HEAD     65536u       /* bytes read from the file start to find the IFDs */
+#define WS_PREVIEW_MAX      (2u * 1024u * 1024u)  /* largest embedded JPEG served */
+#define WS_PREVIEW_MIN      4u           /* SOI + EOI; a shorter pair means "no preview" */
+#define WS_PREVIEW_IFDS     8u           /* IFDs visited per file (IFD0 chain + SubIFDs) */
+#define WS_PREVIEW_ENTRIES  256u         /* entries allowed in one IFD */
+
+/* Stems the phone acknowledged in this camera session: one bit per DCF index
+ * 0..9999. Carried across OFF/ON by the adapter as a record of
+ * WS_DELIVERED_REC bytes: magic, folder key, bitmap, CRC-32 (ws_delivered_*). */
+#define WS_DELIVERED_BYTES  1250u
+#define WS_DELIVERED_MAGIC  0x31445357u  /* "WSD1" little-endian */
+#define WS_DELIVERED_REC    (8u + WS_DELIVERED_BYTES + 4u)
 
 /* DCF extension of a queued file. */
 enum ws_ext {
@@ -61,12 +90,15 @@ typedef struct ws_entry {
     uint8_t  ext;                    /* enum ws_ext */
     uint8_t  ready;                  /* 1 = size confirmed, safe to serve */
     char     name[WS_NAME_MAX];
+    uint8_t  done;                   /* 1 = acknowledged by its own /ack (it may sit above
+                                      * the watermark until the older records are acked) */
 } ws_entry;
 
 typedef struct ws_queue {
     ws_entry slot[WS_QUEUE_CAP];
     uint32_t head;                   /* next seq to assign */
-    uint32_t ack;                    /* every seq <= ack is acknowledged */
+    uint32_t ack;                    /* watermark: every seq <= ack is acknowledged or
+                                      * superseded; records above it may be acked too (done) */
 } ws_queue;
 
 /* Read-only filesystem view (Sony Fsys on the camera, a RAM tree on the host). */
@@ -94,6 +126,10 @@ typedef struct ws_conn {
      * maintenance loop (scan, CRC step, power tick) while a client waits.
      * This keeps the long poll single-threaded and race-free. */
     void (*idle)(void *ctx);
+    /* Optional: non-zero when the peer is gone (a poll that does not wait
+     * sees POLLHUP, POLLERR or POLLRDHUP). Long file loops check it between
+     * reads and stop at once. May be NULL. */
+    int (*gone)(void *ctx);
 } ws_conn;
 
 /* Clock, logging and AP control callbacks supplied by the adapter. */
@@ -107,6 +143,10 @@ typedef struct ws_platform {
     /* Non-zero when the adapter wants the long poll to return immediately
      * (MLV2 OFF / USB mode change). May be NULL. */
     int (*should_stop)(void *ctx);
+    /* A short real sleep, so threads of lower priority get the CPU. Called
+     * inside every long file loop at least every WS_YIELD_MS of work or
+     * WS_YIELD_BYTES read. May be NULL. */
+    void (*yield)(void *ctx);
 } ws_platform;
 
 typedef struct ws_config {
@@ -128,9 +168,20 @@ typedef struct ws_config {
     uint8_t  standby_mode;           /* 0 = low-power Wi-Fi, 1 = deep sleep */
     uint8_t  reserved;
     uint32_t camera_id;              /* stable identity reported by /status */
+    /* For ap.sh only (the mod passes them on in its effective cfg): the radio
+     * (NVRAM) file under /usr/share/network/nvram, the `wl country` string
+     * (empty: leave Sony's) and 1 to go on at 2.4 GHz without 5 GHz. */
+    char     nvram[48];
+    char     country[8];
+    uint8_t  allow_2g;
+    uint8_t  reserved2[3];
 } ws_config;
 
+#define WS_PEND_MAX 4u               /* process groups of ours tracked until they are gone */
+
+#define WS_LIVE 0x4556494Cu   /* "LIVE": set by ws_init(); 0 once the loader zeroed the state */
 typedef struct ws_server {
+    uint32_t    live;                /* WS_LIVE while this server is set up */
     ws_config   cfg;
     ws_queue    q;
     ws_fs_ops   fs;
@@ -154,27 +205,109 @@ typedef struct ws_server {
     uint32_t    next_index;          /* DCF cursor: next stem to probe (0 = discovery not started) */
     uint32_t    scan_end;            /* exclusive end of the current probe window */
     uint32_t    miss_run;            /* consecutive misses in the current window */
-    uint32_t    acked_index;         /* highest DCF index acknowledged (idempotent rescan) */
+    uint32_t    acked_index;         /* highest DCF index acknowledged; also a skip floor:
+                                      * stems <= acked_index are never queued */
     uint8_t     discovering;         /* 1 while the bounded first sweep is running */
-    uint8_t     window_added;        /* 1 when the current window produced a hit */
-    uint8_t     pad2[2];
+    uint8_t     window_added;        /* 1 when the current window saw an existing photo
+                                      * (queued, or already delivered) */
+    uint8_t     floor_set;           /* 1 once sweep_floor holds this ON's floor */
+    uint8_t     listed_arw;          /* 1 when the folder listing named a .ARW: a stem it
+                                      * saw with a .JPG alone is then looked up as .ARW too */
     uint32_t    boot_id;
     char        fw[24];              /* firmware/kernel identity string */
+    /* The camera this ON runs on, from the camera profile the adapter chose
+     * (empty on the host): build target, Sony CE Linux build, model, menu
+     * firmware, and the profile's id (camera_profiles/<id>.json). */
+    char        target[16];
+    char        build[8];
+    char        model[12];
+    char        firmware[8];
+    char        profile[24];
+    uint32_t    watch_index;         /* during the first sweep: next stem above the listed
+                                      * range, probed every tick for new captures (0 = off) */
+    uint32_t    present_hi;          /* highest stem the folder listing found (0 = no listing) */
+    uint8_t     present[WS_DELIVERED_BYTES];  /* stems the listing found, up to present_hi */
+    uint8_t     present_arw[WS_DELIVERED_BYTES];  /* of those, the stems with a .ARW */
+    uint32_t    window_cap;          /* capture_count when the last whole window pass began */
+    uint32_t    window_ms;           /* when the last whole window pass ended */
+    uint32_t    window_pos;          /* next stem of a whole pass, from the window's mark */
+    uint32_t    window_pending;      /* 1: a whole pass is under way */
+    uint32_t    refused_index;       /* backfill cursor: next stem the full queue refused,
+                                      * walked behind next_index as room appears (0 = none) */
+    uint32_t    verify_index;        /* after a listing of WS_LIST_VERIFY_MIN entries or more:
+                                      * next stem up to present_hi it did not name, probed once,
+                                      * after everything else (0 = none) */
+    uint32_t    scan_left, scan_until;   /* probes the running part of ws_scan may still make;
+                                          * its time bound (ms) */
+    uint32_t    sweep_floor;         /* acked_index when this ON's first sweep began: acks
+                                      * during the sweep do not raise it (the delivered
+                                      * bitmap already names what they acknowledged) */
+    uint32_t    listing_abandoned;   /* card listings abandoned or cut short this ON */
+    uint32_t    previews_served;
+    uint8_t     delivered[WS_DELIVERED_BYTES];  /* stems acknowledged this camera session */
+    uint32_t    pace_ms;             /* clock at the last pause of a long file loop */
+    uint32_t    pace_bytes;          /* bytes read since that pause */
+    uint32_t    yields;              /* pauses taken (ws_platform.yield calls) */
     uint32_t    ap_up;               /* set by the adapter: 1 while it believes the AP is up */
     uint32_t    ap_rc;               /* set by the adapter: last ap.sh exit code (124 = timed out) */
     /* Observability, set by the adapter and reported by /status and /log. */
     uint32_t    standby_deep;        /* effective standby mode (the submenu overrides standby=) */
+    uint32_t    weak_passphrase;     /* 1: the AP passphrase is a public one (ws_psk_is_public) */
     uint32_t    ap_health;           /* bits: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded,
-                                      * 8 wpa_supplicant alive */
+                                      * 8 wpa_supplicant alive, 16 operstate down */
+    uint32_t    ap_lost_checks;      /* consecutive health checks that found the AP gone */
+    uint32_t    ap_attempts;         /* recoveries since the AP was last healthy */
+    uint32_t    ap_next_try_ms;      /* earliest platform time of the next recovery */
+    uint32_t    ap_recoveries;       /* recoveries attempted since ON */
+    uint32_t    last_recover_rc;     /* ap_rc of the last recovery's ap.sh up */
+    /* Suspend awareness (ws_dead_restart_step, ws_on_wake). */
+    uint32_t    chip_dead;           /* the chip may be gone: no wl, no ifconfig, no rmmod */
+    uint32_t    chip_dead_why;       /* WS_DEAD_KMSG, WS_DEAD_WAKE, WS_DEAD_MARKER or WS_DEAD_UNSEEN */
+    uint32_t    daemons_killed;      /* wpa_supplicant and dhcpd got SIGKILL for this loss */
+    uint32_t    restart_needed;      /* 1: the chip is dead with our modules loaded; Wi-Fi
+                                      * stays off until the camera restarts */
+    uint32_t    pend_pgid[WS_PEND_MAX]; /* process groups of ours that may still be alive */
+    uint32_t    wakes;               /* wakes from a camera suspend seen since ON */
+    uint32_t    suspending;          /* the camera is suspending: only "ap.sh suspend" may run */
+    uint32_t    suspend_hook;        /* 1: im.elf's /sys/power/state open is interposed */
+    uint32_t    suspend_unavail;     /* 1: this im.elf is not the one the hook was made for:
+                                      * running without it (a wake is a dead chip) */
+    uint32_t    presuspend_done;     /* our modules were unloaded before the last suspend */
+    uint32_t    presuspends;         /* pre-suspend teardowns since ON */
+    uint32_t    last_presuspend_rc;  /* "ap.sh suspend" code, 122 dead chip, 0 nothing loaded */
     const char *last_ap_action;      /* "up", "down", "standby", "active" or 0 */
     uint32_t    last_ap_ms;          /* uptime ms when that ap.sh call started */
     uint32_t    worker_beat_ms;      /* uptime ms of the worker's last loop pass */
+    /* Set by the adapter when the worker starts: the scheduling class it
+     * inherited from the menu thread, and the class it runs in after leaving
+     * it (0 = SCHED_OTHER). */
+    uint32_t    worker_policy_was;
+    uint32_t    worker_prio_was;
+    uint32_t    worker_policy;
+    uint32_t    client_gone;         /* long loops stopped because the client left or OFF came */
     uint32_t    log_head;            /* lines ever pushed; the ring keeps the last WS_LOG_LINES */
     struct {
         uint32_t ms;
         uint32_t value;
         char     msg[WS_LOG_MSG];
     } log_ring[WS_LOG_LINES];
+    uint32_t    acked_hi;            /* highest stem acknowledged by any /ack, in or out of
+                                      * order; saved as the OFF/ON floor (ws_saved_floor) */
+    uint32_t    acks;                /* accepted acks (per file); the adapters save the
+                                      * delivered record when it changes */
+    uint32_t    acked_seq_hi;        /* highest seq acknowledged (ws_saved_ack) */
+    /* Transfer timing since ON, summed over every /file stream (aborted ones
+     * included), for /status: where the time of a transfer goes. */
+    uint64_t    xfer_bytes;          /* body bytes sent by /file */
+    uint32_t    xfer_read_ms;        /* in fs.read (Fsys_Read on the camera) */
+    uint32_t    xfer_crc_ms;         /* CRC-32 while streaming */
+    uint32_t    xfer_send_ms;        /* in conn.send (blocks while the socket buffer is full) */
+    uint32_t    xfer_reads;          /* fs.read calls while streaming */
+    uint32_t    xfer_read_max_ms;    /* slowest single fs.read */
+    uint32_t    xfer_skip_ms;        /* reading the prefix a Range skips (no seek) */
+    uint32_t    xfer_precrc_ms;      /* whole-file CRC pass outside a stream (an /ack with a
+                                      * CRC for a file only fetched in bounded ranges) */
+    uint32_t    tcp_sndbuf;          /* set by the adapter: SO_SNDBUF the kernel granted */
 } ws_server;
 
 /* ---- initialisation ---------------------------------------------------- */
@@ -195,8 +328,116 @@ uint32_t ws_queue_push(ws_server *s, uint32_t index, uint8_t ext,
 int32_t  ws_queue_find(const ws_server *s, uint32_t seq);       /* slot or -1 */
 uint32_t ws_queue_pending(const ws_server *s);
 uint32_t ws_queue_next_pending(const ws_server *s);             /* seq or 0 */
-/* Advance the watermark; only a contiguous prefix of acknowledgements moves it. */
+/* Acknowledge one record (per file): mark `seq` delivered (its stem too), then
+ * advance the watermark over the contiguous run of delivered or superseded
+ * records from the bottom. A newer seq acked first does not pass older pending
+ * ones; acking in order moves the watermark exactly as the cumulative ack did.
+ * No-op for 0, a seq above head, at or below the watermark, superseded, or
+ * already done. */
 void ws_queue_ack(ws_server *s, uint32_t seq);
+/* Records acked above the watermark (they hold ring slots until it passes them). */
+uint32_t ws_queue_acked_ahead(const ws_server *s);
+/* The acked_index value the adapters save for OFF/ON: the highest stem the
+ * phone acknowledged, in or out of order, so a fallback to the legacy floor
+ * (no usable delivered record) never sends an acknowledged photo twice. */
+uint32_t ws_saved_floor(const ws_server *s);
+/* The ack value the adapters save for OFF/ON ("ack=" in state.txt), which the
+ * next ON restores as both watermark and head: the highest seq ever assigned
+ * (head), so the seq numbering of the next ON never reuses a seq a client has
+ * seen in a manifest, acknowledged or not (a reused seq could name another
+ * photo). Equal to the watermark once the queue is drained. */
+uint32_t ws_saved_ack(const ws_server *s);
+
+/* ---- folder mode: list the card once at ON ---------------------------- */
+typedef struct ws_dir_ops {
+    void *ctx;
+    /* Call each(arg, name) for every entry of `dir` ("A:/DCIM/<folder>").
+     * 0 when the directory could be read, < 0 when not (missing, no API),
+     * 1 when the listing was abandoned part way (OFF, or its time bound):
+     * then nothing of it is used. */
+    int (*list)(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg);
+    /* "A:/DCIM/<highest-named DCF folder>" into out; 0, < 0 when none, 1 when
+     * its walk was cut (the plan is then a cut listing). May be NULL. */
+    int (*newest_folder)(void *ctx, char *out, uint32_t cap);
+} ws_dir_ops;
+#define WS_PLAN_FOLDER     0   /* the configured folder holds photos */
+#define WS_PLAN_FALLBACK   1   /* it held none: the newest DCF folder (with photos) is used */
+#define WS_PLAN_NO_PHOTO   2   /* listing worked, no photo anywhere: tiny first sweep */
+#define WS_PLAN_NO_LISTING (-1)  /* nothing could be listed: the caller caps the blind sweep */
+/* A listing that looked at this many entries or more is checked afterwards:
+ * every stem up to its highest that it did not name is probed once, behind
+ * all other work. An emulated Fsys was seen to end a listing after 1,024
+ * entries (one 32 KiB FAT directory cluster) and the camera's own limit, if
+ * any, is not known; below this size the listing is trusted. */
+#define WS_LIST_VERIFY_MIN 1000u
+/* Folder mode at ON (after ws_init): list cfg.dcim_dir and mark the stems
+ * that have a .JPG or .ARW. When it holds none (empty or missing), switch
+ * cfg.dcim_dir to the newest DCF folder and list that. The first sweep then
+ * covers [lowest, highest] stem found, skips unlisted stems without probing,
+ * and new captures above the highest are watched from the first tick.
+ * *files gets the number of photos listed. Returns a WS_PLAN_* value. */
+int ws_folder_plan(ws_server *s, const ws_dir_ops *ops, uint32_t *files);
+
+/* ---- delivered stems (survive OFF/ON through the adapter) -------------- */
+int      ws_delivered_test(const ws_server *s, uint32_t index);
+void     ws_delivered_clear(ws_server *s);
+/* FNV-1a of dcim_dir and the effective filename prefix ("DSC0" when the
+ * configured one is empty): a record from another folder does not apply. */
+uint32_t ws_delivered_key(const ws_server *s);
+/* The 8-byte record header (magic, key), little-endian; the bitmap follows,
+ * then the 4-byte trailer: CRC-32 of header + bitmap. */
+void     ws_delivered_header(const ws_server *s, uint8_t out[8]);
+void     ws_delivered_trailer(const ws_server *s, uint8_t out[4]);
+/* Serialise the whole record into out (cap >= WS_DELIVERED_REC). Returns bytes or 0. */
+uint32_t ws_delivered_save(const ws_server *s, uint8_t *out, uint32_t cap);
+/* Apply a record. Returns 1 when it is well formed (exact length, magic and
+ * CRC): the bitmap is then taken when the folder key matches, or cleared when
+ * it does not. Returns 0 (state unchanged) for anything else. */
+int      ws_delivered_load(ws_server *s, const uint8_t *rec, uint32_t len);
+/* Restore what survives an OFF/ON in one camera session (call after
+ * ws_init(); the mod's ws_on() and the host harness both use it):
+ *   saved_ack          the ack watermark from state.txt; seq continues after it
+ *   saved_acked_index  the legacy high-water mark from state.txt
+ *   rec, rec_len       the delivered record (rec may be NULL)
+ *   folder_mode        folder= is set: a well-formed record replaces the
+ *                      acked_index floor
+ *   disc_max_idx       without folder=: the card's highest stem at ON (0 =
+ *                      none); only newer photos are sent
+ * Returns 1 when the record was applied. */
+/* A saved seq above this is taken as corrupt and numbering restarts at 1:
+ * the queue loops (seq <= head) would never end at 4294967295. */
+#define WS_SEQ_RESTORE_MAX  0x7FFFFFFFu
+int      ws_restore(ws_server *s, uint32_t saved_ack, uint32_t saved_acked_index,
+                    const uint8_t *rec, uint32_t rec_len, int folder_mode, uint32_t disc_max_idx);
+
+/* ---- embedded preview of a TIFF/ARW file ------------------------------- */
+enum ws_preview_rc {
+    WS_PV_OK           = 0,
+    WS_PV_NONE         = -1,   /* well formed, no usable JPEG pair   -> 404 no_preview */
+    WS_PV_NOT_TIFF     = -2,   /* not "II*\0" / "MM\0*", or < 8 bytes -> 422 not_tiff */
+    WS_PV_BAD_IFD      = -3,   /* IFD offset or extent past the file -> 422 bad_ifd */
+    WS_PV_TOO_MANY     = -4,   /* IFD entry count over the cap       -> 422 ifd_too_many_entries */
+    WS_PV_LOOP         = -5,   /* an IFD pointer revisits an IFD     -> 422 ifd_loop */
+    WS_PV_OUT_OF_RANGE = -6,   /* JPEG offset/length past the file   -> 422 preview_out_of_range */
+    WS_PV_TOO_LARGE    = -7    /* only JPEGs over WS_PREVIEW_MAX     -> 422 preview_too_large */
+};
+typedef struct ws_preview_loc {
+    uint32_t offset;
+    uint32_t length;
+    uint32_t ifd;                    /* file offset of the IFD that held the pair */
+} ws_preview_loc;
+/* Locate the preview JPEG from the first `head_len` bytes of a file of
+ * `file_size` bytes. Choice, in order:
+ *   1. the JPEGInterchangeFormat pair (0x0201/0x0202) of IFD0, Sony's ARW
+ *      preview slot (1616x1080 on the A6400 per E0789);
+ *   2. otherwise the largest valid pair of the IFD0 chain and IFD0's SubIFDs.
+ * Valid: WS_PREVIEW_MIN..WS_PREVIEW_MAX bytes, wholly inside the file. Larger
+ * embedded JPEGs (near full-size ones some bodies keep in IFD2) are never
+ * chosen. IFDs that start or end past `head_len` are skipped, not parsed.
+ * A structural error found after a valid pair does not hide that pair.
+ * Returns WS_PV_OK and fills *out, or a negative WS_PV_* code. */
+int ws_preview_find(const uint8_t *head, uint32_t head_len, uint32_t file_size,
+                    ws_preview_loc *out);
 
 /* ---- capture hook and scanning ---------------------------------------- */
 /* Called from the ConPutWriteStill interposition: O(1), no I/O, no locks. */
@@ -227,6 +468,11 @@ int ws_http_serve(ws_server *s, ws_conn *c);
  * Every line advances the cursor, so the loop ends at the text's NUL; it
  * also stops after WS_CFG_MAX_LINES lines. Returns 1 when a folder= key was applied. */
 int ws_parse_cfg(ws_config *c, const char *text);
+/* 1 when `psk` is a passphrase published in this repository: the built-in
+ * default (also what a psk under 8 characters becomes) or the sample one of
+ * wifisync.cfg. Anyone nearby who knows it can join the AP, list and fetch
+ * the photos and acknowledge them. ws_init() records it as weak_passphrase. */
+int ws_psk_is_public(const char *psk);
 
 /* ---- bounded wait for a helper process ---------------------------------- */
 /* The adapter runs ap.sh as a child from the camera's real-time menu thread
@@ -235,6 +481,9 @@ int ws_parse_cfg(ws_config *c, const char *text);
  * capped: poll the child, and past the cap kill its process group. */
 #define WS_WAIT_TIMED_OUT   124u
 #define WS_WAIT_LOST        125u     /* child reaped elsewhere and no result file: unknown */
+#define WS_WAIT_STOPPED     126u     /* stop() asked to give up (OFF): group killed */
+#define WS_AP_REFUSED       122u     /* the adapter refused an ap.sh call (dead chip, suspend) */
+#define WS_AP_BUSY          123u     /* an older ap.sh group of ours is still alive */
 typedef struct ws_child_ops {
     void *ctx;
     /* waitpid(pid, WNOHANG): > 0 exited (*status set), 0 still running, < 0 -errno.
@@ -246,6 +495,12 @@ typedef struct ws_child_ops {
     /* The exit code the child's wrapper wrote to a file: 1 and *rc when the
      * complete file is there, 0 when not (yet). May be NULL. */
     int  (*read_rc)(void *ctx, uint32_t *rc);
+    /* Non-zero to give up now (OFF while the worker waits): the group is
+     * killed and WS_WAIT_STOPPED returned. May be NULL. */
+    int  (*stop)(void *ctx);
+    /* A clock (ms) for the cap. May be NULL: the cap then counts the sleeps
+     * asked for, which overruns when a sleep lasts longer than asked. */
+    uint32_t (*now_ms)(void *ctx);
 } ws_child_ops;
 /* Wait at most cap_ms (polling every step_ms) for child `pid`. Returns its
  * exit code 0..255 (128 + signal when killed by a signal) from wait4, or
@@ -277,6 +532,109 @@ enum ws_poll_step {
                             * poll returns at once, so sleep before the next pass */
 };
 int ws_poll_step(int poll_rc, uint32_t revents);
+
+/* What the adapter's ON may do, from its own flags. The worker can outlive
+ * the bounded OFF wait (a socket timeout is longer, a slow client keeps a
+ * send going), and it works on the same ws_server, listener and stack that
+ * ON sets up again: ON must refuse until that thread has really ended. */
+enum ws_on_gate {
+    WS_ON_START        = 0,   /* nothing running: set up and start */
+    WS_ON_ALREADY      = 1,   /* already ON */
+    WS_ON_WORKER_ALIVE = 2    /* OFF was pressed, the old worker has not ended yet */
+};
+int ws_on_gate(uint32_t ready, uint32_t worker_running);
+
+/* ap.sh `up` exit code when Sony's own Wi-Fi holds the chip (bcmdhd loaded,
+ * not by ap.sh): nothing of ours was started. */
+#define WS_AP_SONY_BUSY     3u
+/* After an ON that could not bring the AP up: 1 when the adapter must undo
+ * its own partial bring-up with `ap.sh down`, 0 when ap.sh refused because
+ * Sony's Wi-Fi holds the chip (a `down` would touch Sony's daemons). */
+int ws_on_refused_needs_down(uint32_t ap_rc);
+
+/* ---- AP watch: detect a lost AP, pace the recoveries ------------------ */
+#define WS_AP_RECOVER  1u      /* run one recovery now */
+#define WS_AP_LOST     2u      /* the AP was just found gone (log ap_lost) */
+/* One health check (bits as in ws_server.ap_health) while the AP should be
+ * up. Gone = wlan0 missing, operstate "down", bcmdhd unloaded or
+ * wpa_supplicant dead; "unknown" or "dormant" operstate is not gone. After 2
+ * gone checks in a row it asks for a recovery, then waits 5 s, 15 s, 30 s and
+ * every 60 s between attempts. woke = 1 (the camera just left sleep) skips the
+ * second check and the wait once. A healthy check resets everything. */
+uint32_t ws_ap_watch(ws_server *s, uint32_t health, uint32_t now_ms, int woke);
+/* The AP is meant to be off (OFF, deep standby): forget a loss in progress. */
+void ws_ap_watch_reset(ws_server *s);
+uint32_t ws_ap_backoff_ms(uint32_t attempts_done);
+
+/* ---- Dead chip -----------------------------------------------------------
+ * Sony power-save suspends Linux and the Wi-Fi chip loses power. A driver
+ * left loaded then waits on the dead SDIO bus: any wl or ifconfig ioctl
+ * blocks in D state, and a task in D state makes the next suspend fail
+ * (kernel BUG at kernel/power/suspend.c:214, reboot). rmmod bcmdhd takes the
+ * same SDIO lock (dhd_bus_stop -> dhd_os_sdlock), so it would block too. Once
+ * the chip may be dead nothing of ours touches the driver: the daemons get
+ * SIGKILL (no fork), and while our modules stay loaded Wi-Fi stays off until
+ * the camera restarts (restart_needed). If the modules are already gone, the
+ * AP is cold-started. Never two of our process groups at once. */
+#define WS_DEAD_KMSG        1u       /* the kernel logged SDIO register accesses failing */
+#define WS_DEAD_WAKE        2u       /* the driver stayed loaded across a camera suspend */
+#define WS_DEAD_MARKER      3u       /* found dead before an OFF, the modules still loaded */
+#define WS_DEAD_UNSEEN      4u       /* no suspend hook, and the worker had not looked for
+                                      * longer than a sleep needs: a sleep may have gone unseen */
+typedef struct ws_wlan_ops {
+    void *ctx;
+    int  (*modules_loaded)(void *ctx);         /* bcmdhd or mmcioWrapper in /proc/modules */
+    void (*kill_daemons)(void *ctx);           /* SIGKILL wpa_supplicant and dhcpd by pidfile */
+    int  (*group_alive)(void *ctx, int pgid);  /* any process left in that group */
+} ws_wlan_ops;
+/* Remember a process group that may outlive its wait (timed out, stopped). */
+void ws_child_track(ws_server *s, uint32_t pgid);
+/* Groups of ours still alive, after forgetting the finished ones. Nothing new
+ * may be spawned while this is not 0. */
+uint32_t ws_child_busy(ws_server *s, const ws_wlan_ops *ops);
+/* Wait for those groups to go, at most timeout_ms of clk->now_ms() time: a
+ * group that was cut or timed out got SIGKILL, but an insmod, rmmod or
+ * ifconfig inside the kernel finishes its call first. Returns how many are
+ * still alive (0: all gone). */
+uint32_t ws_child_wait_gone(ws_server *s, const ws_wlan_ops *ops, uint32_t timeout_ms,
+                            uint32_t step_ms, const ws_clock_ops *clk);
+/* The tracked groups as text ("<pgid>\n" each), so they outlive the mod's
+ * state: the loader zeroes it at every ON. Returns the bytes written (0 when
+ * none is tracked or `cap` is too small for them all). */
+uint32_t ws_pend_format(const uint32_t *pgids, uint32_t n, char *out, uint32_t cap);
+/* Read that text back: at most `max` non-zero pgids into out[], in order.
+ * Anything that is not a decimal number on its own line is skipped. */
+uint32_t ws_pend_parse(const char *buf, uint32_t len, uint32_t *out, uint32_t max);
+/* May "ap.sh <action>" run now? 0 yes; WS_AP_BUSY while a group of ours is
+ * alive; WS_AP_REFUSED for every action while the chip may be dead (all of
+ * them reach the driver), and while the camera suspends (only "suspend"). */
+uint32_t ws_ap_gate(ws_server *s, const char *action, const ws_wlan_ops *ops);
+/* Enter the dead-chip state (WS_DEAD_*). Returns 1 when newly entered. */
+int ws_chip_mark_dead(ws_server *s, uint32_t why);
+#define WS_DR_KILLED   1u            /* daemons got SIGKILL */
+#define WS_DR_RESTART  2u            /* our modules stay loaded: restart_needed just set */
+#define WS_DR_COLD     8u            /* modules gone: cold-start the AP now */
+/* One worker pass in the dead-chip state; returns WS_DR_* bits. It never
+ * spawns anything: SIGKILL to the daemons once, then either the cold start
+ * (modules gone) or nothing until the camera restarts. */
+uint32_t ws_dead_restart_step(ws_server *s, uint32_t now_ms, const ws_wlan_ops *ops);
+/* ---- Camera suspend ------------------------------------------------------
+ * im.elf writes "mem" or "warm" to /sys/power/state when upm says the camera
+ * may suspend (message 0x0092014F). The mod interposes that open: before it,
+ * the AP is torn down while the chip is alive (presuspend_done); after the
+ * write returns, Linux has resumed and the worker cold-starts the AP. */
+#define WS_WAKE_COLD        1u       /* nothing of ours loaded: cold-start the AP */
+#define WS_WAKE_DEAD        2u       /* our driver stayed loaded: the chip lost power */
+/* The camera woke from a suspend; ours_loaded = our modules are loaded. */
+uint32_t ws_on_wake(ws_server *s, int ours_loaded);
+/* Is `comm` (what /proc/<pid>/comm holds, len bytes, a trailing newline or
+ * none) exactly the process name `name`? A pidfile left by a daemon that died
+ * names a pid the kernel may have given to another task since. */
+int ws_comm_is(const char *comm, uint32_t len, const char *name);
+/* The newest kernel-log line that reports an SDIO register access failure
+ * ("mmcio_" ... "failed", as after Sony power-save), as kernel ms from its
+ * "[ sss.uuuuuu]" stamp; 0 when none. buf is a syslog(2) READ_ALL copy. */
+uint32_t ws_kmsg_sdio_fail_ms(const char *buf, uint32_t len);
 
 /* ---- RAM log ring ---------------------------------------------------- */
 /* Keep one log line (message truncated to WS_LOG_MSG - 1 bytes). GET /log

@@ -34,8 +34,34 @@ wsl.exe --exec bash mods/rear_lcd_60fps/build_v2_wsl.sh artifacts/tests/rlcd60-i
 
 ---
 
+## FW 2.00 builds (`8.2.5.7` and `8.2.6.0`)
+
+Sony ships `ILCE-6400` firmware `2.00` as two internal builds: `8.2.5.7` (the public updater) and `8.2.6.0` (the captured layout this file targets). [`RearLcd60fps.mod`](RearLcd60fps.mod) is valid on both without a rebuild: Mod Loader v2 moves it by library base only, and every place it touches has the same offset and the same code in both builds. Checked offline on the two firmware images (libraries parsed, nothing run):
+
+| Record | Library + offset | What it is | `8.2.6.0` | `8.2.5.7` |
+| :--- | :--- | :--- | :--- | :--- |
+| hook | `libbackup.so + 0x1204` (14 B) | `Backup_read` prologue `80b584b002af07f108034ff0ff32` | match | match (whole 48-byte function identical) |
+| word `+0x1bc` | `libbackup.so + 0x1213` | resume in `Backup_read` | same function | same function |
+| word `+0x1c4` | `viewUnified2.so + 0x2aafe1` | mount-adapter getter | identical bytes | identical bytes; its GOT slot `0x94ca74` is `FeatureManager::TARGET_SETS_val` in both |
+| word `+0x1cc` | `viewUnified2.so + 0x403e21` | panel-output getter | identical bytes | identical bytes; the two local functions it calls are identical |
+| word `+0x1d4` | `viewUnified2.so + 0x4029a1` | `CmnViewModelWrpCameraEeStatus::setCameraDispResolutionEEFrameRateNoAdapter` | 260 bytes | same instructions; one PC-relative string pointer differs and names the same string; its local callee is identical |
+
+Both libraries also have identical `.plt` and PLT slot bindings, so the calls the three functions make through the PLT reach the same imports. In `viewUnified2.so` of `8.2.5.7`, `.text` has the same address and size; `.rodata` is `0x60` bytes longer, which is why some string pointers move by `+0x20` or `+0x60`.
+
+Reproduce (the firmware libraries are private inputs, not in Git):
+
+```bash
+python -m tools.research.check_mod_across_builds mods/rear_lcd_60fps/RearLcd60fps.mod \
+  --ref 8.2.6.0 <dir with the 8.2.6.0 libbackup.so and viewUnified2.so> \
+  --other 8.2.5.7 <dir with the 8.2.5.7 libbackup.so and viewUnified2.so>
+```
+
+Not run on an `8.2.5.7` camera yet. If a camera's bytes differed anyway, Mod Loader v2 refuses the hook before patching (`tgl_err 2`, the mod shows ERR).
+
+---
+
 ## Install & Use
 
-- **`ILCE-6400` (`2.00` captured layout):** Stage [`RearLcd60fps.mod`](RearLcd60fps.mod) into `mods/` on your SD card or `/tmp_bt/mods/` under Mod Loader v2, or enable **Rear LCD 60fps (High Quality)** in the BIONZ X Mod Manager GUI.
+- **`ILCE-6400` (`2.00`, builds `8.2.5.7` and `8.2.6.0`):** Stage [`RearLcd60fps.mod`](RearLcd60fps.mod) into `mods/` on your SD card or `/tmp_bt/mods/` under Mod Loader v2, or enable **Rear LCD 60fps (High Quality)** in the BIONZ X Mod Manager GUI.
 - **`ILCE-6400A` (`1.01`):** Use [`mods/ilce_6400a/RearLcd60fps.mod`](../ilce_6400a/RearLcd60fps.mod).
 - Open `MENU → Mods` (tab 7) and toggle **`Rear LCD 60fps`** **`ON`** or **`OFF`**. Diagnostic state transitions log to `/tmp_bt/mods/rear_lcd_60fps.log`.
