@@ -845,7 +845,7 @@ class TestMovieContainer(unittest.TestCase):
 # and run the 12-byte dispatcher patch template at 0x63d8fec6 in SVC. They skip loudly when the
 # artifact is absent.
 
-KMOD = Path(os.environ.get("BIONZ_KMOD", ROOT / "artifacts/tests/qemu-cp41/kmod-bx/final/movie_cc_hook.ko"))
+KMOD = Path(os.environ.get("BIONZ_KMOD", ROOT / "artifacts/tests/qemu-cp45/kmod-activate/final/movie_cc_hook.ko"))
 KMOD_SOURCE = ROOT / "tools/native_camera/movie_cc_kmod.c"
 KMOD_TEXT = 0x5F400000          # inside the boot-reported module region
 KMOD_BSS = 0x5F410000

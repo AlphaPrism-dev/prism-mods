@@ -6,7 +6,7 @@
 #
 # Usage:
 #   bash mods/film_sims/film_post_mod/build_macos.sh [out_dir] \
-#       [--target ilce_6400_8257|ilce_6400_8257_qemu] [--auto-on]
+#       [--target ilce_6400|ilce_6400_8257|ilce_6400_8257_qemu] [--auto-on]
 #
 # --auto-on sets SMOD_V2_FLAG_AUTO_ON (flags 0x2C) so MLV2 enables the mod on its rescan without a
 # MENU -> Mods -> ON step (headless QEMU runs, E9259). The output is written only under out_dir
@@ -29,7 +29,7 @@ while [[ $# -gt 0 ]]; do
         --auto-on) AUTO_ON=1; shift ;;
         --follow-filmsim) FOLLOW_FILMSIM=1; shift ;;
         -h|--help)
-            echo "Usage: $0 [out_dir] [--target ilce_6400_8257|ilce_6400_8257_qemu] [--auto-on] [--follow-filmsim]"
+            echo "Usage: $0 [out_dir] [--target ilce_6400|ilce_6400_8257|ilce_6400_8257_qemu] [--auto-on] [--follow-filmsim]"
             echo ""
             echo "  --follow-filmsim  QUALIFICATION/TEST VARIANT: compile the consumer in"
             echo "                    Follow FilmSim mode (-DFP_FOLLOW_FILMSIM=1 plus the explicit"
@@ -43,6 +43,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$TARGET" in
+    ilce_6400)
+        HOOK_SPEC="0x079d0a1a:b0b582b000af044608463a60:fp_hook_write_still"
+        HOOK_ENC_SPEC="0x079d099c:b0b50c46054600af03c9a269:fp_hook_encode_still"
+        TARGET_CFLAGS=()
+        MOD_NAME="FilmPost"
+        ;;
     ilce_6400_8257)
         # Updater libmpr.so 40a86215...: the ilce_6400 prologue pair + 0xF480 (E0802).
         HOOK_SPEC="0x079dfe9a:b0b582b000af044608463a60:fp_hook_write_still"
@@ -58,7 +64,7 @@ case "$TARGET" in
         MOD_NAME="FilmPost_ilce6400_8257_qemu"
         ;;
     *)
-        echo "Unsupported target '$TARGET' (expected ilce_6400_8257 or ilce_6400_8257_qemu)" >&2
+        echo "Unsupported target '$TARGET' (expected ilce_6400, ilce_6400_8257, or ilce_6400_8257_qemu)" >&2
         exit 2 ;;
 esac
 RELOC_LAYOUT="$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce6400.txt"
