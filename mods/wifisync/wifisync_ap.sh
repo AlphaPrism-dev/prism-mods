@@ -89,6 +89,35 @@ tune() {
     tuned="$tuned $1=not_applied"
   fi
 }
+# The AP's width. When wpa_supplicant starts the AP, bcmdhd 1.141 sets the
+# chanspec again itself (wl_cfg80211_set_channel), at the widest width that
+# `bw_cap 5g` allows (80 MHz unless narrowed), whatever `chanspec` said: so
+# 40 or 20 MHz narrow bw_cap first. 80 MHz leaves the chip's value as it is,
+# except to undo a narrowing of ours (modules still loaded from an earlier
+# `up`). A firmware that refuses bw_cap while up gets down, set, up.
+set_bw_cap() {
+  cur=$(wl -i "$IFACE" bw_cap 5g 2>/dev/null)
+  case "$cur" in 0x01) cur=0x1 ;; 0x03) cur=0x3 ;; 0x07) cur=0x7 ;; esac
+  case "$1" in
+    40) want=0x3 ;;
+    20) want=0x1 ;;
+    *) case "$cur" in
+         0x1|0x3) want=0x7 ;;
+         *) say "bw_cap 5g ${cur:-unknown}"; return 0 ;;
+       esac ;;
+  esac
+  [ "$cur" = "$want" ] && { say "bw_cap 5g $cur"; return 0; }
+  if ! wl -i "$IFACE" bw_cap 5g "$want" 2>>"$LOG"; then
+    wl -i "$IFACE" down 2>>"$LOG"
+    if ! wl -i "$IFACE" bw_cap 5g "$want" 2>>"$LOG"; then
+      wl -i "$IFACE" up 2>>"$LOG"
+      say "bw_cap_failed ${cur:-unknown} $want"
+      return 0
+    fi
+    wl -i "$IFACE" up 2>>"$LOG"
+  fi
+  say "bw_cap 5g ${cur:-unknown} to $want"
+}
 # Our modules only (owned), no ifconfig, no wl. `owned` goes with them only:
 # after a failed rmmod the driver still loaded is ours, not Sony's.
 unload_mods() {
@@ -161,6 +190,7 @@ up() {
        [ "$allow_2g" = "1" ] || return 4 ;;
   esac
   spec="$chan/$width"
+  set_bw_cap "$width"
   wl -i "$IFACE" chanspec "$spec" 2>>"$LOG" || true
   if ! wl -i "$IFACE" chanspec 2>/dev/null | grep -q "$chan"; then
     for w in 40 20; do
@@ -210,6 +240,9 @@ up() {
   if [ -x /usr/sbin/dhcpd ]; then
     /usr/sbin/dhcpd -cf "$DIR/dhcpd.conf" -lf "$DIR/dhcpd.leases" -pf "$DIR/dhcpd.pid" "$IFACE" 2>>"$LOG" || say dhcpd_failed
   fi
+  # What the AP really runs on (see set_bw_cap), read once it is up.
+  now=$(wl -i "$IFACE" chanspec 2>/dev/null)
+  say "chanspec now ${now:-unknown}"
   echo "state=ACTIVE chanspec=$spec ssid=$ssid ip=$IP" > "$STATE"
   say "up ok $spec"
   return 0

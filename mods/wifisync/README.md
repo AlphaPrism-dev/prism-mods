@@ -369,6 +369,21 @@ the CRC it sends. A bounded range that stops before the end of the file leaves
 the CRC pending; an `/ack` carrying a CRC then computes it (one read of the
 file) before comparing.
 
+### Channel width
+
+`width=` (or the submenu) asks for 80, 40 or 20 MHz. A `wl chanspec` before the
+AP starts is not enough: when `wpa_supplicant` starts the AP, the ILCE-6400's
+`bcmdhd` 1.141 sets the chanspec again itself (`wl_cfg80211_set_channel`, the
+cfg80211 `set_channel` op), at the widest width `wl bw_cap 5g` allows: bit
+`0x4` gives 80 MHz, `0x2` 40, else 20 (read in that build's disassembly; not
+seen on a camera). So for 40 or 20 MHz, `ap.sh up` first narrows `bw_cap 5g` to
+`0x3` or `0x1` (with `wl down`/`wl up` around it if the firmware refuses it
+while up). At 80 MHz the chip's own value is left as it is, except a `0x1` or
+`0x3` an earlier `up` left behind. `ap.log` says what was done
+(`bw_cap 5g <was> to <now>`, `bw_cap_failed`) and, once the AP is up, what it
+really runs on: `chanspec now <chanspec>` (`36/80`, `36/40`, `36` for 20 MHz).
+`ap_chanspec`/`ap_width` in `/status` stay the requested values.
+
 ## Embedded preview (`/preview/<seq>`)
 
 For the phone's instant preview of a RAW file. A Sony `.ARW` is a TIFF file;
