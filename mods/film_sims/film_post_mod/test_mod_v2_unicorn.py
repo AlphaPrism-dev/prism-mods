@@ -198,7 +198,7 @@ class ModHarness:
         items = parsed["submenu"]["items"]
         assert len(items) == 4
         assert [it[0] for it in items] == ["Halation", "Halation Mix", "Film Grain", "JPEG Quality"]
-        assert [it[1] for it in items] == [0, 0, 0, 0]
+        assert [it[1] for it in items] == [4, 0, 0, 0], "Halation defaults to Off (4)"
 
         # The pre-slide RLC1 words must be exactly this target's two resume literals, so a mod
         # built for another layout cannot pass the harness silently.
@@ -260,6 +260,8 @@ class ModHarness:
         self.logs: list[str] = []
         self.cur_log = bytearray()
         self.maps_eof = False
+        self.frs_blob = None  # M4: valid 32-byte fuji_recipe_state.bin, or None
+        self.frs_pos = 0
         self.orig_calls: list[dict[str, int]] = []
 
         self.uc.hook_add(UC_HOOK_INTR, self._on_intr)
@@ -333,10 +335,13 @@ class ModHarness:
                 uc.reg_write(UC_ARM_REG_R0, 0)
         elif nr == 5:  # open
             path_ptr = uc.reg_read(UC_ARM_REG_R0)
-            path_raw = bytes(uc.mem_read(path_ptr, 32)).split(b"\x00", 1)[0]
+            path_raw = bytes(uc.mem_read(path_ptr, 64)).split(b"\x00", 1)[0]
             if b"/proc/self/maps" in path_raw:
                 self.maps_eof = False
                 uc.reg_write(UC_ARM_REG_R0, 4)
+            elif b"fuji_recipe_state.bin" in path_raw and self.frs_blob is not None:
+                self.frs_pos = 0
+                uc.reg_write(UC_ARM_REG_R0, 6)
             else:
                 self.cur_log.clear()
                 uc.reg_write(UC_ARM_REG_R0, 3)
@@ -344,7 +349,13 @@ class ModHarness:
             fd = uc.reg_read(UC_ARM_REG_R0)
             buf = uc.reg_read(UC_ARM_REG_R1)
             cnt = uc.reg_read(UC_ARM_REG_R2)
-            if fd == 4 and not self.maps_eof:
+            if fd == 6 and self.frs_blob is not None:
+                chunk = self.frs_blob[self.frs_pos:self.frs_pos + cnt]
+                self.frs_pos += len(chunk)
+                if chunk:
+                    uc.mem_write(buf, chunk)
+                uc.reg_write(UC_ARM_REG_R0, len(chunk))
+            elif fd == 4 and not self.maps_eof:
                 line = b"50000000-50040000 rw-p 00000000 00:00 0 [unicorn-test]\n"
                 chunk = line[:cnt]
                 uc.mem_write(buf, chunk)
@@ -502,6 +513,17 @@ def setup_still_info(
     return still_info, main_buf_addr
 
 
+
+def frs_record(slot: int, cfg: tuple[int, int, int, int]) -> bytes:
+    """A valid 32-byte fuji_recipe_state.bin record (mirrors mods/film_sims/include)."""
+    body = struct.pack("<III4b3b9s", 0x31435246, 1, slot, *cfg, 0, 0, 0, b"\0" * 9)
+    assert len(body) == 28
+    check = 2166136261
+    for byte in body:
+        check = ((check ^ byte) * 16777619) & 0xFFFFFFFF
+    return body + struct.pack("<I", check)
+
+
 def run_suite(build_dir: Path, target: str) -> None:
     mod_path = build_dir / "FilmPost.mod"
     cfg = TARGETS[target]
@@ -513,6 +535,29 @@ def run_suite(build_dir: Path, target: str) -> None:
 
     # Activate mod
     h.call_thumb(h.parsed["on_off"], 1)
+    # The M4 default is Halation Off (SMNU default 4); pin the legacy 35mm+grain config explicitly
+    # so the halation/grain pixel checks below stay meaningful.
+    h.set_cfg(0, 0, 0, 0)
+
+    # M4 Follow FilmSim IPC: a valid state record switches cfg[2] to the Fuji five-mode table
+    # (here Weak Small) and logs frs_follow; a corrupt record fails closed to the manual SMNU bytes.
+    h.frs_blob = frs_record(3, (4, 0, 1, 0))  # Halation Off, 100%, Weak Small, High
+    jpg_follow = encode_test_jpeg(src_im, subsampling=1, quality=95)
+    still_addr, buf_addr = setup_still_info(h.uc, 0x50000000, jpg_follow, thumb_jpg=thumb_jpg,
+                                            slot_off=0x90)
+    assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
+    assert not h.active_mmaps
+    _, follow_sz = struct.unpack("<2I", h.uc.mem_read(still_addr + 0x08 + 0x90, 8))
+    assert follow_sz <= len(jpg_follow)
+    assert any("frs_follow 00000003 cfg=04000100" in line for line in h.logs), h.logs
+    follow_logs = len([line for line in h.logs if "frs_follow" in line])
+    h.frs_blob = b"\x00" * 32  # invalid magic/checksum -> manual cfg, no frs_follow
+    still_addr, buf_addr = setup_still_info(h.uc, 0x50000000, jpg_follow, thumb_jpg=thumb_jpg,
+                                            slot_off=0x90)
+    assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
+    assert not h.active_mmaps
+    assert len([line for line in h.logs if "frs_follow" in line]) == follow_logs
+    h.frs_blob = None
 
     for label, sub in [("4:2:2", 1), ("4:2:0", 2)]:
         jpg_bytes = encode_test_jpeg(src_im, subsampling=sub, quality=95)

@@ -9,10 +9,17 @@
  *   3. Munmaps all temporary buffers and tail-calls the original MprIf::WriteStill.
  *
  * Nested Submenu Configuration (__smod_bss + 4, 4 x uint8_t):
- *   cfg[0] Halation     : 0=35mm (Default), 1=35mm No Remjet, 2=16mm, 3=8mm No Remjet, 4=Off
+ *   cfg[0] Halation     : 0=35mm, 1=35mm No Remjet, 2=16mm, 3=8mm No Remjet, 4=Off (Default)
  *   cfg[1] Halation Mix : 0=100%, 1=75%, 2=50%, 3=125%
  *   cfg[2] Film Grain   : 0=35mm ISO 250, 1=35mm ISO 500, 2=16mm ISO 250, 3=8mm ISO 500, 4=Off
  *   cfg[3] JPEG Quality : 0=High (92), 1=Very High (96), 2=Medium (85)
+ *
+ * M4 Follow FilmSim (fuji_recipe_state.h): when the Live Picker has published a valid 32-byte
+ * `/tmp_bt/mods/fuji_recipe_state.bin`, its `film_post_cfg[4]` replaces the SMNU bytes and
+ * cfg[2] is read as Fujifilm's five grain modes (0=Off, 1=Weak Small, 2=Weak Large,
+ * 3=Strong Small, 4=Strong Large) indexing `fuji_grain[4]`. Halation keeps the same enum, so
+ * the shipped record's cfg[0]=4 is the explicit `Halation = Off` default. An absent or invalid
+ * record falls back to the manual SMNU path above (fail closed).
  *
  * Log: /tmp_bt/mods/film_post.log
  */
@@ -21,6 +28,7 @@
 
 #include "fp_jpeg.h"
 #include "film_post_luts.h"
+#include "../include/fuji_recipe_state.h"
 
 #define FP_MAGIC         0x54504C46u /* "FLPT" */
 #define FP_TILE_DIM      256
@@ -979,11 +987,39 @@ static void process_still_info(uint8_t *still_info) {
     struct fp_bss_state *s = FP_BSS;
     if (!s->active || s->magic != FP_MAGIC) return;
 
-    uint8_t hal_idx   = s->cfg[0];
-    uint8_t hal_mix   = s->cfg[1];
-    uint8_t grain_idx = s->cfg[2];
-    uint8_t qual_idx  = s->cfg[3];
-    if (hal_idx >= 4u && grain_idx >= 4u) return;
+    /* M4 IPC consumer: a valid `/tmp_bt/mods/fuji_recipe_state.bin` means "Follow FilmSim" and
+     * its packed film_post_cfg replaces the manual SMNU cfg. Any absent/short/corrupt/unknown
+     * record fails closed: the SMNU bytes stay authoritative ("Manual"). `frs_follow` is logged
+     * only when a record is actually used, so the manual path's log stays unchanged. */
+    uint8_t cfg[4];
+    struct frs_state frs;
+    int follow = (frs_load(FRS_DEFAULT_PATH, &frs) == 0);
+    if (follow) {
+        for (int i = 0; i < 4; i++) cfg[i] = frs.film_post_cfg[i];
+    } else {
+        for (int i = 0; i < 4; i++) cfg[i] = s->cfg[i];
+    }
+
+    uint8_t hal_idx   = cfg[0];
+    uint8_t hal_mix   = cfg[1];
+    uint8_t grain_idx = cfg[2];
+    uint8_t qual_idx  = cfg[3];
+    int hal_on = (hal_idx < 4u);
+    int grain_on = follow ? (frs_grain_index(grain_idx) >= 0) : (grain_idx < 4u);
+    if (!hal_on && !grain_on) return;
+    if (follow) {
+        lbuf_t fl;
+        fl.n = 0;
+        lb_str(&fl, "frs_follow ");
+        lb_hex(&fl, frs.slot_idx, 8);
+        lb_str(&fl, " cfg=");
+        lb_hex(&fl, (uint32_t)hal_idx, 2);
+        lb_hex(&fl, (uint32_t)hal_mix, 2);
+        lb_hex(&fl, (uint32_t)grain_idx, 2);
+        lb_hex(&fl, (uint32_t)qual_idx, 2);
+        lb_ch(&fl, '\n');
+        lb_flush(&fl);
+    }
 
     int si_ok = (still_info && (((uintptr_t)still_info & 3u) == 0u) &&
                  fp_range_mapped((uintptr_t)still_info, 0xC4u));
@@ -1093,7 +1129,13 @@ static void process_still_info(uint8_t *still_info) {
         impact_u8 = (uint8_t)imp;
         if (impact_u8 == 0u) hp = NULL;
     }
-    const fp_grain_preset_t *gp = (grain_idx < 4u) ? &fp_rodata_blob.grain[grain_idx] : NULL;
+    const fp_grain_preset_t *gp;
+    if (follow) {
+        int gi = frs_grain_index(grain_idx);
+        gp = (gi >= 0) ? &fp_rodata_blob.fuji_grain[gi] : NULL;
+    } else {
+        gp = (grain_idx < 4u) ? &fp_rodata_blob.grain[grain_idx] : NULL;
+    }
     if (!hp && !gp) return;
 
     int ds = 0, dw = 0, dh = 0;

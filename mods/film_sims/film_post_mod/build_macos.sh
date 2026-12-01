@@ -134,7 +134,7 @@ python3 -m tools.research.pack_mod_v2 \
     --reloc-layout "$RELOC_LAYOUT" \
     --data-symbol fp_rodata_blob \
     --submenu-bss-off 4 --submenu-cfg fp_cfg \
-    --submenu-item "Halation:0:35mm (Default)|35mm No Remjet|16mm|8mm No Remjet|Off" \
+    --submenu-item "Halation:4:35mm|35mm No Remjet|16mm|8mm No Remjet|Off (Default)" \
     --submenu-item "Halation Mix:0:100%|75%|50%|125%" \
     --submenu-item "Film Grain:0:35mm ISO 250|35mm ISO 500|16mm ISO 250|8mm ISO 500|Off" \
     --submenu-item "JPEG Quality:0:High (92)|Very High (96)|Medium (85)|Diag: Probe Only|Diag: No Write" \

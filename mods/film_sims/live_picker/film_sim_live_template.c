@@ -21,6 +21,7 @@
  */
 #include <stdint.h>
 #include "film_sim_live_payload.h"
+#include "../include/fuji_recipe_state.h"
 
 /* This file carries two containers built from the same shared source:
  *   - the photo Live Picker (`film_sim_live_payload.h` + `bionz-preset`'s payload rewriter),
@@ -372,6 +373,39 @@ static int read_cc_tuning(volatile uint16_t *out) {
     return ok;
 }
 
+/* BM-7.2 host-side CC recompute check. The evidence (E0505:1551, dossier 06 BM-7.2) does not
+ * define an explicit ISP recompute strobe, so none is invented. Instead every preset application
+ * re-reads the CC_TUNING word it just wrote: `cc_verify_ok` means the write landed in the mapped
+ * ISP page, `cc_recompute_stale` means it did not (the live view would still show the old word).
+ * Whether the live-view pipeline consumes the tables per frame or only after an ISP-side
+ * recompute stays unverified until a QEMU `pmemsave` capture decides it (recorded boundary). */
+static void verify_cc_write(uint16_t want) {
+    uint16_t got = 0u;
+    if (!read_cc_tuning(&got)) {
+        log_line("cc_verify_fail", LP->cc_tuning_pa);
+        return;
+    }
+    if (got == want) {
+        log_line("cc_verify_ok", (uint32_t)want);
+    } else {
+        log_line("cc_recompute_stale", ((uint32_t)got << 16) | (uint32_t)want);
+    }
+}
+
+/* IPC producer (M4): publish the selected slot to /tmp_bt/mods/fuji_recipe_state.bin with the
+ * atomic write+rename contract in fuji_recipe_state.h. Failure is silent and fail-closed: the
+ * preset still applies in ISP RAM, and FilmPost keeps its manual SMNU configuration. The record's
+ * `film_post_cfg` is the shipped Fuji default (Halation Off, grain Off, quality High); per-recipe
+ * grain/halation values are the open FujiRecipeOverlay ->
+ * picker-payload item, so nothing is guessed here. */
+static void publish_state(uint32_t slot) {
+    uint8_t cfg[4];
+    frs_default_cfg(cfg);
+    if (frs_publish(FRS_DEFAULT_PATH, slot, cfg) == 0) {
+        log_line("frs_pub", slot);
+    }
+}
+
 static void write_refadr(int fd, int on, const volatile uint8_t *lut, uint16_t cc_off) {
     static const uint16_t cc_enable = 0x0000u;
     if (on && lut) {
@@ -400,7 +434,11 @@ static void apply_preset(uint32_t idx) {
      * first arm, not a fixed bypass. A state that never captured one keeps the legacy 0xFFFF
      * and `live_life` logged `cc_stock_unread` once. */
     uint16_t cc_off = s->cc_stock_valid ? s->cc_stock : 0xffffu;
+    uint16_t cc_want = cc_off;
     update_status(LIVE_STATE, idx);
+    /* M4: the selection is published even if a later /dev/mem write fails, because the recipe
+     * choice itself is valid and FilmPost must follow it (fail-closed writes only drop tables). */
+    publish_state(idx);
     int fd = (int)sc3(5, (long)"/dev/mem", 0x101002, 0);
     if (fd < 0) return;
     if (idx == 0u) {
@@ -418,18 +456,21 @@ static void apply_preset(uint32_t idx) {
         write_table(fd, LP->color_a1_pa, 9, 2, LP->a1[p]);
         write_table(fd, LP->color_b2_pa, 9, 2, LP->b2[p]);
         int8_t li = LP->lut_idx[idx];
-        write_refadr(fd, li >= 0, li >= 0 ? LP->refadr[li] : 0, cc_off);
+        int refadr_on = (li >= 0) ? 1 : 0;
+        write_refadr(fd, refadr_on, refadr_on ? LP->refadr[li] : 0, cc_off);
+        cc_want = refadr_on ? 0u : cc_off;
     }
     sc3(6, fd, 0, 0);
+    verify_cc_write(cc_want);
 }
 
 /* ---------------- Compact 5x7 uppercase/symbol font & OSD banner ---------------- */
 
-/* 26 letters, 10 digits, then space, &, (, ), /, :, <, > (44 rows). One named object so the packer
- * can exclude it from the RLC1 relocation scan: the glyph bytes are data, and a run of them can
- * otherwise look like a library address (four of them did before this was named). */
+/* 26 letters, 10 digits, then space, &, (, ), /, :, <, >, +, -, . (47 rows). One named object so
+ * the packer can exclude it from the RLC1 relocation scan: the glyph bytes are data, and a run of
+ * them can otherwise look like a library address (four of them did before this was named). */
 __attribute__((section(".rodata.live_font"), used, aligned(4)))
-static const uint8_t live_font[44][5] = {
+static const uint8_t live_font[47][5] = {
     /* A-Z */
     {0x7e,0x11,0x11,0x11,0x7e}, {0x7f,0x49,0x49,0x49,0x36},
     {0x3e,0x41,0x41,0x41,0x22}, {0x7f,0x41,0x41,0x22,0x1c},
@@ -450,25 +491,38 @@ static const uint8_t live_font[44][5] = {
     {0x18,0x14,0x12,0x7f,0x10}, {0x27,0x45,0x45,0x45,0x39},
     {0x3c,0x4a,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03},
     {0x36,0x49,0x49,0x49,0x36}, {0x06,0x49,0x49,0x29,0x1e},
-    /* space, &, (, ), /, :, <, > */
+    /* space, &, (, ), /, :, <, >, +, -, . */
     {0x00,0x00,0x00,0x00,0x00}, {0x36,0x49,0x55,0x22,0x50},
     {0x00,0x1c,0x22,0x41,0x00}, {0x00,0x41,0x22,0x1c,0x00},
     {0x20,0x10,0x08,0x04,0x02}, {0x00,0x36,0x36,0x00,0x00},
     {0x08,0x14,0x22,0x41,0x00}, {0x41,0x22,0x14,0x08,0x00},
+    /* '+' is a 5-wide bar at row 3 crossed by a 5-tall bar at column 2; '-' is row 3 only;
+     * '.' is the bottom-centre pixel at (column 2, row 6). */
+    {0x08,0x08,0x3e,0x08,0x08}, {0x08,0x08,0x08,0x08,0x08},
+    {0x00,0x00,0x40,0x00,0x00},
+};
+
+/* ASCII -> font row for the punctuation glyphs, with 0 meaning "not punctuation". A data table
+ * instead of a switch: clang otherwise turns the if-chain into a pointer switch table whose
+ * R_ARM_ABS32 entries the SMOD v2 reloc checker rejects (the font bytes are data, not code). */
+__attribute__((section(".rodata.live_font_index"), used, aligned(4)))
+static const uint8_t glyph_punct[128] = {
+    ['&'] = 37, ['('] = 38, [')'] = 39, ['/'] = 40, [':'] = 41,
+    ['<'] = 42, ['>'] = 43, ['+'] = 44, ['-'] = 45, ['.'] = 46,
 };
 
 static const uint8_t *glyph5x7(char c) {
+    uint32_t idx = 36u; /* space */
     if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-    if (c >= 'A' && c <= 'Z') return live_font[c - 'A'];
-    if (c >= '0' && c <= '9') return live_font[26 + (c - '0')];
-    if (c == '&') return live_font[37];
-    if (c == '(') return live_font[38];
-    if (c == ')') return live_font[39];
-    if (c == '/') return live_font[40];
-    if (c == ':') return live_font[41];
-    if (c == '<') return live_font[42];
-    if (c == '>') return live_font[43];
-    return live_font[36];
+    if (c >= 'A' && c <= 'Z') {
+        idx = (uint32_t)(c - 'A');
+    } else if (c >= '0' && c <= '9') {
+        idx = 26u + (uint32_t)(c - '0');
+    } else {
+        uint32_t u = (uint8_t)c;
+        if (u < 128u && glyph_punct[u] != 0u) idx = glyph_punct[u];
+    }
+    return live_font[idx];
 }
 
 static void draw_char_2x(volatile uint16_t *fb, uint32_t x, uint32_t y, char c, uint16_t col) {
