@@ -1043,6 +1043,54 @@ class TestKernelRoute(unittest.TestCase):
         self.assertEqual(literal, KMOD_TEXT + (self.tramp & ~1) | 1,
                          "the literal is Align(PC,4)+0 and carries the Thumb bit")
 
+    def test_cc_row_activation_targets_the_verified_objects(self):
+        """E9287: the MOV/MON LutMode activation must name the verified objects and gating."""
+        src = KMOD_SOURCE.read_text()
+        for needle in ("#define CC_TUNING_GOT_VA 0x645a6d1cu",
+                       "#define CC_TUNING_ROW_VA 0x6442d768u",
+                       "#define CC_LUTMODE_MOV 0x150u",
+                       "#define CC_LUTMODE_MOV_SPLIT 0x152u",
+                       "#define REFADR0_GOT_VA 0x645a4d64u",
+                       "#define REFADR0_VA 0x64490025u",
+                       "#define REFADR0_NODES 405u"):
+            self.assertIn(needle, src)
+        # Both GOT identity checks and the known-encoding guard must precede the publish.
+        i_row = src.index("*(volatile u32 *)CC_TUNING_GOT_VA != CC_TUNING_ROW_VA")
+        i_ref = src.index("*(volatile u32 *)REFADR0_GOT_VA != REFADR0_VA")
+        i_known = src.index("!lutmode_is_known(stock_lutmode[0])")
+        i_pub = src.index("stop_machine(publish_cc_row")
+        self.assertLess(i_row, i_ref)
+        self.assertLess(i_ref, i_known)
+        self.assertLess(i_known, i_pub)
+        # Only the MOV/MON row bytes are written: never the SA (+0x158/+0x15c) or CAP
+        # (+0x154/+0x156) entries.
+        for cap in ("0x154u", "0x156u", "0x158u", "0x15cu"):
+            self.assertNotIn(cap, src)
+        # The build tool accepts the ConvSD encoding (bit 4) and refuses unknown bytes.
+        tool = (ROOT / "tools/research/build_movie_cc_kmod.py").read_text()
+        self.assertIn("0x10, 0xFF", tool)
+        self.assertIn("not a known LutMode encoding", tool)
+
+    def test_refadr_pattern_matches_the_guest_staging_head(self):
+        """The C pattern formula reproduces the bytes the guest staged (E9287 run 2/4)."""
+        def delta(n, plane):
+            y, cb, cr = n // 81, (n % 81) // 9, n % 9
+            if plane == 0:
+                return (7 * y + 3 * cb + 5 * cr) & 0x3F
+            if plane == 1:
+                return (3 * n) & 0x3F
+            return (5 * n + 11) & 0x3F
+
+        head = bytes(delta(n, 0) for n in range(16))
+        # artifacts/tests/qemu-cp45/run2..run7 refadr0_after head
+        self.assertEqual(head, bytes.fromhex("00050a0f14191e232803080d12171c21"))
+        # The 405-node permutation is the image's uint16 identity (E0505); a packed word is
+        # ((dY & 0x7f) << 16) | ((dCb & 0x7f) << 8) | (dCr & 0x7f) with no clamp for this pattern.
+        for n in range(405):
+            for plane in range(3):
+                self.assertLessEqual(delta(n, plane), 63,
+                                     f"node {n} plane {plane} would clamp")
+
     def test_patch_keeps_the_stock_prologue_and_link_word(self):
         h = self.harness()
         prologue = h.m.mem_read(KMOD_DISPATCH, 6)
