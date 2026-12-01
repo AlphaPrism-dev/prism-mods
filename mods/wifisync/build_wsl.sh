@@ -1,8 +1,9 @@
 #!/bin/bash
 # Build WiFiSync.mod (SMOD v2): one package for every camera profile in
-# mods/wifisync/camera_profiles/ (ILCE-6400 2.00 builds 8.2.5.7 and 8.2.6.0,
-# ILCE-6400A 1.01, ILCE-6100 and ILCE-7RM3A 8.2.6.0); the mod picks the profile
-# at ON from the body (/version.txt) and the running libraries.
+# mods/wifisync/camera_profiles/ (nine today: ILCE-6400 2.00 builds 8.2.5.7 and
+# 8.2.6.0, ILCE-6400A 1.01, ILCE-6100, ILCE-6600 1.10 and ILCE-7RM3A 8.2.6.0,
+# ILCE-7M3 4.04, and on offline proof only ILCE-7C 2.00 and ZV-E10 2.02); the mod
+# picks the profile at ON from the body (/version.txt) and the running libraries.
 # Usage: build_wsl.sh OUTPUT_DIR [--target multi]
 # The former per-body targets (ilce_6400, ilce_6400_8257) and ilce_6400a are
 # accepted as names of the same package, so older commands keep working.
