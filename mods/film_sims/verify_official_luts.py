@@ -252,6 +252,40 @@ _MEMBER_SKIP_REASONS = {
     "no-709-marker": "filename carries no BT.709 marker",
 }
 
+# Decision D-015.  The official packs name their simulation looks without a
+# BT.709 marker (``FLog2_to_ETERNA_33grid_V.1.00.cube``), so a ladder that only
+# accepts ``709`` skips exactly the members the preset cross-check needs.
+#
+# These tokens are ENUMERATED from the retained inventory of the five packs the
+# user downloaded, not guessed from the decision text: every ``no-709-marker``
+# member of ``artifacts/tests/fuji-cp2/inventory.txt`` reduces to one of the ten
+# names below once separators and case are folded away --
+#
+#   ACROS         inventory.txt:14,28,49,63    REALA-ACE   inventory.txt:23,37,58,72
+#   ASTIA         inventory.txt:15,29,50,64    Velvia      inventory.txt:24,38,59,73
+#   CLASSIC-CHROME  inventory.txt:16,30,51,65  ETERNA-BB   inventory.txt:18,32,53,67
+#   CLASSIC-Neg.  inventory.txt:17,31,52,66    ETERNA      inventory.txt:19,33,54,68
+#   PRO-Neg.Std   inventory.txt:21,35,56,70    PROVIA      inventory.txt:22,36,57,71
+#
+# ``NOSTALGIC-NEG``, ``MONOCHROME`` and ``SEPIA`` are named in D-015's example
+# list but no pack ships such a cube (``body_coverage.md``), so they are
+# deliberately absent: the enumeration follows the receipt, not the example.
+# Order is by descending normalized length so the most specific token names the
+# match (``eterna-bb`` before ``eterna``); a test asserts both the tuple and
+# that order.
+SIMULATION_TOKENS = (
+    "classic-chrome",
+    "classic-neg",
+    "eterna-bb",
+    "reala-ace",
+    "eterna",
+    "pro-neg",
+    "provia",
+    "velvia",
+    "acros",
+    "astia",
+)
+
 
 # ---------------------------------------------------------------------------
 # Selection rules
@@ -268,6 +302,27 @@ class Selection:
     def as_dict(self) -> dict[str, Any]:
         return {"decision": "keep" if self.keep else "skip",
                 "reason": self.reason, "detail": self.detail}
+
+
+def grid_marker(name: str) -> str | None:
+    """The ``33grid``/``65grid`` marker in ``name``'s basename (65grid wins)."""
+    lower = PurePosixPath(str(name).replace("\\", "/")).name.lower()
+    return "65grid" if "65grid" in lower else ("33grid" if "33grid" in lower else None)
+
+
+def simulation_token(name: str) -> str | None:
+    """The Fujifilm simulation token in ``name``'s basename, or ``None``.
+
+    Case and separators (``-``, ``_``, space, ``.``) are folded away before the
+    substring test, so ``CLASSIC-Neg.``, ``CLASSIC_NEG`` and ``ClassicNeg`` all
+    match the same token.  Only the basename is inspected, so a pack's directory
+    name never decides a look.
+    """
+    key = normalize_name(PurePosixPath(str(name).replace("\\", "/")).name)
+    for token in SIMULATION_TOKENS:
+        if normalize_name(token) in key:
+            return token
+    return None
 
 
 def select_member(name: str) -> Selection:
@@ -292,10 +347,15 @@ def select_member(name: str) -> Selection:
     for token in ("17grid", "hlg", "wdr"):
         if token in lower:
             return Selection(False, token, _MEMBER_SKIP_REASONS[token])
-    grid = "65grid" if "65grid" in lower else ("33grid" if "33grid" in lower else None)
+    grid = grid_marker(posix.name)
     if grid is None:
         return Selection(False, "no-grid-marker", _MEMBER_SKIP_REASONS["no-grid-marker"])
     if "709" not in lower:
+        token = simulation_token(posix.name)
+        if token is not None:
+            return Selection(
+                True, "simulation-look",
+                f"{grid} cube for the Fujifilm simulation look {token!r}")
         return Selection(False, "no-709-marker", _MEMBER_SKIP_REASONS["no-709-marker"])
     return Selection(True, f"{grid}-bt709", f"{grid} BT.709 cube")
 
@@ -311,6 +371,9 @@ SELECTION_RULES = (
     "WDR members are skipped (not a BT.709 display transform)",
     "members whose basename carries no 33grid/65grid marker are skipped",
     "members whose basename carries no BT.709 marker are skipped",
+    "after the BT.709 skip, a basename carrying a known Fujifilm simulation "
+    "token (SIMULATION_TOKENS) is kept with reason simulation-look: the packs "
+    "name simulation looks without a BT.709 marker",
     "a basename with 65grid wins over 33grid; 33grid/65grid BT.709 members are kept",
 )
 
@@ -1077,7 +1140,10 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
             member_rows.append(row)
             if candidate.selection.keep:
                 cubes.append(load_and_classify(source.path))
-                cubes[-1].source = {"kind": "cube", "path": _rel(source.path)}
+                cubes[-1].source = {
+                    "kind": "cube", "path": _rel(source.path),
+                    "selection_reason": candidate.selection.reason,
+                    "grid": grid_marker(candidate.name)}
             else:
                 rejects.append({"file": row["file"], "reason": row["reason"]})
             continue
@@ -1122,7 +1188,10 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
                     archive_rows.append(row)
                     task = load_and_classify(written)
                     task.source = {"kind": "zip", "zip": row["zip"],
-                                   "member": candidate.name, "sha256": row["sha256"]}
+                                   "zip_sha256": zip_sha,
+                                   "member": candidate.name, "sha256": row["sha256"],
+                                   "selection_reason": candidate.selection.reason,
+                                   "grid": grid_marker(candidate.name)}
                     cubes.append(task)
         except (OSError, zipfile.BadZipFile) as exc:
             archive_rows.append({"kind": "zip", "zip": _drop_rel(source.path, drop),
@@ -1131,6 +1200,17 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
             rejects.append({"zip": _drop_rel(source.path, drop),
                             "reason": "unreadable-zip"})
         member_rows.extend(archive_rows)
+
+    # How many members each rule kept and skipped: the D-015 report records the
+    # per-rule counts, so a reader can see that the 709 rule and the new
+    # simulation-look rule each kept what they claim (no silent overlap).
+    selection_counts: dict[str, dict[str, int]] = {"keep": {}, "skip": {}}
+    for row in member_rows:
+        decision = row.get("decision")
+        if decision in selection_counts:
+            reason = row.get("reason") or "unknown"
+            selection_counts[decision][reason] = (
+                selection_counts[decision].get(reason, 0) + 1)
 
     entries: list[dict[str, Any]] = []
     for task in cubes:
@@ -1175,6 +1255,51 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
                                 "reason": "classification failed"}
         entries.append(entry)
 
+    # Preset-mapping matrix (report only, D-015 / FUJI-CP-2): each
+    # simulation-look cube against the shipped Fujifilm presets and the
+    # RECIPES_3D keys, using the existing normalized-substring matcher.  No
+    # cross-domain delta E is computed: the bridged-input vs display-domain
+    # equivalence question is FUJI-CP-3 and stays open.
+    matrix_rows: list[dict[str, Any]] = []
+    matched_presets: set[str] = set()
+    matched_recipes: set[str] = set()
+    for entry in entries:
+        source = entry.get("source") or {}
+        if source.get("selection_reason") != "simulation-look":
+            continue
+        mapping = entry["preset_mapping"]
+        matched_presets.update(mapping["presets"])
+        matched_recipes.update(mapping["recipes_3d"])
+        matrix_rows.append({
+            "file": entry["file"],
+            "member": source.get("member"),
+            "zip": source.get("zip"),
+            "zip_sha256": source.get("zip_sha256"),
+            "cube_sha256": source.get("sha256"),
+            "space": (entry.get("classify") or {}).get("space"),
+            "grid": source.get("grid"),
+            "normalized": mapping["normalized"],
+            "presets": mapping["presets"],
+            "recipes_3d": mapping["recipes_3d"],
+            "matched": mapping["matched"],
+        })
+    preset_mapping_matrix = {
+        "status": "report only",
+        "reason": "normalized name-substring candidates only: the input-domain "
+                  "equivalence of a photographic preset/recipe and an official "
+                  "log LUT is unproven, so no cross-domain delta E is computed "
+                  "(FUJI-CP-3)",
+        "simulation_luts": matrix_rows,
+        "luts_without_any_match": [row["file"] for row in matrix_rows
+                                   if not row["matched"]],
+        "luts_without_shipped_preset": [row["file"] for row in matrix_rows
+                                        if not row["presets"]],
+        "shipped_presets_without_official_lut": [preset for preset in FUJI_PRESETS
+                                                 if preset not in matched_presets],
+        "recipes_3d_without_official_lut": [recipe for recipe in list_recipes_3d()
+                                            if recipe not in matched_recipes],
+    }
+
     stage_errors: list[dict[str, Any]] = []
     for entry in entries:
         for stage_name in ("classify", "bridge", "fit", "metrics"):
@@ -1205,12 +1330,15 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
             "sources": len(sources),
             "kept_cubes": len(cubes),
             "members": member_rows,
+            "selection_counts": selection_counts,
+            "simulation_tokens": list(SIMULATION_TOKENS),
             "skipped": rejects,
         },
         "selection_rules": list(SELECTION_RULES),
         "stock_tables": stock.as_dict(),
         "cubes": entries,
         "errors_summary": errors_summary,
+        "preset_mapping_matrix": preset_mapping_matrix,
         "preset_comparison": {
             "status": "not computed in this checkpoint",
             "reason": "input-domain equivalence of a photographic recipe/preset and "
@@ -1220,6 +1348,9 @@ def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target
         "boundaries": [
             "selection is filename based: the archive cannot tell a 33-grid BT.709 "
             "build from a 17-grid one",
+            "simulation-look members are kept on the basename token alone (D-015): "
+            "the packs print their BT.709 output convention in the overview PDF, "
+            "which this harness does not read",
             "classification uses only the #FUJIFILM/#Gamma:/#Gamut: header; a cube "
             "without that evidence is an error, never a guess",
             "stock tables are read only after this module verifies the image SHA-256 "
@@ -1264,6 +1395,12 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(f"- Drop folder: `{report['inputs']['drop_folder']}` "
                  f"({report['inputs']['sources']} source(s), "
                  f"{report['inputs']['kept_cubes']} cube(s) selected)")
+    counts = report["inputs"].get("selection_counts") or {}
+    for decision, label in (("keep", "Kept by rule"), ("skip", "Skipped by rule")):
+        row = counts.get(decision) or {}
+        if row:
+            lines.append(f"- {label}: " + ", ".join(
+                f"`{reason}` {count}" for reason, count in sorted(row.items())))
     stock = report["stock_tables"]
     lines.append(f"- Stock tables: `{stock['status']}` (`{stock['checked_path']}`)"
                  + (f" - {stock['reason']}" if stock.get("reason") else ""))
@@ -1306,6 +1443,23 @@ def render_markdown(report: dict[str, Any]) -> str:
     if not report["cubes"]:
         lines.append("| (no cube passed selection) | - | - | - | - | - | - |")
     lines.append("")
+    lines.append("## Per-file provenance")
+    lines.append("")
+    lines.append("| cube | source ZIP | ZIP sha256 | member | cube sha256 | space | rule | grid |")
+    lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+    for entry in report["cubes"]:
+        source = entry.get("source") or {}
+        classify = entry.get("classify") or {}
+        lines.append(f"| `{entry['file']}` | `{source.get('zip') or '-'}` | "
+                     f"`{source.get('zip_sha256') or '-'}` | "
+                     f"`{source.get('member') or source.get('path') or '-'}` | "
+                     f"`{source.get('sha256') or '-'}` | "
+                     f"{classify.get('space') or '-'} | "
+                     f"{source.get('selection_reason') or '-'} | "
+                     f"{(source.get('grid') or '-').replace('grid', '')} |")
+    if not report["cubes"]:
+        lines.append("| - | - | - | - | - | - | - | - |")
+    lines.append("")
     lines.append("## Skipped members")
     lines.append("")
     if report["inputs"]["skipped"]:
@@ -1319,6 +1473,34 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("")
     lines.append("## Preset name candidates (report only)")
     lines.append("")
+    matrix = report.get("preset_mapping_matrix") or {}
+    rows = matrix.get("simulation_luts") or []
+    if rows:
+        lines.append(f"Simulation-look mapping ({matrix.get('status')}): "
+                     f"{matrix.get('reason')}")
+        lines.append("")
+        lines.append("| simulation LUT | space | grid | shipped preset | RECIPES_3D |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- |")
+        for row in rows:
+            lines.append(f"| `{row['file']}` | {row['space'] or '-'} | "
+                         f"{(row['grid'] or '-').replace('grid', '')} | "
+                         f"{', '.join(row['presets']) or '(none)'} | "
+                         f"{', '.join(row['recipes_3d']) or '(none)'} |")
+        lines.append("")
+        for label, key in (
+                ("Simulation LUTs with no name match at all",
+                 "luts_without_any_match"),
+                ("Simulation LUTs with no shipped preset",
+                 "luts_without_shipped_preset"),
+                ("Shipped Fujifilm presets with no official LUT",
+                 "shipped_presets_without_official_lut"),
+                ("RECIPES_3D keys with no official LUT",
+                 "recipes_3d_without_official_lut")):
+            values = matrix.get(key) or []
+            lines.append(f"- {label}: "
+                         + (", ".join(f"`{value}`" for value in values) if values
+                            else "none"))
+        lines.append("")
     for entry in report["cubes"]:
         mapping = entry["preset_mapping"]
         lines.append(f"- `{entry['file']}`: presets {mapping['presets'] or '[]'}, "
