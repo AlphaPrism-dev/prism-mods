@@ -198,6 +198,40 @@ def confine_write(path: Path, label: str) -> Path:
     return target
 
 
+def mkdir_confined(path: Path, label: str) -> Path:
+    """Create ``path`` and its parents, but only below :data:`WRITE_ROOT`.
+
+    The directory is created on the *resolved* path :func:`confine_write`
+    returns, so nothing is created before the confinement check passes and the
+    caller writes into exactly the location that was checked.  The resolved path
+    is returned.
+    """
+    target = confine_write(path, label)
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def write_text_confined(path: Path, text: str, label: str, *,
+                        encoding: str = "utf-8") -> Path:
+    """Write ``text`` to ``path`` only when confinement allows it.
+
+    A path that *is* a symlink is refused outright, even when the link resolves
+    inside :data:`WRITE_ROOT`: the harness never writes through a link, because
+    resolving first and writing second gives a retargetable file a window in
+    which the checked target and the written target differ.  Otherwise
+    :func:`confine_write` decides and its resolved target is the one written.
+    """
+    candidate = Path(path)
+    if candidate.is_symlink():
+        raise WriteConfinementError(
+            f"{label} {candidate} is a symlink: the harness never writes through "
+            "a link, even one that resolves inside the write root; remove it and "
+            "re-run")
+    target = confine_write(candidate, label)
+    target.write_text(text, encoding=encoding)
+    return target
+
+
 def gate_preset_source() -> str:
     """Which preset ``lut_bridge`` lints: the Rust module when it is importable."""
     try:
@@ -778,6 +812,18 @@ def run_bridge(task: CubeWork, target: str = BRIDGE_TARGET, ev: float = BRIDGE_E
             "report": bridged.report}
 
 
+def _clear_fit(task: CubeWork, reason: str) -> None:
+    """Drop any fitted preset and withhold metrics; every failure path calls it.
+
+    A single helper keeps the invariant checkable: a failed ``fit+lint`` stage
+    can never leave a preset for :func:`measure` to score, and it always records
+    why metrics are withheld.
+    """
+    task.preset = None
+    task.metrics_allowed = False
+    task.metrics_reason = reason
+
+
 def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
             target: str = BRIDGE_TARGET, ev: float = BRIDGE_EV,
             allow_live_matrices: bool = False) -> dict[str, Any]:
@@ -788,11 +834,13 @@ def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
     S-Log3 domain as :func:`run_bridge`.  Passing the already bridged cube
     would detect its space a second time and is refused by design.
 
-    ``task.preset`` is cleared on **every** failure path, so :func:`measure` can
-    never report delta E for a look the gate refused or the conversion never
-    produced.  A failed fit always leaves ``metrics_allowed`` false.
+    ``task.preset`` is cleared on **every** failure path through
+    :func:`_clear_fit`, so :func:`measure` can never report delta E for a look
+    the gate refused or the conversion never produced.  A failed fit always
+    leaves ``metrics_allowed`` false, with ``metrics_reason`` recording why.
     """
     if not stock.available:
+        _clear_fit(task, f"fit+lint status unavailable: {stock.reason}")
         return {"status": "unavailable", "stage": "fit+lint",
                 "checked_path": str(stock.path), "target": stock.target,
                 "reason": stock.reason, "candidates": stock.candidates,
@@ -802,6 +850,9 @@ def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
     matrix = matrix_provenance(stock.stock, stock.target)
     if matrix["active"]:
         if not allow_live_matrices:
+            _clear_fit(task, "fit+lint status unavailable: the stock A0/A1/B2 "
+                             f"matrices came from the live JSON override "
+                             f"{matrix['live_json_path']}")
             return {"status": "unavailable", "stage": "fit+lint",
                     "target": stock.target, "matrix_source": matrix,
                     "reason": "stock A0/A1/B2 matrices were replaced by the live "
@@ -813,14 +864,16 @@ def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
         task.preset, decomp = decompose(task.bridged, a6400_profile, source=None,
                                         edge_compression=0.0, interpolation="trilinear")
     except INPUT_ERRORS as exc:
-        task.preset = None
+        _clear_fit(task, f"fit+lint status unavailable: decompose: "
+                         f"{type(exc).__name__}: {exc}")
         return {"status": "unavailable", "stage": "fit+lint", "target": stock.target,
                 "matrix_source": matrix, "internal": False,
                 "reason": f"decompose could not convert this cube: "
                           f"{type(exc).__name__}: {exc}",
                 "error": f"{type(exc).__name__}: {exc}"}
     except Exception as exc:  # noqa: BLE001 - recorded as an internal error
-        task.preset = None
+        _clear_fit(task, f"fit+lint status error: decompose: "
+                         f"{type(exc).__name__}: {exc}")
         return {**_error("fit+lint", exc), "target": stock.target,
                 "matrix_source": matrix}
     gate_source = gate_preset_source()
@@ -855,23 +908,17 @@ def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
         stage.update({"status": "lint-fail", "error": str(exc), "report": gate})
         task.fit_report = gate
         # The gate refused these tables, so there is no fitted look to measure.
-        task.preset = None
-        task.metrics_allowed = False
-        task.metrics_reason = "the M2 gate refused this look; nothing to measure"
+        _clear_fit(task, "the M2 gate refused this look; nothing to measure")
         return stage
     except INPUT_ERRORS as exc:
-        task.preset = None
-        task.metrics_allowed = False
-        task.metrics_reason = f"fit+lint status unavailable: {type(exc).__name__}: {exc}"
+        _clear_fit(task, f"fit+lint status unavailable: {type(exc).__name__}: {exc}")
         return {"status": "unavailable", "stage": "fit+lint", "target": stock.target,
                 "matrix_source": matrix, "internal": False,
                 "reason": f"convert_fuji_look could not convert this cube: "
                           f"{type(exc).__name__}: {exc}",
                 "error": f"{type(exc).__name__}: {exc}"}
     except Exception as exc:  # noqa: BLE001 - recorded as an internal error
-        task.preset = None
-        task.metrics_allowed = False
-        task.metrics_reason = f"fit+lint status error: {type(exc).__name__}: {exc}"
+        _clear_fit(task, f"fit+lint status error: {type(exc).__name__}: {exc}")
         return {**_error("fit+lint", exc), "target": stock.target,
                 "matrix_source": matrix}
     task.fit_report = fitted.report
@@ -1300,12 +1347,20 @@ def write_reports(report: dict[str, Any], *, out_dir: Path = REPORT_DIR,
     out_dir = Path(out_dir)
     json_target = Path(json_path) if json_path else out_dir / f"report-{stamp}.json"
     md_target = Path(markdown_path) if markdown_path else out_dir / f"summary-{stamp}.md"
-    for path in (json_target, md_target):
-        confine_write(path, "report path")
-    for path in (json_target, md_target):
-        path.parent.mkdir(parents=True, exist_ok=True)
-    json_target.write_text(json.dumps(report, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-    md_target.write_text(render_markdown(report), encoding="utf-8")
+    # Resolve and refuse both targets before the first write, so a refused
+    # Markdown path can never leave a JSON report behind (``_refuse_write``
+    # promises nothing was written).  The writes still use the *unresolved*
+    # paths: ``write_text_confined`` must see a link that ``resolve()`` would
+    # have hidden, and it re-resolves the path it actually writes.
+    candidates = (json_target, md_target)
+    resolved = [confine_write(path, "report path") for path in candidates]
+    for path in resolved:
+        mkdir_confined(path.parent, "report path")
+    json_target = write_text_confined(
+        candidates[0], json.dumps(report, indent=2, sort_keys=False) + "\n",
+        "report path")
+    md_target = write_text_confined(candidates[1], render_markdown(report),
+                                    "report path")
     return json_target, md_target
 
 
@@ -1366,13 +1421,15 @@ def init_drop(drop: Path = DROP_DIR) -> Path:
     """Create the drop folder with its README; keep an existing README.
 
     Refused (``WriteConfinementError``) when ``drop`` resolves outside
-    :data:`WRITE_ROOT`, before anything is created.
+    :data:`WRITE_ROOT`, before anything is created, and when the README path is
+    itself a symlink: the harness never writes through a link, even an in-root
+    one, so a dangling or redirected ``README.md`` is refused rather than
+    followed.
     """
-    drop = confine_write(drop, "drop folder")
-    drop.mkdir(parents=True, exist_ok=True)
+    drop = mkdir_confined(drop, "drop folder")
     readme = drop / DROP_README
     if not readme.is_file():
-        readme.write_text(DROP_README_TEXT, encoding="utf-8")
+        write_text_confined(readme, DROP_README_TEXT, "drop README")
     return readme
 
 
