@@ -1982,7 +1982,8 @@ static int serve_preview(ws_server *s, ws_conn *c, uint32_t seq) {
  * keeping the `limit` smallest names above `after` (a heap: a listing comes
  * in the card's directory order). Nothing is kept between requests: a page
  * costs one walk of each folder it reads. The listing work of a request
- * stops at WS_CAT_BUDGET_MS; a walk cut part way is never used in part. */
+ * stops at WS_CAT_BUDGET_MS, at OFF and when the client leaves; a walk cut
+ * part way (also by a file-system error) is never used in part. */
 
 static int cat_char_ok(char ch) {
     return (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
@@ -2108,6 +2109,8 @@ static void heap_up(cat_ent *h, uint32_t i) {
 
 typedef struct cat_walk {
     ws_server  *s;
+    ws_conn    *c;                   /* the client of the page: a walk stops if it leaves */
+    uint32_t    stopped;             /* a walk stopped because must_stop() said so */
     cat_ent    *heap;
     uint32_t    n, cap;
     uint32_t    more;                /* an entry was left out: the page is full */
@@ -2119,52 +2122,63 @@ typedef struct cat_walk {
     uint32_t    floor_strict;
 } cat_walk;
 
+/* Every WS_CAT_GONE_EVERY entries a walk asks whether the client left (or
+ * OFF came): a poll that does not wait, so a long walk for a phone that
+ * hung up stops within that many entries. 1: stop the walk. */
+static int cat_walk_stop(cat_walk *w) {
+    if ((w->seen & (WS_CAT_GONE_EVERY - 1u)) == 0u && must_stop(w->s, w->c)) w->stopped = 1;
+    return w->stopped ? 1 : 0;
+}
+
 /* A walk of A:/DCIM: the DCF folders at or after the floor, in order. */
-static void cat_each_folder(void *arg, const ws_cat_item *it) {
+static int cat_each_folder(void *arg, const ws_cat_item *it) {
     cat_walk *w = (cat_walk *)arg;
     char f[WS_FOLDER_LEN + 1u];
     uint32_t i, pos;
     int cmp;
     w->seen++;
-    if (!it || !it->name) return;
+    if (cat_walk_stop(w)) return 1;
+    if (!it || !it->name) return 0;
     for (i = 0; i < WS_FOLDER_LEN; i++) {
-        if (!it->name[i]) return;
+        if (!it->name[i]) return 0;
         f[i] = cat_upper(it->name[i]);
     }
     f[i] = 0;
-    if (it->name[i] || !ws_cat_folder_ok(f)) return;
-    if (it->has_meta && !(it->attr & 0x10u)) return;           /* a file, not a folder */
+    if (it->name[i] || !ws_cat_folder_ok(f)) return 0;
+    if (it->has_meta && !(it->attr & 0x10u)) return 0;         /* a file, not a folder */
     if (w->folder_floor) {
         cmp = ws_memcmp(f, w->folder_floor, WS_FOLDER_LEN);
-        if (cmp < 0 || (cmp == 0 && w->floor_strict)) return;
+        if (cmp < 0 || (cmp == 0 && w->floor_strict)) return 0;
     }
     pos = w->nfolders;
     while (pos && ws_memcmp(w->folders + (pos - 1u) * WS_FOLDER_LEN, f, WS_FOLDER_LEN) > 0) pos--;
-    if (pos && !ws_memcmp(w->folders + (pos - 1u) * WS_FOLDER_LEN, f, WS_FOLDER_LEN)) return;
-    if (pos >= w->folders_cap) { w->more = 1; return; }
+    if (pos && !ws_memcmp(w->folders + (pos - 1u) * WS_FOLDER_LEN, f, WS_FOLDER_LEN)) return 0;
+    if (pos >= w->folders_cap) { w->more = 1; return 0; }
     if (w->nfolders < w->folders_cap) w->nfolders++;
     else w->more = 1;                                          /* the last one falls off */
     for (i = w->nfolders - 1u; i > pos; i--)
         ws_memcpy(w->folders + i * WS_FOLDER_LEN, w->folders + (i - 1u) * WS_FOLDER_LEN, WS_FOLDER_LEN);
     ws_memcpy(w->folders + pos * WS_FOLDER_LEN, f, WS_FOLDER_LEN);
+    return 0;
 }
 
 /* A walk of one folder: its DCF photos above the floor, the smallest `cap` kept. */
-static void cat_each_file(void *arg, const ws_cat_item *it) {
+static int cat_each_file(void *arg, const ws_cat_item *it) {
     cat_walk *w = (cat_walk *)arg;
     cat_ent e;
     uint32_t i;
     w->seen++;
-    if (!it || !it->name || it->size_hi) return;
-    if (it->has_meta && (it->attr & 0x18u)) return;            /* a folder or the volume label */
+    if (cat_walk_stop(w)) return 1;
+    if (!it || !it->name || it->size_hi) return 0;
+    if (it->has_meta && (it->attr & 0x18u)) return 0;          /* a folder or the volume label */
     for (i = 0; i < 12u; i++) {
-        if (!it->name[i]) return;
+        if (!it->name[i]) return 0;
         e.name[i] = cat_upper(it->name[i]);
     }
     e.name[12] = 0;
-    if (it->name[12] || !ws_cat_name_ok(e.name)) return;
-    if (it->size_lo < ws_min_size_for(w->s, cat_ext(e.name))) return;   /* still being written */
-    if (w->floor && ws_memcmp(e.name, w->floor, 12u) <= 0) return;
+    if (it->name[12] || !ws_cat_name_ok(e.name)) return 0;
+    if (it->size_lo < ws_min_size_for(w->s, cat_ext(e.name))) return 0;   /* still being written */
+    if (w->floor && ws_memcmp(e.name, w->floor, 12u) <= 0) return 0;
     e.attr = it->has_meta ? it->attr : (uint8_t)WS_CAT_ATTR_UNKNOWN;
     e.date = it->has_meta ? it->fat_date : 0u;
     e.time = it->has_meta ? it->fat_time : 0u;
@@ -2173,12 +2187,13 @@ static void cat_each_file(void *arg, const ws_cat_item *it) {
         ws_memcpy(&w->heap[w->n], &e, sizeof(e));
         heap_up(w->heap, w->n);
         w->n++;
-        return;
+        return 0;
     }
     w->more = 1;
-    if (!w->cap || ent_cmp(&e, &w->heap[0]) >= 0) return;
+    if (!w->cap || ent_cmp(&e, &w->heap[0]) >= 0) return 0;
     ws_memcpy(&w->heap[0], &e, sizeof(e));
     heap_down(w->heap, w->n, 0);
+    return 0;
 }
 
 /* Heap to ascending order, in place. */
@@ -2236,7 +2251,7 @@ static void cat_put_str(ws_buf *w, const char *k, const char *v, uint32_t n) {
 static int serve_catalog(ws_server *s, ws_conn *c, const char *query) {
     uint8_t *io = WS_ONCE(s->io);       /* read once: see cb_now() */
     uint32_t io_cap = WS_ONCE(s->io_cap);
-    int (*list)(void *, const char *, uint32_t, void (*)(void *, const ws_cat_item *), void *) =
+    int (*list)(void *, const char *, uint32_t, int (*)(void *, const ws_cat_item *), void *) =
         WS_ONCE(s->cat.list);
     void *lctx = s->cat.ctx;
     char after[WS_CAT_KEY_MAX], next[WS_CAT_KEY_MAX], val[16], dir[WS_PATH_MAX], d[20];
@@ -2287,6 +2302,7 @@ static int serve_catalog(ws_server *s, ws_conn *c, const char *query) {
     if (hcap > limit) hcap = limit;
     ws_memset(&w, 0, sizeof(w));
     w.s = s;
+    w.c = c;
     w.folders = (char *)base;
     w.folders_cap = fcap;
     w.heap = (cat_ent *)(void *)(base + ((fcap * WS_FOLDER_LEN + 3u) & ~3u));
@@ -2299,12 +2315,17 @@ static int serve_catalog(ws_server *s, ws_conn *c, const char *query) {
     deadline = t0 + WS_CAT_BUDGET_MS;
 
     rc = list(lctx, "A:/DCIM", deadline, cat_each_folder, &w);
-    if (rc > 0) {
+    if (w.stopped || must_stop(s, c)) {            /* the client left, or OFF: no answer */
+        s->client_gone++;
+        cb_log(s, "catalog_gone", 0);
+        return -1;
+    }
+    if (rc > 0) {                                  /* cut: the deadline or a file-system error */
         s->catalog_cut++;
         cb_log(s, "catalog_cut", 0);
         return send_error(c, 503, "Service Unavailable", "{\"error\":\"busy\"}");
     }
-    if (rc < 0) w.nfolders = 0;                    /* no A:/DCIM: no photo */
+    if (rc < 0) w.nfolders = 0;                    /* no A:/DCIM (the file system said so): no photo */
     if (w.more) done = 0;                          /* folders past the cap: a later page */
 
     ws_memcpy(next, after, sizeof(next));
@@ -2327,6 +2348,11 @@ static int serve_catalog(ws_server *s, ws_conn *c, const char *query) {
         w.floor = (after[0] && after[WS_FOLDER_LEN] && !ws_memcmp(fname, after, WS_FOLDER_LEN))
                   ? after + WS_FOLDER_LEN + 1u : 0;
         rc = list(lctx, dir, deadline, cat_each_file, &w);
+        if (w.stopped || must_stop(s, c)) {        /* the client left, or OFF: no answer */
+            s->client_gone++;
+            cb_log(s, "catalog_gone", fi);
+            return -1;
+        }
         if (rc > 0) { cut = 1; break; }            /* nothing of this folder is used */
         if (rc < 0) continue;                      /* gone since the A:/DCIM walk */
         heap_sort(w.heap, w.n);

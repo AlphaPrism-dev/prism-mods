@@ -140,6 +140,13 @@ static char g_ff_name[16];
  * DCF folders, 100MSDCF then 102MSDCF (the rest repeat 100MSDCF). */
 static const char *g_ff_empty;
 static uint32_t g_ff_dcim, g_ff_in_dcim, g_ff_in_empty;
+/* Fsys codes as libInfraFsys.so 8.2.5.7 gives them: 2 when nothing (more)
+ * matches. g_ff_first_err: what FindFirst returns for a pattern containing
+ * g_ff_err_pat; g_ff_next_err: what FindNext returns once a folder walk (not
+ * A:/DCIM) has given g_ff_next_err_pos entries. */
+#define FF_NO_ENTRY 2
+static uint32_t g_ff_first_err, g_ff_next_err, g_ff_next_err_pos;
+static const char *g_ff_err_pat;
 /* The find information block as Sony's FindFirst/FindNext leave it (see
  * fsys_cat_each): the name pointer, the size at +0x08, the FAT write date
  * and time at +0x14/+0x16 (2026-11-30, 12:34 and the stem's seconds), the
@@ -168,7 +175,8 @@ static void ff_set(void *fi) {
 }
 static int ff_first(const char *pat, uint32_t attr, void *fi) {
     (void)attr;
-    if (!g_ff_entries) return -1;
+    if (g_ff_first_err && g_ff_err_pat && strstr(pat, g_ff_err_pat)) return (int)g_ff_first_err;
+    if (!g_ff_entries) return FF_NO_ENTRY;
     g_ff_in_empty = g_ff_empty && strstr(pat, g_ff_empty);
     g_ff_in_dcim = g_ff_dcim && !strcmp(pat, "A:/DCIM/*");
     g_ff_buf = fi;
@@ -185,7 +193,9 @@ static int ff_next(void *fi) {
         g_ff_on_next = 0;
         f();
     }
-    if (fi != g_ff_buf || ++g_ff_pos > (g_ff_in_empty ? 2u : g_ff_in_dcim ? g_ff_dcim : g_ff_entries)) return -1;
+    if (fi != g_ff_buf) return -1;
+    if (g_ff_next_err && !g_ff_in_dcim && g_ff_pos >= g_ff_next_err_pos) return (int)g_ff_next_err;
+    if (++g_ff_pos > (g_ff_in_empty ? 2u : g_ff_in_dcim ? g_ff_dcim : g_ff_entries)) return FF_NO_ENTRY;
     ff_set(fi);
     return 0;
 }
@@ -282,6 +292,8 @@ static void fresh(void) {
     g_ff_photos = g_ff_hit_ms = 0;
     g_ff_empty = 0;
     g_ff_dcim = g_ff_in_dcim = g_ff_in_empty = 0;
+    g_ff_first_err = g_ff_next_err = g_ff_next_err_pos = 0;
+    g_ff_err_pat = 0;
     g_ff_on_next = 0;
     g_ff_buf = 0;
     memset(__smod_bss, 0, sizeof(struct ws_mod_state));
@@ -2146,6 +2158,66 @@ static void t_catalog(void) {
     chk("catalog_status", strstr(g_mc_out, "503") && WS_STATE->srv.catalog_cut == 1u);
 }
 
+/* Lines "<msg> <value>" of wifisync.log that start with `line`. */
+static uint32_t log_lines_with(const char *line) {
+    shim_file *f = shim_file_get("/tmp_bt/mods/wifisync.log");
+    const char *p;
+    uint32_t n = 0, len = (uint32_t)strlen(line);
+    if (!f) return 0;
+    f->data[f->len < sizeof(f->data) ? f->len : sizeof(f->data) - 1u] = 0;
+    for (p = f->data; *p; ) {
+        if (!strncmp(p, line, len)) n++;
+        p = strchr(p, '\n');
+        if (!p) break;
+        p++;
+    }
+    return n;
+}
+static void count_name(void *arg, const char *name) { (void)name; (*(uint32_t *)arg)++; }
+/* Fsys codes in the catalog's walks: only 2 is "no (more) entry"; every
+ * other code is a cut (503), never an empty card or a short folder. The
+ * queue's walks keep taking any code as the end. */
+static void t_catalog_fsys_codes(void) {
+    uint32_t n, deadline;
+    fresh();
+    server_up();
+    WS_STATE->srv.cat.list = fsys_cat_list;
+    g_ff_entries = 30;
+    g_ff_dcim = 1;
+    chk("catalog_code_2_ends_listing", cat_req("GET /catalog?limit=100 HTTP/1.1\r\n\r\n") == 0 &&
+                                       strstr(g_mc_out, "\"count\":30,") && strstr(g_mc_out, "\"done\":true"));
+    (void)cat_req("GET /catalog?limit=100 HTTP/1.1\r\n\r\n");
+    chk("catalog_walk_end_logged_once", log_lines_with("walk_end ") == 1u && log_lines_with("walk_end 2\n") == 1u);
+    g_ff_err_pat = "A:/DCIM/*";
+    g_ff_first_err = FF_NO_ENTRY;
+    chk("catalog_no_dcim_code_2_empty", cat_req("GET /catalog HTTP/1.1\r\n\r\n") == 0 && strstr(g_mc_out, "200 OK") &&
+                                        strstr(g_mc_out, "\"files\":[],\"count\":0,") && strstr(g_mc_out, "\"done\":true"));
+    g_ff_first_err = 0x80000030u;                  /* the drive is not mounted */
+    chk("catalog_dcim_not_mounted_503", cat_req("GET /catalog HTTP/1.1\r\n\r\n") == 0 && strstr(g_mc_out, "503") &&
+                                        strstr(g_mc_out, "{\"error\":\"busy\"}") && !strstr(g_mc_out, "\"files\""));
+    chk("catalog_fsys_err_logged", log_lines_with("cat_fsys_err 2147483696\n") == 1u);
+    g_ff_err_pat = "100MSDCF";
+    chk("catalog_folder_not_mounted_503", cat_req("GET /catalog HTTP/1.1\r\n\r\n") == 0 && strstr(g_mc_out, "503") &&
+                                          strstr(g_mc_out, "busy"));
+    g_ff_first_err = FF_NO_ENTRY;                  /* the folder gone since A:/DCIM was listed */
+    chk("catalog_folder_code_2_skipped", cat_req("GET /catalog HTTP/1.1\r\n\r\n") == 0 && strstr(g_mc_out, "200 OK") &&
+                                         strstr(g_mc_out, "\"count\":0,") && strstr(g_mc_out, "\"done\":true"));
+    g_ff_first_err = 0;
+    g_ff_next_err = 0x80010002u;                   /* the drive's state bits 0x140 */
+    g_ff_next_err_pos = 10;
+    chk("catalog_findnext_error_503", cat_req("GET /catalog HTTP/1.1\r\n\r\n") == 0 && strstr(g_mc_out, "503") &&
+                                      strstr(g_mc_out, "busy") && !strstr(g_mc_out, "\"done\":true"));
+    chk("catalog_findnext_error_logged", log_lines_with("cat_fsys_err 2147549186\n") == 1u &&
+                                         WS_STATE->srv.catalog_cut == 3u);
+    /* The queue's folder listing: the same error still ends the walk as the
+     * end of the folder did (unchanged), after the 10 entries before it. */
+    n = 0;
+    deadline = platform_now() + 5000u;
+    chk("queue_walk_error_unchanged", fsys_list_dir(&deadline, "A:/DCIM/100MSDCF", count_name, &n) == 0 && n == 10u);
+    g_ff_next_err = 0;
+
+}
+
 int shim_run_all(void) {
     t_run_ap();
     t_sock_send();
@@ -2189,6 +2261,7 @@ int shim_run_all(void) {
     t_camera_profiles();
     t_wl_reg_on();
     t_catalog();
+    t_catalog_fsys_codes();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }

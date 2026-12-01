@@ -239,13 +239,18 @@ typedef struct fake_conn {
     int   wait_wakes;
     int   overflow;
     uint32_t gone_at_read;           /* the client is gone once g_fs.reads reaches it (0 = never) */
+    uint32_t gone_at_entry;          /* ... or once g_cat_entries reaches it (0 = never) */
+    uint32_t gone_calls;             /* gone() calls */
 } fake_conn;
 
 static fake_conn g_conn;
 static uint32_t g_stop_at_read;      /* should_stop() once g_fs.reads reaches it (0 = never) */
+static uint32_t g_cat_entries;       /* entries the fake card listings gave */
 
 static int fc_gone(void *ctx) {
     fake_conn *c = (fake_conn *)ctx;
+    c->gone_calls++;
+    if (c->gone_at_entry && g_cat_entries >= c->gone_at_entry) return 1;
     return (c->gone_at_read && g_fs.reads >= c->gone_at_read) ? 1 : 0;
 }
 
@@ -387,6 +392,7 @@ static void reset_all(void) {
     plat.ctx = &g_fs; plat.now_ms = now_ms; plat.log = plog; plat.set_power = set_power;
     plat.should_stop = fake_should_stop;
     g_stop_at_read = 0;
+    g_cat_entries = 0;
     plat.yield = fake_yield;
     ws_init(&g_srv, &cfg, &fs, &plat, g_io, sizeof(g_io));
     ws_memcpy(g_srv.fw, "test-1", 7);
@@ -1595,6 +1601,7 @@ static struct {
     uint32_t calls;                  /* list() calls */
     uint32_t dcim_missing;
     uint32_t lower;                  /* folder 0 lists its names in lower case */
+    uint32_t fail_dir;               /* 1: A:/DCIM, 2 + i: folder i lists nothing and says "cut" */
     char     odd[FC_ODD][16];
     uint32_t odd_size[FC_ODD];
     uint8_t  odd_attr[FC_ODD];
@@ -1627,8 +1634,9 @@ static void fc_folder_name(uint32_t i, char out[9]) {
 static uint16_t fc_date(uint32_t stem) { return (uint16_t)((46u << 9) | (11u << 5) | (stem % 28u + 1u)); }
 static uint16_t fc_time(uint32_t stem) { return (uint16_t)((12u << 11) | (34u << 5) | (stem % 30u)); }
 
-/* Emit one entry; 1 when the listing must stop (its deadline). */
-static int fc_emit(void (*each)(void *, const ws_cat_item *), void *arg, const char *name,
+/* Emit one entry; 1 when the listing must stop (its deadline, or each()
+ * asked to stop). */
+static int fc_emit(int (*each)(void *, const ws_cat_item *), void *arg, const char *name,
                    uint32_t size, uint32_t stem, uint8_t attr, uint32_t deadline) {
     ws_cat_item it;
     it.name = name;
@@ -1638,19 +1646,21 @@ static int fc_emit(void (*each)(void *, const ws_cat_item *), void *arg, const c
     it.attr = g_fc.meta ? attr : 0u;
     it.fat_date = (g_fc.meta && stem) ? fc_date(stem) : 0u;
     it.fat_time = (g_fc.meta && stem) ? fc_time(stem) : 0u;
-    each(arg, &it);
+    g_cat_entries++;
+    if (each(arg, &it)) return 1;
     g_fs.now += g_fc.cost_ms;
     return (int32_t)(g_fs.now - deadline) >= 0 ? 1 : 0;
 }
 
 static int cat_list(void *ctx, const char *dir, uint32_t deadline,
-                    void (*each)(void *arg, const ws_cat_item *it), void *arg) {
+                    int (*each)(void *arg, const ws_cat_item *it), void *arg) {
     char name[16], f[9];
     uint32_t i, j, n, p, fi = 0xFFu;
     (void)ctx;
     g_fc.calls++;
     if (ws_streq(dir, "A:/DCIM")) {
         if (g_fc.dcim_missing) return -1;
+        if (g_fc.fail_dir == 1u) return 1;          /* a file-system error: cut, never empty */
         if (fc_emit(each, arg, ".", 0, 0, 0x10, deadline) || fc_emit(each, arg, "..", 0, 0, 0x10, deadline) ||
             fc_emit(each, arg, "MISC", 0, 0, 0x10, deadline) ||
             fc_emit(each, arg, "199MSDCF", 100, 0, 0x20, deadline))
@@ -1668,6 +1678,7 @@ static int cat_list(void *ctx, const char *dir, uint32_t deadline,
         if (ws_streq(dir, want)) fi = i;
     }
     if (fi == 0xFFu) return -1;
+    if (g_fc.fail_dir == fi + 2u) return 1;          /* a file-system error in that folder */
     if (fc_emit(each, arg, ".", 0, 0, 0x10, deadline) || fc_emit(each, arg, "..", 0, 0, 0x10, deadline)) return 1;
     if (fi == 0u)
         for (i = 0; i < g_fc.nodd; i++)
@@ -1957,6 +1968,55 @@ static void run_catalog_page_checks(void) {
         chk("cat_status_fields", ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "\"catalog\":1,") &&
                                  contains(g_conn.resp, "\"catalog_cut\":4,"));
     }
+
+    /* A file-system error (a card not mounted, a failed read) is a cut,
+     * never an empty card nor the end of a folder: on A:/DCIM a 503; on a
+     * later folder the page ends before it, done false, and from there the
+     * answer is 503 until the error goes. */
+    {
+        uint32_t cut0 = g_srv.catalog_cut;
+        g_fc.nfolders = 3;
+        g_fc.stems[0] = 3; g_fc.stems[1] = 3; g_fc.stems[2] = 3;
+        g_fc.fail_dir = 1;
+        chk("cat_fsys_error_dcim_503", cat_get("", 50) == 0 && contains(g_conn.resp, "503 Service Unavailable") &&
+                                       ws_streq(resp_body(g_conn.resp), "{\"error\":\"busy\"}"));
+        g_fc.fail_dir = 3;                           /* 101MSDCF */
+        prev[0] = 0;
+        n = (cat_get("", 50) == 0) ? cat_page_keys(prev, next, &done) : -1;
+        chk("cat_fsys_error_folder_partial_page", n == 4 && !done && ws_streq(next, "100MSDCF/DSC00003.JPG") &&
+                                                  contains(g_conn.resp, "200 OK"));
+        n = (cat_get(next, 50) == 0) ? cat_page_keys(prev, next, &done) : -1;
+        chk("cat_fsys_error_cursor_to_folder", n == 0 && !done && ws_streq(next, "100MSDCF"));
+        chk("cat_fsys_error_folder_503", cat_get("100MSDCF", 50) == 0 && contains(g_conn.resp, "503") &&
+                                         contains(g_conn.resp, "\"error\":\"busy\""));
+        g_fc.fail_dir = 0;
+        n = (cat_get("100MSDCF", 50) == 0) ? cat_page_keys(prev, next, &done) : -1;
+        chk("cat_fsys_error_over_resumes", n == 8 && done && g_srv.catalog_cut == cut0 + 4u);
+    }
+
+    /* The client leaves: inside a long walk the page stops within
+     * WS_CAT_GONE_EVERY entries, between folders at once; no answer. */
+    cat_setup();
+    g_fc.nfolders = 2;
+    g_fc.stems[0] = 2000; g_fc.stems[1] = 10;
+    {
+        ws_conn k;
+        uint32_t entries;
+        conn_init(&g_conn, &g_srv, "GET /catalog?limit=50 HTTP/1.1\r\n\r\n");
+        g_conn.gone_at_entry = 300;
+        k = conn_ops(&g_conn);
+        chk("cat_client_gone_inside_walk", ws_http_serve(&g_srv, &k) != 0 && g_conn.resp_len == 0u &&
+                                           g_cat_entries < 300u + WS_CAT_GONE_EVERY && g_fc.calls == 2u &&
+                                           g_srv.client_gone == 1u && g_srv.catalog_pages == 0u);
+        g_fc.stems[0] = 3;
+        g_fc.calls = 0;
+        entries = g_cat_entries;
+        conn_init(&g_conn, &g_srv, "GET /catalog?limit=50 HTTP/1.1\r\n\r\n");
+        g_conn.gone_at_entry = entries + 8u;        /* during the first folder, a short one */
+        k = conn_ops(&g_conn);
+        chk("cat_client_gone_between_folders", ws_http_serve(&g_srv, &k) != 0 && g_conn.resp_len == 0u &&
+                                               g_fc.calls == 2u && g_srv.client_gone == 2u);
+    }
 }
 
 /* A fake JPEG with an EXIF thumbnail: SOI, APP0, APP1 Exif (its TIFF at
@@ -2081,6 +2141,7 @@ static void run_catalog_file_checks(void) {
         chk("cinfo_crc_cached", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, hex) && g_fs.reads == reads);
     }
 
+
     /* Names: case folded, everything else refused before Fsys sees it. */
     conn_init(&c, &g_srv, "GET /cfile/100msdcf/dsc00005.jpg HTTP/1.1\r\n\r\n");
     k = conn_ops(&c);
@@ -2153,6 +2214,7 @@ static void run_catalog_file_checks(void) {
     k = conn_ops(&c);
     chk("cpreview_absent_404", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "not_found"));
     chk("cpreview_counted", g_srv.cpreviews_served == 2u && g_srv.previews_served == 0u && g_srv.q.head == 0u);
+
 #undef c
 }
 

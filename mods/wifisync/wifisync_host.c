@@ -328,11 +328,13 @@ static int host_list_dir(void *ctx, const char *dir, void (*each)(void *arg, con
  * readdir order, with its size, its modification time as a FAT date and
  * time (UTC), and FAT attributes (0x10 a directory, 0x01 read-only: no
  * write permission for the owner, 0x20 otherwise). --cat-entry-ms adds that
- * much clock per entry, like a slow FindNext; past the deadline the listing
- * is cut. */
+ * much clock per entry, like a slow FindNext; past the deadline, or when
+ * each() asks, the listing is cut. As on the camera, only "no such
+ * directory" (ENOENT, ENOTDIR) is -1; any other error (EACCES, EIO, a
+ * failed readdir) is a cut. */
 static unsigned g_cat_entry_ms;
 static int host_cat_list(void *ctx, const char *dir, uint32_t deadline,
-                         void (*each)(void *arg, const ws_cat_item *it), void *arg) {
+                         int (*each)(void *arg, const ws_cat_item *it), void *arg) {
     char full[640], ent[1024];
     DIR *d;
     struct dirent *e;
@@ -340,8 +342,15 @@ static int host_cat_list(void *ctx, const char *dir, uint32_t deadline,
     if (!g_card[0] || strncmp(dir, "A:/", 3) != 0) return -1;
     snprintf(full, sizeof(full), "%s/%s", g_card, dir + 3);
     d = opendir(full);
-    if (!d) return -1;
-    while ((e = readdir(d)) != 0) {
+    if (!d) return (errno == ENOENT || errno == ENOTDIR) ? -1 : 1;
+    for (;;) {
+        errno = 0;
+        e = readdir(d);
+        if (!e) {
+            int err = errno;
+            closedir(d);
+            return err ? 1 : 0;
+        }
         struct stat st;
         ws_cat_item it;
         memset(&it, 0, sizeof(it));
@@ -359,15 +368,13 @@ static int host_cat_list(void *ctx, const char *dir, uint32_t deadline,
             it.attr = S_ISDIR(st.st_mode) ? 0x10u : (st.st_mode & S_IWUSR) ? 0x20u : 0x21u;
             it.has_meta = 1;
         }
-        each(arg, &it);
+        if (each(arg, &it)) { closedir(d); return 1; }
         if (g_cat_entry_ms) {
             struct timespec ts = { 0, (long)g_cat_entry_ms * 1000000L };
             nanosleep(&ts, 0);
         }
         if ((int32_t)(host_now(0) - deadline) >= 0) { closedir(d); return 1; }
     }
-    closedir(d);
-    return 0;
 }
 
 static void camera_cfg(void) {

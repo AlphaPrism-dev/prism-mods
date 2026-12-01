@@ -344,6 +344,7 @@ def main() -> int:
         run_cfg(server_exe)
         run_cfg_values(server_exe)
         run_catalog(server_exe)
+        run_catalog_guards(server_exe)
         run_adapter_shim()
         _write_receipt(tmp, port, proc, state)
         failures = [c for c in CHECKS if not c["pass"]]
@@ -1169,6 +1170,66 @@ def _get_range(port: int, path: str, rng: str) -> tuple[int, dict, bytes]:
     headers = {k.lower(): v for k, v in r.getheaders()}
     c.close()
     return r.status, headers, body
+
+
+def run_catalog_guards(server_exe: Path) -> None:
+    """The catalog's guards over TCP: a folder that cannot be read is a 503,
+    never an empty card or the end of the catalog."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-catguard-"))
+    card = tmp / "card"
+    f100 = card / "DCIM" / "100MSDCF"
+    f101 = card / "DCIM" / "101MSDCF"
+    f100.mkdir(parents=True)
+    f101.mkdir()
+    for i in range(1, 4):
+        (f100 / f"DSC0{i:04d}.JPG").write_bytes(bytes((i * 5 + k) & 0xFF for k in range(2000)))
+        (f101 / f"DSC0{i:04d}.JPG").write_bytes(bytes((i * 9 + k) & 0xFF for k in range(2000)))
+    log = open(tmp / "server.log", "a", encoding="utf-8")
+    own = tmp / "own.cfg"
+    own.write_bytes(b"psk=a-passphrase-of-our-own\n")
+    procs: list[subprocess.Popen] = []
+
+    def start(cfg: Path) -> int:
+        port = free_port()
+        procs.append(subprocess.Popen([str(server_exe), "--card", str(card), "--port", str(port), "--duration", "60",
+                                       "--cfg", str(cfg)], stdout=log, stderr=subprocess.STDOUT))
+        if not wait_until(lambda: _probe(port), timeout=10):
+            raise AssertionError("host server did not start")
+        return port
+
+    try:
+        port = start(own)
+        # A folder the card cannot read: a cut, never an empty folder or card.
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            print("SKIP catalog_unreadable_folder_503 (root reads a folder without permission)")
+        else:
+            os.chmod(f101, 0)
+            try:
+                status, _, body = _get(port, "/catalog")
+                page = json.loads(body)
+                cut = _get(port, "/catalog?after=100MSDCF")
+                check("catalog_unreadable_folder_503", status == 200 and page["count"] == 3 and page["done"] is False and
+                      page["next"] == "100MSDCF/DSC00003.JPG" and cut[0] == 503 and cut[2] == b'{"error":"busy"}',
+                      f"{page} {cut[0]} {cut[2]!r}")
+                os.chmod(card / "DCIM", 0)
+                try:
+                    cut = _get(port, "/catalog")
+                finally:
+                    os.chmod(card / "DCIM", 0o755)
+                check("catalog_unreadable_dcim_503", cut[0] == 503 and cut[2] == b'{"error":"busy"}', repr(cut[:1]))
+            finally:
+                os.chmod(f101, 0o755)
+            status, _, body = _get(port, "/catalog?after=100MSDCF")
+            check("catalog_readable_again", status == 200 and json.loads(body)["done"] is True, f"{status}")
+
+    finally:
+        for proc in procs:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        log.close()
 
 
 def _probe(port: int) -> bool:

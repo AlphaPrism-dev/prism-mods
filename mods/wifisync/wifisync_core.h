@@ -191,6 +191,7 @@ typedef struct ws_config {
                                           * (the worker serves nothing meanwhile; the app
                                           * waits 10 s for an answer) */
 #define WS_CAT_FOLDERS_MAX  1000u        /* DCF folders looked at, at most (100..999) */
+#define WS_CAT_GONE_EVERY   128u         /* a walk asks whether the client left every that many entries */
 #define WS_CAT_ATTR_UNKNOWN 0xFFu        /* the listing gave no attribute: "protected" is null */
 #define WS_CRC_CACHE        16u          /* CRCs of /cfile streams kept for /cinfo */
 
@@ -208,10 +209,14 @@ typedef struct ws_cat_ops {
     void *ctx;
     /* Call each(arg, item) for every entry of `dir` ("A:/DCIM" or
      * "A:/DCIM/<folder>"), stopping at `deadline` (platform ms, as
-     * ws_platform.now_ms). 0 listed, < 0 not readable, 1 cut part way
-     * (OFF, the deadline, a cap): nothing of a cut listing is used. */
+     * ws_platform.now_ms) or as soon as each() returns non-zero (the client
+     * left). 0: listed to its end; -1: the file system said there is no such
+     * directory (nothing to list); 1: cut part way (OFF, the deadline, a
+     * cap, each() asking to stop, or any other file-system error: a card
+     * that is not mounted or not readable is never "empty"). Nothing of a
+     * cut listing is used. */
     int (*list)(void *ctx, const char *dir, uint32_t deadline,
-                void (*each)(void *arg, const ws_cat_item *it), void *arg);
+                int (*each)(void *arg, const ws_cat_item *it), void *arg);
 } ws_cat_ops;
 
 /* "NNNXXXXX": a DCF folder, 100..999 then five of A-Z, 0-9, '_'. */
@@ -356,7 +361,7 @@ typedef struct ws_server {
     /* Card catalog (set by the adapter after ws_init; list 0 = no catalog). */
     ws_cat_ops  cat;
     uint32_t    catalog_pages;       /* /catalog pages answered */
-    uint32_t    catalog_cut;         /* /catalog requests whose listing hit its time bound */
+    uint32_t    catalog_cut;         /* /catalog requests whose listing was cut (time bound, file-system error) */
     uint32_t    cfiles_served;       /* /cfile streams that reached their end */
     uint32_t    cpreviews_served;    /* /cpreview 200 answers */
     /* CRC-32 of the last /cfile streams that read their file to the end, for
