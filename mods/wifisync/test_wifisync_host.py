@@ -1181,10 +1181,9 @@ def _get_range(port: int, path: str, rng: str) -> tuple[int, dict, bytes]:
 
 
 def run_catalog_guards(server_exe: Path) -> None:
-    """The catalog's guards over TCP: a published passphrase answers 403 on
-    the four routes; a folder that cannot be read is a 503, never an empty
-    card or the end of the catalog; a file written again with the same name
-    and size does not keep its old CRC."""
+    """The catalog's guards over TCP: a folder that cannot be read is a 503,
+    never an empty card or the end of the catalog; a file written again with
+    the same name and size does not keep its old CRC."""
     tmp = Path(tempfile.mkdtemp(prefix="wifisync-catguard-"))
     card = tmp / "card"
     f100 = card / "DCIM" / "100MSDCF"
@@ -1195,8 +1194,6 @@ def run_catalog_guards(server_exe: Path) -> None:
         (f100 / f"DSC0{i:04d}.JPG").write_bytes(bytes((i * 5 + k) & 0xFF for k in range(2000)))
         (f101 / f"DSC0{i:04d}.JPG").write_bytes(bytes((i * 9 + k) & 0xFF for k in range(2000)))
     log = open(tmp / "server.log", "a", encoding="utf-8")
-    weak = tmp / "weak.cfg"
-    weak.write_bytes((MOD / "wifisync.cfg").read_bytes())          # the sample: its passphrase is public
     own = tmp / "own.cfg"
     own.write_bytes(b"psk=a-passphrase-of-our-own\n")
     procs: list[subprocess.Popen] = []
@@ -1210,19 +1207,15 @@ def run_catalog_guards(server_exe: Path) -> None:
         return port
 
     try:
+        # The owner's choice: the sample (published) passphrase does not lock the catalog.
+        weak = tmp / "weak.cfg"
+        weak.write_bytes((MOD / "wifisync.cfg").read_bytes())
         port = start(weak)
         st = json.loads(_get(port, "/status")[2])
-        answers = [_get(port, path) for path in ("/catalog", "/catalog?limit=5", "/cfile/100MSDCF/DSC00001.JPG",
-                                                 "/cpreview/100MSDCF/DSC00001.JPG", "/cinfo/100MSDCF/DSC00001.JPG?crc=1")]
-        check("catalog_weak_passphrase_403", st.get("weak_passphrase") == 1 and st.get("catalog") == 1 and
-              all(s == 403 and b == b'{"error":"weak_passphrase"}' and h.get("content-type") == "application/json"
-                  for s, h, b in answers), repr([(s, b) for s, _, b in answers]))
-        check("catalog_weak_passphrase_queue_served", _get(port, "/manifest?since=0")[0] == 200)
-        port = start(own)
-        st = json.loads(_get(port, "/status")[2])
         status, _, body = _get(port, "/catalog")
-        check("catalog_own_passphrase_200", st.get("weak_passphrase") == 0 and status == 200 and
+        check("catalog_served_with_published_passphrase", st.get("weak_passphrase") == 1 and status == 200 and
               json.loads(body)["count"] == 6, f"{status} {body[:120]!r}")
+        port = start(own)
 
         # A folder the card cannot read: a cut, never an empty folder or card.
         if hasattr(os, "geteuid") and os.geteuid() == 0:

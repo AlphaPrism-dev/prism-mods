@@ -2959,22 +2959,15 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
         return handle_ack(s, c, seq, body, blen);
     }
     /* The card catalog: read-only, by DCF folder and name (see serve_catalog). */
-    /* With a published passphrase (weak_passphrase in /status) anyone nearby
-     * can join the AP: the queue's new photos are exposed, but not the whole
-     * card. These routes answer 403 until the owner sets a passphrase. */
     if (ws_strneq(target, "/catalog", 8) && (target[8] == 0 || target[8] == '?')) {
         if (!ws_streq(method, "GET"))
             return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
-        if (s->weak_passphrase)
-            return send_error(c, 403, "Forbidden", "{\"error\":\"weak_passphrase\"}");
         return serve_catalog(s, c, target[8] ? target + 9 : "");
     }
     if (ws_strneq(target, "/cfile/", 7) || ws_strneq(target, "/cpreview/", 10) ||
         ws_strneq(target, "/cinfo/", 7)) {
         if (!ws_streq(method, "GET"))
             return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
-        if (s->weak_passphrase)
-            return send_error(c, 403, "Forbidden", "{\"error\":\"weak_passphrase\"}");
         if (target[2] == 'f') return serve_cfile(s, c, target + 7, have_range, range_start, range_end, have_end);
         if (target[2] == 'p') return serve_cpreview(s, c, target + 10);
         return serve_cinfo(s, c, target + 7);
