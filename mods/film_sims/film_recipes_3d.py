@@ -703,23 +703,27 @@ def evaluate_recipe_3d(rgb: np.ndarray, r: FilmRecipe3D) -> np.ndarray:
     return np.clip(out, 0.0, 1.0)
 
 
-def build_recipe_cube(name: str, size: int = 33) -> Cube:
-    """Build a 33^3 Cube target for the named 3D film simulation recipe."""
-    if name not in RECIPES_3D:
-        raise KeyError(f"Unknown 3D film recipe {name!r}; choices: {', '.join(RECIPES_3D)}")
-    r = RECIPES_3D[name]
+def build_recipe_cube_for(recipe: "FilmRecipe3D", size: int = 33) -> Cube:
+    """Build a size^3 Cube target from one recipe object (no registry lookup)."""
     ax = np.linspace(0.0, 1.0, size, dtype=np.float64)
     # Cube.table shape is [r, g, b, 3]
     rr, g, b = np.meshgrid(ax, ax, ax, indexing="ij")
     grid_rgb = np.stack([rr, g, b], axis=-1)
-    table = evaluate_recipe_3d(grid_rgb, r)
+    table = evaluate_recipe_3d(grid_rgb, recipe)
     return Cube(
         size=size,
         domain_min=np.zeros(3, dtype=np.float64),
         domain_max=np.ones(3, dtype=np.float64),
         table=table,
-        title=name,
+        title=recipe.name,
     )
+
+
+def build_recipe_cube(name: str, size: int = 33) -> Cube:
+    """Build a 33^3 Cube target for the named 3D film simulation recipe."""
+    if name not in RECIPES_3D:
+        raise KeyError(f"Unknown 3D film recipe {name!r}; choices: {', '.join(RECIPES_3D)}")
+    return build_recipe_cube_for(RECIPES_3D[name], size=size)
 
 
 def list_recipes_3d() -> list[str]:

@@ -47,6 +47,12 @@ SKIN = (184, 264)
 GRADIENTS = (264, 400)
 SKIN_PATCH_WIDTH = 128
 
+# The plan's lint intermediate: a 33^3 fit quantizes the residual lattice and reports `banding`
+# failures the shipped table does not have (docs/BIONZ_LOOK_LAB.md "Fit resolution": Classic
+# Chrome reads 11 at 33^3 and 4, a warning, at 65^3).  Production fits still ship 33^3 tables;
+# only the gate is evaluated on the recipe rebuilt at 65^3.
+LINT_SIZE = 65
+
 # RecipeChart.swift:24-26 - skin tones light to deep, OKLCh (L, C, h).
 SKIN_TONES = (
     (0.86, 0.045, 62.0),
@@ -397,6 +403,17 @@ def parse_waivers_from_meta(meta: Mapping[str, object]) -> tuple[str, ...]:
     return parse_waivers([str(v) for v in raw])
 
 
+def waivers_for_recipe(recipe) -> tuple[str, ...]:
+    """The waivers a B&W or Sepia recipe legitimately carries in its container.
+
+    Toning moves the neutral axis and may swing skin hue by design, so those two gates are
+    waived; every colour look keeps all five gates enforced (default deny).
+    """
+    if getattr(recipe, "monochrome", False) or getattr(recipe, "sepia", False):
+        return ("neutral-axis", "skin-hue")
+    return ()
+
+
 def status_for(gate: Gate, value: float, waivers: Sequence[str]) -> str:
     """Waiver first, then fail, then warn (RecipeLint.swift:87-98)."""
     if gate.name in waivers:
@@ -653,6 +670,26 @@ def preset_for_recipe(recipe: Mapping[str, object], profile, size: int = 33):
     cube = build_recipe_cube(recipe_3d.name, size=size)
     preset, report = decompose(cube, profile, source=None, edge_compression=0.0, interpolation="trilinear")
     return preset, report
+
+
+def lint_recipe(recipe, profile=None, waivers=(), domain: str = "photo", size: int = LINT_SIZE) -> LintReport:
+    """Lint one recipe look at the plan's 65^3 intermediate and refuse an unwaived failure.
+
+    The cube is rebuilt from the recipe object itself, so a production caller gates the look it
+    ships rather than a second, unrelated fit.  Only the gate is evaluated at 65^3; the shipped
+    tables stay 33^3 (see ``LINT_SIZE``).  A ``warn`` proceeds and is returned; an unwaived
+    ``fail`` raises :class:`LookLintError` through :func:`check_look`.
+    """
+    if profile is None:
+        from lut_profiles.a6400 import a6400_profile as profile
+
+    from lut_core.decompose import decompose
+
+    from mods.film_sims.film_recipes_3d import build_recipe_cube_for
+
+    cube = build_recipe_cube_for(recipe, size=size)
+    preset, _ = decompose(cube, profile, source=None, edge_compression=0.0, interpolation="trilinear")
+    return check_look(preset, profile, waivers, domain)
 
 
 def lint_container(path, profile, domain: str = "photo", size: int = 33) -> dict:
