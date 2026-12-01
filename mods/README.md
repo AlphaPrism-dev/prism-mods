@@ -10,12 +10,13 @@ Runtime mods for Sony **BIONZ X (`CXD90045`)** cameras load through a guarded RA
 > - **`DSC-RX100M7` 1.00, build `29110_03.2021050601`** uses `--target rx100m7` with the model's released Phase B archive. The CLI outputs its menu core for use with the matching platform. [Offline build and qualification](../docs/evidence/mods/rx100m7-phase-b-core.md)
 > - **`ILCE-6400` (`2.00` captured layout):** default `mlv2` (`0x05662800` cave) and root mod directories (`mods/menu_touch_full/`, `mods/arri_isp/arrivederci/`, etc.). The official `2.00` updater package differs from captured `ILCE-6400` user-space libraries.
 > - **`ILCE-6400A` (`1.01`):** `--target ilce_6400a` `mlv2` (`0x05D76800` cave) and **[`mods/ilce_6400a/`](ilce_6400a/README.md)** (all 11 `SMOD v2` mods verified in Unicorn / live QEMU `ILCE-6400A` `1.01`, [E0679](../docs/evidence/0679-ilce-6400a-mod-loader-v2-and-mods-port.md), [E0680](../docs/evidence/0680-photonbin-6mp-and-mlv2-nested-submenus.md), [E0681](../docs/evidence/0681-ilce-6400a-standalone-sd-boot-and-exfat-reader.md), [E0740](../docs/evidence/0740-rear-lcd-60fps-high-quality-mod.md)). Captured `ILCE-6400A` `1.01` matches `Update_ILCE6400AV101.exe` bit-for-bit.
+> - **`ZV-E10` (`2.02`, build `8.2.7.6`):** `--target zv_e10` `mlv2` (`0x05662800` reference cave, relocated for the live layout). Checked offline only: Unicorn on the 2.02 libraries, no camera and no emulator ([E2770](../docs/evidence/2770-zve10-202-mod-loader-v2-target-and-two-hand-resolved-sites.md)). Other ZV-E10 firmware versions are refused by the guard.
 
 See the [firmware qualification matrix and replay receipts](../docs/evidence/mods/2026-11-19-firmware-qualification.md) for what was verified on each build.
 
 > [!WARNING]
 > **Sony ZV-E10 Support (Direct RAM Injection — Mod Loader Untested):**
-> Mod Loader v1 and v2 are **currently untested on the ZV-E10** (SD-card `.mod` loading and the 7th `Mods` tab have not yet been ported to ZV-E10). At the moment, `MenuTouchFull` (including Fn menu touch in live preview) is injected directly into `im.elf` volatile DRAM via USB Senser terminal mode. See [`tools/native_camera/zve10/README.md`](../tools/native_camera/zve10/README.md).
+> Mod Loader v1 and v2 are **currently untested on the ZV-E10**. Mod Loader v2 has a `--target zv_e10` port for firmware 2.02, checked offline only ([E2770](../docs/evidence/2770-zve10-202-mod-loader-v2-target-and-two-hand-resolved-sites.md)); no install path for this body is qualified. At the moment, `MenuTouchFull` (including Fn menu touch in live preview) is injected directly into `im.elf` volatile DRAM via USB Senser terminal mode. See [`tools/native_camera/zve10/README.md`](../tools/native_camera/zve10/README.md).
 
 ---
 
