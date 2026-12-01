@@ -1,0 +1,1224 @@
+"""Offline verification harness for user-downloaded official Fujifilm LUTs.
+
+The official Fujifilm ``.cube`` packs are *measurement ground truth*, not shipped
+assets: they are downloaded by the user from the terms-gated portal
+(https://fujifilm-x.com/global/support/download/lut/, personal noncommercial
+use), dropped into the gitignored ``artifacts/external/fujifilm-official-luts/``
+and never committed or redistributed (decision D-013).  This module never
+downloads anything and never writes inside the source archives.
+
+Scope of one run, per selected cube, each stage recorded independently:
+
+``classify``   ``lut_core.aces_fuji.detect_fuji_space`` on the ``#FUJIFILM`` /
+               ``#Gamma:`` / ``#Gamut:`` header evidence only.  A missing,
+               contradictory or content-only header is an error, never a guess.
+``bridge``     ``lut_core.aces_fuji.bridge_cube`` to S-Gamut3.Cine (ev 0.0,
+               no Kelvin map) so the file is re-based onto the Sony S-Log3
+               input domain.  Runs fully offline; no asset is needed.
+``fit+lint``   ``mods.film_sims.lut_bridge.convert_fuji_look`` with
+               ``waivers=()``, which fits the ISP tables and enforces the M2
+               five-gate look lint.  This needs the stock tables from an
+               ``av-cam.bin`` whose SHA-256 verifies, whose identity maps to an
+               evidence-pinned EC/FC offset profile, and whose tables pass the
+               offset sanity gate; otherwise the stage is recorded
+               ``unavailable`` with the exact path, identity and failed numbers.
+               An unwaived gate failure is recorded with its full gate report:
+               it is a finding, never suppressed or auto-waived.
+``metrics``    Only computed where the fit exists: 33^3 lattice comparison of
+               the bridged cube (reference) against the fitted pipeline
+               (``simulate_8bit(apply_ycc(...))``, the same comparison path
+               ``_fit_cube_python`` uses) plus skin-patch hue error and
+               neutral-axis chroma over the grey ramp.
+
+Preset matching is report-only: candidate names among the ten shipped Fujifilm
+``.bzlook`` presets and ``film_recipes_3d.RECIPES_3D`` are matched by
+normalised name substring.  No preset-vs-LUT delta E is computed here because
+the input-domain equivalence of a photographic recipe and an official log LUT
+is unproven (that is a later checkpoint).
+
+Stock tables are read only from a byte-identical image: this module hashes the
+candidate itself (``load_stock_tables`` skips its assertion on explicit paths),
+accepts it only when the digest matches a pinned identity, then reads the 96
+entry EC/FC curves at that release's own offsets and refuses them unless the
+curves are monotone, in range and the stock matrices compose at Q10 unity.
+
+Usage (from the repository root)::
+
+    python3 -m mods.film_sims.verify_official_luts --init
+    python3 -m mods.film_sims.verify_official_luts
+    python3 -m mods.film_sims.verify_official_luts --avcam PATH [--avcam-sha256 HEX]
+
+Exit codes: ``0`` report written (per-file errors live inside it), ``2`` drop
+folder missing or holding no ``.zip`` / ``.cube`` input (no report fabricated).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import platform
+import shutil
+import struct
+import subprocess
+import sys
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any, Sequence
+
+import numpy as np
+
+_CONVERTER_ROOT = Path(__file__).resolve().parents[2] / "apps/lut-converter"
+if str(_CONVERTER_ROOT) not in sys.path:
+    sys.path.insert(0, str(_CONVERTER_ROOT))
+
+from lut_core.aces_fuji import (  # noqa: E402
+    FujiLogSpace,
+    FujiSpaceError,
+    bridge_cube,
+    detect_fuji_space,
+)
+from lut_core.color import delta_e00, delta_e76, display_rgb_to_lab  # noqa: E402
+from lut_core.cube import Cube, parse_cube  # noqa: E402
+from lut_core.decompose import decompose  # noqa: E402
+from lut_core.metrics import validation_samples  # noqa: E402
+from lut_core.model import apply_ycc, simulate_8bit  # noqa: E402
+from lut_profiles.a6400 import a6400_profile  # noqa: E402
+
+from mods.film_sims.film_recipes_3d import list_recipes_3d  # noqa: E402
+from mods.film_sims.look_lint import LookLintError, lint_preset  # noqa: E402
+# ``_compose_stock_matrix`` is the fit's own Q10 composition helper, so the
+# sanity gate reuses identical arithmetic instead of re-deriving fixed point.
+from mods.film_sims.lut_bridge import (  # noqa: E402
+    _compose_stock_matrix,
+    convert_fuji_look,
+)
+from mods.film_sims.studio_core import (  # noqa: E402
+    TARGETS,
+    get_target,
+    load_stock_tables,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+DROP_DIR = ROOT / "artifacts/external/fujifilm-official-luts"
+REPORT_DIR = ROOT / "artifacts/analysis/fuji-official-luts"
+EXTRACTED_DIRNAME = "extracted"
+DROP_README = "README.md"
+SCHEMA = "fuji-official-luts-report/v1"
+
+# The ten Japanese Fujifilm simulation presets shipped in ``presets/``; the
+# Kodak/Vision 3 stocks in the same folder are not Fujifilm simulations.
+FUJI_PRESETS = (
+    "acros",
+    "astia",
+    "classic-chrome",
+    "classic-neg",
+    "eterna",
+    "eterna-bleach-bypass",
+    "nostalgic-neg",
+    "pro-negative",
+    "reala-ace",
+    "velvia",
+)
+
+# ``metrics`` input domain: the bridged cube is an S-Log3 / S-Gamut3.Cine cube,
+# so the validation sample sets are encoded with that source curve.
+PROFILE_SOURCE = "S-Log3 / S-Gamut3.Cine"
+METRICS_GRID = 33
+# Bridge parameters, shared by the recorded ``bridge`` stage and the fit stage so
+# both describe the same S-Log3 domain (spec: default ev 0.0, no Kelvin map).
+BRIDGE_TARGET = "S-Gamut3.Cine"
+BRIDGE_EV = 0.0
+
+_MEMBER_SKIP_REASONS = {
+    "non-cube-member": "not a .cube file",
+    "directory-entry": "ZIP directory entry, not a file",
+    "path-traversal": "member path escapes the drop folder",
+    "17grid": "17^3 grid: too coarse for accuracy measurement",
+    "hlg": "HLG variant: not a BT.709 display transform",
+    "wdr": "WDR variant: not a BT.709 display transform",
+    "no-grid-marker": "filename carries no 33grid/65grid marker",
+    "no-709-marker": "filename carries no BT.709 marker",
+}
+
+
+# ---------------------------------------------------------------------------
+# Selection rules
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Selection:
+    """Keep/skip decision for one candidate ``.cube``, with its reason."""
+
+    keep: bool
+    reason: str
+    detail: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"decision": "keep" if self.keep else "skip",
+                "reason": self.reason, "detail": self.detail}
+
+
+def select_member(name: str) -> Selection:
+    """Classify a candidate file name against the documented selection rules.
+
+    The rules are filename based on purpose: the official packs name their
+    variants explicitly (``33grid``/``65grid``, ``BT.709``, ``HLG``, ``WDR``,
+    ``17grid``) and the cube content cannot tell a 33-grid BT.709 build from a
+    17-grid one.  Order matters and is reported in ``SELECTION_RULES``.
+    """
+    parts = PurePosixPath(name.replace("\\", "/")).parts
+    if PurePosixPath(name.replace("\\", "/")).is_absolute() or ".." in parts:
+        return Selection(False, "path-traversal", _MEMBER_SKIP_REASONS["path-traversal"])
+    if name.endswith("/"):
+        return Selection(False, "directory-entry", _MEMBER_SKIP_REASONS["directory-entry"])
+    lower = name.lower()
+    if not lower.endswith(".cube"):
+        return Selection(False, "non-cube-member", _MEMBER_SKIP_REASONS["non-cube-member"])
+    for token in ("17grid", "hlg", "wdr"):
+        if token in lower:
+            return Selection(False, token, _MEMBER_SKIP_REASONS[token])
+    grid = "65grid" if "65grid" in lower else ("33grid" if "33grid" in lower else None)
+    if grid is None:
+        return Selection(False, "no-grid-marker", _MEMBER_SKIP_REASONS["no-grid-marker"])
+    if "709" not in lower:
+        return Selection(False, "no-709-marker", _MEMBER_SKIP_REASONS["no-709-marker"])
+    return Selection(True, f"{grid}-bt709", f"{grid} BT.709 cube")
+
+
+SELECTION_RULES = (
+    "path-traversal members are rejected before anything is written",
+    "ZIP directory entries are skipped",
+    "only .cube members are considered",
+    "17grid members are skipped (too coarse for accuracy measurement)",
+    "HLG members are skipped (not a BT.709 display transform)",
+    "WDR members are skipped (not a BT.709 display transform)",
+    "members without a 33grid/65grid marker are skipped",
+    "members without a BT.709 marker are skipped",
+    "33grid/65grid members with a BT.709 marker are kept",
+)
+
+
+# ---------------------------------------------------------------------------
+# Input scan
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class MemberCandidate:
+    name: str
+    selection: Selection
+
+
+@dataclass(frozen=True)
+class InputSource:
+    kind: str  # "zip" | "cube"
+    path: Path
+    members: tuple[MemberCandidate, ...]
+
+
+class ExtractionPathError(ValueError):
+    """A ZIP member would be written outside the extraction root."""
+
+
+def is_own_output(drop: Path, path: Path) -> bool:
+    """True when ``path`` lives under ``<drop>/extracted`` (harness output)."""
+    try:
+        rel = path.relative_to(drop)
+    except ValueError:
+        return True
+    return bool(rel.parts) and rel.parts[0] == EXTRACTED_DIRNAME
+
+
+def scan_inputs(drop: Path) -> list[InputSource]:
+    """List ``.zip`` and loose ``.cube`` inputs under the drop folder.
+
+    Everything below ``<drop>/extracted`` is harness output from an earlier run
+    and is deliberately excluded so a re-run cannot count it twice.
+    """
+    drop = Path(drop)
+    sources: list[InputSource] = []
+    for path in sorted(drop.rglob("*.zip")):
+        if not path.is_file() or is_own_output(drop, path):
+            continue
+        sources.append(InputSource("zip", path, tuple(_zip_members(path))))
+    for path in sorted(drop.rglob("*")):
+        if not path.is_file() or path.suffix.lower() != ".cube":
+            continue
+        if is_own_output(drop, path):
+            continue
+        rel = path.relative_to(drop).as_posix()
+        sources.append(InputSource("cube", path, (MemberCandidate(rel, select_member(rel)),)))
+    return sources
+
+
+def _zip_members(path: Path) -> list[MemberCandidate]:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            infos = archive.infolist()
+    except (OSError, zipfile.BadZipFile) as exc:
+        return [MemberCandidate("<archive>", Selection(False, "unreadable-zip",
+                                                       f"{type(exc).__name__}: {exc}"))]
+    return [MemberCandidate(info.filename, select_member(info.filename)) for info in infos]
+
+
+# ---------------------------------------------------------------------------
+# Extraction
+# ---------------------------------------------------------------------------
+
+def _inside(root: Path, candidate: Path) -> Path:
+    root = Path(root).resolve()
+    target = candidate.resolve()
+    if target != root and not target.is_relative_to(root):
+        raise ExtractionPathError(
+            f"refusing to write {target} outside {root}")
+    return target
+
+
+def extract_member(archive: zipfile.ZipFile, member: str, dest_root: Path) -> Path:
+    """Copy one archive member below ``dest_root``; never follow archive paths.
+
+    Two independent gates: the member name is rejected when it is absolute or
+    holds a ``..`` component, and the resolved destination is verified to stay
+    inside ``dest_root``.  The archive itself is only opened for reading.
+    """
+    posix = PurePosixPath(member.replace("\\", "/"))
+    parts = [part for part in posix.parts if part not in ("", ".")]
+    if posix.is_absolute() or not parts or ".." in parts or member.endswith("/"):
+        raise ExtractionPathError(f"member {member!r} does not name a safe relative file")
+    dest_root = Path(dest_root)
+    dest = _inside(dest_root, dest_root.joinpath(*parts))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with archive.open(member) as src, dest.open("wb") as out:
+        shutil.copyfileobj(src, out)
+    return dest
+
+
+# ---------------------------------------------------------------------------
+# Stock tables: identity-verified av-cam.bin and offset sanity gate
+# ---------------------------------------------------------------------------
+#
+# ``studio_core.load_stock_tables`` skips its hash assertion when a path is
+# passed explicitly, so this module verifies identity itself, every time, and
+# maps the verified SHA-256 to an evidence-pinned offset profile.  The offsets
+# are NOT interchangeable between Sony CE Linux releases: the packaged retail
+# 8.2.5.7 image (``90d515cf...``) stores the photo EC/FC stock tables at
+# PA 0x03E3E6CC / 0x03E784F0 (``tools/research/emit_stock_rs_8257.py``, live
+# 8.2.5.7 tables E0802), while the 8.2.6.0 captures store them at the
+# ``TargetProfile`` offsets.  Reading one image at the other's offsets yields
+# non-monotone garbage, which the sanity gate below refuses.
+
+IMAGE_BASE_PA = 0x035C6000
+PACKAGED_AVCAM = ROOT / "emulators/qemu-a6400/data/av-cam.bin"
+PACKAGED_MANIFEST = ROOT / "emulators/qemu-a6400/data/manifest.json"
+PACKAGED_AVCAM_SHA256 = "90d515cfec8b936f1ba9a69dcac462816b880297752a652474d67c4bba39125e"
+
+# Only the exact byte strings below are read, and only at their own offsets.
+STOCK_MATRIX_EVIDENCE = "mods/film_sims/studio_core.py STOCK_A0/A1/B2 (E0505)"
+
+
+@dataclass(frozen=True)
+class OffsetProfile:
+    """Evidence-pinned EC/FC table addresses for one verified av-cam.bin."""
+
+    key: str
+    image_sha256: str
+    target: str
+    ec_pa: int
+    fc_pa: int
+    evidence: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"key": self.key, "image_sha256": self.image_sha256, "target": self.target,
+                "image_base_pa": f"0x{IMAGE_BASE_PA:08x}",
+                "ec_pa": f"0x{self.ec_pa:08x}", "fc_pa": f"0x{self.fc_pa:08x}",
+                "evidence": self.evidence}
+
+
+OFFSET_PROFILES = (
+    OffsetProfile(
+        "a6400-8257", PACKAGED_AVCAM_SHA256, "a6400", 0x03E3E6CC, 0x03E784F0,
+        "tools/research/emit_stock_rs_8257.py (ILCE-6400 public updater 8.2.5.7 "
+        "stock tables, live-verified E0802)"),
+    OffsetProfile(
+        "a6400-8260", "dd8f8d0cc74ad4b70100e5728cf8b159b5155e7fb50eaf1147b99c9054740209",
+        "a6400", 0x03E55330, 0x03E8F154,
+        "mods/film_sims/studio_core.py TARGETS['a6400'] (8.2.6.0 capture)"),
+    OffsetProfile(
+        "a6100-8260", "58b2118db858f3eb1594ae6cef3f628b7fa3cc6db9173b094565535d48e6ff9e",
+        "a6100", 0x03E553B0, 0x03E8F1D4,
+        "mods/film_sims/studio_core.py TARGETS['a6100'] (8.2.6.0 capture)"),
+)
+PROFILE_BY_SHA = {profile.image_sha256: profile for profile in OFFSET_PROFILES}
+
+
+@dataclass(frozen=True)
+class StockCandidate:
+    label: str
+    path: Path
+    expected_sha256: str | None
+    expected_source: str
+
+
+@dataclass(frozen=True)
+class StockState:
+    target: str
+    path: Path
+    stock: dict[str, list[int]] | None
+    reason: str | None
+    candidates: list[dict[str, Any]]
+    identity: dict[str, Any] | None = None
+    sanity: dict[str, Any] | None = None
+
+    @property
+    def available(self) -> bool:
+        return self.stock is not None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "status": "available" if self.available else "unavailable",
+            "target": self.target,
+            "checked_path": str(self.path),
+            "reason": self.reason,
+            "candidates": self.candidates,
+            "identity": self.identity,
+            "sanity": self.sanity,
+        }
+
+
+def packaged_avcam_sha256(manifest: Path = PACKAGED_MANIFEST) -> tuple[str, str]:
+    """The manifest-recorded identity of the packaged image, with its source."""
+    try:
+        data = json.loads(Path(manifest).read_text(encoding="utf-8"))
+        for entry in data.get("outputs", []):
+            if entry.get("path") == "av-cam.bin" and entry.get("sha256"):
+                return str(entry["sha256"]), _rel(Path(manifest))
+    except (OSError, ValueError):
+        pass
+    return PACKAGED_AVCAM_SHA256, "hard-coded packaged-image identity (manifest unreadable)"
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read_u32(image: bytes, pa: int, count: int) -> list[int] | None:
+    offset = pa - IMAGE_BASE_PA
+    if offset < 0 or offset + count * 4 > len(image):
+        return None
+    return list(struct.unpack_from(f"<{count}I", image, offset))
+
+
+def _read_u16(image: bytes, pa: int, count: int) -> list[int] | None:
+    offset = pa - IMAGE_BASE_PA
+    if offset < 0 or offset + count * 2 > len(image):
+        return None
+    return list(struct.unpack_from(f"<{count}H", image, offset))
+
+
+def curve_checks(image: bytes, ec_pa: int, fc_pa: int) -> tuple[dict[str, bool], dict[str, Any]]:
+    """Offline shape checks for the 96-entry EC and FC stock curves.
+
+    A table read at the wrong address is not a plausible tone curve: the gates
+    are range (10-bit code domain), monotonicity, idempotent cumulative maximum
+    (the pipeline's own monotone repair) and a non-zero span.
+    """
+    ec = _read_u32(image, ec_pa, 96)
+    fc = _read_u16(image, fc_pa, 96)
+    checks: dict[str, bool] = {"tables_readable": ec is not None and fc is not None}
+    numbers: dict[str, Any] = {"ec_pa": f"0x{ec_pa:08x}", "fc_pa": f"0x{fc_pa:08x}"}
+    if ec is None or fc is None:
+        if ec is None:
+            numbers["ec_pa_unreadable"] = True
+        if fc is None:
+            numbers["fc_pa_unreadable"] = True
+        return checks, numbers
+    e = np.asarray(ec, dtype=np.float64)
+    f = np.asarray(fc, dtype=np.float64)
+    for label, values, limit in (("ec", e, 1023 << 6), ("fc", f, 1023)):
+        decreases = np.flatnonzero(np.diff(values) < 0)
+        checks[f"{label}_in_range"] = bool(((values >= 0) & (values <= limit)).all())
+        checks[f"{label}_monotone"] = bool(decreases.size == 0)
+        checks[f"{label}_accumulate_identity"] = bool(
+            np.array_equal(np.maximum.accumulate(values), values))
+        checks[f"{label}_span"] = bool(values[-1] > values[0])
+        numbers[label] = {
+            "first": float(values[0]), "last": float(values[-1]),
+            "min": float(values.min()), "max": float(values.max()),
+            "limit": limit,
+            "first_decrease_index": int(decreases[0]) if decreases.size else -1,
+        }
+    return checks, numbers
+
+
+def matrix_checks(stock: dict[str, list[int]]) -> tuple[dict[str, bool], dict[str, Any]]:
+    """Q10 row-sum and composition checks on the stock 3x3 matrices."""
+    checks: dict[str, bool] = {}
+    row_sums: dict[str, list[int]] = {}
+    # Q10 unity: ``_compose_stock_matrix`` divides the relative matrix by matrix_q.
+    identity = np.eye(3) * 1024.0
+    for name in ("a0", "a1", "b2"):
+        rows = list(stock[f"{name}_stock"])
+        sums = [int(sum(rows[row * 3:row * 3 + 3])) for row in range(3)]
+        row_sums[name] = sums
+        checks[f"{name}_row_sums_q10"] = all(abs(total - 1024) <= 1 for total in sums)
+        checks[f"{name}_identity_composition"] = (
+            _compose_stock_matrix(rows, identity) == rows)
+    return checks, {"row_sums": row_sums, "matrix_q": 1024,
+                    "evidence": STOCK_MATRIX_EVIDENCE}
+
+
+def check_offsets(image: bytes, profile: OffsetProfile,
+                  stock: dict[str, list[int]]) -> dict[str, Any]:
+    """The deciding gate: curve and matrix sanity for one offset profile.
+
+    The other profiles are evaluated on the same bytes and recorded as
+    non-applicable cross-checks, so the report shows why this profile was used
+    and what the rejected ones would have produced.
+    """
+    checks, numbers = curve_checks(image, profile.ec_pa, profile.fc_pa)
+    matrix, matrix_numbers = matrix_checks(stock)
+    checks.update(matrix)
+    cross: list[dict[str, Any]] = []
+    for other in OFFSET_PROFILES:
+        if other.key == profile.key:
+            continue
+        other_checks, other_numbers = curve_checks(image, other.ec_pa, other.fc_pa)
+        cross.append({"profile": other.key, "applies": False,
+                      "checks": other_checks, "numbers": other_numbers})
+    return {
+        "ok": all(checks.values()),
+        "profile": profile.as_dict(),
+        "checks": checks,
+        "numbers": numbers,
+        "matrices": matrix_numbers,
+        "cross_checks": cross,
+    }
+
+
+def stock_candidates(preferred: str = "a6400", avcam_path: Path | None = None,
+                     avcam_sha256: str | None = None) -> list[StockCandidate]:
+    """Explicit path, else the TargetProfile paths, else the packaged image."""
+    if avcam_path is not None:
+        path = Path(avcam_path)
+        expected, source = avcam_sha256, "--avcam-sha256"
+        if expected is None:
+            for key, profile in TARGETS.items():
+                if path.resolve() == profile.avcam_default_path.resolve():
+                    expected, source = profile.avcam_sha256, f"TARGETS[{key!r}] pin"
+                    break
+            else:
+                if path.resolve() == PACKAGED_AVCAM.resolve():
+                    expected, source = packaged_avcam_sha256()
+                else:
+                    source = "no evidenced identity for this path"
+        return [StockCandidate("explicit", path, expected, source)]
+    ordered = [preferred] + [key for key in TARGETS if key != preferred]
+    out = [StockCandidate(f"TARGETS[{key!r}]", get_target(key).avcam_default_path,
+                          get_target(key).avcam_sha256, f"TARGETS[{key!r}] pin")
+           for key in ordered]
+    manifest_sha, manifest_source = packaged_avcam_sha256()
+    out.append(StockCandidate("packaged-image", PACKAGED_AVCAM, manifest_sha,
+                              f"manifest {manifest_source}"))
+    return out
+
+
+def resolve_stock(preferred: str = "a6400", avcam_path: Path | None = None,
+                  avcam_sha256: str | None = None) -> StockState:
+    """Verify identity, then offsets; fail closed with the exact numbers."""
+    candidates = stock_candidates(preferred, avcam_path, avcam_sha256)
+    rows: list[dict[str, Any]] = []
+    last = candidates[-1] if candidates else None
+    for candidate in candidates:
+        row: dict[str, Any] = {"label": candidate.label, "path": str(candidate.path),
+                               "expected_sha256": candidate.expected_sha256,
+                               "expected_source": candidate.expected_source}
+        rows.append(row)
+        if not candidate.path.is_file():
+            row["status"] = "missing"
+            row["reason"] = f"av-cam.bin missing at {candidate.path}"
+            continue
+        try:
+            image = candidate.path.read_bytes()
+        except OSError as exc:
+            row["status"] = "read-error"
+            row["reason"] = f"{type(exc).__name__}: {exc}"
+            continue
+        actual = _sha256_bytes(image)
+        row["sha256"] = actual
+        row["bytes"] = len(image)
+        if not candidate.expected_sha256:
+            row["status"] = "unverified"
+            row["reason"] = "no evidenced sha256 for this image; pass --avcam-sha256"
+            continue
+        if actual != candidate.expected_sha256.lower():
+            row["status"] = "hash-mismatch"
+            row["reason"] = (f"sha256 {actual} does not match the expected "
+                             f"{candidate.expected_sha256}")
+            continue
+        profile = PROFILE_BY_SHA.get(actual)
+        if profile is None:
+            row["status"] = "unknown-identity"
+            row["reason"] = ("verified sha256 has no evidenced EC/FC offset profile; "
+                             "refusing to reuse another release's addresses")
+            continue
+        try:
+            reference = load_stock_tables(profile.target, avcam_path=candidate.path)
+        except Exception as exc:  # noqa: BLE001 - recorded, never hidden
+            row["status"] = "load-error"
+            row["reason"] = f"load_stock_tables failed: {type(exc).__name__}: {exc}"
+            continue
+        ec = _read_u32(image, profile.ec_pa, 96)
+        fc = _read_u16(image, profile.fc_pa, 96)
+        if ec is None or fc is None:
+            row["status"] = "offset-out-of-range"
+            row["reason"] = "profile offsets fall outside the image"
+            continue
+        stock = {**reference, "ec_stock": ec, "fc_stock": fc}
+        sanity = check_offsets(image, profile, stock)
+        row["offset_profile"] = profile.key
+        row["sanity"] = {"ok": sanity["ok"],
+                         "checks": sanity["checks"],
+                         "numbers": sanity["numbers"],
+                         "matrices": sanity["matrices"],
+                         "cross_checks": sanity["cross_checks"]}
+        if not sanity["ok"]:
+            row["status"] = "sanity-fail"
+            failed = ", ".join(name for name, ok in sanity["checks"].items() if not ok)
+            row["reason"] = f"offset sanity failed at {profile.key}: {failed}"
+            continue
+        row["status"] = "verified"
+        identity = {"sha256": actual, "bytes": len(image),
+                    "path": str(candidate.path), "source": candidate.expected_source,
+                    "offset_profile": profile.key}
+        return StockState(profile.target, candidate.path, stock, None, rows,
+                          identity, sanity)
+    reason = rows[-1].get("reason") if rows else "no av-cam.bin candidate resolved"
+    return StockState(preferred, last.path if last else PACKAGED_AVCAM, None,
+                      f"{reason} (checked {len(rows)} candidate(s))", rows)
+
+
+# ---------------------------------------------------------------------------
+# Per-cube stages
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CubeWork:
+    path: Path
+    source: dict[str, Any]
+    stage_classify: dict[str, Any]
+    cube: Cube | None = None
+    text: str | None = None
+    space: FujiLogSpace | None = None
+    bridged: Cube | None = None
+    bridge_report: dict[str, Any] | None = None
+    preset: Any = None
+    fit_report: dict[str, Any] | None = None
+    metrics: dict[str, Any] | None = None
+
+
+def _error(stage: str, exc: BaseException) -> dict[str, Any]:
+    return {"status": "error", "stage": stage,
+            "error": f"{type(exc).__name__}: {exc}"}
+
+
+def load_and_classify(path: Path) -> CubeWork:
+    """Parse the cube and record its Fujifilm space, or the exact refusal."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        return CubeWork(path, {}, _error("classify", exc))
+    try:
+        cube = parse_cube(text)
+    except (ValueError, TypeError) as exc:
+        return CubeWork(path, {}, _error("classify", exc))
+    stage: dict[str, Any] = {"status": "ok", "title": cube.title, "size": cube.size,
+                             "domain": [cube.domain_min.tolist(), cube.domain_max.tolist()]}
+    try:
+        space = detect_fuji_space(cube, text)
+    except FujiSpaceError as exc:
+        return CubeWork(path, {}, {**stage, "status": "error",
+                                   "error": f"FujiSpaceError: {exc}"}, cube, text)
+    task = CubeWork(path, {}, {**stage, "space": space.key, "label": space.label},
+                    cube, text, space)
+    return task
+
+
+def run_bridge(task: CubeWork, target: str = BRIDGE_TARGET, ev: float = BRIDGE_EV,
+               kelvin_body: str | None = None) -> dict[str, Any]:
+    """Re-base onto the Sony S-Log3 domain; offline, no asset required."""
+    assert task.cube is not None and task.space is not None
+    try:
+        bridged = bridge_cube(task.cube, target=target, ev=ev, source=task.space,
+                              kelvin_body=kelvin_body, text=task.text)
+    except (FujiSpaceError, ValueError, LookupError) as exc:
+        return _error("bridge", exc)
+    task.bridged = bridged.cube
+    task.bridge_report = bridged.report
+    return {"status": "ok", "target": target, "ev": ev, "kelvin_body": kelvin_body,
+            "report": bridged.report}
+
+
+def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
+            target: str = BRIDGE_TARGET, ev: float = BRIDGE_EV) -> dict[str, Any]:
+    """M1 fit + M2 lint gate; requires identity-verified stock tables.
+
+    ``convert_fuji_look`` takes the *Fujifilm-input* cube and bridges it itself
+    with ``target``/``ev``/``source``, so the fitted tables live in the same
+    S-Log3 domain as :func:`run_bridge`.  Passing the already bridged cube
+    would detect its space a second time and is refused by design.
+    """
+    if not stock.available:
+        return {"status": "unavailable", "stage": "fit+lint",
+                "checked_path": str(stock.path), "target": stock.target,
+                "reason": stock.reason, "candidates": stock.candidates,
+                "note": "no metrics are computed without this input"}
+    assert task.cube is not None and task.space is not None
+    try:
+        task.preset, decomp = decompose(task.bridged, a6400_profile, source=None,
+                                        edge_compression=0.0, interpolation="trilinear")
+    except Exception as exc:  # noqa: BLE001 - recorded, never hidden
+        return _error("fit+lint", exc)
+    stage: dict[str, Any] = {
+        "status": "ok", "stage": "fit+lint", "target": stock.target,
+        "domain": domain, "ev": ev, "bridge_target": target, "waivers": [],
+        "decompose": decomp,
+        "avcam": stock.identity,
+        "sanity": {"ok": (stock.sanity or {}).get("ok"),
+                   "profile": (stock.sanity or {}).get("profile"),
+                   "checks": (stock.sanity or {}).get("checks")},
+        "preset_source": "lut_core.decompose (same parameters as fit_cube_to_isp)",
+    }
+    try:
+        fitted = convert_fuji_look(task.cube, stock.stock, waivers=(), domain=domain,
+                                   target=target, ev=ev, source=task.space,
+                                   text=task.text, name=task.path.stem)
+    except LookLintError as exc:
+        # The gate report is recomputed from the identical preset so the finding
+        # keeps its full per-gate evidence; nothing is waived or rewritten.
+        gate = lint_preset(task.preset, a6400_profile, (), domain=domain).as_dict()
+        stage.update({"status": "lint-fail", "error": str(exc), "report": gate})
+        task.fit_report = gate
+        # The gate refused these tables, so there is no fitted look to measure.
+        task.preset = None
+        return stage
+    except Exception as exc:  # noqa: BLE001 - recorded, never hidden
+        return _error("fit+lint", exc)
+    task.fit_report = fitted.report
+    stage["report"] = fitted.report
+    return stage
+
+
+def measure(task: CubeWork, source: str = PROFILE_SOURCE) -> dict[str, Any]:
+    """33^3 comparison of the bridged cube against the fitted pipeline."""
+    if task.bridged is None or task.preset is None:
+        return {"status": "unavailable", "stage": "metrics",
+                "reason": "no fitted preset: fit+lint was unavailable or refused the look"}
+    ax = np.linspace(0.0, 1.0, METRICS_GRID, dtype=np.float64)
+    u = np.stack(np.meshgrid(ax, ax, ax, indexing="ij"), -1).reshape(-1, 3)
+    ref = np.clip(task.bridged.sample(u), 0.0, 1.0)
+    app = simulate_8bit(apply_ycc(task.preset, a6400_profile, u, "trilinear"),
+                        a6400_profile, "full")
+    lab_ref = display_rgb_to_lab(ref, a6400_profile.output_space)
+    lab_app = display_rgb_to_lab(app, a6400_profile.output_space)
+    de76 = delta_e76(lab_ref, lab_app)
+    de00 = delta_e00(lab_ref, lab_app)
+
+    samples = validation_samples(source)
+
+    def pair(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        patch_ref = np.clip(task.bridged.sample(values), 0.0, 1.0)  # type: ignore[union-attr]
+        patch_app = simulate_8bit(apply_ycc(task.preset, a6400_profile, values, "trilinear"),
+                                  a6400_profile, "full")
+        return (display_rgb_to_lab(patch_ref, a6400_profile.output_space),
+                display_rgb_to_lab(patch_app, a6400_profile.output_space))
+
+    skin_ref, skin_app = pair(samples["skin_tones"])
+    hue_ref = np.degrees(np.arctan2(skin_ref[..., 2], skin_ref[..., 1]))
+    hue_app = np.degrees(np.arctan2(skin_app[..., 2], skin_app[..., 1]))
+    hue_err = np.abs((hue_app - hue_ref + 180.0) % 360.0 - 180.0)
+
+    gray_ref, gray_app = pair(samples["gray_gradient"])
+    chroma_ref = np.hypot(gray_ref[..., 1], gray_ref[..., 2])
+    chroma_app = np.hypot(gray_app[..., 1], gray_app[..., 2])
+
+    return {
+        "status": "ok", "stage": "metrics", "grid": METRICS_GRID,
+        "interpolation": "trilinear", "video_range": "full",
+        "output_space": a6400_profile.output_space,
+        "sample_source": source,
+        "samples": int(de76.size),
+        "de76": {"mean": float(de76.mean()), "p95": float(np.percentile(de76, 95)),
+                 "max": float(de76.max())},
+        "de00": {"mean": float(de00.mean()), "p95": float(np.percentile(de00, 95)),
+                 "max": float(de00.max())},
+        "skin_hue": {"patches": int(hue_err.size),
+                     "mean_abs_deg": float(hue_err.mean()),
+                     "p95_abs_deg": float(np.percentile(hue_err, 95)),
+                     "max_abs_deg": float(hue_err.max()),
+                     "metric": "absolute Lab hue-angle difference, degrees, "
+                               "lut_core.metrics.validation_samples['skin_tones']"},
+        "neutral_chroma": {"ramp": int(chroma_app.size),
+                           "ref_mean": float(chroma_ref.mean()),
+                           "app_mean": float(chroma_app.mean()),
+                           "app_max": float(chroma_app.max()),
+                           "max_abs_delta": float(np.abs(chroma_app - chroma_ref).max()),
+                           "metric": "C*ab on lut_core.metrics.validation_samples"
+                                     "['gray_gradient']"},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Preset name mapping (report-only)
+# ---------------------------------------------------------------------------
+
+def normalize_name(value: str) -> str:
+    """Lowercase, drop anything that is not a letter or digit."""
+    return "".join(ch for ch in value.lower() if ch.isalnum())
+
+
+def map_presets(name: str) -> dict[str, Any]:
+    """Candidate preset/recipe matches by normalised substring; never a delta E."""
+    norm = normalize_name(name)
+    presets = sorted((p for p in FUJI_PRESETS if normalize_name(p) in norm),
+                     key=len, reverse=True)
+    recipes = sorted((r for r in list_recipes_3d() if normalize_name(r) in norm),
+                     key=len, reverse=True)
+    return {"normalized": norm, "presets": presets, "recipes_3d": recipes,
+            "matched": bool(presets or recipes)}
+
+
+# ---------------------------------------------------------------------------
+# Report assembly
+# ---------------------------------------------------------------------------
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _drop_rel(path: Path, drop: Path) -> str:
+    """Path relative to the drop folder, or a repo/host path when it is outside."""
+    try:
+        return Path(path).resolve().relative_to(Path(drop).resolve()).as_posix()
+    except ValueError:
+        return _rel(path)
+
+
+def _rel(path: Path) -> str:
+    try:
+        return Path(path).resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _git(*args: str) -> str | None:
+    try:
+        done = subprocess.run(["git", *args], cwd=ROOT, capture_output=True,
+                              text=True, check=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip() or None
+
+
+def interpreter_identity() -> dict[str, Any]:
+    return {"executable": sys.executable,
+            "python": platform.python_version(),
+            "implementation": platform.python_implementation(),
+            "numpy": np.__version__}
+
+
+def git_identity() -> dict[str, Any]:
+    return {"branch": _git("rev-parse", "--abbrev-ref", "HEAD"),
+            "head": _git("rev-parse", "--short", "HEAD")}
+
+
+def build_report(sources: Sequence[InputSource], *, drop: Path, preferred_target: str = "a6400",
+                 avcam_path: Path | None = None, avcam_sha256: str | None = None,
+                 now: datetime | None = None) -> dict[str, Any]:
+    drop = Path(drop)
+    extracted_root = drop / EXTRACTED_DIRNAME
+    stock = resolve_stock(preferred_target, avcam_path, avcam_sha256)
+    cubes: list[CubeWork] = []
+    member_rows: list[dict[str, Any]] = []
+    rejects: list[dict[str, Any]] = []
+
+    for source in sources:
+        if source.kind == "cube":
+            candidate = source.members[0]
+            row = {"file": _drop_rel(source.path, drop),
+                   "kind": "cube", "sha256": _sha256(source.path), **candidate.selection.as_dict()}
+            member_rows.append(row)
+            if candidate.selection.keep:
+                cubes.append(load_and_classify(source.path))
+                cubes[-1].source = {"kind": "cube", "path": _rel(source.path)}
+            else:
+                rejects.append({"file": row["file"], "reason": row["reason"]})
+            continue
+
+        archive_rows: list[dict[str, Any]] = []
+        zip_sha = _sha256(source.path)
+        target_dir = extracted_root / source.path.stem
+        try:
+            with zipfile.ZipFile(source.path) as archive:
+                names = {info.filename for info in archive.infolist()}
+                for candidate in source.members:
+                    row: dict[str, Any] = {
+                        "kind": "zip", "zip": _drop_rel(source.path, drop),
+                        "zip_sha256": zip_sha, "member": candidate.name,
+                        **candidate.selection.as_dict(),
+                    }
+                    if not candidate.selection.keep:
+                        archive_rows.append(row)
+                        rejects.append({"zip": row["zip"], "member": candidate.name,
+                                        "reason": row["reason"]})
+                        continue
+                    if candidate.name not in names:  # pragma: no cover - defensive
+                        row.update({"decision": "skip", "reason": "missing-member"})
+                        archive_rows.append(row)
+                        rejects.append({"zip": row["zip"], "member": candidate.name,
+                                        "reason": "missing-member"})
+                        continue
+                    try:
+                        written = extract_member(archive, candidate.name, target_dir)
+                    except ExtractionPathError as exc:
+                        row.update({"decision": "skip", "reason": "path-traversal",
+                                    "detail": str(exc)})
+                        archive_rows.append(row)
+                        rejects.append({"zip": row["zip"], "member": candidate.name,
+                                        "reason": "path-traversal"})
+                        continue
+                    row.update({
+                        "file": _drop_rel(written, drop),
+                        "sha256": _sha256(written),
+                        "size_bytes": written.stat().st_size,
+                    })
+                    archive_rows.append(row)
+                    task = load_and_classify(written)
+                    task.source = {"kind": "zip", "zip": row["zip"],
+                                   "member": candidate.name, "sha256": row["sha256"]}
+                    cubes.append(task)
+        except (OSError, zipfile.BadZipFile) as exc:
+            archive_rows.append({"kind": "zip", "zip": _drop_rel(source.path, drop),
+                                 "decision": "error", "reason": "unreadable-zip",
+                                 "detail": f"{type(exc).__name__}: {exc}"})
+            rejects.append({"zip": _drop_rel(source.path, drop),
+                            "reason": "unreadable-zip"})
+        member_rows.extend(archive_rows)
+
+    entries: list[dict[str, Any]] = []
+    for task in cubes:
+        classify = task.stage_classify
+        entry: dict[str, Any] = {
+            "file": _drop_rel(task.path, drop),
+            "source": task.source,
+            "classify": classify,
+            "bridge": None,
+            "fit": None,
+            "metrics": None,
+            "preset_mapping": map_presets(f"{task.path.stem} {classify.get('title') or ''}"),
+        }
+        if task.cube is not None and task.space is not None:
+            entry["bridge"] = run_bridge(task)
+            if entry["bridge"]["status"] == "ok":
+                entry["fit"] = run_fit(task, stock)
+                entry["metrics"] = measure(task)
+            else:
+                entry["fit"] = {"status": "unavailable", "stage": "fit+lint",
+                                "reason": "bridge failed, nothing to fit"}
+                entry["metrics"] = {"status": "unavailable", "stage": "metrics",
+                                    "reason": "bridge failed"}
+        else:
+            entry["bridge"] = {"status": "unavailable", "stage": "bridge",
+                               "reason": "classification failed"}
+            entry["fit"] = {"status": "unavailable", "stage": "fit+lint",
+                            "reason": "classification failed"}
+            entry["metrics"] = {"status": "unavailable", "stage": "metrics",
+                                "reason": "classification failed"}
+        entries.append(entry)
+
+    return {
+        "schema": SCHEMA,
+        "generated_at": (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+                                .strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "interpreter": interpreter_identity(),
+        "git": git_identity(),
+        "inputs": {
+            "drop_folder": _rel(drop),
+            "sources": len(sources),
+            "kept_cubes": len(cubes),
+            "members": member_rows,
+            "skipped": rejects,
+        },
+        "selection_rules": list(SELECTION_RULES),
+        "stock_tables": stock.as_dict(),
+        "cubes": entries,
+        "preset_comparison": {
+            "status": "not computed in this checkpoint",
+            "reason": "input-domain equivalence of a photographic recipe/preset and "
+                      "an official log LUT is unproven; name matches below are "
+                      "candidates only (FUJI-CP-3)",
+        },
+        "boundaries": [
+            "selection is filename based: the archive cannot tell a 33-grid BT.709 "
+            "build from a 17-grid one",
+            "classification uses only the #FUJIFILM/#Gamma:/#Gamut: header; a cube "
+            "without that evidence is an error, never a guess",
+            "stock tables are read only after this module verifies the image SHA-256 "
+            "itself (load_stock_tables skips its assertion on explicit paths) and "
+            "maps the identity to its own evidence-pinned EC/FC offsets",
+            "the offset sanity gate is the deciding check: a non-monotone or "
+            "out-of-range curve, or a stock matrix row that does not compose at Q10 "
+            "unity, leaves fit+lint and metrics unavailable",
+            "no preset-vs-LUT delta E is computed here (unproven input domains)",
+            "official LUTs stay in the gitignored drop folder; never committed",
+        ],
+        "license": "Fujifilm personal noncommercial use only; local measurement "
+                   "input, never redistributed",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Human-readable summary
+# ---------------------------------------------------------------------------
+
+def _fmt(value: Any, digits: int = 3) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return f"{value:.{digits}f}"
+    return str(value)
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    lines = ["# Official Fujifilm LUT verification", ""]
+    lines.append(f"- Generated: `{report['generated_at']}`")
+    interp = report["interpreter"]
+    lines.append(f"- Interpreter: `{interp['executable']}` "
+                 f"(Python {interp['python']}, NumPy {interp['numpy']})")
+    git = report["git"]
+    lines.append(f"- Git: `{git['branch']}` at `{git['head']}`")
+    lines.append(f"- Drop folder: `{report['inputs']['drop_folder']}` "
+                 f"({report['inputs']['sources']} source(s), "
+                 f"{report['inputs']['kept_cubes']} cube(s) selected)")
+    stock = report["stock_tables"]
+    lines.append(f"- Stock tables: `{stock['status']}` (`{stock['checked_path']}`)"
+                 + (f" - {stock['reason']}" if stock.get("reason") else ""))
+    identity = stock.get("identity") or {}
+    if identity:
+        lines.append(f"- av-cam.bin identity: `{identity['sha256']}` "
+                     f"({identity['bytes']} B) from {identity['source']}, "
+                     f"offsets `{identity['offset_profile']}`")
+    sanity = (stock.get("sanity") or {})
+    if sanity:
+        profile = sanity.get("profile") or {}
+        lines.append(f"- Offset sanity: `{'pass' if sanity.get('ok') else 'fail'}` "
+                     f"EC `{profile.get('ec_pa')}` FC `{profile.get('fc_pa')}` "
+                     f"(base `{profile.get('image_base_pa')}`)")
+    lines.append("")
+    lines.append("## Cubes")
+    lines.append("")
+    lines.append("| cube | space | size | bridge | fit+lint | dE76 mean | dE00 mean |")
+    lines.append("| :--- | :--- | ---: | :--- | :--- | ---: | ---: |")
+    for entry in report["cubes"]:
+        classify = entry["classify"]
+        space = classify.get("space") or f"ERROR ({classify.get('error')})"
+        fit = entry["fit"] or {}
+        metrics = entry["metrics"] or {}
+        de76 = (metrics.get("de76") or {}).get("mean") if metrics.get("status") == "ok" else None
+        de00 = (metrics.get("de00") or {}).get("mean") if metrics.get("status") == "ok" else None
+        lines.append(f"| `{entry['file']}` | {space} | {classify.get('size', '-')} | "
+                     f"{(entry['bridge'] or {}).get('status', '-')} | "
+                     f"{fit.get('status', '-')} | {_fmt(de76)} | {_fmt(de00)} |")
+    if not report["cubes"]:
+        lines.append("| (no cube passed selection) | - | - | - | - | - | - |")
+    lines.append("")
+    lines.append("## Skipped members")
+    lines.append("")
+    if report["inputs"]["skipped"]:
+        for item in report["inputs"]["skipped"]:
+            where = item.get("zip") or item.get("file")
+            member = item.get("member")
+            label = f"{where}!{member}" if member else where
+            lines.append(f"- `{label}`: `{item['reason']}`")
+    else:
+        lines.append("- none")
+    lines.append("")
+    lines.append("## Preset name candidates (report only)")
+    lines.append("")
+    for entry in report["cubes"]:
+        mapping = entry["preset_mapping"]
+        lines.append(f"- `{entry['file']}`: presets {mapping['presets'] or '[]'}, "
+                     f"recipes {mapping['recipes_3d'] or '[]'}")
+    lines.append("")
+    lines.append("## Boundaries")
+    lines.append("")
+    lines.append(f"- Preset comparison: {report['preset_comparison']['status']} "
+                 f"({report['preset_comparison']['reason']})")
+    for item in report["boundaries"]:
+        lines.append(f"- {item}")
+    lines.append("")
+    lines.append(f"- License: {report['license']}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+def write_reports(report: dict[str, Any], *, out_dir: Path = REPORT_DIR,
+                  json_path: Path | None = None, markdown_path: Path | None = None,
+                  now: datetime | None = None) -> tuple[Path, Path]:
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = Path(out_dir)
+    json_target = Path(json_path) if json_path else out_dir / f"report-{stamp}.json"
+    md_target = Path(markdown_path) if markdown_path else out_dir / f"summary-{stamp}.md"
+    for path in (json_target, md_target):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    json_target.write_text(json.dumps(report, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+    md_target.write_text(render_markdown(report), encoding="utf-8")
+    return json_target, md_target
+
+
+# ---------------------------------------------------------------------------
+# Drop folder
+# ---------------------------------------------------------------------------
+
+DROP_README_TEXT = """# Official Fujifilm LUT drop folder (local only)
+
+This folder is gitignored and holds **user-downloaded official Fujifilm LUT
+packs** used as measurement ground truth by
+`mods/film_sims/verify_official_luts.py`. Nothing here may be committed,
+published or redistributed.
+
+## License and provenance
+
+- Source: <https://fujifilm-x.com/global/support/download/lut/> (official
+  Fujifilm download portal, terms accepted by the user).
+- License: **personal, noncommercial use only.** Fujifilm retains all rights.
+- Keep the original archives untouched: the harness only opens them read-only
+  and writes its copies to `extracted/`.
+
+## What to download (2-3 packs)
+
+1. **Primary**: the GFX ETERNA 55 or GFX100 II pack. It carries ETERNA and the
+   current film simulations in F-Log2 / F-Log2 C form.
+2. **Cross-check**: one X-series pack (X-H2S, X-T5 or X-M5) so the same
+   simulations are measured from a second body/sensor generation.
+3. **Only if F-Log (first-generation) LUTs are missing**: an X-T4 or X-T3 pack.
+
+## Which members are used
+
+- Keep `.cube` members whose file name carries `33grid` or `65grid` **and** a
+  BT.709 marker (`709`).
+- Skip (recorded with an explicit reason): `17grid` (too coarse), `HLG` and
+  `WDR` variants (not BT.709 display transforms), members without a grid
+  marker or without a BT.709 marker, and anything that is not a `.cube`.
+
+## Run
+
+```sh
+python3 -m mods.film_sims.verify_official_luts --init    # (re)create this folder
+python3 -m mods.film_sims.verify_official_luts
+```
+
+- Reports: `artifacts/analysis/fuji-official-luts/report-<UTC>.json` and
+  `summary-<UTC>.md`.
+- Exit code `2` means this folder is missing or still empty; no report is
+  written in that case.
+- The `fit+lint` and `metrics` stages need the hash-verified `av-cam.bin` stock
+  tables. Without that input they are recorded as `unavailable` with the exact
+  path that was checked; space classification and the M1 bridge still run.
+"""
+
+
+def init_drop(drop: Path = DROP_DIR) -> Path:
+    """Create the drop folder with its README; keep an existing README."""
+    drop = Path(drop)
+    drop.mkdir(parents=True, exist_ok=True)
+    readme = drop / DROP_README
+    if not readme.is_file():
+        readme.write_text(DROP_README_TEXT, encoding="utf-8")
+    return readme
+
+
+# ---------------------------------------------------------------------------
+# Entry points
+# ---------------------------------------------------------------------------
+
+def run(*, drop: Path = DROP_DIR, out_dir: Path = REPORT_DIR,
+        json_path: Path | None = None, markdown_path: Path | None = None,
+        preferred_target: str = "a6400", avcam_path: Path | None = None,
+        avcam_sha256: str | None = None, now: datetime | None = None) -> int:
+    drop = Path(drop)
+    if not drop.is_dir():
+        print(f"no drop folder at {_rel(drop)}", file=sys.stderr)
+        print("run `--init` and add the official Fujifilm ZIPs from "
+              "https://fujifilm-x.com/global/support/download/lut/", file=sys.stderr)
+        return 2
+    sources = scan_inputs(drop)
+    if not sources:
+        print(f"no .zip or .cube input under {_rel(drop)}: nothing to measure",
+              file=sys.stderr)
+        print("add the official Fujifilm packs (see the drop folder README); "
+              "no report was written", file=sys.stderr)
+        return 2
+    report = build_report(sources, drop=drop, preferred_target=preferred_target,
+                          avcam_path=avcam_path, avcam_sha256=avcam_sha256, now=now)
+    json_target, md_target = write_reports(report, out_dir=out_dir, json_path=json_path,
+                                           markdown_path=markdown_path, now=now)
+    print(f"report: {_rel(json_target)}")
+    print(f"summary: {_rel(md_target)}")
+    print(f"kept cubes: {report['inputs']['kept_cubes']} of "
+          f"{report['inputs']['sources']} source(s); "
+          f"stock tables: {report['stock_tables']['status']}")
+    identity = report["stock_tables"].get("identity") or {}
+    if identity:
+        print(f"av-cam.bin: {identity['sha256']} ({identity['bytes']} B), "
+              f"offsets {identity['offset_profile']}, "
+              f"sanity {'pass' if report['stock_tables']['sanity']['ok'] else 'fail'}")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python3 -m mods.film_sims.verify_official_luts",
+        description="Measure user-downloaded official Fujifilm LUTs offline.")
+    parser.add_argument("--init", action="store_true",
+                        help="create the drop folder and write its README")
+    parser.add_argument("--drop", type=Path, default=DROP_DIR,
+                        help="drop folder holding the official archives")
+    parser.add_argument("--out-dir", type=Path, default=REPORT_DIR,
+                        help="directory for the timestamped reports")
+    parser.add_argument("--json", type=Path, default=None,
+                        help="write the JSON report to this exact path")
+    parser.add_argument("--markdown", type=Path, default=None,
+                        help="write the Markdown summary to this exact path")
+    parser.add_argument("--target", default="a6400",
+                        help="preferred TargetProfile for the stock tables")
+    parser.add_argument("--avcam", type=Path, default=None,
+                        help="explicit av-cam.bin; identity is verified before use")
+    parser.add_argument("--avcam-sha256", default=None,
+                        help="expected SHA-256 for --avcam (defaults to the "
+                             "TargetProfile pin or the packaged-image manifest)")
+    args = parser.parse_args(argv)
+
+    if args.init:
+        readme = init_drop(args.drop)
+        print(f"drop folder: {_rel(args.drop)}")
+        print(f"readme: {_rel(readme)}")
+        print("next: download the official packs into the drop folder, then "
+              "re-run without --init")
+        return 0
+
+    return run(drop=args.drop, out_dir=args.out_dir, json_path=args.json,
+               markdown_path=args.markdown, preferred_target=args.target,
+               avcam_path=args.avcam, avcam_sha256=args.avcam_sha256)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
