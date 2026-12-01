@@ -67,12 +67,16 @@ _SUBMENU_ITEM = struct.Struct("<BB2x24s108s")
 
 TARGETS = {
     "ilce_6400": {
+        "oril_b8": 0x644F1000,
+        "oril_bc": 0x000D0798,
         "hook_va": 0x079D0A1A,
         "enc_hook_va": 0x079D099C,
         "resume_va": 0x079D0A27,
         "libmpr_range": (0x07144000, 0x07E2C000),
     },
     "ilce_6400a": {
+        "oril_b8": 0x644F5B80,
+        "oril_bc": 0x000D079C,
         "hook_va": 0x07E3FBE6,
         "enc_hook_va": 0x07E3FB68,
         "resume_va": 0x07E3FBF3,
@@ -85,6 +89,8 @@ TARGETS = {
         # (E0756/E0757), so both hook VAs move +0xF480 from the ilce_6400 pair. libmpr_range
         # bounds the updater file extent (base + 0xC26700 = the recorded 12,740,352 bytes),
         # unlike the sibling entries, whose end bounds the whole mapped image.
+        "oril_b8": 0x644D3380,
+        "oril_bc": 0x000CEE64,
         "hook_va": 0x079DFE9A,
         "enc_hook_va": 0x079DFE1C,
         "resume_va": 0x079DFEA7,
@@ -178,6 +184,35 @@ def parse_mod_sections(raw: bytes) -> dict:
             "cfg_call_off": cfg_call_off,
             "items": items,
         }
+        trail = pos + 4
+
+    targets = None
+    if flags & 64:
+        tmagic, tcount, _tflags, bss_idx_off, _ = struct.unpack_from("<IHHII", raw, trail)
+        assert tmagic == 0x31544754
+        pos = trail + 16
+        targets = []
+        for _ in range(tcount):
+            ob8, obc, hc, pc, _ = struct.unpack_from("<IIBBH", raw, pos)
+            pos += 12
+            thooks = []
+            for _ in range(hc):
+                rlib, loff, ps, fx, _, ob, tb = struct.unpack_from("<24sIBBH16s16s", raw, pos)
+                pos += 64
+                thooks.append({
+                    "lib": rlib.split(b"\x00", 1)[0].decode("ascii"),
+                    "offset": loff,
+                    "patch_size": ps,
+                    "fixup": fx,
+                    "orig_hex": ob[:ps].hex(),
+                    "tmpl": tb[:ps],
+                })
+            twords = []
+            for _ in range(pc):
+                coff, rlib, val = struct.unpack_from("<I24sI", raw, pos)
+                pos += 32
+                twords.append((coff, rlib.split(b"\x00", 1)[0].decode("ascii"), val))
+            targets.append({"oril_b8": ob8, "oril_bc": obc, "hooks": thooks, "words": twords})
 
     return {
         "flags": flags,
@@ -190,47 +225,65 @@ def parse_mod_sections(raw: bytes) -> dict:
         "reloc_libs": reloc_libs,
         "reloc_offs": reloc_offs,
         "submenu": submenu,
+        "targets": targets,
     }
 
 
 class ModHarness:
     def __init__(self, mod_path: Path, target_cfg: dict) -> None:
         raw = mod_path.read_bytes()
-        info = parse_smod(raw, filename="FilmPost.mod")
-        assert info.version == 2
-        assert info.name == "Film Post"
-        assert info.has_reloc
-        assert info.flags & SMOD_V2_FLAG_SUBMENU
-        assert info.hook_count == 2
-        assert info.hooks[0]["target"] == f"{target_cfg['hook_va']:#010x}"
-        assert info.hooks[0]["orig_hex"] == EXPECTED_ORIG_HEX
-
         parsed = parse_mod_sections(raw)
-        assert len(parsed["reloc_offs"]) == 2, f"Expected 2 relocs, got {parsed['reloc_offs']}"
         assert parsed["submenu"] is not None
         items = parsed["submenu"]["items"]
         assert len(items) == 4
         assert [it[0] for it in items] == ["Halation", "Halation Mix", "Film Grain", "JPEG Quality"]
         assert [it[1] for it in items] == [4, 0, 0, 0], "Halation defaults to Off (4)"
 
-        # The pre-slide RLC1 words must be exactly this target's two resume literals, so a mod
-        # built for another layout cannot pass the harness silently.
         target = next(name for name, cfg in TARGETS.items() if cfg is target_cfg)
-        expected_resume = {target_cfg["resume_va"], target_cfg["enc_hook_va"] + 0xD}
-        words = {struct.unpack_from("<I", parsed["code"], off)[0] for off in parsed["reloc_offs"]}
-        assert words == expected_resume, (
-            f"RLC1 words {{{', '.join(f'{w:#x}' for w in sorted(words))}}} are not the "
-            f"{target} resume literals {{{', '.join(f'{w:#x}' for w in sorted(expected_resume))}}}"
-        )
+        if parsed["targets"] is not None:
+            assert parsed["flags"] & SMOD_V2_FLAG_SUBMENU
+            assert parsed["flags"] & 64
+            assert len(parsed["hooks"]) == 0
+            ob8, obc = target_cfg["oril_b8"], target_cfg["oril_bc"]
+            match = [t for t in parsed["targets"] if t["oril_b8"] == ob8 and t["oril_bc"] == obc]
+            assert len(match) == 1, f"No TGT1 match for {target} ({ob8:#x}, {obc:#x})"
+            tgt = match[0]
+            assert len(tgt["hooks"]) == 2
+            libmpr_base = target_cfg["libmpr_range"][0]
+            assert libmpr_base + tgt["hooks"][0]["offset"] == target_cfg["hook_va"]
+            assert tgt["hooks"][0]["orig_hex"] == EXPECTED_ORIG_HEX
+            for coff, lib_name, val in tgt["words"]:
+                assert lib_name == "libmpr.so"
+                struct.pack_into("<I", parsed["code"], coff, libmpr_base + val + ASLR_SLIDE)
+            hook0 = tgt["hooks"][0]
+        else:
+            info = parse_smod(raw, filename="FilmPost.mod")
+            assert info.version == 2
+            assert info.name == "Film Post"
+            assert info.has_reloc
+            assert info.flags & SMOD_V2_FLAG_SUBMENU
+            assert info.hook_count == 2
+            assert info.hooks[0]["target"] == f"{target_cfg['hook_va']:#010x}"
+            assert info.hooks[0]["orig_hex"] == EXPECTED_ORIG_HEX
+            assert len(parsed["reloc_offs"]) == 2, f"Expected 2 relocs, got {parsed['reloc_offs']}"
 
-        # Apply RLC1 ASLR slide to mod code
-        for rel_off in parsed["reloc_offs"]:
-            val = struct.unpack_from("<I", parsed["code"], rel_off)[0]
-            lo, hi = target_cfg["libmpr_range"]
-            assert lo <= val < hi, f"Unexpected reloc word {val:#x}"
-            struct.pack_into("<I", parsed["code"], rel_off, val + ASLR_SLIDE)
+            # The pre-slide RLC1 words must be exactly this target's two resume literals, so a mod
+            # built for another layout cannot pass the harness silently.
+            expected_resume = {target_cfg["resume_va"], target_cfg["enc_hook_va"] + 0xD}
+            words = {struct.unpack_from("<I", parsed["code"], off)[0] for off in parsed["reloc_offs"]}
+            assert words == expected_resume, (
+                f"RLC1 words {{{', '.join(f'{w:#x}' for w in sorted(words))}}} are not the "
+                f"{target} resume literals {{{', '.join(f'{w:#x}' for w in sorted(expected_resume))}}}"
+            )
 
-        hook0 = parsed["hooks"][0]
+            # Apply RLC1 ASLR slide to mod code
+            for rel_off in parsed["reloc_offs"]:
+                val = struct.unpack_from("<I", parsed["code"], rel_off)[0]
+                lo, hi = target_cfg["libmpr_range"]
+                assert lo <= val < hi, f"Unexpected reloc word {val:#x}"
+                struct.pack_into("<I", parsed["code"], rel_off, val + ASLR_SLIDE)
+
+            hook0 = parsed["hooks"][0]
         self.hook_entry_off = struct.unpack_from("<I", hook0["tmpl"], hook0["fixup"])[0]
         assert self.hook_entry_off & 1
 
@@ -766,9 +819,13 @@ def run_suite(build_dir: Path, target: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("build_dir", type=Path)
-    ap.add_argument("--target", choices=sorted(TARGETS), default="ilce_6400")
+    ap.add_argument("--target", choices=sorted([*TARGETS, "universal"]), default="ilce_6400")
     args = ap.parse_args()
-    run_suite(args.build_dir, args.target)
+    if args.target == "universal":
+        for t in ("ilce_6400", "ilce_6400_8257", "ilce_6400a"):
+            run_suite(args.build_dir, t)
+    else:
+        run_suite(args.build_dir, args.target)
     return 0
 
 

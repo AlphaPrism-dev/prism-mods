@@ -44,6 +44,7 @@ OFFSET_FIELDS = (
     "ec_stock", "fc_stock", "a0_stock", "a1_stock", "b2_stock",
     "ec", "fc", "a0", "a1", "b2", "refadr",
     "oril_b8", "oril_bc", "osd_a_pa", "osd_b_pa",
+    "tgt_magic", "n_targets", "n_banks", "bank_off", "targets",
 )
 # (name, element size, elements per look or 1 for the shared stock tables)
 ARRAYS = {
@@ -80,8 +81,8 @@ def main() -> None:
         raise SystemExit(f"{args.mod}: the live skeleton needs FLAG_ACTION and FLAG_RELOC, flags={flags:#x}")
     if hooks != 1:
         raise SystemExit(f"{args.mod}: expected exactly one hook, got {hooks}")
-    if bss_size != 48:
-        raise SystemExit(f"{args.mod}: expected 48 bytes of bss, got {bss_size}")
+    if bss_size != 56:
+        raise SystemExit(f"{args.mod}: expected 56 bytes of bss, got {bss_size}")
     if not on_off & 1:
         raise SystemExit(f"{args.mod}: lifecycle entry {on_off:#x} is not Thumb")
     code_off = SMOD_HEADER_SIZE + hooks * SMOD_HOOK_SIZE
@@ -123,6 +124,10 @@ def main() -> None:
             need = LIVE_MAX_SLOTS
         elif name == "log_path":
             need = 64
+        elif name == "bank_off":
+            need = 16
+        elif name == "targets":
+            need = 16 * 48
         else:
             need = 4  # a uint32 scalar
         if end - start < need:
@@ -141,6 +146,9 @@ def main() -> None:
     entry = syms.get("live_event_push", 0)
     if not entry & 1 or entry >= code_len:
         raise SystemExit(f"live_event_push is not a Thumb entry inside the code (got {entry:#x})")
+    resume_off = syms.get("live_resume_event_push", -1)
+    if resume_off < 0 or (resume_off % 4) != 0 or resume_off + 4 > code_len:
+        raise SystemExit(f"live_resume_event_push offset invalid (got {resume_off:#x})")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "film_sim_live_template.mod").write_bytes(blob)
@@ -164,6 +172,7 @@ def main() -> None:
         "code_fnv1a_32": f"{checksum:#010x}",
         "reloc": {"libs": nlib, "words": nrel, "bytes": reloc_len + 4},
         "event_push_offset": f"{entry:#x}",
+        "resume_event_push_offset": f"{resume_off:#x}",
         "payload": {
             "magic": f"{PAYLOAD_MAGIC:#010x}",
             "offset": payload_off,

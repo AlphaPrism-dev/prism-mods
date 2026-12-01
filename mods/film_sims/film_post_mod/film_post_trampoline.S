@@ -20,7 +20,12 @@
 fp_orig_write_still:
     .short 0xb5b0, 0xb082, 0xaf00, 0x4604, 0x4608, 0x603a
     ldr.w pc, [pc, #0]
-#ifdef TARGET_ILCE6400A
+#ifdef TARGET_UNIVERSAL
+    .globl fp_resume_write_still
+    .hidden fp_resume_write_still
+fp_resume_write_still:
+    .word 0
+#elif defined(TARGET_ILCE6400A)
     /* libmpr.so ref base 0x075CE000 + offset 0x00871BE6 + 12 + 1 */
     .word 0x07E3FBF3
 #elif defined(TARGET_A6400_8257_QEMU)
@@ -56,7 +61,12 @@ fp_orig_write_still:
 fp_orig_encode_still:
     .short 0xb5b0, 0x460c, 0x4605, 0xaf00, 0xc903, 0x69a2
     ldr.w pc, [pc, #0]
-#ifdef TARGET_ILCE6400A
+#ifdef TARGET_UNIVERSAL
+    .globl fp_resume_encode_still
+    .hidden fp_resume_encode_still
+fp_resume_encode_still:
+    .word 0
+#elif defined(TARGET_ILCE6400A)
     /* libmpr.so ref base 0x075CE000 + offset 0x00871B68 + 12 + 1 */
     .word 0x07E3FB75
 #elif defined(TARGET_A6400_8257_QEMU)

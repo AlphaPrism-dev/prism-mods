@@ -539,7 +539,7 @@ class TestLivePicker(unittest.TestCase):
         log = "".join(h.log)
         self.assertIn("playback_disarm", log)
         self.assertNotIn("power_off_disarm", log, "Playback is not the lever path")
-        self.assertEqual(h.bss, 48, "the state stays inside the loader's 48-byte bss")
+        self.assertEqual(h.bss, 56, "the state stays inside the loader's 56-byte bss")
 
     def test_playback_return_rearms(self):
         # E9276: the shooting return (0x150702A2) re-arms and re-applies the current look.
@@ -613,6 +613,51 @@ class TestLivePicker(unittest.TestCase):
         log = "".join(h.log)
         self.assertNotIn("playback_rearm", log)
         self.assertNotIn("playback_disarm", log)
+
+    def test_universal_lvt1_selects_target_and_fails_closed(self):
+        h = self.harness(oril=(0x644D3380, 0x000CEE64))
+        if "tgt_magic" not in h.fields:
+            self.skipTest("skeleton predates LVT1 fields")
+        # Map 8.2.5.7 EC + CC pages alongside the default 8.2.6.0 pages
+        ec_8257 = 0x03E3E6CC
+        cc_8257 = 0x0442D8C2
+        ref_8257 = 0x04490025
+        h.page(ec_8257)
+        h.page(cc_8257)
+        h.page(ref_8257)
+        struct.pack_into("<H", h.page(cc_8257), cc_8257 & 0xFFF, 0xFFFF)
+
+        # Populate LVT1 with target 0 = 8.2.6.0, target 1 = 8.2.5.7 (shared bank 0)
+        h.set_field("tgt_magic", 0x4C565431)
+        h.set_field("n_targets", 2)
+        h.set_field("n_banks", 1)
+        tbase = BASE + h.payload + h.fields["targets"]
+        row0 = struct.pack("<12I", 0x644F1000, 0x000D0798, PA["ec"], PA["fc"], PA["a0"], PA["a1"], PA["b2"], PA["cc"], PA["refadr"], OSD_A_PA, OSD_B_PA, 0)
+        row1 = struct.pack("<12I", 0x644D3380, 0x000CEE64, ec_8257, PA["fc"], PA["a0"], PA["a1"], PA["b2"], cc_8257, ref_8257, OSD_A_PA, OSD_B_PA, 0)
+        h.m.mem_write(tbase, row0 + row1)
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+
+        # Select target 1 via __smod_bss + 48 and matching ORIL
+        h.oril = (0x644D3380, 0x000CEE64)
+        h.m.mem_write(BASE + h.state + 48, struct.pack("<I", 1))
+        h.live_life(1)
+        self.assertEqual(h.state_u32(0), 0x46534C31, "LVT1 target 1 arms cleanly")
+        look_ec = struct.pack("<96I", *range(96))
+        self.assertEqual(bytes(h.page(ec_8257)[ec_8257 & 0xFFF : (ec_8257 & 0xFFF) + 384]), look_ec)
+        self.assertEqual(bytes(h.page(PA["ec"])[PA["ec"] & 0xFFF : (PA["ec"] & 0xFFF) + 384]), b"Z" * 384,
+                         "target 0 EC page stays untouched")
+
+        # Wrong ORIL for target 1 must fail closed
+        h2 = self.harness(oril=(0x11111111, 0x22222222))
+        h2.set_field("tgt_magic", 0x4C565431)
+        h2.set_field("n_targets", 2)
+        h2.set_field("n_banks", 1)
+        h2.m.mem_write(BASE + h2.payload + h2.fields["targets"], row0 + row1)
+        h2.oril = (0x11111111, 0x22222222)
+        h2.m.mem_write(BASE + h2.state + 48, struct.pack("<I", 1))
+        h2.live_life(1)
+        self.assertEqual(h2.state_u32(0), 0, "LVT1 refuses mismatched ORIL")
+        self.assertIn("oril_mismatch", "".join(h2.log))
 
 
 # --------------------------------------------------------------------------------------------------

@@ -105,12 +105,11 @@ struct live_state {
      * end the struct at 48 bytes, the size the loader reserves (`--bss 48`). */
     uint16_t cc_stock;
     uint16_t cc_stock_valid;
+    /* LVT1 multi-target index written by MLV2 TGT1 into __smod_bss + 48 before on() runs. */
+    uint32_t target_idx;
+    uint32_t bank_idx;
 };
-/* The loader maps exactly `--bss 48` bytes for this mod, so any field added here must be paid for
- * by an existing one. The playback-disarm marker therefore lives in bit 1 of `armed` (see
- * LIVE_DISARMED_BY_PLAYBACK) instead of a new byte; this assertion keeps that invariant at build
- * time (E9245). */
-_Static_assert(sizeof(struct live_state) == 48, "the loader reserves 48 bytes of bss");
+_Static_assert(sizeof(struct live_state) == 56, "the loader reserves 56 bytes of bss");
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
@@ -194,16 +193,51 @@ static void hex8(char *out, uint32_t v) {
     out[8] = '\0';
 }
 
+static int is_universal_payload(void) {
+    return LP->tgt_magic == LIVE_TARGETS_MAGIC && LP->n_targets > 0u;
+}
+
+static const volatile struct live_target_desc *active_target(const volatile struct live_state *s) {
+    if (!is_universal_payload()) return 0;
+    if (s->target_idx >= LP->n_targets || s->target_idx >= LIVE_MAX_TARGETS) return 0;
+    return &LP->targets[s->target_idx];
+}
+
+static const volatile struct live_sensor_bank *active_ext_bank(const volatile struct live_state *s) {
+    if (!is_universal_payload()) return 0;
+    if (s->bank_idx == 0u || s->bank_idx >= LIVE_MAX_BANKS) return 0;
+    uint32_t off = LP->bank_off[s->bank_idx];
+    if (!off) return 0;
+    return (const volatile struct live_sensor_bank *)((const volatile uint8_t *)LP + off);
+}
+
+static uint32_t active_osd_a_pa(const volatile struct live_state *s) {
+    const volatile struct live_target_desc *t = active_target(s);
+    return t ? t->osd_a_pa : LP->osd_a_pa;
+}
+
+static uint32_t active_osd_b_pa(const volatile struct live_state *s) {
+    const volatile struct live_target_desc *t = active_target(s);
+    return t ? t->osd_b_pa : LP->osd_b_pa;
+}
+
+static uint32_t active_cc_tuning_pa(const volatile struct live_state *s) {
+    const volatile struct live_target_desc *t = active_target(s);
+    return t ? t->cc_tuning_pa : LP->cc_tuning_pa;
+}
+
 /* The OSD framebuffers are found by their mapping base (for example 0x23a80000), which the
  * target profile carries. A payload without them disables the banner instead of guessing. */
 static void find_osd_maps(volatile struct live_state *s) {
     s->osd_a = 0u;
     s->osd_b = 0u;
-    if (LP->osd_a_pa == 0u && LP->osd_b_pa == 0u) return;
+    uint32_t osd_a_pa = active_osd_a_pa(s);
+    uint32_t osd_b_pa = active_osd_b_pa(s);
+    if (osd_a_pa == 0u && osd_b_pa == 0u) return;
     char want_a[9];
     char want_b[9];
-    hex8(want_a, LP->osd_a_pa);
-    hex8(want_b, LP->osd_b_pa);
+    hex8(want_a, osd_a_pa);
+    hex8(want_b, osd_b_pa);
     int fd = (int)sc3(5, (long)"/proc/self/maps", 0, 0);
     if (fd < 0) return;
     char buf[2048];
@@ -222,8 +256,8 @@ static void find_osd_maps(volatile struct live_state *s) {
             uint32_t lo = parse_hex(line, &n1);
             if (n1 > 0 && line[n1] == '-') {
                 for (int k = n1; line[k]; k++) {
-                    if (LP->osd_a_pa != 0u && hex8_matches(line + k, want_a)) s->osd_a = lo;
-                    if (LP->osd_b_pa != 0u && hex8_matches(line + k, want_b)) s->osd_b = lo;
+                    if (osd_a_pa != 0u && hex8_matches(line + k, want_a)) s->osd_a = lo;
+                    if (osd_b_pa != 0u && hex8_matches(line + k, want_b)) s->osd_b = lo;
                 }
             }
             pos = i + 1;
@@ -294,8 +328,7 @@ static void write_table(int fd, uint32_t pa, int n, int sz, const volatile void 
     sc3(91, m0, 4096, 0);
 }
 
-static void write_refadr_bytes(int fd, const volatile uint8_t *lut) {
-    uint32_t pa = LP->refadr0_pa;
+static void write_refadr_bytes(int fd, uint32_t pa, const volatile uint8_t *lut) {
     if (!pa_in_range(pa) || 1215u > PA_MAX - pa) {
         write_fail(pa);
         return;
@@ -332,10 +365,15 @@ static void write_refadr_bytes(int fd, const volatile uint8_t *lut) {
  * `av-cam.bin` (PA 0x035C6000 + 0xB8/0xBC). A mismatch means the running LIRO image is not the
  * one the packer compiled the addresses for, so no table write is safe. A payload that carries
  * neither word predates the preflight fields; it is accepted so older skeletons keep working. */
-static int oril_header_ok(void) {
+static int oril_header_ok(const volatile struct live_state *s) {
     uint32_t want_b8 = LP->oril_b8;
     uint32_t want_bc = LP->oril_bc;
-    if (want_b8 == 0u && want_bc == 0u) {
+    if (is_universal_payload()) {
+        const volatile struct live_target_desc *t = active_target(s);
+        if (!t || (t->oril_b8 == 0u && t->oril_bc == 0u)) return 0;
+        want_b8 = t->oril_b8;
+        want_bc = t->oril_bc;
+    } else if (want_b8 == 0u && want_bc == 0u) {
         /* A skeleton packed before the ORIL fields existed: say so instead of passing silently. */
         log_line("oril_skip", 0u);
         return 1;
@@ -357,8 +395,8 @@ static int oril_header_ok(void) {
 /* BM-7.3: read the live CC_TUNING word once, before any Fuji look is applied, so Stock (Off)
  * can restore the value the camera itself had instead of a hardcoded bypass. Returns 1 and
  * stores the word on success; a failed map or a mis-packed address leaves it unread (0). */
-static int read_cc_tuning(volatile uint16_t *out) {
-    uint32_t pa = LP->cc_tuning_pa;
+static int read_cc_tuning(const volatile struct live_state *s, volatile uint16_t *out) {
+    uint32_t pa = active_cc_tuning_pa(s);
     if (!pa_in_range(pa) || (pa & 0xfffu) > 0xffeu || pa > PA_MAX - 2u) return 0;
     int fd = (int)sc3(5, (long)"/dev/mem", 0x101002, 0);
     if (fd < 0) return 0;
@@ -379,10 +417,10 @@ static int read_cc_tuning(volatile uint16_t *out) {
  * ISP page, `cc_recompute_stale` means it did not (the live view would still show the old word).
  * Whether the live-view pipeline consumes the tables per frame or only after an ISP-side
  * recompute stays unverified until a QEMU `pmemsave` capture decides it (recorded boundary). */
-static void verify_cc_write(uint16_t want) {
+static void verify_cc_write(const volatile struct live_state *s, uint16_t want) {
     uint16_t got = 0u;
-    if (!read_cc_tuning(&got)) {
-        log_line("cc_verify_fail", LP->cc_tuning_pa);
+    if (!read_cc_tuning(s, &got)) {
+        log_line("cc_verify_fail", active_cc_tuning_pa(s));
         return;
     }
     if (got == want) {
@@ -420,14 +458,15 @@ static void publish_state(uint32_t slot) {
 #endif
 }
 
-static void write_refadr(int fd, int on, const volatile uint8_t *lut, uint16_t cc_off) {
+static void write_refadr(int fd, uint32_t refadr0_pa, uint32_t cc_tuning_pa,
+                         int on, const volatile uint8_t *lut, uint16_t cc_off) {
     static const uint16_t cc_enable = 0x0000u;
     if (on && lut) {
-        write_refadr_bytes(fd, lut);
-        write_table(fd, LP->cc_tuning_pa, 1, 2, &cc_enable);
+        write_refadr_bytes(fd, refadr0_pa, lut);
+        write_table(fd, cc_tuning_pa, 1, 2, &cc_enable);
     } else {
-        write_table(fd, LP->cc_tuning_pa, 1, 2, &cc_off);
-        write_refadr_bytes(fd, 0);
+        write_table(fd, cc_tuning_pa, 1, 2, &cc_off);
+        write_refadr_bytes(fd, refadr0_pa, 0);
     }
 }
 
@@ -457,27 +496,38 @@ static void apply_preset(uint32_t idx) {
     publish_state(idx);
     int fd = (int)sc3(5, (long)"/dev/mem", 0x101002, 0);
     if (fd < 0) return;
+    const volatile struct live_target_desc *tgt = active_target(s);
+    if (is_universal_payload() && !tgt) { sc3(6, fd, 0, 0); return; }
+    uint32_t ec_pa = tgt ? tgt->ec_gamma_pa : LP->ec_gamma_pa;
+    uint32_t fc_pa = tgt ? tgt->fc_gamma_pa : LP->fc_gamma_pa;
+    uint32_t a0_pa = tgt ? tgt->color_a0_pa : LP->color_a0_pa;
+    uint32_t a1_pa = tgt ? tgt->color_a1_pa : LP->color_a1_pa;
+    uint32_t b2_pa = tgt ? tgt->color_b2_pa : LP->color_b2_pa;
+    uint32_t cc_pa = tgt ? tgt->cc_tuning_pa : LP->cc_tuning_pa;
+    uint32_t ref_pa = tgt ? tgt->refadr0_pa : LP->refadr0_pa;
+    const volatile struct live_sensor_bank *eb = active_ext_bank(s);
     if (idx == 0u) {
-        write_table(fd, LP->ec_gamma_pa, 96, 4, LP->ec_stock);
-        write_table(fd, LP->fc_gamma_pa, 96, 2, LP->fc_stock);
-        write_table(fd, LP->color_a0_pa, 9, 2, LP->a0_stock);
-        write_table(fd, LP->color_a1_pa, 9, 2, LP->a1_stock);
-        write_table(fd, LP->color_b2_pa, 9, 2, LP->b2_stock);
-        write_refadr(fd, 0, 0, cc_off);
+        write_table(fd, ec_pa, 96, 4, eb ? eb->ec_stock : LP->ec_stock);
+        write_table(fd, fc_pa, 96, 2, eb ? eb->fc_stock : LP->fc_stock);
+        write_table(fd, a0_pa, 9, 2, eb ? eb->a0_stock : LP->a0_stock);
+        write_table(fd, a1_pa, 9, 2, eb ? eb->a1_stock : LP->a1_stock);
+        write_table(fd, b2_pa, 9, 2, eb ? eb->b2_stock : LP->b2_stock);
+        write_refadr(fd, ref_pa, cc_pa, 0, 0, cc_off);
     } else {
         uint32_t p = idx - 1u;
-        write_table(fd, LP->ec_gamma_pa, 96, 4, LP->ec[p]);
-        write_table(fd, LP->fc_gamma_pa, 96, 2, LP->fc[p]);
-        write_table(fd, LP->color_a0_pa, 9, 2, LP->a0[p]);
-        write_table(fd, LP->color_a1_pa, 9, 2, LP->a1[p]);
-        write_table(fd, LP->color_b2_pa, 9, 2, LP->b2[p]);
+        write_table(fd, ec_pa, 96, 4, eb ? eb->ec[p] : LP->ec[p]);
+        write_table(fd, fc_pa, 96, 2, eb ? eb->fc[p] : LP->fc[p]);
+        write_table(fd, a0_pa, 9, 2, eb ? eb->a0[p] : LP->a0[p]);
+        write_table(fd, a1_pa, 9, 2, eb ? eb->a1[p] : LP->a1[p]);
+        write_table(fd, b2_pa, 9, 2, eb ? eb->b2[p] : LP->b2[p]);
         int8_t li = LP->lut_idx[idx];
         int refadr_on = (li >= 0) ? 1 : 0;
-        write_refadr(fd, refadr_on, refadr_on ? LP->refadr[li] : 0, cc_off);
+        const volatile uint8_t *lut_ptr = refadr_on ? (eb ? eb->refadr[li] : LP->refadr[li]) : 0;
+        write_refadr(fd, ref_pa, cc_pa, refadr_on, lut_ptr, cc_off);
         cc_want = refadr_on ? 0u : cc_off;
     }
     sc3(6, fd, 0, 0);
-    verify_cc_write(cc_want);
+    verify_cc_write(s, cc_want);
 }
 
 /* ---------------- Compact 5x7 uppercase/symbol font & OSD banner ---------------- */
@@ -713,7 +763,18 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
         log_line("n_presets", LP->n_presets);
         return;
     }
-    if (!oril_header_ok()) {
+    if (is_universal_payload()) {
+        const volatile struct live_target_desc *t = active_target(s);
+        if (!t || t->bank_idx >= LP->n_banks || t->bank_idx >= LIVE_MAX_BANKS) {
+            s->magic = 0u;
+            log_line("tgt_bad", s->target_idx);
+            return;
+        }
+        s->bank_idx = t->bank_idx;
+    } else {
+        s->bank_idx = 0u;
+    }
+    if (!oril_header_ok(s)) {
         s->magic = 0u;
         log_line("oril_mismatch", 0u);
         return;
@@ -722,7 +783,7 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
      * (playback/menu reopened while the mod kept running) keeps the first capture: by then the
      * live word may already belong to a look, and saving it would restore that look as "stock". */
     if (s->magic != LIVE_MAGIC) {
-        if (read_cc_tuning(&s->cc_stock)) {
+        if (read_cc_tuning(s, &s->cc_stock)) {
             s->cc_stock_valid = 1u;
         } else {
             s->cc_stock = 0xffffu;

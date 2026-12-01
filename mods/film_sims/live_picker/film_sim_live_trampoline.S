@@ -13,6 +13,9 @@ live_original_event_push:
     add r7, sp, #8
     mov r0, r1
     ldr.w pc, [pc, #0]
+.global live_resume_event_push
+.hidden live_resume_event_push
+live_resume_event_push:
 #ifdef TARGET_A6400_V1
     .word 0x0655a5a5
 #else

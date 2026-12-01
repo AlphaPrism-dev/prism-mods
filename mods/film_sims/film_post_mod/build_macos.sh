@@ -63,8 +63,12 @@ case "$TARGET" in
         TARGET_CFLAGS=(-DTARGET_A6400_8257=1 -DTARGET_A6400_8257_QEMU=1)
         MOD_NAME="FilmPost_ilce6400_8257_qemu"
         ;;
+    universal)
+        TARGET_CFLAGS=(-DTARGET_UNIVERSAL=1)
+        MOD_NAME="FilmPost"
+        ;;
     *)
-        echo "Unsupported target '$TARGET' (expected ilce_6400, ilce_6400_8257, or ilce_6400_8257_qemu)" >&2
+        echo "Unsupported target '$TARGET' (expected ilce_6400, ilce_6400_8257, ilce_6400_8257_qemu, or universal)" >&2
         exit 2 ;;
 esac
 RELOC_LAYOUT="$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce6400.txt"
@@ -144,21 +148,83 @@ if [[ "$AUTO_ON" -eq 1 ]]; then
     MOD_NAME="${MOD_NAME}_auto"
 fi
 
-echo "[4/4] Packing $MOD_NAME.mod (SMOD v2 + SMNU + RLC1)"
-python3 -m tools.research.pack_mod_v2 \
-    --elf "$OUT/film_post.elf" \
-    --name "Film Post" \
-    --on fp_on --off fp_off --bss 69632 \
-    --hook "$HOOK_SPEC" \
-    --hook "$HOOK_ENC_SPEC" \
-    --reloc-layout "$RELOC_LAYOUT" \
-    --data-symbol fp_rodata_blob \
-    --submenu-bss-off 4 --submenu-cfg fp_cfg \
-    --submenu-item "Halation:4:35mm|35mm No Remjet|16mm|8mm No Remjet|Off (Default)" \
-    --submenu-item "Halation Mix:0:100%|75%|50%|125%" \
-    --submenu-item "Film Grain:0:35mm ISO 250|35mm ISO 500|16mm ISO 250|8mm ISO 500|Off" \
-    --submenu-item "JPEG Quality:0:High (92)|Very High (96)|Medium (85)|Diag: Probe Only|Diag: No Write" \
-    ${PACK_EXTRA[@]+"${PACK_EXTRA[@]}"} \
-    --out "$OUT/$MOD_NAME.mod"
+if [[ "$TARGET" == "universal" ]]; then
+    cat > "$OUT/targets.json" <<'EOF'
+{
+  "targets": [
+    {
+      "name": "ilce_6400",
+      "oril_b8": "0x644F1000",
+      "oril_bc": "0x000D0798",
+      "hooks": [
+        {"lib": "libmpr.so", "offset": "0x0088CA1A", "orig_hex": "b0b582b000af044608463a60", "handler_sym": "fp_hook_write_still"},
+        {"lib": "libmpr.so", "offset": "0x0088C99C", "orig_hex": "b0b50c46054600af03c9a269", "handler_sym": "fp_hook_encode_still"}
+      ],
+      "word_patches": [
+        {"symbol": "fp_resume_write_still", "lib": "libmpr.so", "value": "0x0088CA27"},
+        {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x0088C9A9"}
+      ]
+    },
+    {
+      "name": "ilce_6400_8257",
+      "oril_b8": "0x644D3380",
+      "oril_bc": "0x000CEE64",
+      "hooks": [
+        {"lib": "libmpr.so", "offset": "0x0089BE9A", "orig_hex": "b0b582b000af044608463a60", "handler_sym": "fp_hook_write_still"},
+        {"lib": "libmpr.so", "offset": "0x0089BE1C", "orig_hex": "b0b50c46054600af03c9a269", "handler_sym": "fp_hook_encode_still"}
+      ],
+      "word_patches": [
+        {"symbol": "fp_resume_write_still", "lib": "libmpr.so", "value": "0x0089BEA7"},
+        {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x0089BE29"}
+      ]
+    },
+    {
+      "name": "ilce_6400a",
+      "oril_b8": "0x644F5B80",
+      "oril_bc": "0x000D079C",
+      "hooks": [
+        {"lib": "libmpr.so", "offset": "0x00871BE6", "orig_hex": "b0b582b000af044608463a60", "handler_sym": "fp_hook_write_still"},
+        {"lib": "libmpr.so", "offset": "0x00871B68", "orig_hex": "b0b50c46054600af03c9a269", "handler_sym": "fp_hook_encode_still"}
+      ],
+      "word_patches": [
+        {"symbol": "fp_resume_write_still", "lib": "libmpr.so", "value": "0x00871BF3"},
+        {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x00871B75"}
+      ]
+    }
+  ]
+}
+EOF
+    echo "[4/4] Packing $MOD_NAME.mod (SMOD v2 + SMNU + TGT1)"
+    python3 -m tools.research.pack_mod_v2 \
+        --elf "$OUT/film_post.elf" \
+        --name "Film Post" \
+        --on fp_on --off fp_off --bss 69632 \
+        --targets-json "$OUT/targets.json" \
+        --data-symbol fp_rodata_blob \
+        --submenu-bss-off 4 --submenu-cfg fp_cfg \
+        --submenu-item "Halation:4:35mm|35mm No Remjet|16mm|8mm No Remjet|Off (Default)" \
+        --submenu-item "Halation Mix:0:100%|75%|50%|125%" \
+        --submenu-item "Film Grain:0:35mm ISO 250|35mm ISO 500|16mm ISO 250|8mm ISO 500|Off" \
+        --submenu-item "JPEG Quality:0:High (92)|Very High (96)|Medium (85)|Diag: Probe Only|Diag: No Write" \
+        ${PACK_EXTRA[@]+"${PACK_EXTRA[@]}"} \
+        --out "$OUT/$MOD_NAME.mod"
+else
+    echo "[4/4] Packing $MOD_NAME.mod (SMOD v2 + SMNU + RLC1)"
+    python3 -m tools.research.pack_mod_v2 \
+        --elf "$OUT/film_post.elf" \
+        --name "Film Post" \
+        --on fp_on --off fp_off --bss 69632 \
+        --hook "$HOOK_SPEC" \
+        --hook "$HOOK_ENC_SPEC" \
+        --reloc-layout "$RELOC_LAYOUT" \
+        --data-symbol fp_rodata_blob \
+        --submenu-bss-off 4 --submenu-cfg fp_cfg \
+        --submenu-item "Halation:4:35mm|35mm No Remjet|16mm|8mm No Remjet|Off (Default)" \
+        --submenu-item "Halation Mix:0:100%|75%|50%|125%" \
+        --submenu-item "Film Grain:0:35mm ISO 250|35mm ISO 500|16mm ISO 250|8mm ISO 500|Off" \
+        --submenu-item "JPEG Quality:0:High (92)|Very High (96)|Medium (85)|Diag: Probe Only|Diag: No Write" \
+        ${PACK_EXTRA[@]+"${PACK_EXTRA[@]}"} \
+        --out "$OUT/$MOD_NAME.mod"
+fi
 ls -l "$OUT/$MOD_NAME.mod"
 shasum -a 256 "$OUT/$MOD_NAME.mod"

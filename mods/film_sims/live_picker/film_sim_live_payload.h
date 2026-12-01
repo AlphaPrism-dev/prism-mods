@@ -54,6 +54,45 @@ struct live_payload {
     uint32_t oril_bc;
     uint32_t osd_a_pa;
     uint32_t osd_b_pa;
+    /* Optional LVT1 multi-target / multi-sensor-bank descriptor (appended at tail so all LVL1
+     * offsets stay identical). When tgt_magic == LIVE_TARGETS_MAGIC and n_targets > 0, the
+     * template uses targets[target_idx] (selected via SMOD v2 TGT1 in __smod_bss) and bank_off[]. */
+    uint32_t tgt_magic;
+    uint32_t n_targets;
+    uint32_t n_banks;
+    uint32_t bank_off[4];
+    struct live_target_desc {
+        uint32_t oril_b8;
+        uint32_t oril_bc;
+        uint32_t ec_gamma_pa;
+        uint32_t fc_gamma_pa;
+        uint32_t color_a0_pa;
+        uint32_t color_a1_pa;
+        uint32_t color_b2_pa;
+        uint32_t cc_tuning_pa;
+        uint32_t refadr0_pa;
+        uint32_t osd_a_pa;
+        uint32_t osd_b_pa;
+        uint32_t bank_idx;
+    } targets[16];
+};
+
+#define LIVE_TARGETS_MAGIC 0x4C565431u /* "LVT1" */
+#define LIVE_MAX_TARGETS   16u
+#define LIVE_MAX_BANKS     4u
+
+struct live_sensor_bank {
+    uint32_t ec_stock[96];
+    uint16_t fc_stock[96];
+    int16_t  a0_stock[9];
+    int16_t  a1_stock[9];
+    int16_t  b2_stock[9];
+    uint32_t ec[LIVE_MAX_LOOKS][96];
+    uint16_t fc[LIVE_MAX_LOOKS][96];
+    int16_t  a0[LIVE_MAX_LOOKS][9];
+    int16_t  a1[LIVE_MAX_LOOKS][9];
+    int16_t  b2[LIVE_MAX_LOOKS][9];
+    uint8_t  refadr[LIVE_MAX_LOOKS][1215];
 };
 
 #endif /* FILM_SIM_LIVE_PAYLOAD_H */
