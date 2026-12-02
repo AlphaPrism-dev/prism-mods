@@ -39,6 +39,12 @@
 #define PA_ZAF_MCONV        0x0379ED50u
 #define PA_1H2H_SILENT      0x038EA8FCu
 #define PA_1H2H_BULB        0x038EA90Au
+#elif defined(TARGET_ZVE10)
+/* ZV-E10 2.02/2.03 av-cam.bin (ORIL_BASE 0x635C6000 -> LIRO PA = VA - 0x60000000) */
+#define PA_MAIN_MCONV       0x037AC786u
+#define PA_ZAF_MCONV        0x037AC83Cu
+#define PA_1H2H_SILENT      0x0390706Cu
+#define PA_1H2H_BULB        0x0390707Au
 #else
 /* ILCE-6400A 1.01 av-cam.bin (ORIL_BASE 0x635C6000 -> LIRO PA = VA - 0x60000000) */
 #define PA_MAIN_MCONV       0x0379FEC6u

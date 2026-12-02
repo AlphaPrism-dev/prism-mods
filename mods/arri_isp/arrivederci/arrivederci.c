@@ -32,6 +32,12 @@
 #define GAMMA_PA     0x03e3c9d8u
 #define CC_TUNING_PA 0x0442d8b8u
 #define REFADR0_PA   0x04490025u
+#elif defined(TARGET_ZVE10)
+#define GAMMA_PA     0x03ea7a18u
+#define COLOR_PA     0x044b6f96u
+#define COLOR_WB_PA  0x044b6138u
+#define CC_TUNING_PA 0x044b5f5eu
+#define REFADR0_PA   0x0451c6d1u
 #else
 /* ILCE-6400 captured 8.2.6.0 (`av-cam.bin` dd8f8d0c...): the default build, byte-identical to the
  * one E0555 validated on the camera. Note: BM-1.4 records that the CC_TUNING/REFADR0 words here
@@ -220,6 +226,18 @@ void arri_life(int on) {
 #ifdef COLOR_PA
     char c = on ? swap(COLOR_PA, 2, 9, COLOR_STOCK, legacy, COLOR_ARRI)
                 : swap(COLOR_PA, 2, 9, COLOR_ARRI, legacy, COLOR_STOCK);
+#ifdef COLOR_HAS_WB
+    const int16_t *wb_legacy =
+#ifdef COLOR_HAS_LEGACY
+        COLOR_WB_LEGACY;
+#else
+        0;
+#endif
+    char c_wb = on ? swap(COLOR_WB_PA, 2, 27, COLOR_WB_STOCK, wb_legacy, COLOR_WB_ARRI)
+                   : swap(COLOR_WB_PA, 2, 27, COLOR_WB_ARRI, wb_legacy, COLOR_WB_STOCK);
+    if (c_wb != 'w' && c_wb != 'a' && c_wb != 'l') c = c_wb;
+    else if (c == 'a' && (c_wb == 'w' || c_wb == 'l')) c = c_wb;
+#endif
 #else
     /* No verified B8 on this build (BM-3.4): the color swap is compiled out, logged as 'u'. */
     (void)legacy;
