@@ -16,7 +16,7 @@ BUILD_DIR = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("artifacts/mods/ope
 mod = (BUILD_DIR / "OpenGateA1.mod").read_bytes()
 
 magic, ver, flags, name, code_sz, fnv, bss_sz, on_off, off_off, hooks_cnt = struct.unpack_from("<III32s6I", mod, 0)
-assert magic == 0x444F4D53 and ver == 2 and hooks_cnt == 2, f"bad header: {hex(magic)} v{ver} h={hooks_cnt}"
+assert magic == 0x444F4D53 and ver == 2 and hooks_cnt == 1, f"bad header: {hex(magic)} v{ver} h={hooks_cnt}"
 code = mod[68 + 40 * hooks_cnt : 68 + 40 * hooks_cnt + code_sz]
 
 # Read ELF symbol offsets for tkhd_hook_tramp, stsd_hook_tramp, ml_orig_tkhd, ml_orig_stsd
@@ -44,17 +44,17 @@ def load_av_patches():
     rows = []
     for pa, st, pt in re.findall(r"\{\s*(0x[0-9A-Fa-f]+)u\s*,\s*(\d+)u\s*,\s*(\d+)u\s*\}", m.group(1)):
         rows.append((int(pa, 16), int(st), int(pt)))
-    assert len(rows) == 337, f"expected 337 patches, got {len(rows)}"
+    assert len(rows) == 26, f"expected 26 patches, got {len(rows)}"
     return rows
 
 AV_PATCHES = load_av_patches()
 AV_PAGE_MAP = {
-    0x03E14: 0x0000,
-    0x03E15: 0x1000,
-    0x03E16: 0x2000,
-    0x03E19: 0x3000,
-    0x03E25: 0x4000,
-    0x04201: 0x5000,
+    0x0376E: 0x1000,
+    0x03DF1: 0x0000,
+    0x03E36: 0x3000,
+    0x03E37: 0x4000,
+    0x04543: 0x5000,
+    0x04570: 0x6000,
 }
 VU_CELLS = [0x77D0F0, 0x77D130, 0x77D210, 0x77D250, 0x77D450, 0x77D490, 0x77D570, 0x77D5B0]
 
@@ -74,8 +74,17 @@ for pa, st, _ in AV_PATCHES:
 uc.mem_map(0x30000000, 0x20000)  # stack + scratch
 uc.mem_map(STOP_LR, 0x1000)
 uc.mem_map(0x40000000, 0x2000)  # mock orig_tkhd / orig_stsd stubs
+MPR_BASE = 0x50000000
+for pg in (0x00870000, 0x00A5A000, 0x007C7000, 0x007C9000, 0x008EB000):
+    uc.mem_map(MPR_BASE + pg, 0x1000)
+uc.mem_write(MPR_BASE + 0x00870266, struct.pack("<I", 0x6370f44f))
+for o in (0x007C7FD0, 0x007C9868, 0x008EBC28, 0x00A5A0C4):
+    uc.mem_write(MPR_BASE + o, struct.pack("<I", 0x08700f00))
 
-maps_bytes = b"155e6000-15e92000 r-xp 00000000 fc:0f 22532 /usr/lib/viewUnified2.so\n"
+maps_bytes = (
+    b"155e6000-15e92000 r-xp 00000000 fc:0f 22532 /usr/lib/viewUnified2.so\n"
+    b"50000000-50d00000 r-xp 00000000 fc:0f 22533 /usr/lib/libmpr.so\n"
+)
 open_fds = {}
 next_fd = 10
 log_buf = bytearray()
@@ -149,7 +158,7 @@ def svc_hook2(u, intno, user_data):
     elif r7 == 192:
         pgoff = u.reg_read(UC_ARM_REG_R5)
         u.reg_write(UC_ARM_REG_R0, AV_BASE + AV_PAGE_MAP[pgoff])
-    elif r7 in (91, 125):
+    elif r7 in (91, 125, 0x0f0002):
         u.reg_write(UC_ARM_REG_R0, 0)
 
 uc.hook_add(UC_HOOK_INTR, svc_hook2)
@@ -174,6 +183,7 @@ for pa, _, pt in AV_PATCHES:
 for off in VU_CELLS:
     assert struct.unpack("<I", uc.mem_read(VU_BASE + off + 0x0C, 4))[0] == 0x403A0000
     assert struct.unpack("<I", uc.mem_read(VU_BASE + off + 0x1C, 4))[0] == 0x407AC000
+assert struct.unpack("<I", uc.mem_read(MPR_BASE + 0x00870266, 4))[0] == 0x43a8f640
 
 # 2. Test oga1_off
 call_thumb(MOD_BASE + off_off)
@@ -184,27 +194,39 @@ for pa, st, _ in AV_PATCHES:
 for off in VU_CELLS:
     assert struct.unpack("<I", uc.mem_read(VU_BASE + off + 0x0C, 4))[0] == 0x404E0000
     assert struct.unpack("<I", uc.mem_read(VU_BASE + off + 0x1C, 4))[0] == 0x40768000
+assert struct.unpack("<I", uc.mem_read(MPR_BASE + 0x00870266, 4))[0] == 0x6370f44f
 
-# 3. Test tkhd_hook_tramp & stsd_hook_tramp (stub orig returns r2 / [r1+10])
-# orig_tkhd stub at ml_orig_tkhd: mov r0, r2; bx lr -> 10 46 70 47 (Thumb)
-uc.mem_write(MOD_BASE + (syms["ml_orig_tkhd"] & ~1), bytes.fromhex("10467047"))
-# orig_stsd stub at ml_orig_stsd: ldrh r0, [r1, #10]; bx lr -> 48 89 70 47 (Thumb)
-uc.mem_write(MOD_BASE + (syms["ml_orig_stsd"] & ~1), bytes.fromhex("48897047"))
+# 3. Test 5-arg XAVC size hook (ml_orig_tkhd reads arg5 [sp,#0], writes 13 to *out_ptr, returns 0)
+# Thumb: ldr r0, [sp, #0]; movs r1, #13; str r1, [r0, #0]; movs r0, #0; bx lr
+# 00 98 0d 21 01 60 00 20 70 47
+uc.mem_write(MOD_BASE + (syms["ml_orig_tkhd"] & ~1), bytes.fromhex("00980d21016000207047"))
+out_id_ptr = 0x30002000
+uc.mem_write(out_id_ptr, struct.pack("<I", 0xFFFFFFFF))
+uc.mem_write(STACK_TOP, struct.pack("<I", out_id_ptr))
+ret_t = call_thumb(MOD_BASE + syms["tkhd_hook_tramp"], 0x1234, 3840, 2160, 5)
+assert ret_t == 0
+assert struct.unpack("<I", uc.mem_read(out_id_ptr, 4))[0] == 13
 
-model_ptr = 0x30001000
-uc.mem_write(model_ptr + 0xD8, struct.pack("<I", 0))
-ret_h = call_thumb(MOD_BASE + syms["tkhd_hook_tramp"], model_ptr, 3840 << 16, 2160 << 16, 5)
-assert ret_h == (2560 << 16), f"tkhd_hook expected 2560<<16, got {hex(ret_h)}"
+log_text = log_buf.decode("latin1")
+lines = log_text.strip().splitlines()
+assert "HOOK t kind=00000005 w=00000f00 h=0870000d r=00000000" in lines, lines
+assert not any(line.startswith("DIAG") for line in lines), lines
 
-uc.mem_write(model_ptr + 0xD8, struct.pack("<I", 1))
-ret_busy = call_thumb(MOD_BASE + syms["tkhd_hook_tramp"], model_ptr, 3840 << 16, 2160 << 16, 5)
-assert ret_busy == 4, f"tkhd_hook expected 4 when +0xd8!=0, got {ret_busy}"
+# 4. A site holding neither the stock nor the patched value yields MIXED counts and a DIAG line.
+bad_pa = AV_PATCHES[5][0]
+bad_off = AV_PAGE_MAP[bad_pa >> 12] + (bad_pa & 0xFFF)
+uc.mem_write(AV_BASE + bad_off, struct.pack("<H", 0xBEEF))
+log_buf.clear()
+call_thumb(MOD_BASE + on_off)
+on_lines = log_buf.decode("latin1").strip().splitlines()
+assert on_lines[0] == "DIAG x i=0005 v=beef", on_lines
+assert on_lines[-1].startswith("ON av=w0019,a0000,x0001 vu=wwwwwwwwwwwwwwww mpr=w ok="), on_lines
+log_buf.clear()
+call_thumb(MOD_BASE + off_off)
+off_lines = log_buf.decode("latin1").strip().splitlines()
+assert off_lines[0] == "DIAG x i=0005 v=beef", off_lines
+assert struct.unpack("<H", uc.mem_read(AV_BASE + bad_off, 2))[0] == 0xBEEF  # foreign value untouched
 
-desc_ptr = 0x30002000
-uc.mem_write(desc_ptr, struct.pack("<IIHH", 0x61766331, 0, 3840, 2160) + b"\x00" * 20)
-ret_stsd = call_thumb(MOD_BASE + syms["stsd_hook_tramp"], 0x1234, desc_ptr, 0)
-assert ret_stsd == 2560, f"stsd_hook expected 2560, got {ret_stsd}"
-assert struct.unpack("<H", uc.mem_read(desc_ptr + 10, 2))[0] == 2160  # original desc untouched!
-
-print(log_buf.decode("latin1").strip())
-print(f"UNICORN OPENGATE_A1 PASS ({len(code)} B, hooks=2)")
+print(log_text.strip())
+print("\n".join(on_lines))
+print(f"UNICORN OPENGATE_A1 PASS ({len(code)} B, hooks=1)")

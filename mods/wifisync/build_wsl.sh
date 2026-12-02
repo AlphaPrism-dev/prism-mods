@@ -1,9 +1,32 @@
 #!/bin/bash
-# Build WiFiSync.mod (SMOD v2, ILCE-6400 2.00) on WSL.
-# Usage: build_wsl.sh OUTPUT_DIR
+# Build WiFiSync.mod (SMOD v2): one package for every camera profile in
+# mods/wifisync/camera_profiles/ (ILCE-6400 2.00 builds 8.2.5.7 and 8.2.6.0,
+# ILCE-6400A 1.01, ILCE-6100 and ILCE-7RM3A 8.2.6.0); the mod picks the profile
+# at ON from the body (/version.txt) and the running libraries.
+# Usage: build_wsl.sh OUTPUT_DIR [--target multi]
+# The former per-body targets (ilce_6400, ilce_6400_8257) and ilce_6400a are
+# accepted as names of the same package, so older commands keep working.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-OUT=${1:?usage: build_wsl.sh OUTPUT_DIR}
+OUT=${1:?usage: build_wsl.sh OUTPUT_DIR [--target multi]}
+shift
+TARGET="${MOD_TARGET:-multi}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --target) TARGET="$2"; shift 2 ;;
+    --target=*) TARGET="${1#*=}"; shift ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+case "$TARGET" in
+  multi) ;;
+  ilce_6400|ilce_6400_8257|ilce_6400a)
+    echo "note: --target $TARGET builds the multi-profile package (every camera profile)" >&2 ;;
+  *)
+    echo "Unsupported target: $TARGET (expected multi; ilce_6400, ilce_6400_8257 and ilce_6400a are aliases)" >&2
+    exit 2 ;;
+esac
 mkdir -p "$OUT"
 
 MD=mods/wifisync
@@ -13,10 +36,12 @@ common=(-mthumb -mcpu=cortex-a5 -mno-unaligned-access -mfpu=vfpv3-d16 -mfloat-ab
         -Wall -Wextra -Werror -fpie -fvisibility=hidden)
 
 python3 -m tools.research.wifisync_embed --out "$OUT/wifisync_ap_script.h"
+# The camera profile table must match mods/wifisync/camera_profiles/ (docs/WIFISYNC_PORTING.md).
+python3 -m tools.research.wifisync_camera_header --check
 
 arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_core.c" -o "$OUT/wifisync_core.o"
 arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_mod.c"  -o "$OUT/wifisync_mod.o"
-arm-linux-gnueabi-gcc "${common[@]}" -c "$MD/wifisync_hook.S" -o "$OUT/wifisync_hook.o"
+arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -c "$MD/wifisync_hook.S" -o "$OUT/wifisync_hook.o"
 
 for o in "$OUT/wifisync_core.o" "$OUT/wifisync_mod.o" "$OUT/wifisync_hook.o"; do
   if arm-linux-gnueabi-readelf -rW "$o" | grep -E "R_ARM_(ABS32|GOT|TARGET1|PLT32|JUMP_SLOT|GLOB_DAT|MOV32|PREL31)"; then
@@ -36,6 +61,15 @@ if arm-linux-gnueabi-objdump -d "$OUT/wifisync.elf" | grep -qE "<(__aeabi_[a-z0-
 fi
 
 arm-linux-gnueabi-objdump -d "$OUT/wifisync.elf" > "$OUT/wifisync.dis"
+
+# A Thumb TBB/TBH jump table is a data region inside .text: pack_mod_v2
+# relocates any of its words that happens to look like a library address, and
+# the loader would then rewrite the table (a switch statement once did this).
+if grep -qE "[[:space:]]tb[bh][[:space:]]" "$OUT/wifisync.dis"; then
+  echo "wifisync.elf contains a TBB/TBH jump table; rewrite the switch without one" >&2
+  grep -nE "[[:space:]]tb[bh][[:space:]]" "$OUT/wifisync.dis" >&2 || true
+  exit 1
+fi
 arm-linux-gnueabi-nm -n "$OUT/wifisync.elf" > "$OUT/wifisync.sym"
 
 # The mod embeds sizeof(struct ws_mod_state) as a 4-byte rodata word. The ELF is
@@ -64,12 +98,38 @@ python3 -m tools.research.pack_mod_v2 \
   --bss "$BSS_ALIGNED" \
   --submenu-bss-off 4 \
   --submenu-cfg ws_cfg \
-  --hook "0x079add24:2de9f0410d4600af04464049:ws_capture_hook" \
   --reloc-layout tools/native_camera/mlv2/reference_layout_ilce6400.txt \
   --data-symbol ws_ap_script \
   --submenu-item "Standby Mode:0:Low-Power Wi-Fi|Deep Sleep (BLE)" \
   --submenu-item "AP Width:0:80 MHz|40 MHz|20 MHz" \
   --submenu-item "AP Channel:0:Ch 36|Ch 40|Ch 44|Ch 48" \
   --out "$OUT/WiFiSync.mod" | tee "$OUT/pack.json"
+
+# Mod Loader v2 refuses a module whose code + bss exceed 1 MiB
+# (tools/native_camera/mlv2/core.c, SMOD v2 header check).
+CODE=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["code_bytes"])' "$OUT/pack.json")
+if [ $((CODE + BSS_ALIGNED)) -gt $((1024 * 1024)) ]; then
+  echo "code ($CODE) + bss ($BSS_ALIGNED) exceed the loader's 1 MiB limit" >&2
+  exit 1
+fi
+
+# No hook record: the mod writes the capture hook itself, at the chosen
+# profile's ConPutWriteStill. The only relocated words are the two of each
+# trampoline (the address of ConPutWriteStill's literal word and the resume
+# address), all in libmpr.so.
+python3 - "$OUT/pack.json" <<'PY'
+import json, sys
+sys.path.insert(0, ".")
+from tools.research.wifisync_camera_header import load_profiles, mpr_reference, trampoline_words
+pack = json.load(open(sys.argv[1]))
+lo, _, _ = mpr_reference()
+profiles = load_profiles()
+want = sorted(w for v in profiles for w in trampoline_words(v, lo))
+got = sorted(int(w["value"], 16) for w in pack.get("reloc_words", []))
+libs = {w["lib"] for w in pack.get("reloc_words", [])}
+if pack.get("hooks") != 0 or got != want or libs != {"libmpr.so"}:
+    sys.exit(f"unexpected packaging: hooks={pack.get('hooks')} reloc={pack.get('reloc_words')} want {[hex(w) for w in want]}")
+print(f"profiles={len(profiles)} reloc_words={len(got)} (libmpr.so: a literal address and a resume word each)")
+PY
 
 sha256sum "$OUT/WiFiSync.mod" > "$OUT/WiFiSync.mod.sha256"
