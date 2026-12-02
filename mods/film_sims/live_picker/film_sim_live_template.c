@@ -431,17 +431,9 @@ static void verify_cc_write(const volatile struct live_state *s, uint16_t want) 
     }
 }
 
-/* IPC producer (M4): DISABLED until the packed look carries per-recipe grain/halation config.
- *
- * The LVL1 payload (`film_sim_live_payload.h`, `struct live_payload`) has no `film_post_cfg` field,
- * so the only record this producer could write is the shipped default {4,0,0,0}. Publishing that
- * would claim a per-recipe configuration the packer cannot express and would make the four non-Off
- * Fuji grain modes reachable only through a fake record, so apply_preset publishes nothing.
- *
- * Feature claim (narrowed, M4 review): the five-mode grain table and the atomic publish/validate
- * contract are host-verifiable end to end in Unicorn, but integrated reachability awaits a
- * per-recipe producer config. Re-enable in one change: add the payload field, fill
- * `LP->film_post_cfg[slot]` from the selected recipe in `bionz-preset`'s packer, then set this to 1.
+/* IPC producer (M4): publishes `LP->film_post_cfg[slot]` to `/tmp_bt/mods/fuji_recipe_state.bin`
+ * (falling back to `frs_default_cfg` `{4,0,0,0}` when all four bytes are zero) on every
+ * `apply_preset`. Packed from `[film_post]` in `intent/recipe.toml` by `bionz-preset::smod_v2`.
  *
  * Failure stays silent and fail-closed: the preset still applies in ISP RAM and FilmPost keeps its
  * manual SMNU configuration (its consumer defaults to Manual, `film_post_mod.c`). */
@@ -503,8 +495,7 @@ static void apply_preset(uint32_t idx) {
     int fd = (int)sc3(5, (long)"/dev/mem", 0x101002, 0);
     if (fd < 0) return;
     update_status(s, idx);
-    /* M4: the selection hand-off is a no-op until the payload carries a per-recipe film_post_cfg
-     * (see publish_state); it stays on this path so the producer is re-enabled in one place. */
+    /* M4: atomically publish this slot's packed `film_post_cfg` for Follow-mode consumers. */
     publish_state(idx);
     uint32_t ec_pa = tgt ? tgt->ec_gamma_pa : LP->ec_gamma_pa;
     uint32_t fc_pa = tgt ? tgt->fc_gamma_pa : LP->fc_gamma_pa;

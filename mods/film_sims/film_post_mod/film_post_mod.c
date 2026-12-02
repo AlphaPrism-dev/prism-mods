@@ -28,12 +28,12 @@
  *                     same enum, so the default record's cfg[0]=4 is the explicit `Halation = Off`.
  *                     Any absent/short/invalid record falls back to Manual for that capture.
  *
- * Feature claim (narrowed, M4 review): the five-mode Fuji grain table (`fuji_grain[4]`,
- * `frs_grain_index`, the 32-byte record and the publish/validate contract) is host-verifiable end
- * to end in Unicorn, but integrated reachability awaits a per-recipe producer config. The Live
- * Picker payload has no grain/halation field (`film_sim_live_payload.h`, `struct live_payload`), so
- * the producer publishes nothing (`film_sim_live_template.c`, `LIVE_PUBLISH_FILM_POST_CFG`) and
- * the default Manual consumer never reads the file.
+ * M4 recipe IPC: the Live Picker payload carries per-recipe `film_post_cfg[LIVE_MAX_SLOTS][4]`
+ * (`film_sim_live_payload.h`, `LIVE_PUBLISH_FILM_POST_CFG 1`), packed from `[film_post]` by
+ * `bionz-preset::smod_v2` / `bionz-cli` / `bionz-app`. `FP_FOLLOW_FILMSIM` still defaults to
+ * `Manual` in shipped builds so the state file is not opened unless built with
+ * `-DFP_FOLLOW_FILMSIM=1 -DFP_FOLLOW_ACK_STOCK_PRODUCER=1`; Follow-mode IPC and five-mode Fuji
+ * grain are verified in Unicorn and packaged QEMU (`E9283`, `E9316`).
  *
  * Log: /tmp_bt/mods/film_post.log
  */
