@@ -863,55 +863,48 @@ static void clear_banner(volatile struct live_state *s) {
     s->osd_dirty = 0u;
 }
 
-extern void live_original_render_end(void *gfx_engine) __attribute__((visibility("hidden")));
+extern void live_original_render_end(void *cmd, const void *records, int count)
+    __attribute__((visibility("hidden")));
 
 __attribute__((section(".text.arri_life"), used))
-void live_render_hook(void *gfx_engine) {
-    live_original_render_end(gfx_engine);
+void live_render_hook(void *cmd, const void *records, int count) {
     volatile struct live_state *s = LIVE_STATE;
-    if (__atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) != LIVE_MAGIC) return;
-    s->render_hook_seen = 1u;
-    if (s->armed == LIVE_DISARMED_BY_PLAYBACK || s->menu_hidden) return;
-    if (__atomic_exchange_n(&s->lock, 1u, __ATOMIC_ACQ_REL) != 0u) return;
-    if (s->magic == LIVE_MAGIC && s->armed != LIVE_DISARMED_BY_PLAYBACK && !s->menu_hidden &&
-        LP->n_presets >= 2u && LP->n_presets <= (uint32_t)LIVE_MAX_SLOTS && s->idx < LP->n_presets) {
-        uint32_t n = LP->n_presets;
-        uint32_t cur = s->peek_stock ? 0u : s->idx;
-        uint32_t prev = (s->idx == 0u) ? (n - 1u) : (s->idx - 1u);
-        uint32_t next = (s->idx + 1u >= n) ? 0u : (s->idx + 1u);
-        uint16_t pal_l[4], pal_c[4], pal_r[4];
-        cat_palette(slot_cat(prev), pal_l);
-        cat_palette(slot_cat(cur), pal_c);
-        cat_palette(slot_cat(next), pal_r);
-
-        uint32_t addrs[2] = { s->osd_a, s->osd_b };
-        for (uint32_t bi = 0; bi < 2u; bi++) {
-            uint32_t addr = addrs[bi];
-            if (!addr) continue;
-            volatile uint16_t *fb = (volatile uint16_t *)addr;
-            uint8_t dirty = (uint8_t)((s->osd_dirty >> bi) & 1u);
-            if (s->armed == LIVE_ARMED) {
-                if (dirty ||
-                    fb[(332u + 2u) * OSD_W + 320u] != pal_c[2] ||
-                    fb[338u * OSD_W + 40u] != pal_l[1] ||
-                    fb[338u * OSD_W + 598u] != pal_r[1] ||
-                    fb[306u * OSD_W + 210u] != pal_c[1]) {
-                    render_ribbon_to(addr, s, 0);
-                    s->osd_dirty &= (uint8_t)~(1u << bi);
+    if (__atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) == LIVE_MAGIC) {
+        s->render_hook_seen = 1u;
+        if (s->armed != LIVE_DISARMED_BY_PLAYBACK && !s->menu_hidden) {
+            live_lock(s);
+            if (s->magic == LIVE_MAGIC && s->armed != LIVE_DISARMED_BY_PLAYBACK && !s->menu_hidden &&
+                LP->n_presets >= 2u && LP->n_presets <= (uint32_t)LIVE_MAX_SLOTS && s->idx < LP->n_presets) {
+                int mode = (s->armed == LIVE_ARMED) ? 0 : 3;
+                uint32_t pa_a = active_osd_a_pa(s);
+                uint32_t pa_b = active_osd_b_pa(s);
+                int painted = 0;
+                if (records && count > 0) {
+                    int lim = count > 8 ? 8 : count;
+                    for (int i = 0; i < lim; i++) {
+                        uint32_t pa = *(const volatile uint32_t *)((uintptr_t)records + (uint32_t)i * 32u + 20u);
+                        if (pa && pa == pa_a && s->osd_a) {
+                            render_ribbon_to(s->osd_a, s, mode);
+                            s->osd_dirty &= (uint8_t)~1u;
+                            painted = 1;
+                        } else if (pa && pa == pa_b && s->osd_b) {
+                            render_ribbon_to(s->osd_b, s, mode);
+                            s->osd_dirty &= (uint8_t)~2u;
+                            painted = 1;
+                        }
+                    }
                 }
-            } else {
-                uint16_t pal_b[4];
-                cat_palette(slot_cat(s->idx), pal_b);
-                if (dirty ||
-                    fb[(BADGE_Y + 2u) * OSD_W + (BADGE_X + 12u)] != pal_b[2] ||
-                    fb[(BADGE_Y + BADGE_H - 1u) * OSD_W + (BADGE_X + 12u)] != pal_b[1]) {
-                    render_ribbon_to(addr, s, 3);
-                    s->osd_dirty &= (uint8_t)~(1u << bi);
+                if (!painted) {
+                    if (s->osd_a) render_ribbon_to(s->osd_a, s, mode);
+                    if (s->osd_b) render_ribbon_to(s->osd_b, s, mode);
+                    s->osd_dirty = 0u;
                 }
+                __asm__ volatile("dsb" ::: "memory");
             }
+            live_unlock(s);
         }
     }
-    live_unlock(s);
+    live_original_render_end(cmd, records, count);
 }
 
 static void jump_to_category(volatile struct live_state *s, uint32_t cat) {

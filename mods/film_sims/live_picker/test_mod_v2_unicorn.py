@@ -129,11 +129,11 @@ class Harness:
         self.m.mem_write(resume, b"\x70\x47")
         self.orig_calls = 0
         self.m.hook_add(uc.UC_HOOK_CODE, self._on_orig, begin=resume, end=resume)
-        self.render_resume = 0x063041D0
+        self.render_resume = 0x06429ED0
         self.m.mem_map(self.render_resume & ~0xFFF, 0x1000)
-        # Replay epilogue for live_original_render_end's `push {r4,r5,r7,lr}; sub sp, #0x50`:
-        # add sp, #0x50 (14 b0); pop {r4, r5, r7, pc} (b0 bd)
-        self.m.mem_write(self.render_resume, b"\x14\xb0\xb0\xbd")
+        # Replay epilogue for live_original_render_end's `push.w {r4-r9,lr}; sub sp, #0xdc`:
+        # add sp, #0xdc (37 b0); pop.w {r4, r5, r6, r7, r8, r9, pc} (bd e8 f0 83)
+        self.m.mem_write(self.render_resume, b"\x37\xb0\xbd\xe8\xf0\x83")
         self.render_orig_calls = 0
         self.m.hook_add(uc.UC_HOOK_CODE, self._on_render_orig, begin=self.render_resume, end=self.render_resume)
         if self.resume_render_end_off:
@@ -263,9 +263,10 @@ class Harness:
         self.m.mem_write(ev, struct.pack("<II", event_id, event_id))
         self._run(self.event_push_off, (0x1234, ev, 0))
 
-    def render(self, gfx_engine=STACK + 0x7000):
-        self.m.mem_write(gfx_engine, bytes(0x60))
-        self._run(self.render_hook_off, (gfx_engine,))
+    def render(self, pa=OSD_A_PA, cmd=STACK + 0x7000, rec=STACK + 0x7100):
+        self.m.mem_write(cmd, bytes(0x60))
+        self.m.mem_write(rec, bytes(20) + struct.pack("<I", pa) + bytes(8))
+        self._run(self.render_hook_off, (cmd, rec, 1))
 
 
 class TestLivePicker(unittest.TestCase):
@@ -494,11 +495,17 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual(h.state_u32(20), 1)
         self.assertIn("touch_summon", "".join(h.log))
 
-        # Render-thread hook: simulated Sony OSD wipe while armed -> render() repaints immediately.
+        # Render-thread hook: simulated Sony OSD wipe on OSD_A_PA while armed -> render(OSD_A_PA)
+        # repaints OSD_VA_A immediately without touching OSD_VA_B, then render(OSD_B_PA) paints B.
         h.m.mem_write(OSD_VA_A + (332 * 640) * 2, bytes(640 * 50 * 2))
-        h.render()
+        h.m.mem_write(OSD_VA_B + (332 * 640) * 2, bytes(640 * 50 * 2))
+        h.render(OSD_A_PA)
         self.assertEqual(h.render_orig_calls, 1)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFA2F)
+        at_b = OSD_VA_B + (332 * 640 + 206) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at_b, 2))[0], 0x0000)
+        h.render(OSD_B_PA)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at_b, 2))[0], 0xFA2F)
 
         # Collapse via S2, wipe only corner pill area, keep sentinel pixel at (300, 350) -> render()
         # refreshes ONLY the corner pill without wiping surrounding Sony HUD/OSD pixels.
@@ -507,14 +514,14 @@ class TestLivePicker(unittest.TestCase):
         h.m.mem_write(sentinel_at, struct.pack("<H", 0x1234))
         h.m.mem_write(badge_at, struct.pack("<H", 0x0000))
         h.m.mem_write(OSD_VA_A + ((374 + 2) * 640 + (12 + 12)) * 2, struct.pack("<H", 0x0000))
-        h.render()
+        h.render(OSD_A_PA)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFA2F)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(sentinel_at, 2))[0], 0x1234)
 
         # Menu open hides corner pill and suppresses touch/render until menu closes.
         h.event(KEY_MENU_EVENT)  # open menu -> menu_hidden = 1
         self.assertEqual(call_touch(0, 60, 386, 60, 386), 0)
-        h.render()
+        h.render(OSD_A_PA)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0x0000)
         h.event(KEY_MENU_EVENT)  # close menu -> corner pill returns
         self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFA2F)
