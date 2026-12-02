@@ -1418,6 +1418,113 @@ class TestKernelRoute(unittest.TestCase):
                       "the trampoline resume branch must resolve to 0x63d8fed5 by BX")
 
 
+MOVIE_LIVE_MOD = ROOT / "mods/film_sims/MovieFilmSims.mod"
+MOVIE_SMNU_JSON = DEFAULT_ASSETS / "movie_smnu_template.json"
+MOVIE_8257_EC_PA = 0x03E3C9D8
+MOVIE_8257_B8_PA = 0x0442E8F8
+MOVIE_8257_CC_PA = 0x0442D8B8
+MOVIE_8257_REFADR_PA = 0x04490025
+
+
+class TestMovieLivePicker(unittest.TestCase):
+    """Unicorn verification of the shipped hookless SMNU S-Log3 MovieFilmSims.mod (8.2.5.7)."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("unicorn is not installed (pip install unicorn==2.1.4)")
+        if not MOVIE_LIVE_MOD.is_file() or not MOVIE_SMNU_JSON.is_file():
+            raise unittest.SkipTest(f"{MOVIE_LIVE_MOD} or {MOVIE_SMNU_JSON} not built yet")
+        cls.record = json.loads(MOVIE_SMNU_JSON.read_text())
+        raw = MOVIE_LIVE_MOD.read_bytes()
+        magic, version, flags, name, code_len, _fnv, bss, on_off, off_off, hooks = struct.unpack_from(
+            "<III32s6I", raw)
+        assert magic == 0x444F4D53 and version == 2
+        cls.flags = flags
+        cls.hooks = hooks
+        cls.mod_name = name.split(b"\0", 1)[0].decode("ascii")
+        cls.code = bytearray(raw[68:68 + code_len])
+        cls.trailer = raw[68 + code_len:]
+        cls.on_off = on_off
+        cls.off_off = off_off
+        cls.bss = bss
+
+    def harness(self, stock_b0=0xFF, stock_b1=0xA5, stock_b2=0xFF):
+        h = Harness(self.code, self.record, self.record["payload"]["offset"],
+                    self.record["payload"]["fields"], self.on_off, self.bss)
+        oril = h.page(ORIL_PA)
+        struct.pack_into("<II", oril, 0xB8, ORIL_B8, ORIL_BC)
+        h.page(MOVIE_8257_EC_PA)
+        h.page(MOVIE_8257_B8_PA)
+        h.page(MOVIE_8257_REFADR_PA)
+        cc_page = h.page(MOVIE_8257_CC_PA)
+        off = MOVIE_8257_CC_PA & 0xFFF
+        cc_page[off] = stock_b0
+        cc_page[off + 1] = stock_b1
+        cc_page[off + 2] = stock_b2
+        return h
+
+    def test_header_is_hookless_smnu_and_applies_slog3_tables(self):
+        self.assertEqual(self.mod_name, "MovieFilmSims")
+        self.assertEqual(self.flags, 32, "SMOD_V2_FLAG_SUBMENU only")
+        self.assertEqual(self.hooks, 0, "hookless mod must carry 0 hooks")
+        self.assertEqual(self.on_off, self.off_off, "off_off must call movie_smnu_life(0)")
+        self.assertEqual(self.trailer[:4], b"SMNU")
+
+        h = self.harness(stock_b0=0x02, stock_b1=0xA5, stock_b2=0x01)
+        h.live_life(1)
+
+        cc_page = h.page(MOVIE_8257_CC_PA)
+        off = MOVIE_8257_CC_PA & 0xFFF
+        self.assertEqual(cc_page[off], 0x00, "+0x150 MOV LutMode must be enabled (0x00)")
+        self.assertEqual(cc_page[off + 1], 0xA5, "+0x151 neighbouring byte must stay untouched")
+        self.assertEqual(cc_page[off + 2], 0x00, "+0x152 MOV split LutMode must be enabled (0x00)")
+
+        ec_page = h.page(MOVIE_8257_EC_PA)
+        b8_page = h.page(MOVIE_8257_B8_PA)
+        ref_page = h.page(MOVIE_8257_REFADR_PA)
+        self.assertNotEqual(bytes(ec_page[MOVIE_8257_EC_PA & 0xFFF:(MOVIE_8257_EC_PA & 0xFFF) + 16]), b"\x00" * 16)
+        b8_classic = struct.unpack_from("<9h", b8_page, MOVIE_8257_B8_PA & 0xFFF)
+        self.assertNotEqual(b8_classic, (0,) * 9)
+        self.assertTrue(any(ref_page[(MOVIE_8257_REFADR_PA & 0xFFF) + i] != 0 for i in range(1215)))
+
+        # Switch submenu Group -> Film & B&W (sub_vals[0] = 2, sub_vals[3] = 0 -> Acros) and call cmd=2.
+        h.m.mem_write(BASE + h.state, bytes([2, 0, 0, 0]))
+        h.live_life(2)
+        b8_acros = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertNotEqual(b8_acros, b8_classic, "selecting Acros via SMNU must update COLOR_B8")
+        # Acros monochrome matrix: R/G/B rows are nearly equal luminance weights.
+        self.assertLess(abs(b8_acros[0] - b8_acros[6]), 20)
+
+    def test_off_restores_stock_b8_ec_lutmode_and_refadr(self):
+        h = self.harness(stock_b0=0xFF, stock_b1=0x5A, stock_b2=0xFF)
+        h.live_life(1)
+        h.live_life(0)
+
+        cc_page = h.page(MOVIE_8257_CC_PA)
+        off = MOVIE_8257_CC_PA & 0xFFF
+        self.assertEqual(cc_page[off], 0xFF, "OFF: +0x150 must restore captured stock byte")
+        self.assertEqual(cc_page[off + 1], 0x5A, "OFF: +0x151 must stay untouched")
+        self.assertEqual(cc_page[off + 2], 0xFF, "OFF: +0x152 must restore captured stock byte")
+
+        b8_off = MOVIE_8257_B8_PA & 0xFFF
+        got_b8 = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), b8_off)
+        self.assertEqual(got_b8, (1181, -188, 31, 51, 1024, -51, 118, -356, 1263))
+
+        ref_off = MOVIE_8257_REFADR_PA & 0xFFF
+        self.assertEqual(bytes(h.page(MOVIE_8257_REFADR_PA)[ref_off:ref_off + 1215]), b"\x00" * 1215)
+
+    def test_oril_mismatch_refuses_and_writes_nothing(self):
+        h = self.harness(stock_b0=0xFF, stock_b1=0x33, stock_b2=0xFF)
+        struct.pack_into("<I", h.page(ORIL_PA), 0xB8, 0xDEADBEEF)
+        h.live_life(1)
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0xFF)
+        self.assertNotIn(MOVIE_8257_EC_PA >> 12, h.mmaps)
+        self.assertNotIn(MOVIE_8257_B8_PA >> 12, h.mmaps)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         TestLivePicker.assets = Path(sys.argv[1])
