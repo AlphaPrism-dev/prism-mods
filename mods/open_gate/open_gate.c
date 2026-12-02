@@ -154,53 +154,6 @@
 #define PA_VPI_2            0x045510B8u
 #define MPR_ENCOPEN_HD_OFF  0x0087F6DAu
 #define MPR_ENCOPEN_4K_OFF  0x0087F6E6u
-#elif defined(TARGET_ILCE6100)
-/* ILCE-6100 V1.00 av-cam.bin (58b2118d...) & libmpr.so (2a6ed00d...) */
-#define ORIL_DATA_VA_EXP    0x644F1000u
-#define ORIL_DATA_SZ_EXP    0x000D0798u
-
-#define PA_SEL24_4K         0x03909EA8u
-#define PA_SEL24_HD         0x03909ED0u
-#define PA_SEL25_4K         0x03909FAEu
-#define PA_SEL25_HD         0x0390A002u
-#define PA_SEL30_4K         0x03D4DB1Au
-#define PA_SEL30_HD         0x03D4DB2Eu
-
-#define PA_EXL_MAIN         0x0376E16Au
-#define PA_EXL_SUB          0x03CE2314u
-#define PA_BUF_BNE          0x03CAEB58u
-
-#define PA_T10_NTSC         0x03E2597Cu
-#define PA_T10_PAL          0x03E25B44u
-#define PA_RT_T14_M10       0x04201744u
-
-#define PA_REGLIST_R1_AL    0x0454C4A6u
-#define PA_REGLIST_R10_AL   0x0454C55Au
-#define PA_REGLIST_R11_AL   0x0454C56Eu
-#define PA_REGLIST_R12_AL   0x0454C582u
-#define PA_REGLIST_R13_AL   0x0454C596u
-#define PA_FE6_BASE         0x03E14F14u
-#define PA_FE9_BASE         0x03E15ED4u
-#define PA_M16_VACT         0x03E254ECu
-#define PA_M17_VACT         0x03E25538u
-#define PA_RCV_BASE         0x03E197C0u
-#define PA_T16_NTSC         0x03E25A0Cu
-#define PA_T17_NTSC         0x03E25A24u
-#define PA_T16_PAL          0x03E25BD4u
-#define PA_T17_PAL          0x03E25BECu
-#define PA_RT_T14_M16       0x04201A14u
-#define PA_RT_T14_M17       0x04201A8Cu
-#define PA_SELE_CRASH       0x039078D4u
-
-#define PA_DMM_0            0x03DF1A1Cu
-#define PA_DMM_1            0x03DF1AC4u
-#define PA_DMM_2            0x03DF1B6Cu
-#define PA_VPI_0            0x03DF1F40u
-#define PA_VPI_1            0x0454388Cu
-#define PA_VPI_2            0x04570198u
-
-#define MPR_ENCOPEN_HD_OFF  0x0087025Au
-#define MPR_ENCOPEN_4K_OFF  0x00870266u
 #else
 /* ILCE-6400 2.00 captured av-cam.bin (dd8f8d0c...) & libmpr.so (bb31351c...) */
 #define ORIL_DATA_VA_EXP    0x644F1000u
@@ -406,27 +359,6 @@ static int phys_write_u32(long mem_fd, uint32_t pa, uint32_t want, int *wrote) {
     return rc;
 }
 
-#ifdef TARGET_ILCE6100
-static int phys_read_u8(long mem_fd, uint32_t pa, uint8_t *out) {
-    uint32_t v = 0u;
-    if (phys_read_u32(mem_fd, pa & ~3u, &v) != 0) return -1;
-    *out = (uint8_t)((v >> ((pa & 3u) * 8u)) & 0xffu);
-    return 0;
-}
-
-static int phys_write_u8(long mem_fd, uint32_t pa, uint8_t want, int *wrote) {
-    uint32_t v = 0u;
-    if (phys_read_u32(mem_fd, pa & ~3u, &v) != 0) return -1;
-    uint32_t sh = (pa & 3u) * 8u;
-    uint32_t nv = (v & ~(0xffu << sh)) | ((uint32_t)want << sh);
-    if (nv == v) {
-        *wrote = 0;
-        return 0;
-    }
-    return phys_write_u32(mem_fd, pa & ~3u, nv, wrote);
-}
-#endif
-
 static int check_oril_identity(long mem_fd) {
     long page = sc6(192 /* mmap2 */, 0, 4096, 1 /* PROT_READ */,
                     1 /* MAP_SHARED */, mem_fd, (long)(AVCAM_PHYS_BASE >> 12));
@@ -550,66 +482,6 @@ static const u16_site_t EXL_SITES[2] = {
     { PA_EXL_MAIN, 0x6F05u, 0x2500u },
     { PA_EXL_SUB,  0x6F19u, 0x2100u },
 };
-
-#ifdef TARGET_ILCE6100
-/* Patch A v4 Mode 10 (0x44) uncrop & full HD drive_key / ExlHelper_CalcCrop sites */
-#define PA_CAMCORE_44 0x03E14494u
-
-typedef struct {
-    uint32_t pa;
-    uint8_t stock;
-    uint8_t patched;
-} u8_site_t;
-
-static const u16_site_t SENSOR_HD_EXTRA_SITES[6] = {
-    { 0x03909E78u, 0x2007u, 0x2044u },
-    { 0x03909E8Cu, 0x2007u, 0x2044u },
-    { 0x03909F6Cu, 0x2005u, 0x2044u },
-    { 0x03909F80u, 0x2005u, 0x2044u },
-    { 0x03D4DAFEu, 0x2005u, 0x2044u },
-    { 0x03D4DB12u, 0x2005u, 0x2044u },
-};
-
-static const u16_site_t EXL_CALLER_SITES[2] = {
-    { 0x0376F41Eu, 0x2101u, 0x2100u },
-    { 0x03CE28F6u, 0x2101u, 0x2100u },
-};
-
-static const u8_site_t REGLIST_COL12_U8_SITES[3] = {
-    { 0x0454C55Cu, 0x6Au, 0x1Eu }, /* col 12 row 10: Y_START_LO 106 -> 30 */
-    { 0x0454C584u, 0x6Cu, 0x44u }, /* col 12 row 12: Y_SIZE_LO 1132 -> 1348 */
-    { 0x0454C598u, 0x04u, 0x05u }, /* col 12 row 13: Y_SIZE_HI 1132 -> 1348 */
-};
-
-static const uint16_t CC44_3C_STOCK[10]   = { 1616u, 1192u, 0u, 0u, 1616u, 1192u,  6u, 2u, 1600u, 1188u };
-static const uint16_t CC44_3C_PATCHED[10] = { 2008u, 1336u, 0u, 0u, 2008u, 1336u,  4u, 2u, 1996u, 1332u };
-static const uint16_t CC44_6C_STOCK[10]   = { 1632u, 1192u, 8u, 0u, 1616u, 1192u, 14u, 2u, 1600u, 1188u };
-static const uint16_t CC44_6C_PATCHED[10] = { 2024u, 1336u, 8u, 0u, 2008u, 1336u, 12u, 2u, 1996u, 1332u };
-static const uint16_t CC44_D0_STOCK[8]    = { 1600u, 1188u, 400u, 297u, 0u, 0u, 400u, 297u };
-static const uint16_t CC44_D0_PATCHED[8]  = { 1996u, 1332u, 499u, 333u, 0u, 0u, 499u, 333u };
-
-static const u32_site_t CC44_U32_SITES[2] = {
-    { PA_CAMCORE_44 + 0x290u, 0x063704ABu, 0x07BF053Bu }, /* max_in (1195,1591) -> (1339,1983) */
-    { PA_CAMCORE_44 + 0x2F0u, 1u,          0u          }, /* output_aspect 1 -> 0 (3:2) */
-};
-
-static const struct {
-    uint16_t off;
-    uint16_t stock;
-    uint16_t patched;
-} CC44_TAIL_SITES[10] = {
-    { 0x208u, 1616u, 2008u },
-    { 0x20Au, 1192u, 1336u },
-    { 0x230u, 1195u, 1339u },
-    { 0x242u, 1192u, 1336u },
-    { 0x25Au, 1616u, 2008u },
-    { 0x288u, 1196u, 1340u },
-    { 0x28Cu, 1195u, 1339u },
-    { 0x2A2u, 1188u, 1332u },
-    { 0x2B8u, 1616u, 2008u },
-    { 0x2BAu, 1192u, 1336u },
-};
-#endif
 
 /* 6K Reg01 Full-Gate (6000x4000 @ 24p/25p) coordinate tables */
 typedef struct {
@@ -750,29 +622,6 @@ static const uint32_t MPR_HD_U32_OFFS[6] = {
 static const uint32_t MPR_HD_U16_OFFS[3] = {
     0x007D8CE4u, 0x008FB0A4u, 0x00A6BB3Cu,
 };
-#elif defined(TARGET_ILCE6100)
-static const uint32_t VENC_4K_PAS[14] = {
-    0x03E36A74u, 0x03E36AD4u, 0x03E36C54u, 0x03E36CB8u, 0x03E36D1Cu, 0x03E36D80u, 0x03E36DE4u,
-    0x03E36E48u, 0x03E37AC8u, 0x03E37B2Cu, 0x03E37B90u, 0x03E37BF4u, 0x03E37C58u, 0x03E37CBCu,
-};
-static const uint32_t VENC_HD_PAS[28] = {
-    0x03E36B34u, 0x03E36B94u, 0x03E36EACu, 0x03E36F10u, 0x03E36F74u, 0x03E36FD8u, 0x03E3703Cu,
-    0x03E370A0u, 0x03E37104u, 0x03E37168u, 0x03E371CCu, 0x03E37230u, 0x03E37294u, 0x03E372F8u,
-    0x03E3735Cu, 0x03E373C0u, 0x03E37424u, 0x03E37488u, 0x03E374ECu, 0x03E37550u, 0x03E375B4u,
-    0x03E37618u, 0x03E3767Cu, 0x03E376E0u, 0x03E37744u, 0x03E377A8u, 0x03E3780Cu, 0x03E37D20u,
-};
-static const uint32_t MPR_4K_U32_OFFS[6] = {
-    0x00A2F114u, 0x00A2F124u, 0x00A2F134u, 0x00A2F144u, 0x00A2F154u, 0x00A59E78u,
-};
-static const uint32_t MPR_4K_U16_OFFS[4] = {
-    0x007C7FD0u, 0x007C9868u, 0x008EBC28u, 0x00A5A0C4u,
-};
-static const uint32_t MPR_HD_U32_OFFS[6] = {
-    0x00A2F1F4u, 0x00A2F214u, 0x00A2F234u, 0x00A2F244u, 0x00A2F254u, 0x00A59DDCu,
-};
-static const uint32_t MPR_HD_U16_OFFS[3] = {
-    0x007C9864u, 0x008EBC24u, 0x00A5A004u,
-};
 #else
 static const uint32_t VENC_4K_PAS[14] = {
     0x03E369F4u, 0x03E36A54u, 0x03E36BD4u, 0x03E36C38u, 0x03E36C9Cu, 0x03E36D00u, 0x03E36D64u,
@@ -859,9 +708,6 @@ static void og_apply(int enable, int reason) {
     int want_sensor_hd = enable && scope_has_hd;
     int want_exl       = enable ? 1 : 0;
     int want_m10_tim   = enable && (want_sensor_4k || want_sensor_hd) && (fps_mode <= 1u);
-#ifdef TARGET_ILCE6100
-    int want_m10_any   = enable && (want_sensor_4k || want_sensor_hd);
-#endif
 
     uint32_t want_ntsc_h = 660u;
     uint32_t want_ntsc_v = (want_m10_tim && fps_mode == 0u) ? 2275u : 1820u;
@@ -923,64 +769,6 @@ static void og_apply(int enable, int reason) {
             (cur16 != EXL_SITES[i].stock && cur16 != EXL_SITES[i].patched))
             pre_fail = 1;
     }
-
-#ifdef TARGET_ILCE6100
-    for (int i = 0; i < 6 && !pre_fail; i++) {
-        idx = 0x18u;
-        if (phys_read_u16(mem_fd, SENSOR_HD_EXTRA_SITES[i].pa, &cur16) != 0 ||
-            (cur16 != SENSOR_HD_EXTRA_SITES[i].stock && cur16 != SENSOR_HD_EXTRA_SITES[i].patched))
-            pre_fail = 1;
-    }
-    for (int i = 0; i < 2 && !pre_fail; i++) {
-        idx = 0x19u;
-        if (phys_read_u16(mem_fd, EXL_CALLER_SITES[i].pa, &cur16) != 0 ||
-            (cur16 != EXL_CALLER_SITES[i].stock && cur16 != EXL_CALLER_SITES[i].patched))
-            pre_fail = 1;
-    }
-    for (int i = 0; i < 3 && !pre_fail; i++) {
-        idx = 0x1Au;
-        uint8_t cur8 = 0u;
-        if (phys_read_u8(mem_fd, REGLIST_COL12_U8_SITES[i].pa, &cur8) != 0 ||
-            (cur8 != REGLIST_COL12_U8_SITES[i].stock && cur8 != REGLIST_COL12_U8_SITES[i].patched))
-            pre_fail = 1;
-    }
-    for (int r = 0; r < 2 && !pre_fail; r++) {
-        uint32_t base = PA_CAMCORE_44 + (r == 0 ? 0x3Cu : 0x50u);
-        for (int i = 0; i < 10 && !pre_fail; i++) {
-            idx = 0x1Bu;
-            if (phys_read_u16(mem_fd, base + (uint32_t)(i * 2), &cur16) != 0 ||
-                (cur16 != CC44_3C_STOCK[i] && cur16 != CC44_3C_PATCHED[i]))
-                pre_fail = 1;
-        }
-    }
-    for (int r = 0; r < 3 && !pre_fail; r++) {
-        uint32_t base = PA_CAMCORE_44 + (r == 0 ? 0x6Cu : r == 1 ? 0x80u : 0x94u);
-        for (int i = 0; i < 10 && !pre_fail; i++) {
-            idx = 0x1Cu;
-            if (phys_read_u16(mem_fd, base + (uint32_t)(i * 2), &cur16) != 0 ||
-                (cur16 != CC44_6C_STOCK[i] && cur16 != CC44_6C_PATCHED[i]))
-                pre_fail = 1;
-        }
-    }
-    for (int i = 0; i < 8 && !pre_fail; i++) {
-        idx = 0x1Du;
-        if (phys_read_u16(mem_fd, PA_CAMCORE_44 + 0xD0u + (uint32_t)(i * 2), &cur16) != 0 ||
-            (cur16 != CC44_D0_STOCK[i] && cur16 != CC44_D0_PATCHED[i]))
-            pre_fail = 1;
-    }
-    for (int i = 0; i < 2 && !pre_fail; i++) {
-        idx = 0x1Eu;
-        if (phys_read_u32(mem_fd, CC44_U32_SITES[i].pa, &cur32) != 0 ||
-            (cur32 != CC44_U32_SITES[i].stock && cur32 != CC44_U32_SITES[i].patched))
-            pre_fail = 1;
-    }
-    for (int i = 0; i < 10 && !pre_fail; i++) {
-        idx = 0x1Fu;
-        if (phys_read_u16(mem_fd, PA_CAMCORE_44 + CC44_TAIL_SITES[i].off, &cur16) != 0 ||
-            (cur16 != CC44_TAIL_SITES[i].stock && cur16 != CC44_TAIL_SITES[i].patched))
-            pre_fail = 1;
-    }
-#endif
 
     uint32_t nh1 = 0, nv1 = 0, nh2 = 0, nv2 = 0;
     uint32_t ph1 = 0, pv1 = 0, ph2 = 0, pv2 = 0;
@@ -1236,54 +1024,9 @@ static void og_apply(int enable, int reason) {
     }
 
     for (int i = 0; i < 6 && !wr_err; i++) {
-#ifdef TARGET_ILCE6100
-        int patch_site = (i == 5) ? (want_6k_reg01 || want_m10_any) : want_6k_reg01;
-        uint16_t want = patch_site ? REG01_COL11_SITES[i].patched : REG01_COL11_SITES[i].stock;
-#else
         uint16_t want = want_6k_reg01 ? REG01_COL11_SITES[i].patched : REG01_COL11_SITES[i].stock;
-#endif
         ACC_W(phys_write_u16(mem_fd, REG01_COL11_SITES[i].pa, want, &w));
     }
-#ifdef TARGET_ILCE6100
-    for (int i = 0; i < 6 && !wr_err; i++) {
-        uint16_t want = want_sensor_hd ? SENSOR_HD_EXTRA_SITES[i].patched : SENSOR_HD_EXTRA_SITES[i].stock;
-        ACC_W(phys_write_u16(mem_fd, SENSOR_HD_EXTRA_SITES[i].pa, want, &w));
-    }
-    for (int i = 0; i < 2 && !wr_err; i++) {
-        uint16_t want = want_exl ? EXL_CALLER_SITES[i].patched : EXL_CALLER_SITES[i].stock;
-        ACC_W(phys_write_u16(mem_fd, EXL_CALLER_SITES[i].pa, want, &w));
-    }
-    for (int i = 0; i < 3 && !wr_err; i++) {
-        uint8_t want = want_m10_any ? REGLIST_COL12_U8_SITES[i].patched : REGLIST_COL12_U8_SITES[i].stock;
-        ACC_W(phys_write_u8(mem_fd, REGLIST_COL12_U8_SITES[i].pa, want, &w));
-    }
-    for (int r = 0; r < 2 && !wr_err; r++) {
-        uint32_t base = PA_CAMCORE_44 + (r == 0 ? 0x3Cu : 0x50u);
-        for (int i = 0; i < 10 && !wr_err; i++) {
-            uint16_t want = want_m10_any ? CC44_3C_PATCHED[i] : CC44_3C_STOCK[i];
-            ACC_W(phys_write_u16(mem_fd, base + (uint32_t)(i * 2), want, &w));
-        }
-    }
-    for (int r = 0; r < 3 && !wr_err; r++) {
-        uint32_t base = PA_CAMCORE_44 + (r == 0 ? 0x6Cu : r == 1 ? 0x80u : 0x94u);
-        for (int i = 0; i < 10 && !wr_err; i++) {
-            uint16_t want = want_m10_any ? CC44_6C_PATCHED[i] : CC44_6C_STOCK[i];
-            ACC_W(phys_write_u16(mem_fd, base + (uint32_t)(i * 2), want, &w));
-        }
-    }
-    for (int i = 0; i < 8 && !wr_err; i++) {
-        uint16_t want = want_m10_any ? CC44_D0_PATCHED[i] : CC44_D0_STOCK[i];
-        ACC_W(phys_write_u16(mem_fd, PA_CAMCORE_44 + 0xD0u + (uint32_t)(i * 2), want, &w));
-    }
-    for (int i = 0; i < 2 && !wr_err; i++) {
-        uint32_t want = want_m10_any ? CC44_U32_SITES[i].patched : CC44_U32_SITES[i].stock;
-        ACC_W(phys_write_u32(mem_fd, CC44_U32_SITES[i].pa, want, &w));
-    }
-    for (int i = 0; i < 10 && !wr_err; i++) {
-        uint16_t want = want_m10_any ? CC44_TAIL_SITES[i].patched : CC44_TAIL_SITES[i].stock;
-        ACC_W(phys_write_u16(mem_fd, PA_CAMCORE_44 + CC44_TAIL_SITES[i].off, want, &w));
-    }
-#endif
     for (int i = 0; i < 6 && !wr_err; i++) {
         uint16_t want = want_6k_reg01 ? RCV_6K_OFFS[i].patched : RCV_6K_OFFS[i].stock;
         ACC_W(phys_write_u16(mem_fd, PA_RCV_BASE + RCV_6K_OFFS[i].off, want, &w));

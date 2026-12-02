@@ -195,22 +195,6 @@ static void update_status(volatile struct live_state *s, uint32_t idx) {
     s->status[i] = '\0';
 }
 
-static void refresh_exif_artist(const char *nm) {
-    int nlen = 0;
-    while (nlen < 47 && nm[nlen]) nlen++;
-    int afd = (int)sc3(5, (long)"/tmp_bt/mods/exif_artist", 01101 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
-    if (afd >= 0) {
-        if (nlen > 0) sc3(4, afd, (long)nm, nlen);
-        sc3(6, afd, 0, 0);
-    }
-#ifdef TARGET_A6100
-    /* Call ModTagger hook at libObj + 0x9a1454 only when patched with ldr.w pc, [pc, #4] (0xf004f8df). */
-    if (*(volatile uint32_t *)0x066b9454u == 0xf004f8dfu) {
-        ((int (*)(void *, int, void *, int, void *))(0x066b9454u | 1u))(0, 0, 0, 0, 0);
-    }
-#endif
-}
-
 static void apply_preset(uint32_t idx) {
     if (idx >= LIVE_N_PRESETS) return;
     update_status(LIVE_STATE, idx);
@@ -234,7 +218,6 @@ static void apply_preset(uint32_t idx) {
         write_refadr(fd, li >= 0, li >= 0 ? LIVE_REFADR[li] : 0);
     }
     sc3(6, fd, 0, 0);
-    refresh_exif_artist(LIVE_NAMES[idx]);
 }
 
 /* ---------------- Compact 5x7 uppercase/symbol font & OSD banner ---------------- */
@@ -431,9 +414,4 @@ void live_life(int on) {
     s->magic = LIVE_MAGIC;
     log_line("live_on", (s->idx << 16) | (uint32_t)(LIVE_LUT_IDX[s->idx] >= 0 ? 1u : 0u));
     __sync_synchronize();
-}
-
-void live_off(int on) {
-    (void)on;
-    refresh_exif_artist("");
 }
