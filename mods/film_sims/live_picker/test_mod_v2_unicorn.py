@@ -1,0 +1,1426 @@
+"""Offline Unicorn regression suite for the Live Picker SMOD v2 template (no camera, no toolchain).
+
+Usage: python mods/film_sims/live_picker/test_mod_v2_unicorn.py [ASSETS_DIR]
+
+Loads the committed skeleton (`apps/isp-studio/crates/bionz-preset/assets/film_sim_live_template.mod`
+plus its `.json` layout) the way Mod Loader v2 does and runs `live_life` / `live_event_push`
+against emulated `/dev/mem` pages and a synthetic `/proc/self/maps`.
+
+Covered (BM-7.5):
+  * `PA == 0` and out-of-range physical addresses fail closed: no `mmap2` for that page;
+  * a wrong `ORIL` header refuses to arm and writes nothing;
+  * `n_presets` of 0, 1 and more than `LIVE_MAX_SLOTS` is guarded (`live_life`, `apply_preset`,
+    `draw_banner`) and never underflows `n_presets - 1`;
+  * `write_table()` straddling a `0x...ff8` page boundary writes all 384 EC bytes across both
+    4 KiB pages and leaves their neighbours alone;
+  * the OSD banner bases come from the payload (`osd_a_pa` / `osd_b_pa`), not the old constants;
+  * the power lever (`0x15010012`, E9256) disarms the picker, restores the stock tables and clears
+    the banner, and stays inert while already unarmed;
+  * Playback (`0x150100E2`/`0x150100E1`, E9276) disarms and clears the banner WITHOUT restoring
+    stock (the look persists across playback), the release in the pair is forwarded without any
+    state change, and the shooting return `0x150702A2` re-arms and re-applies the look only when
+    the disarm came from Playback, not from MENU;
+  * the resume-address forward counter is calibrated on a swallowed id (ENTER lock, +0 calls) and
+    a forwarded id (+1 call), so the forwarding assertions rest on a checked mechanism.
+
+The suite needs `unicorn` (2.1.x) and the rebuilt skeleton; it skips, loudly, when either is
+missing instead of passing on a stale asset.
+"""
+import json
+import os
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_ASSETS = ROOT / "apps/isp-studio/crates/bionz-preset/assets"
+
+LIVE_MAX_LOOKS = 20  # film_sim_live_payload.h
+LIVE_MAX_SLOTS = LIVE_MAX_LOOKS + 1
+LIVE_MAGIC = 0x46534C31  # "FSL1"
+PA = {"ec": 0x03E55330, "fc": 0x03E8F154, "a0": 0x0444A244, "a1": 0x0444A256, "b2": 0x0444B168,
+      "cc": 0x0444A19E, "refadr": 0x044ACD27}
+ORIL_PA = 0x035C6000
+ORIL_B8 = 0x644D3380
+ORIL_BC = 0x000CEE64
+OSD_A_PA = 0x23A80000
+OSD_B_PA = 0x23B16000
+KEY_LEFT_PRESS = 0x15010092  # film_sim_live_template.c
+KEY_ENTER_PRESS = 0x15010052  # film_sim_live_template.c (ENTER lock: swallowed while armed)
+KEY_POWER_OFF = 0x15010012  # film_sim_live_template.c (E9256: lever-exclusive push id)
+KEY_MENU_EVENT = 0x15010102  # film_sim_live_template.c
+KEY_PLAYBACK = 0x150100E2  # film_sim_live_template.c (E9276: Playback press)
+KEY_PLAYBACK_REL = 0x150100E1  # film_sim_live_template.c (E9276: Playback release)
+KEY_PLAYBACK_RETURN = 0x150702A2  # film_sim_live_template.c (E9276: shooting-return id)
+ARMED = 1  # live_state.armed while key capture is on
+DISARMED_BY_PLAYBACK = 2  # live_state.armed bit 1: playback disarm, awaiting the return id
+OSD_SIZE = 0x96000  # one 640x480 RGBA4444 frame, E0044
+# The /dev/mem offset column carries the physical address; `lo` is the VA the banner writes at.
+OSD_VA_A, OSD_VA_B = 0x70000000, 0x72000000
+MAPS = "".join(
+    f"{va:08x}-{va + OSD_SIZE:08x} rw-s {pa:08x} 00:0f 0 /dev/mem\n"
+    for va, pa in ((OSD_VA_A, OSD_A_PA), (OSD_VA_B, OSD_B_PA))
+)
+
+BASE = 0x40AB3000        # load address of the mod code
+STOP = 0x31000000        # return address
+STACK = 0x20000000
+PA_PAGE = 0x50000000     # emulated /dev/mem mappings, one 4 KiB page each
+FD_DEV_MEM, FD_MAPS, FD_LOG = 3, 4, 5
+
+
+def load_assets(assets: Path):
+    mod = (assets / "film_sim_live_template.mod").read_bytes()
+    record = json.loads((assets / "film_sim_live_template.json").read_text())
+    magic, version, flags, _name, code_len, _fnv, bss, on_off, off_off, hooks = struct.unpack_from("<III32s6I", mod)
+    assert magic == 0x444F4D53 and version == 2
+    code = bytearray(mod[record["code_offset"]:record["code_offset"] + code_len])
+    payload = record["payload"]["offset"]
+    fields = record["payload"]["fields"]
+    if "oril_b8" not in fields:
+        raise unittest.SkipTest(
+            "the committed live skeleton predates the ORIL/OSD payload fields; rebuild it with "
+            "mods/film_sims/live_picker/build_live_template_macos.sh"
+        )
+    return code, record, payload, fields, on_off, bss
+
+
+class Harness:
+    """One Unicorn machine: mod code plus emulated physical pages."""
+
+    def __init__(self, code, record, payload, fields, on_off, bss):
+        import unicorn as uc
+        from unicorn import arm_const as A
+
+        self.uc, self.A = uc, A
+        self.code, self.payload, self.fields = code, payload, fields
+        self.on_off, self.bss = on_off, bss
+        self.fields_at = dict(fields)
+        self.log = []
+        self.mmaps = []
+        self.mapped = {}
+        self.maps_text = MAPS
+        self.maps_pos = 0
+        self.pages = {}
+        self.refuse_pages = set()  # mmap2 answers -ENOMEM for these physical pages
+        code_len = len(code)
+        self.code_len = code_len
+        self.state = code_len  # __smod_bss starts right after the code
+        self.m = self.machine = uc.Uc(uc.UC_ARCH_ARM, uc.UC_MODE_THUMB)
+        size = ((code_len + bss + 0x2000) + 0xFFF) & ~0xFFF
+        self.m.mem_map(BASE, size)
+        self.m.mem_write(BASE, bytes(self.code))
+        self.m.mem_map(STACK, 0x10000)
+        self.m.mem_map(STOP, 0x1000)
+        self.m.mem_map(OSD_VA_A, OSD_SIZE)
+        self.m.mem_map(OSD_VA_B, OSD_SIZE)
+        # The trampoline jumps to the stock libObj.so resume address; a `bx lr` stub stands in.
+        # A code hook there counts genuine tail-calls to the original hub, so a test can tell
+        # "forwarded" from "swallowed" (the stub itself cannot).
+        resume = 0x0655A534
+        self.resume = resume
+        self.m.mem_map(resume & ~0xFFF, 0x1000)
+        self.m.mem_write(resume, b"\x70\x47")
+        self.orig_calls = 0
+        self.m.hook_add(uc.UC_HOOK_CODE, self._on_orig, begin=resume, end=resume)
+        self.m.hook_add(uc.UC_HOOK_INTR, self._intr)
+
+    def _on_orig(self, _mu, _address, _size, _user):
+        self.orig_calls += 1
+
+    # -- payload ---------------------------------------------------------------
+    def set_field(self, name, value):
+        where = self.payload + self.fields[name]
+        if isinstance(value, (bytes, bytearray)):
+            self.m.mem_write(BASE + where, bytes(value))
+        else:
+            self.m.mem_write(BASE + where, struct.pack("<I", value))
+
+    def set_array(self, name, values, width=4):
+        if width == 4:
+            data = struct.pack(f"<{len(values)}I", *values)
+        else:
+            data = struct.pack(f"<{len(values)}H", *values)
+        self.m.mem_write(BASE + self.payload + self.fields[name], data)
+
+    def state_u32(self, at):
+        return struct.unpack("<I", self.m.mem_read(BASE + self.state + at, 4))[0]
+
+    # -- emulated /dev/mem -----------------------------------------------------
+    def page(self, pa, fill=b"\x5a"):
+        page_no = pa >> 12
+        self.pages.setdefault(page_no, bytearray(fill * 0x1000))
+        return self.pages[page_no]
+
+    def page_bytes(self, pa):
+        return bytes(self.pages[pa >> 12])
+
+    # -- syscalls --------------------------------------------------------------
+    def _intr(self, mu, _nr, _user):
+        A = self.A
+        nr = mu.reg_read(A.UC_ARM_REG_R7)
+        r = [mu.reg_read(getattr(A, f"UC_ARM_REG_R{i}")) for i in range(6)]
+        ret = 0
+        if nr == 5:  # open
+            path = bytes(mu.mem_read(r[0], 96)).split(b"\0")[0].decode(errors="replace")
+            if path == "/proc/self/maps":
+                self.maps_pos = 0
+                ret = FD_MAPS
+            else:
+                ret = {"/dev/mem": FD_DEV_MEM,
+                       "/tmp_bt/mods/film_sim_live.log": FD_LOG}.get(path, -1)
+        elif nr == 3:  # read
+            if r[0] == FD_MAPS:
+                chunk = self.maps_text[self.maps_pos:self.maps_pos + r[2]].encode()
+                self.maps_pos += len(chunk)
+                mu.mem_write(r[1], chunk)
+                ret = len(chunk)
+            else:
+                ret = 0
+        elif nr == 4:  # write
+            data = bytes(mu.mem_read(r[1], r[2]))
+            if r[0] == FD_LOG:
+                self.log.append(data.decode(errors="replace"))
+            ret = len(data)
+        elif nr == 192:  # mmap2
+            assert r[1] == 4096 and r[2] == 3 and r[3] == 1, f"unexpected mmap2 args {r}"
+            page_no = r[5]
+            if page_no == 0:
+                raise AssertionError("mmap2 of physical page 0 (E0647)")
+            if page_no in self.refuse_pages:
+                ret = -12  # ENOMEM: the template must leave the table untouched
+                mu.reg_write(A.UC_ARM_REG_R0, ret)
+                return
+            if page_no not in self.pages:
+                raise AssertionError(f"mmap2 of unmapped PA page {page_no:#x}")
+            addr = PA_PAGE + len(self.mmaps) * 0x1000
+            if page_no not in self.mapped:
+                mu.mem_map(addr, 0x1000)
+                mu.mem_write(addr, bytes(self.pages[page_no]))
+                self.mapped[page_no] = addr
+            ret = self.mapped[page_no]
+            self.mmaps.append((r[5], ret))
+        elif nr == 91:  # munmap: copy the page back
+            for page_no, addr in list(self.mapped.items()):
+                if addr == r[0]:
+                    self.pages[page_no] = bytearray(mu.mem_read(addr, 0x1000))
+        elif nr in (20, 224):  # getpid, gettid
+            ret = 143
+        elif nr in (118, 38, 10):  # fsync, rename, unlink
+            ret = 0
+        elif nr != 6:
+            raise AssertionError(f"unexpected syscall {nr}")
+        mu.reg_write(A.UC_ARM_REG_R0, ret)
+
+    # -- entry points ----------------------------------------------------------
+    def _run(self, entry, args=(), count=400000):
+        A = self.A
+        for reg, value in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2), args):
+            self.m.reg_write(reg, value)
+        self.m.reg_write(A.UC_ARM_REG_SP, STACK + 0xF000)
+        self.m.reg_write(A.UC_ARM_REG_LR, STOP | 1)
+        self.m.emu_start((BASE + (entry & ~1)) | 1, STOP, count=count)
+
+    def live_life(self, on=1):
+        self._run(self.on_off, (on,))
+
+    def event(self, event_id):
+        ev = STACK + 0x8000
+        self.m.mem_write(ev, struct.pack("<II", event_id, event_id))
+        self._run(0x1, (0x1234, ev, 0))  # live_event_push is the first .text.arri_life symbol
+
+
+class TestLivePicker(unittest.TestCase):
+    assets = DEFAULT_ASSETS
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("unicorn is not installed (pip install unicorn==2.1.4)")
+        cls.code, cls.record, cls.payload, cls.fields, cls.on_off, cls.bss = load_assets(cls.assets)
+
+    def harness(self, presets=2, oril=0):
+        h = Harness(self.code, self.record, self.payload, self.fields, self.on_off, self.bss)
+        h.set_field("n_presets", presets)
+        h.set_field("n_looks", max(presets - 1, 0))
+        h.set_field("ec_gamma_pa", PA["ec"])
+        h.set_field("fc_gamma_pa", PA["fc"])
+        h.set_field("color_a0_pa", PA["a0"])
+        h.set_field("color_a1_pa", PA["a1"])
+        h.set_field("color_b2_pa", PA["b2"])
+        h.set_field("cc_tuning_pa", PA["cc"])
+        h.set_field("refadr0_pa", PA["refadr"])
+        h.set_field("osd_a_pa", OSD_A_PA)
+        h.set_field("osd_b_pa", OSD_B_PA)
+        h.set_field("log_path", b"/tmp_bt/mods/film_sim_live.log\0")
+        h.set_field("names", b"Stock (Off)\0\0\0\0\0Look A\0\0\0\0\0\0\0\0\0\0")
+        if oril:
+            h.set_field("oril_b8", ORIL_B8)
+            h.set_field("oril_bc", ORIL_BC)
+            page = h.page(ORIL_PA, b"\x00")
+            struct.pack_into("<II", page, 0xB8, oril[0], oril[1])
+        for name in PA:
+            h.page(PA[name])
+        # RefAdr[0] is 1215 bytes and straddles the page whenever its offset is past 0xD31.
+        h.page(PA["refadr"] + 0x1000)
+        h.set_array("ec", list(range(96)))
+        h.set_array("fc", [1000 + i for i in range(96)], width=2)
+        h.set_array("a0", [1] * 9, width=2)
+        h.set_array("a1", [2] * 9, width=2)
+        h.set_array("b2", [3] * 9, width=2)
+        return h
+
+    # -- cases -----------------------------------------------------------------
+    def test_live_life_arms_and_writes_the_look(self):
+        h = self.harness()
+        h.live_life(1)
+        log = "".join(h.log)
+        self.assertIn("live_on", log, log)
+        self.assertIn("oril_skip", log, "a payload without ORIL words says so instead of passing silently")
+        self.assertNotIn("write_fail", log, log)
+        ec = h.page_bytes(PA["ec"])[PA["ec"] & 0xFFF:][:384]
+        self.assertEqual(ec, struct.pack("<96I", *range(96)), "the first look's EC table was written")
+
+    def test_pa_zero_fails_closed(self):
+        h = self.harness()
+        h.set_field("ec_gamma_pa", 0)
+        h.live_life(1)
+        self.assertNotIn(0, [page for page, _ in h.mmaps], "physical page 0 must never be mapped")
+        self.assertNotIn(PA["ec"] >> 12, [page for page, _ in h.mmaps])
+        self.assertIn("live_on", "".join(h.log))
+
+    def test_out_of_range_pa_fails_closed(self):
+        h = self.harness()
+        h.set_field("ec_gamma_pa", 0x01000000)
+        h.set_field("refadr0_pa", 0x09000000)
+        h.live_life(1)
+        pages = [page for page, _ in h.mmaps]
+        self.assertNotIn(0x01000000 >> 12, pages)
+        self.assertNotIn(0x09000000 >> 12, pages)
+        self.assertEqual(set(pages) & {0x44AC, 0x44AD}, set(), "no RefAdr page either")
+
+    def test_wrong_oril_header_fails_closed(self):
+        h = self.harness(oril=(0x11111111, 0x22222222))
+        h.live_life(1)
+        self.assertIn("oril_mismatch", "".join(h.log))
+        self.assertEqual([page for page, _ in h.mmaps], [ORIL_PA >> 12],
+                         "only the ORIL header page is read; no table page is touched")
+        self.assertEqual(h.state_u32(0), 0, "the picker must not arm")
+
+    def test_matching_oril_header_arms(self):
+        h = self.harness(oril=(ORIL_B8, ORIL_BC))
+        h.live_life(1)
+        self.assertIn("live_on", "".join(h.log))
+        self.assertEqual(h.state_u32(0), LIVE_MAGIC, "the picker arms on the expected image")
+
+    def test_n_presets_is_guarded(self):
+        for presets in (0, 1, LIVE_MAX_SLOTS + 1):
+            with self.subTest(presets=presets):
+                h = self.harness(presets=presets)
+                h.live_life(1)
+                self.assertIn("n_presets", "".join(h.log), "the guard logs the rejected count")
+                self.assertEqual(h.mmaps, [], "nothing is written for an invalid slot count")
+                self.assertEqual(h.state_u32(0), 0, "the picker does not arm")
+        # Armed first, then the count goes bad under the hook: no underflow, no crash.
+        for presets in (0, 1, LIVE_MAX_SLOTS + 1):
+            with self.subTest(after_arming=presets):
+                h = self.harness()
+                h.live_life(1)
+                h.set_field("n_presets", presets)
+                before = list(h.mmaps)
+                h.event(0x15010102)  # the MENU event only clears state; then a RIGHT press
+                h.event(0x15010082)
+                self.assertEqual(h.mmaps, before, "apply_preset() and draw_banner() stay inert")
+
+    def test_write_table_straddles_a_page_boundary(self):
+        h = self.harness()
+        start = 0x04400FF8  # 8 bytes before the 4 KiB boundary
+        h.set_field("ec_gamma_pa", start)
+        h.page(start & ~0xFFF)
+        h.page((start & ~0xFFF) + 0x1000)
+        h.live_life(1)
+        first = h.page_bytes(start & ~0xFFF)
+        second = h.page_bytes((start & ~0xFFF) + 0x1000)
+        data = struct.pack("<96I", *range(96))
+        self.assertEqual(first[0xFF8:], data[:8], "the first 8 bytes stay in the low page")
+        self.assertEqual(second[:376], data[8:], "the remaining 376 bytes go to the next page")
+        self.assertEqual(first[:0xFF8], b"\x5a" * 0xFF8)
+        self.assertEqual(second[376:], b"\x5a" * (0x1000 - 376))
+
+    def test_end_out_of_range_fails_closed(self):
+        # The start is inside the image but the 384-byte table would end past 0x05000000.
+        h = self.harness()
+        h.set_field("ec_gamma_pa", 0x04FFFFF0)
+        h.live_life(1)
+        log = "".join(h.log)
+        self.assertIn("write_fail 04fffff0", log, log)
+        self.assertNotIn(0x04FFFFF0 >> 12, [page for page, _ in h.mmaps],
+                         "the end-bound check runs before any mmap2")
+
+    def test_second_page_map_failure_leaves_the_table_untouched(self):
+        # A 0x...ff8 start straddles; the second mmap2 fails, so neither page may change.
+        h = self.harness()
+        start = 0x04400FF8
+        h.set_field("ec_gamma_pa", start)
+        low, high = start & ~0xFFF, (start & ~0xFFF) + 0x1000
+        h.page(low)
+        h.page(high)
+        h.refuse_pages.add(high >> 12)
+        h.live_life(1)
+        self.assertIn("write_fail 04400ff8", "".join(h.log))
+        self.assertEqual(h.page_bytes(low), b"\x5a" * 0x1000, "the first page is not touched")
+        self.assertEqual(h.page_bytes(high), b"\x5a" * 0x1000, "and neither is the second")
+
+    def test_osd_base_comes_from_the_payload(self):
+        h = self.harness()
+        h.live_life(1)
+        self.assertEqual(h.state_u32(36), OSD_VA_A, "osd_a is the payload address's mapping base")
+        self.assertEqual(h.state_u32(40), OSD_VA_B, "osd_b is the payload address's mapping base")
+        # The banner's top-left border pixel proves the framebuffer was touched at those bases.
+        for base in (OSD_VA_A, OSD_VA_B):
+            at = base + (42 * 640 + 120) * 2
+            self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFC2F)
+        # A payload without OSD addresses leaves the banner off instead of guessing.
+        empty = self.harness()
+        empty.set_field("osd_a_pa", 0)
+        empty.set_field("osd_b_pa", 0)
+        empty.live_life(1)
+        self.assertEqual((empty.state_u32(36), empty.state_u32(40)), (0, 0))
+        self.assertEqual(bytes(empty.m.mem_read(OSD_VA_A, 0x1000)), b"\x00" * 0x1000,
+                         "no banner without a payload address")
+
+    def cc_word(self, h):
+        return struct.unpack_from("<H", h.page_bytes(PA["cc"]), PA["cc"] & 0xFFF)[0]
+
+    def ec_table(self, h):
+        return h.page_bytes(PA["ec"])[PA["ec"] & 0xFFF:][:384]
+
+    def ec_table_live(self, h):
+        """The EC table as the guest sees it: the mapped page while one exists, else the emulated
+        physical page (mmap2/munmap move the contents between the two)."""
+        at = h.mapped.get(PA["ec"] >> 12)
+        if at is not None:
+            return bytes(h.m.mem_read(at + (PA["ec"] & 0xFFF), 384))
+        return self.ec_table(h)
+
+    def wipe_ec(self, h):
+        """Zero the look's EC bytes in the live page so a later apply_preset() is observable."""
+        at = h.mapped.get(PA["ec"] >> 12)
+        if at is not None:
+            h.m.mem_write(at + (PA["ec"] & 0xFFF), bytes(384))
+        else:
+            page = h.page(PA["ec"])
+            off = PA["ec"] & 0xFFF
+            page[off:off + 384] = bytes(384)
+
+    def assert_banner_cleared(self, h):
+        for base in (OSD_VA_A, OSD_VA_B):
+            for y in range(42, 42 + 26):
+                row = bytes(h.m.mem_read(base + (y * 640 + 120) * 2, 400 * 2))
+                self.assertEqual(row, bytes(800), f"banner row {y} at {base:#x} is cleared")
+
+    def test_stock_restores_the_live_cc_word(self):
+        # BM-7.3: Stock (Off) restores the CC_TUNING word captured on the first arm, not 0xFFFF.
+        h = self.harness()
+        struct.pack_into("<H", h.page(PA["cc"]), PA["cc"] & 0xFFF, 0x1234)
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.live_life(1)
+        self.assertEqual(self.cc_word(h), 0x0000, "the applied look enables CC while it is on")
+        h.event(KEY_LEFT_PRESS)  # index 1 -> 0, Stock (Off)
+        self.assertEqual(self.cc_word(h), 0x1234, "Stock restores the captured live word")
+        log = "".join(h.log)
+        self.assertIn("live_on", log)
+        self.assertNotIn("cc_stock_unread", log)
+
+    def test_unread_cc_falls_back_to_the_legacy_bypass(self):
+        # A state that never read the live word keeps the old 0xFFFF restore and says so once.
+        h = self.harness()
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.refuse_pages.add(PA["cc"] >> 12)
+        h.live_life(1)
+        self.assertIn("cc_stock_unread", "".join(h.log))
+        h.refuse_pages.discard(PA["cc"] >> 12)
+        h.event(KEY_LEFT_PRESS)
+        self.assertEqual(self.cc_word(h), 0xFFFF, "no capture means the legacy bypass")
+
+    def test_cc_capture_at_a_page_straddle_fails_closed(self):
+        # BM-7.3: a mis-packed cc_tuning_pa at a page boundary must not map or read past the
+        # page; the capture fails and the legacy 0xFFFF fallback is logged once.
+        h = self.harness()
+        straddle_pa = (PA["cc"] & ~0xFFF) + 0xFFF
+        h.set_field("cc_tuning_pa", straddle_pa)
+        h.live_life(1)
+        log = "".join(h.log)
+        self.assertIn("cc_stock_unread", log)
+        self.assertEqual(log.count("cc_stock_unread"), 1, "the fallback is logged once")
+        # The CC page is also the A0/A1 page, so apply_preset() maps it later on purpose; the
+        # capture runs before any table write, so it must not be the first page mapped.
+        self.assertNotEqual(h.mmaps[0][0], straddle_pa >> 12,
+                            "the capture must not map the straddling CC page before the look writes")
+
+    def test_rearm_keeps_the_first_cc_capture(self):
+        # BM-7.3: a re-arm with a look still applied must keep the first capture; re-capturing
+        # would save the look's own CC word and restore it as "stock".
+        h = self.harness()
+        struct.pack_into("<H", h.page(PA["cc"]), PA["cc"] & 0xFFF, 0x1234)
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.live_life(1)          # first arm: captures 0x1234, applies the look (CC on)
+        h.event(KEY_MENU_EVENT)  # MENU disarm; the mod keeps running
+        h.live_life(1)          # re-arm: must keep cc_stock = 0x1234
+        h.event(KEY_LEFT_PRESS)  # Stock (Off)
+        self.assertEqual(self.cc_word(h), 0x1234, "the re-arm did not re-capture the look's word")
+
+    def test_power_off_disarms_and_restores_stock(self):
+        # BM-7.4 power-off half (E9256): the lever latches one push-only id. The picker must
+        # disarm, restore the stock tables and clear the banner; the handler tail-calls
+        # live_original_event_push (code inspection; the harness stub cannot distinguish
+        # forwarding from swallowing).
+        h = self.harness()
+        struct.pack_into("<H", h.page(PA["cc"]), PA["cc"] & 0xFFF, 0x1234)
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        stock_ec = [0xAAAA0000 + i for i in range(96)]
+        h.set_array("ec_stock", stock_ec)
+        h.live_life(1)  # applies look 1: CC on, EC = the look's table, banner up
+        self.assertEqual(self.ec_table(h), struct.pack("<96I", *range(96)))
+        self.assertEqual(self.cc_word(h), 0x0000, "the applied look enables CC while it is on")
+        at = OSD_VA_A + (42 * 640 + 120) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFC2F,
+                         "the banner border is drawn while armed")
+        h.event(KEY_POWER_OFF)
+        self.assertEqual(h.state_u32(20), 0, "the power lever disarms the picker")
+        self.assertEqual(self.cc_word(h), 0x1234, "the captured stock CC word is restored")
+        ec = self.ec_table(h)
+        want = bytes(h.m.mem_read(BASE + h.payload + h.fields["ec_stock"], 384))
+        self.assertEqual(ec, want, "the EC table is the payload's stock table")
+        self.assertEqual(ec, struct.pack("<96I", *stock_ec))
+        self.assertNotEqual(ec, struct.pack("<96I", *range(96)), "the look's table is gone")
+        self.assertIn("power_off_disarm", "".join(h.log))
+        for base in (OSD_VA_A, OSD_VA_B):
+            for y in range(42, 42 + 26):
+                row = bytes(h.m.mem_read(base + (y * 640 + 120) * 2, 400 * 2))
+                self.assertEqual(row, bytes(800), f"banner row {y} at {base:#x} is cleared")
+
+    def test_power_off_restores_when_locked_and_is_inert_on_stock(self):
+        # H01 persistence hazard: even after ENTER lock or MENU disarm, a non-stock look stays in
+        # ISP RAM, so KEY_POWER_OFF must restore stock tables and reset idx to 0.
+        h = self.harness()
+        struct.pack_into("<H", h.page(PA["cc"]), PA["cc"] & 0xFFF, 0x1234)
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        stock_ec = [0xAAAA0000 + i for i in range(96)]
+        h.set_array("ec_stock", stock_ec)
+        h.live_life(1)
+        look_ec = struct.pack("<96I", *range(96))
+        self.assertEqual(self.ec_table(h), look_ec)
+        h.event(KEY_ENTER_PRESS)  # lock (disarms key capture while look stays applied)
+        self.assertEqual(h.state_u32(20), 0, "ENTER disarms key capture")
+        h.event(KEY_POWER_OFF)
+        self.assertEqual(self.ec_table(h), struct.pack("<96I", *stock_ec),
+                         "power-off restores stock even after ENTER lock")
+        self.assertEqual(self.cc_word(h), 0x1234, "power-off restores stock CC word")
+        self.assertEqual(h.state_u32(32), 0, "idx is reset to 0 (Stock)")
+        self.assertIn("power_off_disarm", "".join(h.log))
+
+        # Power-off when already unarmed AND on Stock (idx == 0) must stay inert.
+        mmaps_before = len(h.mmaps)
+        logs_before = len(h.log)
+        h.event(KEY_POWER_OFF)
+        self.assertEqual(len(h.mmaps), mmaps_before, "unarmed on Stock touches no /dev/mem")
+        self.assertEqual(len(h.log), logs_before)
+
+    def test_find_osd_maps_requires_writable_and_size(self):
+        h = self.harness()
+        h.maps_text = (
+            f"60000000-60096000 r--s {OSD_A_PA:08x} 00:0f 0 /dev/mem\n"
+            f"61000000-61010000 rw-s {OSD_A_PA:08x} 00:0f 0 /dev/mem\n"
+            f"62000000-{OSD_A_PA:08x} rw-s 00000000 00:0f 0 /dev/mem\n"
+            f"{OSD_VA_A:08x}-{OSD_VA_A + OSD_SIZE:08x} rw-s {OSD_A_PA:08x} 00:0f 0 /dev/mem\n"
+            f"{OSD_VA_B:08x}-{OSD_VA_B + OSD_SIZE:08x} rw-s {OSD_B_PA:08x} 00:0f 0 /dev/mem\n"
+        )
+        h.live_life(1)
+        self.assertEqual(h.state_u32(36), OSD_VA_A)
+        self.assertEqual(h.state_u32(40), OSD_VA_B)
+
+
+    def test_playback_disarms_without_stock_restore(self):
+        # BM-7.4 Playback half (E9276): the Playback press id disarms and clears the banner but
+        # must NOT restore stock - the look stays in ISP RAM across playback. `armed` keeps its
+        # 48-byte budget by carrying the playback origin in bit 1 (value 2), so the capture flag
+        # (bit 0) reads off while the return marker still knows where the disarm came from.
+        h = self.harness()
+        struct.pack_into("<H", h.page(PA["cc"]), PA["cc"] & 0xFFF, 0x1234)
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        stock_ec = [0xAAAA0000 + i for i in range(96)]
+        h.set_array("ec_stock", stock_ec)
+        h.live_life(1)  # applies look 1: CC on, EC = the look's table, banner up
+        look_ec = struct.pack("<96I", *range(96))
+        self.assertEqual(self.ec_table(h), look_ec)
+        h.event(KEY_PLAYBACK)
+        armed = h.state_u32(20)
+        self.assertEqual(armed, DISARMED_BY_PLAYBACK,
+                         "the playback disarm sets bit 1 of `armed` and clears bit 0")
+        self.assertEqual(armed & 1, 0, "key capture is off after the playback disarm")
+        self.assertEqual(self.ec_table_live(h), look_ec, "the look's EC table is left in place")
+        self.assertNotEqual(self.ec_table_live(h), struct.pack("<96I", *stock_ec),
+                            "Playback must not restore the stock table")
+        self.assertEqual(self.cc_word(h), 0x0000, "CC stays enabled for the look (not the stock word)")
+        self.assert_banner_cleared(h)
+        log = "".join(h.log)
+        self.assertIn("playback_disarm", log)
+        self.assertNotIn("power_off_disarm", log, "Playback is not the lever path")
+        self.assertEqual(h.bss, 56, "the state stays inside the loader's 56-byte bss")
+
+    def test_playback_return_rearms(self):
+        # E9276: the shooting return (0x150702A2) re-arms and re-applies the current look.
+        h = self.harness()
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.live_life(1)
+        look_ec = struct.pack("<96I", *range(96))
+        h.event(KEY_PLAYBACK)
+        self.assertEqual(h.state_u32(20), DISARMED_BY_PLAYBACK)
+        self.wipe_ec(h)  # a re-apply must restore the look's bytes, not leave zeros
+        self.assertEqual(self.ec_table_live(h), bytes(384), "the wipe is in effect")
+        h.event(KEY_PLAYBACK_RETURN)
+        self.assertEqual(h.state_u32(20), ARMED, "the return marker re-arms the picker")
+        self.assertEqual(h.state_u32(24), 0, "a re-armed picker disarms on the next MENU")
+        self.assertEqual(self.ec_table_live(h), look_ec, "the look is re-applied on return")
+        at = OSD_VA_A + (42 * 640 + 120) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFC2F,
+                         "the banner is redrawn on return")
+        self.assertIn("playback_rearm", "".join(h.log))
+
+    def test_playback_release_is_forwarded_while_disarmed(self):
+        # E9276 pairs the press with a release (0x150100E1). Once the press has disarmed into
+        # LIVE_DISARMED_BY_PLAYBACK the release must pass straight through: no re-arm, no table
+        # write, no banner or log work - only the tail-call to the original hub, counted at the
+        # trampoline's resume address.
+        h = self.harness()
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.live_life(1)
+        look_ec = struct.pack("<96I", *range(96))
+        h.event(KEY_PLAYBACK)
+        self.assertEqual(h.state_u32(20), DISARMED_BY_PLAYBACK)
+        logs_before = len(h.log)
+        calls_before = h.orig_calls
+        h.event(KEY_PLAYBACK_REL)
+        self.assertEqual(h.orig_calls, calls_before + 1,
+                         "the release reaches the original hub instead of being swallowed")
+        self.assertEqual(h.state_u32(20), DISARMED_BY_PLAYBACK,
+                         "the release neither re-arms nor re-disarms")
+        self.assertEqual(self.ec_table_live(h), look_ec, "the look stays applied across the pair")
+        self.assertEqual(len(h.log), logs_before, "no handler ran and logged for the release")
+
+    def test_forward_counter_calibrates(self):
+        # The resume-address counter is the only way the harness can distinguish "forwarded" from
+        # "swallowed", so calibrate it on two ids whose paths are unambiguous: the ENTER lock
+        # (0x15010052) returns 0 without calling the original, while a generic UI id on the
+        # unarmed path tail-calls it.
+        h = self.harness()
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.live_life(1)
+        start = h.orig_calls
+        h.event(KEY_ENTER_PRESS)  # the lock path swallows the press
+        self.assertEqual(h.orig_calls, start, "a swallowed id adds no original-hub call")
+        self.assertEqual(h.state_u32(20), 0, "the lock disarms")
+        h.event(0x15070010)  # generic UI id: forwarded by the unarmed path
+        self.assertEqual(h.orig_calls, start + 1, "a forwarded id adds exactly one original-hub call")
+        self.assertEqual(h.state_u32(20), 0, "the forwarded UI id changes no state")
+
+    def test_menu_disarm_does_not_rearm_on_return(self):
+        # The re-arm is playback-specific: after a MENU disarm the state is 0 (no bit 1), so the
+        # return marker must pass through without arming or touching the tables.
+        h = self.harness()
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+        h.live_life(1)
+        h.event(KEY_MENU_EVENT)  # the first MENU is skipped for disarm (still forwarded)
+        h.event(KEY_MENU_EVENT)
+        self.assertEqual(h.state_u32(20), 0, "MENU disarms without the playback marker")
+        self.wipe_ec(h)
+        h.event(KEY_PLAYBACK_RETURN)
+        self.assertEqual(h.state_u32(20), 0, "the return marker does not arm a MENU-disarmed picker")
+        self.assertEqual(self.ec_table_live(h), bytes(384), "and re-applies no table")
+        log = "".join(h.log)
+        self.assertNotIn("playback_rearm", log)
+        self.assertNotIn("playback_disarm", log)
+
+    def test_universal_lvt1_selects_target_and_fails_closed(self):
+        h = self.harness(oril=(0x644D3380, 0x000CEE64))
+        if "tgt_magic" not in h.fields:
+            self.skipTest("skeleton predates LVT1 fields")
+        # Map 8.2.5.7 EC + CC pages alongside the default 8.2.6.0 pages
+        ec_8257 = 0x03E3E6CC
+        cc_8257 = 0x0442D8C2
+        ref_8257 = 0x04490025
+        h.page(ec_8257)
+        h.page(cc_8257)
+        h.page(ref_8257)
+        struct.pack_into("<H", h.page(cc_8257), cc_8257 & 0xFFF, 0xFFFF)
+
+        # Populate LVT1 with target 0 = 8.2.6.0, target 1 = 8.2.5.7 (shared bank 0)
+        h.set_field("tgt_magic", 0x4C565431)
+        h.set_field("n_targets", 2)
+        h.set_field("n_banks", 1)
+        tbase = BASE + h.payload + h.fields["targets"]
+        row0 = struct.pack("<12I", 0x644F1000, 0x000D0798, PA["ec"], PA["fc"], PA["a0"], PA["a1"], PA["b2"], PA["cc"], PA["refadr"], OSD_A_PA, OSD_B_PA, 0)
+        row1 = struct.pack("<12I", 0x644D3380, 0x000CEE64, ec_8257, PA["fc"], PA["a0"], PA["a1"], PA["b2"], cc_8257, ref_8257, OSD_A_PA, OSD_B_PA, 0)
+        h.m.mem_write(tbase, row0 + row1)
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+
+        # Select target 1 via __smod_bss + 48 and matching ORIL
+        h.oril = (0x644D3380, 0x000CEE64)
+        h.m.mem_write(BASE + h.state + 48, struct.pack("<I", 1))
+        h.live_life(1)
+        self.assertEqual(h.state_u32(0), 0x46534C31, "LVT1 target 1 arms cleanly")
+        look_ec = struct.pack("<96I", *range(96))
+        self.assertEqual(bytes(h.page(ec_8257)[ec_8257 & 0xFFF : (ec_8257 & 0xFFF) + 384]), look_ec)
+        self.assertEqual(bytes(h.page(PA["ec"])[PA["ec"] & 0xFFF : (PA["ec"] & 0xFFF) + 384]), b"Z" * 384,
+                         "target 0 EC page stays untouched")
+
+        # Wrong ORIL for target 1 must fail closed
+        h2 = self.harness(oril=(0x11111111, 0x22222222))
+        h2.set_field("tgt_magic", 0x4C565431)
+        h2.set_field("n_targets", 2)
+        h2.set_field("n_banks", 1)
+        h2.m.mem_write(BASE + h2.payload + h2.fields["targets"], row0 + row1)
+        h2.oril = (0x11111111, 0x22222222)
+        h2.m.mem_write(BASE + h2.state + 48, struct.pack("<I", 1))
+        h2.live_life(1)
+        self.assertEqual(h2.state_u32(0), 0, "LVT1 refuses mismatched ORIL")
+        self.assertIn("oril_mismatch", "".join(h2.log))
+
+        # Extended bank_idx > 0 with bank_off == 0 must fail closed (never fall back to bank 0)
+        h3 = self.harness(oril=(0x644D3380, 0x000CEE64))
+        h3.set_field("tgt_magic", 0x4C565431)
+        h3.set_field("n_targets", 2)
+        h3.set_field("n_banks", 2)
+        row1_bad_bank = struct.pack("<12I", 0x644D3380, 0x000CEE64, ec_8257, PA["fc"], PA["a0"], PA["a1"], PA["b2"], cc_8257, ref_8257, OSD_A_PA, OSD_B_PA, 1)
+        h3.m.mem_write(BASE + h3.payload + h3.fields["targets"], row0 + row1_bad_bank)
+        h3.m.mem_write(BASE + h3.payload + h3.fields["bank_off"], struct.pack("<4I", 0, 0, 0, 0))
+        h3.m.mem_write(BASE + h3.state + 48, struct.pack("<I", 1))
+        h3.live_life(1)
+        self.assertEqual(h3.state_u32(0), 0, "LVT1 refuses bank_idx > 0 with bank_off == 0")
+        self.assertIn("tgt_bad", "".join(h3.log))
+        self.assertEqual(bytes(h3.page(ec_8257)[ec_8257 & 0xFFF : (ec_8257 & 0xFFF) + 384]), b"Z" * 384)
+
+    def test_universal_lvt1_two_banks_relocates_bss(self):
+        h = self.harness(oril=(0x644D3380, 0x000CEE64))
+        ec_8257 = 0x03E3E6CC
+        cc_8257 = 0x0442D8C2
+        ref_8257 = 0x04490025
+        h.page(ec_8257)
+        h.page(cc_8257)
+        h.page(ref_8257)
+        struct.pack_into("<H", h.page(cc_8257), cc_8257 & 0xFFF, 0xFFFF)
+
+        # Build a 2-bank layout: append Bank 1 right at code_len and move __smod_bss past it.
+        bank_size = 37532
+        new_code_len = ((h.code_len + bank_size + 3) & ~3)
+        bss_rel_off = new_code_len - h.payload
+        extra_map = ((new_code_len + h.bss + 0x2000) + 0xFFF) & ~0xFFF
+        h.m.mem_unmap(BASE, ((h.code_len + h.bss + 0x2000) + 0xFFF) & ~0xFFF)
+        h.m.mem_map(BASE, extra_map)
+        h.m.mem_write(BASE, bytes(h.code))
+        h.set_field("n_presets", 2)
+        h.set_field("n_looks", 1)
+        h.set_field("osd_a_pa", OSD_A_PA)
+        h.set_field("osd_b_pa", OSD_B_PA)
+        h.set_field("log_path", b"/tmp_bt/mods/film_sim_live.log\0")
+        h.set_field("names", b"Stock (Off)\0\0\0\0\0Look A\0\0\0\0\0\0\0\0\0\0")
+        h.set_field("oril_b8", 0x644D3380)
+        h.set_field("oril_bc", 0x000CEE64)
+        h.set_field("tgt_magic", 0x4C565431)
+        h.set_field("n_targets", 2)
+        h.set_field("n_banks", 2)
+        h.set_field("bss_rel_off", bss_rel_off)
+        h.set_field("bank_off", struct.pack("<4I", 0, h.code_len - h.payload, 0, 0))
+        row0 = struct.pack("<12I", 0x644F1000, 0x000D0798, PA["ec"], PA["fc"], PA["a0"], PA["a1"], PA["b2"], PA["cc"], PA["refadr"], OSD_A_PA, OSD_B_PA, 0)
+        row1 = struct.pack("<12I", 0x644D3380, 0x000CEE64, ec_8257, PA["fc"], PA["a0"], PA["a1"], PA["b2"], cc_8257, ref_8257, OSD_A_PA, OSD_B_PA, 1)
+        h.m.mem_write(BASE + h.payload + h.fields["targets"], row0 + row1)
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0, 0]))
+
+        # Write Bank 1: stock_ec = 0xBBBB..., ec[0] = 0x2000 + i
+        bank1_addr = BASE + h.code_len
+        bank1_stock_ec = struct.pack("<96I", *[0xBBBB0000 + i for i in range(96)])
+        bank1_ec0 = struct.pack("<96I", *[0x2000 + i for i in range(96)])
+        # Offset of ec[0] inside live_sensor_bank: (96*4 + 96*2 + 27*2 + 3) & ~3 = 632
+        h.m.mem_write(bank1_addr, bank1_stock_ec)
+        h.m.mem_write(bank1_addr + 632, bank1_ec0)
+
+        # Write target_idx = 1 at relocated BSS (+48)
+        reloc_bss = BASE + new_code_len
+        h.m.mem_write(reloc_bss + 48, struct.pack("<I", 1))
+        h.state = new_code_len
+        h.live_life(1)
+        self.assertEqual(h.state_u32(0), LIVE_MAGIC)
+        self.assertEqual(bytes(h.page(ec_8257)[ec_8257 & 0xFFF : (ec_8257 & 0xFFF) + 384]), bank1_ec0)
+        self.assertEqual(bytes(h.m.mem_read(bank1_addr, 384)), bank1_stock_ec,
+                         "Bank 1 ec_stock must not be overwritten by LIVE_STATE")
+
+    def test_single_mod_template_safety(self):
+        import unicorn as uc
+        from unicorn import arm_const as A
+        tpl_blob = (self.assets / "film_sim_template.blob").read_bytes()
+        tpl_json = json.loads((self.assets / "film_sim_template.json").read_text())
+        if "oril_b8" not in tpl_json["payload"]["fields"]:
+            self.skipTest("film_sim_template predates oril_b8/oril_bc")
+        m = uc.Uc(uc.UC_ARCH_ARM, uc.UC_MODE_THUMB)
+        code = bytearray(tpl_blob)
+        off = tpl_json["payload"]["offset"]
+        f = tpl_json["payload"]["fields"]
+        struct.pack_into("<I", code, off + f["ec_gamma_pa"], PA["ec"])
+        struct.pack_into("<I", code, off + f["fc_gamma_pa"], PA["fc"])
+        struct.pack_into("<I", code, off + f["color_a0_pa"], PA["a0"])
+        struct.pack_into("<I", code, off + f["color_a1_pa"], PA["a1"])
+        struct.pack_into("<I", code, off + f["color_b2_pa"], PA["b2"])
+        struct.pack_into("<I", code, off + f["cc_tuning_pa"], PA["cc"])
+        struct.pack_into("<I", code, off + f["refadr0_pa"], PA["refadr"])
+        struct.pack_into("<I", code, off + f["oril_b8"], ORIL_B8)
+        struct.pack_into("<I", code, off + f["oril_bc"], ORIL_BC)
+        code[off + f["mod_tag"] : off + f["mod_tag"] + 5] = b"test\0"
+        code[off + f["mod_log_path"] : off + f["mod_log_path"] + 21] = b"/tmp_bt/mods/tpl.log\0"
+
+        m.mem_map(BASE, 0x4000)
+        m.mem_write(BASE, bytes(code))
+        m.mem_map(STACK, 0x10000)
+        m.mem_map(STOP, 0x1000)
+        pages = {ORIL_PA >> 12: bytearray(4096)}
+        struct.pack_into("<II", pages[ORIL_PA >> 12], 0xB8, 0x11111111, 0x22222222)  # mismatch
+        for p in PA.values():
+            pages.setdefault(p >> 12, bytearray(4096))
+        pages[(PA["refadr"] + 0x1000) >> 12] = bytearray(4096)
+        mmaps = []
+        mapped = {}
+        logs = []
+
+        def intr(mu, _nr, _u):
+            nr = mu.reg_read(A.UC_ARM_REG_R7)
+            r = [mu.reg_read(getattr(A, f"UC_ARM_REG_R{i}")) for i in range(6)]
+            ret = 0
+            if nr == 5:
+                ret = 3
+            elif nr == 4:
+                logs.append(bytes(mu.mem_read(r[1], r[2])).decode(errors="replace"))
+                ret = r[2]
+            elif nr == 192:
+                pg = r[5]
+                assert pg != 0, "page 0 mapped"
+                mmaps.append(pg)
+                addr = PA_PAGE + len(mmaps) * 0x1000
+                mu.mem_map(addr, 0x1000)
+                mu.mem_write(addr, bytes(pages[pg]))
+                mapped[addr] = pg
+                ret = addr
+            elif nr == 91:
+                pg = mapped.pop(r[0], None)
+                if pg is not None:
+                    pages[pg] = bytearray(mu.mem_read(r[0], 0x1000))
+                mu.mem_unmap(r[0], 0x1000)
+            mu.reg_write(A.UC_ARM_REG_R0, ret)
+
+        m.hook_add(uc.UC_HOOK_INTR, intr)
+        m.reg_write(A.UC_ARM_REG_R0, 1)
+        m.reg_write(A.UC_ARM_REG_SP, STACK + 0xF000)
+        m.reg_write(A.UC_ARM_REG_LR, STOP | 1)
+        m.emu_start(BASE + int(tpl_json["on_off"], 0), STOP, count=200000)
+        self.assertIn("oril_mismatch", "".join(logs))
+        self.assertEqual(mmaps, [ORIL_PA >> 12], "ORIL mismatch stops before touching ISP RAM")
+
+    def test_out_of_range_lut_idx_fails_closed(self):
+        h = self.harness()
+        struct.pack_into("<H", h.page(PA["cc"]), PA["cc"] & 0xFFF, 0x1234)
+        h.set_field("n_presets", 3)
+        h.set_field("n_looks", 2)
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"] + 1, bytes([25]))
+        h.live_life(1)
+        self.assertEqual(self.cc_word(h), 0x1234,
+                         "out-of-range lut_idx >= LIVE_MAX_LOOKS must not enable RefAdr or read OOB")
+
+
+# --------------------------------------------------------------------------------------------------
+# MovieFilmSims container (BM-3.5). Built by `build_movie_macos.sh`; the suite skips loudly when the
+# artifact is absent instead of passing on a stale file.
+
+MOVIE_MOD = Path(os.environ.get("BIONZ_MOVIE_MOD", ROOT / "artifacts/tests/qemu-cp40/build/MovieFilmSims.mod"))
+MOVIE_BUILD = Path(os.environ.get("BIONZ_MOVIE_BUILD", ROOT / "artifacts/tests/qemu-cp40/build/build.json"))
+MOVIE_BASE = 0x40000000
+MOVIE_DISPATCH = 0x63D8FEC6
+MOVIE_RESUME = 0x63D8FED2
+MOVIE_STACK = 0x30000000
+MOVIE_STOP = 0x31000000
+MOVIE_CTX = 0x50000000
+MOVIE_RECORD = 0x50001000
+MOVIE_CC_OUT = 0x643AFB84
+MOVIE_LOG_PATH = "/tmp_bt/mods/movie_film_sims.log"
+MOVIE_LOG_FD = 6
+MOVIE_SMOD_MAGIC = 0x444F4D53
+MOVIE_FLAG_AUTO_ON = 8
+# Callee stub: record r0, r1 and LR, then return to the `blx` caller.
+CALLEE_STUB = bytes.fromhex("41f2000cc5f2000cccf80000ccf80410ccf808e07047")
+# Real `pop.w {r4, r5, r6, pc}`: returns through the replay's saved LR.
+RESUME_POP = bytes.fromhex("bde87080")
+
+
+def load_movie_assets():
+    if not (MOVIE_MOD.is_file() and MOVIE_BUILD.is_file()):
+        raise unittest.SkipTest(
+            f"movie container missing ({MOVIE_MOD}); run mods/film_sims/live_picker/build_movie_macos.sh")
+    mod = MOVIE_MOD.read_bytes()
+    record = json.loads(MOVIE_BUILD.read_text())
+    magic, version, flags, _name, code_len, _fnv, bss, on_off, off_off, hooks = struct.unpack_from(
+        "<III32s6I", mod)
+    if magic != MOVIE_SMOD_MAGIC or version != 2 or hooks != 1 or bss != 8:
+        raise AssertionError(f"unexpected SMOD v2 header: magic={magic:#x} v={version} hooks={hooks} bss={bss}")
+    if not flags & MOVIE_FLAG_AUTO_ON:
+        raise AssertionError("the movie container must be auto-on (the loader must not need a row press)")
+    target, length, fixup, orig, tmpl = struct.unpack_from("<IBB2x16s16s", mod, 68)
+    code_off = 68 + hooks * 40
+    code = mod[code_off:code_off + code_len]
+    if len(code) != code_len:
+        raise AssertionError("the movie container's code is truncated")
+    return mod, code, bss, on_off, off_off, record, target, length, fixup, orig, tmpl
+
+
+class MovieHarness:
+    """Emulates the loader's dispatcher patch and runs the mod's hook."""
+
+    def __init__(self, code, bss, record, on_off, orig, tmpl):
+        import unicorn as uc
+        from unicorn import arm_const as A
+
+        self.uc, self.A = uc, A
+        self.code = code
+        self.bss = bss
+        self.on_off = on_off
+        self.orig = orig
+        self.tmpl = tmpl
+        self.state = 0
+        self.log = []
+        self.resume_hits = 0
+        self.callee_hits = 0
+        self.replay_hits = 0
+        self.m = uc.Uc(uc.UC_ARCH_ARM, uc.UC_MODE_THUMB)
+        size = ((len(code) + bss) + 0xFFF) & ~0xFFF
+        self.m.mem_map(MOVIE_BASE, size)
+        self.m.mem_write(MOVIE_BASE, bytes(code) + bytes(bss))
+        self.m.mem_map(MOVIE_STACK, 0x10000)
+        self.m.mem_map(MOVIE_STOP, 0x1000)
+        self.m.mem_map(MOVIE_CTX, 0x2000)
+        self.m.mem_write(MOVIE_CTX + 0x0C, struct.pack("<I", MOVIE_CC_OUT))
+        # Dispatcher page: the loader writes the hook template and adds the mod base to its entry
+        # word (core.c hook_bytes). Reproduce that instead of the raw template.
+        self.m.mem_map(MOVIE_DISPATCH & ~0xFFF, 0x1000)
+        patched = bytearray(tmpl)
+        fixup = 6  # a 2-mod-4 target: nop; ldr.w pc,[pc,#0]; .word
+        entry = struct.unpack_from("<I", patched, fixup)[0] + MOVIE_BASE
+        struct.pack_into("<I", patched, fixup, entry)
+        self.m.mem_write(MOVIE_DISPATCH, bytes(patched))
+        self.m.mem_write(MOVIE_RESUME, RESUME_POP)
+        self.callee = int(record["derived"]["callee_va"], 0)
+        self.m.mem_map(0x63AD4000, 0x1000)
+        self.m.mem_write(self.callee, CALLEE_STUB)
+        self.m.hook_add(uc.UC_HOOK_INTR, self._intr)
+        self.m.hook_add(uc.UC_HOOK_CODE, self._resume, begin=MOVIE_RESUME, end=MOVIE_RESUME + 1)
+        self.m.hook_add(uc.UC_HOOK_CODE, self._callee, begin=self.callee, end=self.callee + 1)
+
+    def _resume(self, _mu, _a, _s, _u):
+        self.resume_hits += 1
+
+    def _callee(self, _mu, _a, _s, _u):
+        self.callee_hits += 1
+
+    def _intr(self, mu, _nr, _user):
+        A = self.A
+        nr = mu.reg_read(A.UC_ARM_REG_R7)
+        r = [mu.reg_read(getattr(A, f"UC_ARM_REG_R{i}")) for i in range(6)]
+        ret = 0
+        if nr == 5:
+            path = bytes(mu.mem_read(r[0], 96)).split(b"\0")[0].decode(errors="replace")
+            ret = MOVIE_LOG_FD if path == MOVIE_LOG_PATH else -1
+        elif nr == 4:
+            data = bytes(mu.mem_read(r[1], r[2]))
+            if r[0] == MOVIE_LOG_FD:
+                self.log.append(data.decode(errors="replace"))
+            ret = len(data)
+        elif nr in (20, 224):  # getpid, gettid
+            ret = 143
+        elif nr in (118, 38, 10):  # fsync, rename, unlink
+            ret = 0
+        elif nr != 6:
+            raise AssertionError(f"unexpected syscall {nr}")
+        mu.reg_write(A.UC_ARM_REG_R0, ret)
+
+    def _start(self, addr, args):
+        A = self.A
+        for reg, value in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3), args):
+            self.m.reg_write(reg, value)
+        self.m.reg_write(A.UC_ARM_REG_SP, MOVIE_STACK + 0xF000)
+        self.m.reg_write(A.UC_ARM_REG_LR, MOVIE_STOP | 1)
+        self.m.emu_start((addr & ~1) | 1, MOVIE_STOP, count=200000)
+
+    def life(self):
+        self._start(MOVIE_BASE + (self.on_off & ~1), (1, 0, 0, 0))
+
+    def dispatch(self):
+        self._start(MOVIE_DISPATCH, (0x1111, MOVIE_CTX, 0x2222, 0x3333))
+
+    def state_u32(self, at):
+        return struct.unpack("<I", self.m.mem_read(MOVIE_BASE + len(self.code) + at, 4))[0]
+
+    def record_words(self):
+        return struct.unpack("<3I", self.m.mem_read(MOVIE_RECORD, 12))
+
+
+class TestMovieContainer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("unicorn is not installed (pip install unicorn==2.1.4)")
+        (cls.mod, cls.code, cls.bss, cls.on_off, cls.off_off, cls.record, cls.target, cls.length,
+         cls.fixup, cls.orig, cls.tmpl) = load_movie_assets()
+
+    def harness(self):
+        return MovieHarness(self.code, self.bss, self.record, self.on_off, self.orig, self.tmpl)
+
+    def test_header_carries_the_dispatcher_hook_record(self):
+        # Hook record: target VA + stock 12 bytes + absolute jump template into the mod.
+        self.assertEqual(self.target, MOVIE_DISPATCH)
+        self.assertEqual(self.length, 12)
+        self.assertEqual(bytes(self.orig[:12]), bytes.fromhex(self.record["derived"]["hook_orig_hex"]))
+        self.assertEqual(self.fixup, 6,
+                         "a 2-mod-4 target uses nop; ldr.w pc,[pc,#0]; .word (fixup at 6)")
+        entry = struct.unpack_from("<I", self.tmpl, self.fixup)[0]
+        self.assertEqual(entry & ~1, self.record["symbols"]["movie_cc_hook"],
+                         "the fixup word carries the Thumb entry (bit 0 set by the packer)")
+        self.assertEqual(self.record["derived"]["resume_va"], f"0x{MOVIE_RESUME:08x}")
+
+    def test_lifecycle_arms_and_keeps_the_payload(self):
+        h = self.harness()
+        h.life()
+        log = "".join(h.log)
+        self.assertIn("movie_on 00020003", log, log)  # 2 looks, 3 slots
+        self.assertEqual(h.state_u32(0), 0x4D564C31)
+        self.assertEqual(h.bss, 8)
+        # The emitted EC/B8 tables are in the code image (BM-3.2 consumes them later).
+        self.assertGreater(len(self.code), 2 * 96 * 4, "the movie EC/B8 payload is embedded")
+        self.assertEqual(h.record_words(), (0, 0, 0), "the lifecycle writes no ISP table yet")
+
+    def test_dispatch_forwards_absolutely_and_logs_cc_out(self):
+        h = self.harness()
+        h.life()
+        h.dispatch()
+        a0, a1, lr = h.record_words()
+        self.assertEqual((a0, a1), (0x1111, MOVIE_CTX),
+                         "the stock handler receives the original r0/r1 (the replay did not clobber them)")
+        self.assertTrue(MOVIE_BASE <= (lr & ~1) < MOVIE_BASE + len(self.code),
+                        "the callee returned into the mod's replay, not the dispatcher caller")
+        self.assertEqual(h.callee_hits, 1)
+        self.assertEqual(h.resume_hits, 1)
+        self.assertEqual(h.state_u32(4), 1, "the dispatch counter advanced")
+        log = "".join(h.log)
+        self.assertIn(f"ccdispatch {MOVIE_CTX:08x}", log)
+        self.assertIn(f"ccout {MOVIE_CC_OUT:08x}", log)
+
+    def test_probe_is_bounded(self):
+        h = self.harness()
+        h.life()
+        for _ in range(10):
+            h.dispatch()
+        self.assertEqual(h.callee_hits, 10, "every dispatch still forwards to the stock handler")
+        self.assertEqual(h.state_u32(4), 8, "logging stops at MOVIE_NOTE_LIMIT")
+        self.assertEqual("".join(h.log).count("ccdispatch"), 8)
+
+    def test_inert_when_the_lifecycle_refused(self):
+        # Without the lifecycle the state magic stays zero: the hook forwards but writes no log.
+        h = self.harness()
+        h.dispatch()
+        self.assertEqual(h.callee_hits, 1, "forwarding does not depend on the state")
+        self.assertEqual("".join(h.log), "", "no dispatch is logged before the lifecycle arms it")
+
+    def test_byte_replay_would_call_the_wrong_target(self):
+        # The stock `bl` at +6 is PC-relative. Copying the 12 bytes elsewhere and executing them
+        # lands at a different address; the container must call the decoded absolute callee.
+        h = self.harness()
+        scratch = 0x70000000
+        h.m.mem_map(scratch, 0x2000)
+        h.m.mem_write(scratch, bytes(self.orig[:12]))
+        h.m.mem_write(scratch + 0x0C, b"\x00\xbf")  # stray filler
+        source = MOVIE_DISPATCH + 6
+        target = scratch + 6 + 4 + (h.callee - (source + 4))
+        h.m.mem_map(target & ~0xFFF, 0x1000)
+        def replay(mu, *a):
+            h.replay_hits += 1
+            mu.reg_write(h.A.UC_ARM_REG_PC, MOVIE_STOP)
+
+        h.m.hook_add(h.uc.UC_HOOK_CODE, replay, begin=target, end=target + 1)
+        h._start(scratch, (0x1111, MOVIE_CTX, 0, 0))
+        self.assertNotEqual(target, h.callee, "the PC-relative replay target differs from the absolute callee")
+        self.assertEqual(h.replay_hits, 1, "the replayed BL went to the wrong address")
+        self.assertEqual(h.callee_hits, 0, "the true handler was never called by replayed bytes")
+
+
+
+
+# --------------------------------------------------------------------------------------------------
+# Kernel-space route (E9281). `tools/research/build_movie_cc_kmod.py` builds a real ARM module
+# (`tools/native_camera/movie_cc_kmod.c` + `movie_cc_hook.S`) whose .text is what the kernel's
+# module_alloc maps executable (`modules : 0x5f000000 - 0x60000000`, kernel boot log). The tests
+# below load that shipped .text at a synthetic module address, apply the module's own relocations,
+# and run the 12-byte dispatcher patch template at 0x63d8fec6 in SVC. They skip loudly when the
+# artifact is absent.
+
+KMOD = Path(os.environ.get("BIONZ_KMOD", ROOT / "artifacts/tests/qemu-cp45/kmod-activate/final/movie_cc_hook.ko"))
+KMOD_SOURCE = ROOT / "tools/native_camera/movie_cc_kmod.c"
+KMOD_TEXT = 0x5F400000          # inside the boot-reported module region
+KMOD_BSS = 0x5F410000
+KMOD_DISPATCH = 0x63D8FEC6      # LIRO movie CC dispatcher (E9280)
+KMOD_PATCH = KMOD_DISPATCH + 6   # the stock `bl 0x63ad4418` (E9285 redirect site)
+KMOD_CALLEE = 0x63AD4418        # decoded absolute stock callee
+KMOD_RESUME = 0x63D8FED4        # the stock `bl 0x63ad2178` (E9285 resume, code address)
+KMOD_STOCK = bytes.fromhex("70b505460c4644f5a4fa2846")
+KMOD_CTX = 0x60B9BD84           # dispatcher r1 in the E9280 live probe
+KMOD_CC_OUT = 0x643AFB84        # cc_out = *(ctx + 0x0c)
+
+R_ARM_ABS32 = 2
+
+
+def _mov_imm(imm, movt):
+    """MOVW/MOVT (T3) encoding, mirroring tools/native_camera/movie_cc_kmod.c."""
+    w = 0xF2C00000 if movt else 0xF2400000
+    w |= (imm & 0xF000) << 4
+    w |= ((imm >> 11) & 1) << 26
+    w |= ((imm & 0x0700) >> 8) << 12
+    w |= 0x0C00
+    w |= imm & 0xFF
+    return w
+
+
+def _mem_word(instr):
+    return ((instr & 0xFFFF) << 16) | (instr >> 16)
+
+
+def movie_patch(tramp):
+    """The 8 bytes the loadable module writes over the stock `bl 0x63ad4418` (E9285).
+
+    The stock prologue (`push {r4,r5,r6,lr}; mov r5,r0; mov r4,r1`) stays in place so its push
+    saves the dispatcher's real entry LR; only the inner BL is redirected with a PC-relative
+    literal load whose word at Align(PC,4) is the trampoline address (Thumb bit set). The
+    trampoline then replays the stock callee and resumes at the next stock BL (0x63d8fed4).
+    """
+    return b"\xdf\xf8\x00\xf0" + struct.pack("<I", tramp | 1)
+
+
+def _elf_sections(raw):
+    shoff = struct.unpack_from("<I", raw, 0x20)[0]
+    shentsize, shnum, shstr = struct.unpack_from("<HHH", raw, 0x2E)
+    sections = []
+    for i in range(shnum):
+        base = shoff + i * shentsize
+        fields = struct.unpack_from("<IIIIIIIIII", raw, base)
+        sections.append({'name_off': fields[0], 'type': fields[1], 'off': fields[4],
+                         'size': fields[5], 'link': fields[6], 'entsize': fields[9]})
+    strtab = sections[shstr]
+    for sec in sections:
+        start = strtab['off'] + sec['name_off']
+        sec['name'] = raw[start:raw.find(b"\0", start)].decode("latin1")
+    return sections
+
+
+def _elf_symbols(raw, sections):
+    for sec in sections:
+        if sec['name'] == '.symtab':
+            strings = sections[sec['link']]
+            symbols = []
+            for i in range(sec['size'] // 16):
+                off = sec['off'] + i * 16
+                name, value, size, info, _other, shndx = struct.unpack_from("<IIIBBH", raw, off)
+                begin = strings['off'] + name
+                symbols.append({'name': raw[begin:raw.find(b"\0", begin)].decode("latin1"),
+                                'value': value, 'shndx': shndx, 'type': info & 0xF})
+            return symbols
+    raise AssertionError("module has no .symtab")
+
+
+def _elf_relocations(raw, sections, name):
+    target = next(s for s in sections if s['name'] == name)
+    rel = next((s for s in sections if s['name'] == '.rel' + name), None)
+    if rel is None:
+        return []
+    out = []
+    for i in range(rel['size'] // 8):
+        offset, info = struct.unpack_from("<II", raw, rel['off'] + i * 8)
+        out.append((offset, info & 0xFF, info >> 8, target['off'] + offset))
+    return out
+
+
+def load_kmod():
+    if not KMOD.is_file():
+        raise unittest.SkipTest(
+            f"kernel hook module missing ({KMOD}); run tools.research.build_movie_cc_kmod")
+    raw = KMOD.read_bytes()
+    if raw[:4] != b"\x7fELF" or raw[4] != 1 or raw[5] != 1 or raw[18:20] != b"\x28\x00":
+        raise AssertionError("the kernel hook module is not a little-endian ARM ET_REL")
+    sections = _elf_sections(raw)
+    symbols = _elf_symbols(raw, sections)
+    by_name = {s['name']: s for s in symbols if s['name']}
+    for name in ('movie_cc_trampoline', 'init_module', 'cleanup_module',
+                 'movie_cc_hits', 'movie_cc_ctx', 'movie_cc_cc'):
+        if name not in by_name:
+            raise AssertionError(f"{name} is not defined in the module")
+    text = next(s for s in sections if s['name'] == '.text')
+    bss = next(s for s in sections if s['name'] == '.bss')
+    if by_name['movie_cc_trampoline']['shndx'] != sections.index(text):
+        raise AssertionError("the trampoline is not in .text")
+    # Synthetic section bases: the kernel loader would place .text in the module region and .bss
+    # in the same allocation; the offsets stay those of the linked image.
+    bases = {sections.index(text): KMOD_TEXT, sections.index(bss): KMOD_BSS}
+    for sec in sections:
+        if sec['name'] in ('.rodata', '.rodata.str1.1', '.data'):
+            bases[sections.index(sec)] = KMOD_TEXT + 0x10000
+    image = bytearray(raw[text['off']:text['off'] + text['size']])
+    for _offset, rtype, sym_index, file_off in _elf_relocations(raw, sections, '.text'):
+        sym = symbols[sym_index]
+        if sym['shndx'] == 0:
+            continue                      # undefined (printk): never executed by these tests
+        value = bases[sym['shndx']] + sym['value']
+        at = file_off - text['off']
+        if rtype == R_ARM_ABS32:
+            addend = struct.unpack_from("<I", image, at)[0]
+            struct.pack_into("<I", image, at, (value + addend) & 0xFFFFFFFF)
+        # Other types (R_ARM_CALL to printk, R_ARM_MOVW/MOVT in the module's C code and the
+        # exidx PREL31) are not applied: the executed trampoline only reads ABS32 literals. The
+        # guest load is the check for the rest.
+    return {'sections': sections, 'symbols': by_name, 'text': bytes(image),
+            'bss_size': bss['size'], 'text_index': sections.index(text)}
+
+
+class TestKernelRoute(unittest.TestCase):
+    """The shipped kernel module, executed at the kernel addresses it targets."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.elf = load_kmod()
+        cls.tramp = cls.elf['symbols']['movie_cc_trampoline']['value']
+        cls.patch = movie_patch(KMOD_TEXT + (cls.tramp & ~1) + 1)
+
+    def harness(self):
+        import unicorn as uc
+        from unicorn import arm_const as A
+
+        self.uc, self.A = uc, A
+        h = type("H", (), {})()
+        h.m = uc.Uc(uc.UC_ARCH_ARM, uc.UC_MODE_THUMB)
+        h.m.mem_map(KMOD_TEXT, (len(self.elf['text']) + 0xFFF) & ~0xFFF)
+        h.m.mem_write(KMOD_TEXT, self.elf['text'])
+        h.m.mem_map(KMOD_BSS, 0x1000)
+        h.m.mem_map(KMOD_DISPATCH & ~0xFFF, 0x1000)
+        h.m.mem_write(KMOD_DISPATCH, KMOD_STOCK)
+        h.m.mem_map(KMOD_CALLEE & ~0xFFF, 0x1000)
+        h.m.mem_write(KMOD_CALLEE, b"\x70\x47")                     # bx lr
+        h.m.mem_map(0x63000000, 0x1000)                             # parked after the call
+        h.m.mem_map(0x2FFFE000, 0x2000)                             # SVC stack
+        h.m.mem_map(KMOD_CTX & ~0xFFF, 0x1000)                      # dispatcher ctx (E9280 r1)
+        h.m.mem_write(KMOD_CTX + 0x0C, struct.pack("<I", KMOD_CC_OUT))
+        h.m.mem_map(KMOD_CC_OUT & ~0xFFF, 0x1000)                   # cc_out record
+        h.m.mem_write(KMOD_CC_OUT, struct.pack("<I", 0x00400500))
+        h.callee_hits = 0
+        h.resume = []
+        h.entry = []
+        h.stack_seen = []
+
+        def on_entry(mu, address, size, _u):
+            h.entry.append((mu.reg_read(A.UC_ARM_REG_CPSR),
+                            mu.reg_read(A.UC_ARM_REG_R0), mu.reg_read(A.UC_ARM_REG_R1)))
+
+        def on_callee(mu, address, size, _u):
+            h.callee_hits += 1                                      # stub `bx lr` returns
+
+        def on_resume(mu, address, size, _u):
+            h.resume.append((mu.reg_read(A.UC_ARM_REG_CPSR),
+                             mu.reg_read(A.UC_ARM_REG_R4)))
+            h.stack_seen.append((mu.reg_read(A.UC_ARM_REG_SP),
+                                 struct.unpack("<I", mu.mem_read(mu.reg_read(A.UC_ARM_REG_SP) + 12, 4))[0]))
+            mu.reg_write(A.UC_ARM_REG_PC, 0x63000002)
+
+        h.m.hook_add(uc.UC_HOOK_CODE, on_entry, begin=KMOD_DISPATCH, end=KMOD_DISPATCH + 1)
+        h.m.hook_add(uc.UC_HOOK_CODE, on_callee, begin=KMOD_CALLEE, end=KMOD_CALLEE + 1)
+        h.m.hook_add(uc.UC_HOOK_CODE, on_resume, begin=KMOD_RESUME, end=KMOD_RESUME + 1)
+        # publish the module's redirect over the stock `bl` (what init_module does)
+        h.patch = self.patch
+        h.m.mem_write(KMOD_PATCH, h.patch)
+        return h
+
+    def start(self, h, r0=0x1111, r1=KMOD_CTX, sp=0x2FFFF000):
+        A = self.A
+        h.m.mem_write(0x63000000, b"\x00\xbf\x00\xbf")
+        h.m.reg_write(A.UC_ARM_REG_SP, sp)
+        h.m.reg_write(A.UC_ARM_REG_LR, 0x63000000)
+        h.m.reg_write(A.UC_ARM_REG_R0, r0)
+        h.m.reg_write(A.UC_ARM_REG_R1, r1)
+        h.m.reg_write(A.UC_ARM_REG_CPSR, (h.m.reg_read(A.UC_ARM_REG_CPSR) & ~0x3F) | 0x13 | 0x20)
+        h.m.emu_start(KMOD_DISPATCH | 1, 0x63000002, count=64)
+
+    def test_patch_template_is_the_documented_sequence(self):
+        self.assertEqual(self.patch[:4], b"\xdf\xf8\x00\xf0",
+                         "redirect is `ldr.w pc, [pc, #0]` (reads 0x63d8fed0)")
+        literal = struct.unpack_from("<I", self.patch, 4)[0]
+        self.assertEqual(literal, KMOD_TEXT + (self.tramp & ~1) | 1,
+                         "the literal is Align(PC,4)+0 and carries the Thumb bit")
+
+    def test_cc_row_activation_targets_the_verified_objects(self):
+        """E9287: the MOV/MON LutMode activation must name the verified objects and gating."""
+        src = KMOD_SOURCE.read_text()
+        for needle in ("#define CC_TUNING_GOT_VA 0x645a6d1cu",
+                       "#define CC_TUNING_ROW_VA 0x6442d768u",
+                       "#define CC_LUTMODE_MOV 0x150u",
+                       "#define CC_LUTMODE_MOV_SPLIT 0x152u",
+                       "#define REFADR0_GOT_VA 0x645a4d64u",
+                       "#define REFADR0_VA 0x64490025u",
+                       "#define REFADR0_NODES 405u"):
+            self.assertIn(needle, src)
+        # Both GOT identity checks and the known-encoding guard must precede the publish.
+        i_row = src.index("*(volatile u32 *)CC_TUNING_GOT_VA != CC_TUNING_ROW_VA")
+        i_ref = src.index("*(volatile u32 *)REFADR0_GOT_VA != REFADR0_VA")
+        i_known = src.index("!lutmode_is_known(stock_lutmode[0])")
+        i_pub = src.index("stop_machine(publish_cc_row")
+        self.assertLess(i_row, i_ref)
+        self.assertLess(i_ref, i_known)
+        self.assertLess(i_known, i_pub)
+        # Only the MOV/MON row bytes are written: never the SA (+0x158/+0x15c) or CAP
+        # (+0x154/+0x156) entries.
+        for cap in ("0x154u", "0x156u", "0x158u", "0x15cu"):
+            self.assertNotIn(cap, src)
+        # The build tool accepts the ConvSD encoding (bit 4) and refuses unknown bytes.
+        tool = (ROOT / "tools/research/build_movie_cc_kmod.py").read_text()
+        self.assertIn("0x10, 0xFF", tool)
+        self.assertIn("not a known LutMode encoding", tool)
+
+    def test_refadr_pattern_matches_the_guest_staging_head(self):
+        """The C pattern formula reproduces the bytes the guest staged (E9287 run 2/4)."""
+        def delta(n, plane):
+            y, cb, cr = n // 81, (n % 81) // 9, n % 9
+            if plane == 0:
+                return (7 * y + 3 * cb + 5 * cr) & 0x3F
+            if plane == 1:
+                return (3 * n) & 0x3F
+            return (5 * n + 11) & 0x3F
+
+        head = bytes(delta(n, 0) for n in range(16))
+        # artifacts/tests/qemu-cp45/run2..run7 refadr0_after head
+        self.assertEqual(head, bytes.fromhex("00050a0f14191e232803080d12171c21"))
+        # The 405-node permutation is the image's uint16 identity (E0505); a packed word is
+        # ((dY & 0x7f) << 16) | ((dCb & 0x7f) << 8) | (dCr & 0x7f) with no clamp for this pattern.
+        for n in range(405):
+            for plane in range(3):
+                self.assertLessEqual(delta(n, plane), 63,
+                                     f"node {n} plane {plane} would clamp")
+
+    def test_patch_keeps_the_stock_prologue_and_link_word(self):
+        h = self.harness()
+        prologue = h.m.mem_read(KMOD_DISPATCH, 6)
+        self.assertEqual(prologue, b"\x70\xb5\x05\x46\x0c\x46",
+                         "push {r4,r5,r6,lr}; mov r5,r0; mov r4,r1 must stay stock")
+
+    def test_patch_constant_resolves_to_the_module_trampoline(self):
+        h = self.harness()
+        literal = struct.unpack_from("<I", h.patch, 4)[0]
+        self.assertEqual(literal & ~1, KMOD_TEXT + (self.tramp & ~1))
+        self.assertEqual(literal & 1, 1, "the literal needs the Thumb bit")
+
+    def test_trampoline_is_in_the_module_text_section(self):
+        self.assertEqual(self.elf['symbols']['movie_cc_trampoline']['shndx'],
+                         self.elf['text_index'])
+        self.assertTrue(0x5F000000 <= KMOD_TEXT < 0x60000000)
+
+    def test_dispatch_reaches_the_trampoline_in_svc_and_resumes_thumb(self):
+        h = self.harness()
+        self.start(h)
+        self.assertEqual(len(h.entry), 1)
+        self.assertEqual(h.entry[0][0] & 0x1F, 0x13, "the dispatcher runs in SVC")
+        self.assertEqual(h.callee_hits, 1, "the absolute stock callee ran once")
+        self.assertEqual(len(h.resume), 1, "the trampoline resumed at the next stock BL")
+        self.assertTrue(h.resume[0][0] & 0x20, "resume is Thumb (literal has bit 0)")
+        self.assertEqual(h.resume[0][1], KMOD_CTX, "r4 holds the ctx passed in r1")
+        hits_off = self.elf['symbols']['movie_cc_hits']['value']
+        self.assertEqual(struct.unpack_from("<I", h.m.mem_read(KMOD_BSS + hits_off, 4))[0], 1,
+                         "the trampoline counted exactly one dispatch")
+
+    def test_trampoline_keeps_the_dispatcher_link_word(self):
+        """E9285 regression: the tail pop must still restore the caller's return.
+
+        The trampoline must not push a frame of its own and must not let a patched call's link
+        address become the dispatcher's saved LR. At the resume point the stack is exactly the
+        stock frame (entry SP - 16) and its [sp+12] slot still holds the entry LR.
+        """
+        h = self.harness()
+        self.start(h, sp=0x2FFFF000)
+        self.assertEqual(len(h.stack_seen), 1)
+        sp_at_resume, saved_lr = h.stack_seen[0]
+        self.assertEqual(sp_at_resume, 0x2FFFF000 - 16,
+                         "the stock push frame is the only frame on the stack")
+        self.assertEqual(saved_lr, 0x63000000,
+                         "the entry LR (caller return), not a dispatcher-window address")
+
+    def test_counter_and_cc_out_records_match_the_guest_probe(self):
+        h = self.harness()
+        self.start(h, r0=0x2222)
+        sym = self.elf['symbols']
+        got_hits = struct.unpack_from("<I", h.m.mem_read(KMOD_BSS + sym['movie_cc_hits']['value'], 4))[0]
+        got_ctx = struct.unpack_from("<I", h.m.mem_read(KMOD_BSS + sym['movie_cc_ctx']['value'], 4))[0]
+        got_cc = struct.unpack_from("<I", h.m.mem_read(KMOD_BSS + sym['movie_cc_cc']['value'], 4))[0]
+        self.assertEqual(got_hits, 1)
+        self.assertEqual(got_ctx, KMOD_CTX)
+        self.assertEqual(got_cc, 0x00400500)
+
+    def test_source_precheck_uses_the_recorded_values(self):
+        text = KMOD_SOURCE.read_text()
+        for word in ("0xb570u", "0x4605u", "0x460cu", "0xfaa4f544u", "0x46214628u",
+                     "0xf000f8dfu"):
+            self.assertIn(word, text)
+        self.assertIn("0x63d8fed5u", text, "the resume literal carries the Thumb bit")
+        self.assertIn("MODULE_TEXT_LO 0x5f000000", text)
+        self.assertIn("MODULE_TEXT_HI 0x60000000", text)
+
+    def test_resume_uses_an_aligned_free_bx_sequence(self):
+        """Guard the E9281 run-10 prefetch abort: the *resume* must not use a literal.
+
+        The first build resumed with a PC-relative literal whose `.word` sat at
+        literal-load-address + 2. Real ARM reads Thumb LDR literals from
+        Align(PC, 4), so the guest loaded 0xfed3f000 and took an Oops at the first
+        dispatch (E9281 run 10), while Unicorn 2.1.4 returned the unaligned word
+        and let the suite pass. The resume must therefore be MOVW/MOVT + BX to
+        0x63d8fed5; the redirect site itself uses the aligned literal at
+        Align(PC,4) = 0x63d8fed0, which is why it is safe there (E9285).
+        """
+        hook = (ROOT / "tools/native_camera/movie_cc_hook.S").read_text()
+        self.assertFalse([ln for ln in hook.splitlines() if ln.strip().startswith("ldr.w pc")],
+                         "no literal-load resume instruction may be emitted")
+        self.assertEqual(KMOD_RESUME & 1, 0)
+        self.assertEqual(KMOD_RESUME | 1, 0x63D8FED5)
+
+        text = self.elf['text']
+        def imm(mem):
+            instr = ((mem & 0xFFFF) << 16) | (mem >> 16)
+            return (((instr >> 16) & 0xF) << 12) | (((instr >> 26) & 1) << 11) | \
+                   (((instr >> 12) & 7) << 8) | (instr & 0xFF)
+
+        found = []
+        for halfword in range(4, len(text) // 2):
+            if struct.unpack_from("<H", text, halfword * 2)[0] != 0x4760:  # bx r12
+                continue
+            movw = struct.unpack_from("<I", text, (halfword - 4) * 2)[0]
+            movt = struct.unpack_from("<I", text, (halfword - 2) * 2)[0]
+            found.append((imm(movt) << 16) | imm(movw))
+        self.assertIn(KMOD_RESUME | 1, found,
+                      "the trampoline resume branch must resolve to 0x63d8fed5 by BX")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        TestLivePicker.assets = Path(sys.argv[1])
+    unittest.main(verbosity=2)
+
+

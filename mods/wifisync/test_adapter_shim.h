@@ -59,7 +59,7 @@ typedef struct shim_state {
     int        exit_code;
     char       exec_path[64], exec_cmd[256];
     char       kmsg[1024];
-    uint32_t   gpio_mode;
+    uint32_t   gpio_mode, gpio_group, gpio_bit;   /* the last WL_REG_ON request */
     int        poll_script[64];
     uint32_t   poll_script_n, poll_i, polls;
     int        poll_default;
@@ -97,5 +97,15 @@ int        shim_called(int nr);
 int        shim_called_with(int nr, int a);
 int        shim_log_has(const char *msg);
 int        shim_run_all(void);    /* the tests; returns the number of failures */
+
+/* A crash inside a check (a missing refusal can let ON run into the shim's
+ * stand-in libraries, whose entry points are data: SIGSEGV or SIGBUS) still
+ * ends with a FAIL line. stdout is line buffered, so every earlier line is
+ * out, and test_adapter_shim_sys.c's handler prints FAIL with shim_step (the
+ * risky step running, set by the test) or the last check's name, then the
+ * counts, and exits 1. chk() keeps these up to date. */
+extern const char *volatile shim_step;
+extern const char *volatile shim_last_check;
+extern volatile int shim_checks, shim_fails;
 
 #endif

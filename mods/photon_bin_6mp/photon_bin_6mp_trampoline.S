@@ -19,6 +19,9 @@ pb_orig_make_raw_info_area:
     ldr.w pc, [pc, #0]
 #if defined(TARGET_A6100) || defined(TARGET_ILCE6100)
     .word 0x06b04bd9
+#elif defined(TARGET_ZVE10)
+    /* ZV-E10 2.02/2.03: libObj.so (0x06592000) + 0x00d86a48 + 12 + 1 */
+    .word 0x07318a55
 #else
     .word 0x06d3a629
 #endif

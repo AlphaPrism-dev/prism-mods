@@ -14,11 +14,13 @@
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include "test_adapter_shim.h"
 
@@ -242,7 +244,9 @@ int ws_shim_svc(int n, int a, int b, int c, int d, int e, int f) {
         shim_file_del((const char *)P(a));
         return 0;
     }
-    case 54:    /* ioctl (WL_REG_ON GPIO) */
+    case 54:    /* ioctl (WL_REG_ON GPIO): group at +4, bit at +8, mode at +12 */
+        g_sh.gpio_group = *((const uint8_t *)P(c) + 4);
+        g_sh.gpio_bit = *((const uint8_t *)P(c) + 8);
         g_sh.gpio_mode = *(const uint32_t *)((const uint8_t *)P(c) + 12);
         return 0;
     case 57: case 97: case 156: case 172: return 0;   /* setpgid, setpriority, sched_setscheduler, prctl */
@@ -367,6 +371,53 @@ void ws_shim_dmb(void) {
     if (g_sh.on_dmb) g_sh.on_dmb();
 }
 
+/* ------------------------------------------------------------ crash guard */
+
+const char *volatile shim_step;
+const char *volatile shim_last_check;
+volatile int shim_checks, shim_fails;
+
+/* Only write(2) and plain string work: async-signal-safe. */
+static void crash_put(const char *s) {
+    (void)!write(1, s, strlen(s));
+}
+static void crash_put_int(int v) {
+    char d[12];
+    int i = (int)sizeof(d) - 1;
+    unsigned u = (unsigned)v;
+    d[i] = 0;
+    do { d[--i] = (char)('0' + u % 10u); u /= 10u; } while (u && i > 0);
+    crash_put(d + i);
+}
+static void on_crash(int sig) {
+    const char *step = shim_step;
+    crash_put("FAIL ");
+    if (step) {
+        crash_put(step);
+    } else {
+        crash_put("shim_crashed_after_");
+        crash_put(shim_last_check ? shim_last_check : "start");
+    }
+    crash_put("  (the shim crashed: signal ");
+    crash_put_int(sig);
+    crash_put(")\nchecks=");
+    crash_put_int(shim_checks + 1);
+    crash_put(" failures=");
+    crash_put_int(shim_fails + 1);
+    crash_put("\n");
+    _exit(1);
+}
+static void crash_guard(void) {
+    static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE };
+    struct sigaction sa;
+    unsigned i;
+    setvbuf(stdout, 0, _IOLBF, 0);
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_crash;
+    sigemptyset(&sa.sa_mask);
+    for (i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) (void)sigaction(sigs[i], &sa, 0);
+}
+
 /* ------------------------------------------------------------ runner */
 
 static void *run_tests(void *arg) {
@@ -408,6 +459,7 @@ int main(void) {
         printf("SKIP shim_not_low (build with -no-pie)\nchecks=0 failures=0 skipped=1\n");
         return 0;
     }
+    crash_guard();
     pthread_attr_init(&at);
     pthread_attr_setstack(&at, stack, size);
     if (pthread_create(&th, &at, run_tests, 0) != 0) {

@@ -4,13 +4,17 @@ set -euo pipefail
 # Build FilmPost.mod (SMOD v2 + SMNU + RLC1) inside WSL for a Sony BIONZ X target.
 #
 # Usage:
-#   bash mods/film_sims/film_post_mod/build_wsl.sh [out_dir] [--target ilce_6400|ilce_6400a]
+#   bash mods/film_sims/film_post_mod/build_wsl.sh [out_dir] [--target ilce_6400|ilce_6400a|ilce_6400_8257|ilce_6400_8257_qemu]
+# Without the WSL arm-linux-gnueabi toolchain (macOS), build_macos.sh produces the same ilce_6400_8257 /
+# ilce_6400_8257_qemu mods with Homebrew llvm@22 + lld@22 (same sources and pack arguments; a clang build,
+# so not byte-identical to this gcc build; reproducible against its own earlier builds, E9277).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 TARGET="ilce_6400"
 OUT_DIR_ARG=""
+FOLLOW_FILMSIM=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -22,8 +26,12 @@ while [[ $# -gt 0 ]]; do
             TARGET="${1#--target=}"
             shift
             ;;
+        --follow-filmsim)
+            FOLLOW_FILMSIM=1
+            shift
+            ;;
         -h|--help)
-            echo "Usage: $0 [out_dir] [--target ilce_6400|ilce_6400a]"
+            echo "Usage: $0 [out_dir] [--target ilce_6400|ilce_6400a|ilce_6400_8257|ilce_6400_8257_qemu] [--follow-filmsim]"
             exit 0
             ;;
         *)
@@ -53,8 +61,36 @@ case "$TARGET" in
         TARGET_CFLAGS="-DTARGET_ILCE6400A=1"
         FINAL_COPY="$SCRIPT_DIR/FilmPost_ilce6400a.mod"
         ;;
+    ilce_6400_8257)
+        # Retail 2.00 updater libmpr.so (40a86215…). The updater file carries the same
+        # WriteStill/EncodeStill prologues as the captured 8.2.6.0 library, 0xF480 higher
+        # (E0756/E0757: 0x89BE9A / 0x89BE1C under the reference layout base 0x07144000), so
+        # both hook VAs are the ilce_6400 pair shifted by +0xF480.
+        HOOK_SPEC="0x079dfe9a:b0b582b000af044608463a60:fp_hook_write_still"
+        HOOK_ENC_SPEC="0x079dfe1c:b0b50c46054600af03c9a269:fp_hook_encode_still"
+        RELOC_LAYOUT="$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce6400.txt"
+        TARGET_CFLAGS="-DTARGET_A6400_8257=1"
+        FINAL_COPY="$SCRIPT_DIR/FilmPost_ilce6400_8257.mod"
+        ;;
+    ilce_6400_8257_qemu)
+        # DIAGNOSTIC / PROBE-CONTROL VARIANT (E9258), not the BM-4.2 enablement fix.
+        # The packaged QEMU capture boot under `norandmaps` fixes libmpr.so at
+        # 0x06D00000-0x07900000 r-xp (0xC00000), so the updater-file prologues at file
+        # offsets 0x89BE9A / 0x89BE1C express as VAs 0x0759BE9A / 0x0759BE1C instead of the
+        # E0756 reference base 0x07144000. The words are 0x444000 below the camera-layout
+        # pair (0x07144000 - 0x06D00000 = 0x444000), which is what makes them the right
+        # probe addresses for that boot and the wrong loaded-AON target: the RLC1 entry still
+        # references 0x07144000, so a loader that slides by (actual - reference) would move
+        # these words off the prologues. Use this mod as a prologue/trace control only.
+        # The enablement fix is AUTO_ON on the existing camera-layout mod (E9258 review).
+        HOOK_SPEC="0x0759be9a:b0b582b000af044608463a60:fp_hook_write_still"
+        HOOK_ENC_SPEC="0x0759be1c:b0b50c46054600af03c9a269:fp_hook_encode_still"
+        RELOC_LAYOUT="$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce6400.txt"
+        TARGET_CFLAGS="-DTARGET_A6400_8257=1 -DTARGET_A6400_8257_QEMU=1"
+        FINAL_COPY="$SCRIPT_DIR/FilmPost_ilce6400_8257_qemu.mod"
+        ;;
     *)
-        echo "Unsupported target '$TARGET' (expected ilce_6400 or ilce_6400a)" >&2
+        echo "Unsupported target '$TARGET' (expected ilce_6400, ilce_6400a, ilce_6400_8257 or ilce_6400_8257_qemu)" >&2
         exit 2
         ;;
 esac
@@ -105,6 +141,13 @@ CFLAGS=(
 
 if [[ -n "$TARGET_CFLAGS" ]]; then
     CFLAGS+=("$TARGET_CFLAGS")
+fi
+
+if [[ "$FOLLOW_FILMSIM" -eq 1 ]]; then
+    # Qualification build only: the Live Picker payload has no per-recipe cfg yet, so Follow has to
+    # be asked for explicitly (see film_post_mod.c). Never overwrite the tracked artifact.
+    CFLAGS+=(-DFP_FOLLOW_FILMSIM=1 -DFP_FOLLOW_ACK_STOCK_PRODUCER=1)
+    FINAL_COPY="$OUT_DIR/FilmPost_follow.mod"
 fi
 
 echo "[2/5] Compiling Thumb-2 objects..."
@@ -163,7 +206,7 @@ python3 -m tools.research.pack_mod_v2 \
     --data-symbol fp_rodata_blob \
     --submenu-bss-off 4 \
     --submenu-cfg fp_cfg \
-    --submenu-item "Halation:0:35mm (Default)|35mm No Remjet|16mm|8mm No Remjet|Off" \
+    --submenu-item "Halation:4:35mm|35mm No Remjet|16mm|8mm No Remjet|Off (Default)" \
     --submenu-item "Halation Mix:0:100%|75%|50%|125%" \
     --submenu-item "Film Grain:0:35mm ISO 250|35mm ISO 500|16mm ISO 250|8mm ISO 500|Off" \
     --submenu-item "JPEG Quality:0:High (92)|Very High (96)|Medium (85)|Diag: Probe Only|Diag: No Write" \
