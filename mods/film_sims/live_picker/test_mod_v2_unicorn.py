@@ -1474,62 +1474,75 @@ class TestMovieLivePicker(unittest.TestCase):
         cc_page[off + 2] = stock_b2
         return h
 
-    def test_header_and_default_standard_mode_writes_without_touching_slog3(self):
+    def test_header_and_default_slog3_mode_writes_without_touching_standard(self):
         self.assertEqual(self.mod_name, "MovieFilmSims")
         self.assertEqual(self.flags, 32, "SMOD_V2_FLAG_SUBMENU only")
         self.assertEqual(self.hooks, 0, "hookless mod must carry 0 hooks")
         self.assertEqual(self.on_off, self.off_off, "off_off must call movie_smnu_life(0)")
         self.assertEqual(self.trailer[:4], b"SMNU")
-        self.assertEqual(self.trailer[4], 5, "Mode + Group + 3 look rows")
+        self.assertEqual(self.trailer[4], 4, "Mode + 3 look rows")
 
         h = self.harness(stock_b0=0x02, stock_b1=0xA5, stock_b2=0x01)
         h.live_life(1)
 
-        # Default Mode 0 = Standard (PP Off): writes EC_REC28, FC, A0/A1/B2, RefAdr[0], LutMode.
+        # Default Mode 0 = S-Log3 (PP8): writes BT.709-remapped Record-31 EC, B8, RefAdr[0], LutMode.
         cc_page = h.page(MOVIE_8257_CC_PA)
         off = MOVIE_8257_CC_PA & 0xFFF
         self.assertEqual(cc_page[off], 0x00, "+0x150 MOV LutMode must be enabled (0x00)")
         self.assertEqual(cc_page[off + 1], 0xA5, "+0x151 neighbouring byte must stay untouched")
         self.assertEqual(cc_page[off + 2], 0x00, "+0x152 MOV split LutMode must be enabled (0x00)")
+        sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
+        sl_k16, sl_k32 = sl_ec[16] >> 6, sl_ec[32] >> 6
+        self.assertTrue(235 <= sl_k16 <= 275, f"expected Classic Chrome knot 16 in 235..=275, got {sl_k16}")
+        self.assertTrue(400 <= sl_k32 <= 440, f"expected Classic Chrome knot 32 in 400..=440, got {sl_k32}")
         self.assertNotEqual(
-            bytes(h.page(MOVIE_8257_STD_EC_PA)[MOVIE_8257_STD_EC_PA & 0xFFF:(MOVIE_8257_STD_EC_PA & 0xFFF) + 16]),
-            b"\x00" * 16,
-        )
-        self.assertNotEqual(
-            struct.unpack_from("<9h", h.page(MOVIE_8257_A0_PA), MOVIE_8257_A0_PA & 0xFFF),
+            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
             (0,) * 9,
         )
-        self.assertNotIn(MOVIE_8257_EC_PA >> 12, h.mmaps, "Mode 0 must not touch Record-31 S-Log3 EC")
-        self.assertNotIn(MOVIE_8257_B8_PA >> 12, h.mmaps, "Mode 0 must not touch COLOR_B8")
+        self.assertNotIn(MOVIE_8257_STD_EC_PA >> 12, h.mmaps, "Mode 0 must not touch Standard EC_REC28")
+        self.assertNotIn(MOVIE_8257_A0_PA >> 12, h.mmaps, "Mode 0 must not touch Standard A0")
 
-    def test_switch_to_slog3_mode_restores_standard_and_fixes_midgray_exposure(self):
+    def test_one_tap_acros_mode_toggle_to_standard_and_fallback_to_classic(self):
         h = self.harness(stock_b0=0xFF, stock_b1=0x5A, stock_b2=0xFF)
         h.live_life(1)
-        # Tap Film & B&W look row twice (leaving Group sub_vals[1] == 0) to pick Acros (idx 0).
-        h.m.mem_write(BASE + h.state, bytes([0, 0, 0, 0, 1]))
-        h.live_life(2)
-        h.m.mem_write(BASE + h.state, bytes([0, 0, 0, 0, 0]))
-        h.live_life(2)
-        # Toggle ONLY Mode -> S-Log3 (PP8) while Group sub_vals[1] is still 0: must keep Acros!
-        h.m.mem_write(BASE + h.state, bytes([1, 0, 0, 0, 0]))
+        # 1 tap on Film & B&W (sub_vals = [0, 0, 0, 1]) immediately activates Acros!
+        h.m.mem_write(BASE + h.state, bytes([0, 0, 0, 1]))
         h.live_life(2)
 
-        # Standard EC_REC28 must be restored to 8.2.5.7 stock (word 0 == 2432 == 38 << 6).
-        std_ec0 = struct.unpack_from("<I", h.page(MOVIE_8257_STD_EC_PA), MOVIE_8257_STD_EC_PA & 0xFFF)[0]
-        self.assertEqual(std_ec0, 2432, "switching to S-Log3 must restore Standard EC_REC28 stock")
-
-        # S-Log3 Record-31 EC must be exposure-remapped so knot 32 (18% gray) is 440..=490 (10-bit).
-        sl_ec32 = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)[32] >> 6
-        self.assertTrue(440 <= sl_ec32 <= 490, f"expected remapped S-Log3 knot 32 in 440..=490, got {sl_ec32}")
-
-        # Acros monochrome B8 matrix must be written (proving Mode toggle kept active_group == Film & B&W).
+        sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
+        sl_k16, sl_k32, sl_k56 = sl_ec[16] >> 6, sl_ec[32] >> 6, sl_ec[56] >> 6
+        self.assertTrue(240 <= sl_k16 <= 275, f"expected Acros knot 16 in 240..=275, got {sl_k16}")
+        self.assertTrue(390 <= sl_k32 <= 425, f"expected Acros knot 32 in 390..=425, got {sl_k32}")
+        self.assertTrue(720 <= sl_k56 <= 790, f"expected Acros knot 56 in 720..=790, got {sl_k56}")
         b8_acros = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
-        self.assertLess(abs(b8_acros[0] - b8_acros[6]), 20)
+        self.assertLess(abs(b8_acros[0] - b8_acros[6]), 20, "Acros B8 must be monochrome")
+
+        # Toggle Mode -> Standard (PP Off) (sub_vals = [1, 0, 0, 1]): restores S-Log3 stock, writes Standard, keeps Acros.
+        h.m.mem_write(BASE + h.state, bytes([1, 0, 0, 1]))
+        h.live_life(2)
+
+        sl_ec32_restored = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)[32] >> 6
+        self.assertEqual(sl_ec32_restored, 418, "switching to Standard must restore S-Log3 Record-31 stock")
+        self.assertEqual(
+            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
+            (1181, -188, 31, 51, 1024, -51, 118, -356, 1263),
+            "switching to Standard must restore stock COLOR_B8",
+        )
+        a0_acros = struct.unpack_from("<9h", h.page(MOVIE_8257_A0_PA), MOVIE_8257_A0_PA & 0xFFF)
+        self.assertLess(abs(a0_acros[0] - a0_acros[6]), 20, "Mode toggle must keep Acros active in Standard")
+
+        # Switch back to S-Log3 and cycle Film & B&W back to "---" (sub_vals = [0, 0, 0, 0]): falls back to Classic Chrome.
+        h.m.mem_write(BASE + h.state, bytes([0, 0, 0, 1]))
+        h.live_life(2)
+        h.m.mem_write(BASE + h.state, bytes([0, 0, 0, 0]))
+        h.live_life(2)
+        b8_cc = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertGreater(abs(b8_cc[0] - b8_cc[6]), 100, "cycling Film & B&W to --- must fall back to Classic Chrome")
 
     def test_off_restores_stock_b8_ec_lutmode_and_refadr(self):
         h = self.harness(stock_b0=0xFF, stock_b1=0x5A, stock_b2=0xFF)
         h.live_life(1)
-        h.m.mem_write(BASE + h.state, bytes([1, 2, 0, 0, 0]))
+        h.m.mem_write(BASE + h.state, bytes([0, 0, 0, 1]))
         h.live_life(2)
         h.live_life(0)
 

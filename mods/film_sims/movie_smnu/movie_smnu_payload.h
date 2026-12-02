@@ -1,12 +1,13 @@
 /* Layout of the hookless SMNU dual-mode MovieFilmSims payload (SMOD v2, "MVS2").
  *
- * Supports both:
- *   - Mode 0: Standard (PP Off) — Photo/Standard EC_REC28 + FC + A0/A1/B2 + RefAdr[0] + MOV/MON LutMode
- *   - Mode 1: S-Log3 (PP8)      — Exposure-fixed Record-31 EC + composed B8 + RefAdr[0] + MOV/MON LutMode
+ * Supports both (4-item SMNU trailer, no Group row):
+ *   - Mode 0 (default): S-Log3 (PP8)      — BT.709-remapped Record-31 EC + composed B8 + RefAdr[0] + MOV/MON LutMode
+ *   - Mode 1:           Standard (PP Off) — Photo/Standard EC_REC28 + FC + A0/A1/B2 + RefAdr[0] + MOV/MON LutMode
+ *   - Rows 1..3: Fuji Classic, Fuji Modern ("---" at 0), Film & B&W ("---" at 0)
  *
  * `movie_smnu_template.c` keeps one `struct movie_smnu_payload` in `.rodata.movie_payload`;
  * the Rust emitter (`bionz-preset::smod_v2::emit_movie_live_smod_v2`) clones the compiled
- * template `.mod`, fills this struct, appends the 5-item `SMNU` trailer, and updates the
+ * template `.mod`, fills this struct, appends the 4-item `SMNU` trailer, and updates the
  * FNV-1a checksum.
  */
 #ifndef MOVIE_SMNU_PAYLOAD_H
