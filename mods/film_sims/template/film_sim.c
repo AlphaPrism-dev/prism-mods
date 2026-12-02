@@ -12,6 +12,13 @@
 #include <stdint.h>
 #include "film_sim_data.h"
 
+#define PA_MIN 0x035C6000u
+#define PA_MAX 0x05000000u
+
+static int pa_in_range(uint32_t pa) {
+    return pa >= PA_MIN && pa < PA_MAX;
+}
+
 static long sc3(long n, long a, long b, long c) {
     register long r0 __asm__("r0") = a, r1 __asm__("r1") = b, r2 __asm__("r2") = c;
     register long r7 __asm__("r7") = n;
@@ -34,6 +41,9 @@ static uint32_t get(const volatile void *p, int sz, int i) {
 }
 
 static char swap(uint32_t pa, int sz, int n, const void *from, const void *to) {
+    if (!pa_in_range(pa) || n <= 0 || sz <= 0) return 'r';
+    uint32_t total = (uint32_t)n * (uint32_t)sz;
+    if (total > PA_MAX - pa || (pa & 0xfffu) + total > 4096u) return 'r';
     long fd = sc3(5, (long)"/dev/mem", 02 | 04010000 /* O_RDWR | O_SYNC */, 0);
     if (fd < 0) return 'o';
     long base = sc6(192 /* mmap2 */, 0, 4096, 3, 1 /* MAP_SHARED */, fd, (long)(pa >> 12));
@@ -66,32 +76,49 @@ static char swap(uint32_t pa, int sz, int n, const void *from, const void *to) {
 }
 
 #ifdef REFADR_ENABLED
-/* Single-page-safe writer for RefAdr[0] (splits across 4 KiB page boundary). */
-static char write_refadr_page(uint32_t pa, const uint8_t *data, int n) {
+/* Single-page-safe writer for RefAdr[0] (maps both pages upfront before writing). */
+static char write_refadr(const uint8_t *data, int n) {
+    uint32_t pa = REFADR0_PA;
+    if (!pa_in_range(pa) || n <= 0) return 'r';
+    uint32_t total = (uint32_t)n;
+    if (total > PA_MAX - pa) return 'r';
+    uint32_t page0 = pa >> 12;
+    if (((pa + total - 1u) >> 12) - page0 > 1u) return 'r';
     long fd = sc3(5, (long)"/dev/mem", 02 | 04010000, 0);
     if (fd < 0) return 'o';
-    long base = sc6(192, 0, 4096, 3, 1, fd, (long)(pa >> 12));
-    if (base < 0 && base > -4096) { sc3(6, fd, 0, 0); return 'm'; }
-    volatile uint8_t *p = (volatile uint8_t *)(base + (pa & 0xfffu));
-    for (int i = 0; i < n; i++) p[i] = data ? data[i] : 0u;
+    uint32_t first = 4096u - (pa & 0xfffu);
+    if (first > total) first = total;
+    long m0 = sc6(192, 0, 4096, 3, 1, fd, (long)page0);
+    if (m0 < 0 && m0 > -4096) { sc3(6, fd, 0, 0); return 'm'; }
+    long m1 = 0;
+    if (first < total) {
+        m1 = sc6(192, 0, 4096, 3, 1, fd, (long)(page0 + 1u));
+        if (m1 < 0 && m1 > -4096) {
+            sc3(91, m0, 4096, 0);
+            sc3(6, fd, 0, 0);
+            return 'm';
+        }
+    }
+    volatile uint8_t *p0 = (volatile uint8_t *)(m0 + (pa & 0xfffu));
+    for (uint32_t i = 0; i < first; i++) p0[i] = data ? data[i] : 0u;
+    if (first < total) {
+        volatile uint8_t *p1 = (volatile uint8_t *)m1;
+        for (uint32_t i = first; i < total; i++) p1[i - first] = data ? data[i] : 0u;
+        __asm__ volatile("dsb" ::: "memory");
+        sc3(91, m1, 4096, 0);
+    }
     __asm__ volatile("dsb" ::: "memory");
-    sc3(91, base, 4096, 0);
+    sc3(91, m0, 4096, 0);
     sc3(6, fd, 0, 0);
     return 'w';
 }
-
-static char write_refadr(const uint8_t *data, int n) {
-    uint32_t off = REFADR0_PA & 0xfffu;
-    int first = (int)(4096u - off);
-    if (first >= n) return write_refadr_page(REFADR0_PA, data, n);
-    char c1 = write_refadr_page(REFADR0_PA, data, first);
-    if (c1 != 'w') return c1;
-    return write_refadr_page((REFADR0_PA & ~0xfffu) + 0x1000u, data ? data + first : 0, n - first);
-}
 #endif
 
-static int append_str(char *dst, int pos, const char *s) {
-    while (*s) dst[pos++] = *s++;
+static int append_str(char *dst, int pos, int cap, const char *s, int max_src) {
+    int i = 0;
+    while (s[i] && i < max_src && pos < cap) {
+        dst[pos++] = s[i++];
+    }
     return pos;
 }
 
@@ -110,25 +137,32 @@ void sim_life(int on) {
 #ifdef REFADR_ENABLED
     static const uint16_t cc_bypass = 0xffffu;
     static const uint16_t cc_enable = 0x0000u;
-    char l3 = on ? write_refadr(REFADR_SIM, sizeof(REFADR_SIM))
-                 : write_refadr(0, sizeof(REFADR_SIM));
-    char lmode = on ? swap(CC_TUNING_PA, 2, 1, &cc_bypass, &cc_enable)
-                    : swap(CC_TUNING_PA, 2, 1, &cc_enable, &cc_bypass);
-    if (lmode != 'w' && lmode != 'a') l3 = lmode;
+    char l3;
+    if (on) {
+        l3 = write_refadr(REFADR_SIM, sizeof(REFADR_SIM));
+        char lmode = swap(CC_TUNING_PA, 2, 1, &cc_bypass, &cc_enable);
+        if (lmode != 'w' && lmode != 'a') l3 = lmode;
+    } else {
+        char lmode = swap(CC_TUNING_PA, 2, 1, &cc_enable, &cc_bypass);
+        l3 = (lmode == 'w' || lmode == 'a')
+           ? write_refadr(0, sizeof(REFADR_SIM))
+           : lmode;
+    }
 #else
     char l3 = 'n';
 #endif
     char buf[96];
+    int cap = (int)sizeof(buf) - 1;
     int p = 0;
-    p = append_str(buf, p, MOD_TAG);
-    p = append_str(buf, p, " on=");
-    buf[p++] = (char)('0' + (on ? 1 : 0));
-    p = append_str(buf, p, " ec="); buf[p++] = ec;
-    p = append_str(buf, p, " fc="); buf[p++] = fc;
-    p = append_str(buf, p, " a0="); buf[p++] = a0;
-    p = append_str(buf, p, " a1="); buf[p++] = a1;
-    p = append_str(buf, p, " b2="); buf[p++] = b2;
-    p = append_str(buf, p, " lut3d="); buf[p++] = l3;
+    p = append_str(buf, p, cap, MOD_TAG, 31);
+    p = append_str(buf, p, cap, " on=", 4);
+    if (p < cap) buf[p++] = (char)('0' + (on ? 1 : 0));
+    p = append_str(buf, p, cap, " ec=", 4); if (p < cap) buf[p++] = ec;
+    p = append_str(buf, p, cap, " fc=", 4); if (p < cap) buf[p++] = fc;
+    p = append_str(buf, p, cap, " a0=", 4); if (p < cap) buf[p++] = a0;
+    p = append_str(buf, p, cap, " a1=", 4); if (p < cap) buf[p++] = a1;
+    p = append_str(buf, p, cap, " b2=", 4); if (p < cap) buf[p++] = b2;
+    p = append_str(buf, p, cap, " lut3d=", 7); if (p < cap) buf[p++] = l3;
     buf[p++] = '\n';
     long fd = sc3(5, (long)MOD_LOG_PATH, 01 | 0100 | 02000, 0600);
     if (fd >= 0) { sc3(4, fd, (long)buf, p); sc3(6, fd, 0, 0); }

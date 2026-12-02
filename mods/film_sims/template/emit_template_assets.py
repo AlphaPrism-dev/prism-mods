@@ -49,6 +49,8 @@ OFFSET_FIELDS = (
     "b2_sim",
     "refadr_sim",
     "pad",
+    "oril_b8",
+    "oril_bc",
 )
 # Fixed sizes of the arrays the packer writes; a layout change must fail here, not on a camera.
 EXPECTED_ARRAY_SIZES = {"ec_stock": 96 * 4, "ec_sim": 96 * 4, "fc_stock": 96 * 2, "fc_sim": 96 * 2,
@@ -95,8 +97,8 @@ def main() -> None:
         after = next(v for k, v in fields.items() if k != "size" and v > start) if name != "refadr_sim" else fields["pad"]
         if after - start < expected:
             raise SystemExit(f"payload field {name} is {after - start} bytes, need {expected}")
-    if fields["pad"] != size - 1:
-        raise SystemExit(f"pad offset {fields['pad']} is not the last byte of a {size}-byte payload")
+    if fields["oril_bc"] + 4 != size:
+        raise SystemExit(f"oril_bc offset {fields['oril_bc']} is not the last word of a {size}-byte payload")
 
     magic = struct.pack("<I", PAYLOAD_MAGIC)
     hits = [i for i in range(0, len(code) - 3, 4) if code[i:i + 4] == magic]
