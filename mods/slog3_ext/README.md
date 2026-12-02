@@ -22,10 +22,12 @@ show that.** If the EC input never goes above 4096, the mod changes nothing visi
   Sony's own knots 40..87: rms 0.27 code, max 0.50) for those eight knots, anchored at `803`:
   `816 828 839 849 858 867 874 882`. Every knot at or below `4096` is unchanged.
 - 8-bit view (quantiser `round(v/4)` assumed, C): the top stop of input goes from 1 code to 21
-  (`201 → 221` at the top); 168 → 188 distinct codes; shadows and mid-tones identical.
+  (`201 → 221` at the top; ≈201 is that assumed quantiser's output, not a measured level); 168 → 188
+  distinct codes; shadows and mid-tones identical.
 - Sony's three-stage EC evaluator (`0x63BA88B8`) that runs every frame on the same work record gives
   the same result for every input 0..1023 with the live configuration (wide flag `0x64490B5A = 0`):
-  its first stage clips the linear value at 4095, below the changed knots.
+  its first stage clips the linear value at 4095, below the changed knots. This is a safety property
+  (exposure control is not disturbed at the live flag value), not a statement about the picture.
 
 ## Persistence
 
@@ -38,8 +40,11 @@ a restart, while a changed colour matrix, which is Backup data, survived).
 
 - ON: ORIL build header; slot 63 must hold the record address; FNV-1a of words 0..87 and 96..104 must
   equal the retail record (`0x0F64E280`); words 88..95 must be all stock (then written) or all ours
-  (no-op). OFF writes stock back only if all eight are still ours. Anything else: `err=…`, nothing
-  written. Read-back of each write, rollback to stock on a write error.
+  (no-op). OFF writes stock back only if each of the eight is still stock or ours (this also undoes a
+  partial application). Anything else: `err=…`, nothing written. Read-back of each write; on a write
+  error every top word is written back to stock and read back: `st=write_err rb=stock` only when all
+  eight read back stock, else `st=write_err rb=fail` (the record is left mixed: ON refuses it, OFF
+  retries it).
 - Maps three pages (ORIL header and slot read-only, the record page read-write). Never writes Backup,
   flash, `/setting` or any file except its log `/tmp_bt/mods/slog3_ext.log`, e.g.
   `SL3X_ON rsn=1 top=0000c8c0 st=ok w=00000008 now=0000dc80`.

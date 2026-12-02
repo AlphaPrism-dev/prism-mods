@@ -121,13 +121,13 @@ static const uint16_t K4_MBPS[4] = {100, 150, 200, 240};
 
 struct bb_bss_state {
     uint32_t magic;
-    uint8_t  cfg[8];          /* offset 4: synced by Mod Loader v2 SMNU (cfg[0..2]) */
+    uint8_t  cfg[8];          /* offset 4: synced by Mod Loader v2 SMNU (cfg[0..3]) */
     uint32_t active;
     uint32_t apply_count;
     uint32_t last_written;
     uint32_t last_unchanged;
     uint32_t last_error_code; /* 0 ok, 1 open, 2 oril_hdr, 3 preflight, 5 write (rolled back), 6 write+rollback */
-    uint32_t last_error_idx;
+    uint32_t last_error_idx;  /* code 3: preflight site; 5/6: apply write | first failed restore << 8 */
     uint32_t hd_applied;      /* 1 = HD rows at 100M */
     uint32_t k4_applied;      /* 4K tier index 0..3 */
     uint32_t sl_applied;      /* 1 = HD slices 8 */
@@ -329,21 +329,46 @@ static uint32_t preflight(long fd) {
     return 0u;
 }
 
+/* One pass over the 55 words. MODE_APPLY stops at the first failed write; MODE_RESTORE writes every
+ * word independently and counts the failures; MODE_VERIFY only reads back and counts mismatches. */
+enum { MODE_APPLY = 0, MODE_RESTORE = 1, MODE_VERIFY = 2 };
+
 typedef struct {
     uint32_t written;
     uint32_t unchanged;
-    int err;
+    uint32_t n;       /* words visited, 1-based index of the current one */
+    uint32_t fail;    /* failed writes (or mismatches when verifying) */
+    uint32_t first;   /* index of the first failure, 0 = none */
+    int mode;
 } acc_t;
 
 static void put(long fd, acc_t *a, uint32_t pa, uint32_t v) {
     int w = 0;
-    if (a->err) return;
-    if (phys_write_u32(fd, pa, v, &w) != 0) {
-        a->err = 1;
-        return;
+    a->n++;
+    if (a->fail && a->mode == MODE_APPLY) return;
+    int bad;
+    if (a->mode == MODE_VERIFY) {
+        bad = !expect_eq(fd, pa, v);
+    } else {
+        bad = phys_write_u32(fd, pa, v, &w) != 0;
+        if (!bad) {
+            if (w) a->written++;
+            else a->unchanged++;
+        }
     }
-    if (w) a->written++;
-    else a->unchanged++;
+    if (bad) {
+        a->fail++;
+        if (!a->first) a->first = a->n;
+    }
+}
+
+static void acc_init(acc_t *a, int mode) {
+    a->written = 0u;
+    a->unchanged = 0u;
+    a->n = 0u;
+    a->fail = 0u;
+    a->first = 0u;
+    a->mode = mode;
 }
 
 /* Phase 2: write the wanted state (hd: 0/1, tier: 0..3, sl8: 0/1, gop: 0..2). */
@@ -439,14 +464,18 @@ static void bb_apply(int enable, int reason) {
         return;
     }
 
-    acc_t a = {0u, 0u, 0};
+    acc_t a, rb, vf;
+    acc_init(&a, MODE_APPLY);
+    acc_init(&rb, MODE_RESTORE);
+    acc_init(&vf, MODE_VERIFY);
     commit(fd, &a, want_hd, want_tier, want_sl8, want_gop);
     int rolled = 0, rb_err = 0;
-    if (a.err) {
-        acc_t rb = {0u, 0u, 0};
+    if (a.fail) {
+        /* Restore every word to stock even if some restore writes fail, then read all of them back. */
         commit(fd, &rb, 0, 0, 0, 0);
+        commit(fd, &vf, 0, 0, 0, 0);
         rolled = 1;
-        rb_err = rb.err;
+        rb_err = rb.fail || vf.fail;
     }
 
     uint32_t r10t = 0, r10p = 0, r10l = 0, r0t = 0, r0p = 0, r0mn = 0;
@@ -461,7 +490,7 @@ static void bb_apply(int enable, int reason) {
     s->apply_count++;
     s->last_written = a.written;
     s->last_unchanged = a.unchanged;
-    s->last_error_idx = 0u;
+    s->last_error_idx = rolled ? (a.first | (rb.first << 8)) : 0u;
     if (!rolled) {
         s->active = enable ? 1u : 0u;
         s->hd_applied = (uint32_t)want_hd;
@@ -479,6 +508,16 @@ static void bb_apply(int enable, int reason) {
     }
 
     lb_str(&l, rolled ? (rb_err ? " st=write_err rb=fail" : " st=write_err rb=ok") : " st=ok");
+    if (rolled) {
+        lb_str(&l, " at=");
+        lb_hex(&l, a.first, 2);
+        lb_str(&l, " rbf=");
+        lb_dec(&l, rb.fail);
+        lb_str(&l, " rbat=");
+        lb_hex(&l, rb.first, 2);
+        lb_str(&l, " bad=");
+        lb_dec(&l, vf.fail);
+    }
     lb_str(&l, " w=");
     lb_dec(&l, a.written);
     lb_str(&l, " u=");
