@@ -135,11 +135,39 @@ static volatile struct live_state *live_state_ptr(void) {
 
 static void live_lock(volatile struct live_state *s) {
     while (__atomic_exchange_n(&s->lock, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        /* Yield CPU (ARM EABI SYS_sched_yield = 158) to prevent RT priority-inversion livelock
+         * when a higher-priority event thread contends while /dev/mem or OSD writes run. */
+        register long r7 __asm__("r7") = 158;
+        __asm__ volatile("svc #0" : : "r"(r7) : "r0", "memory");
     }
 }
 
 static void live_unlock(volatile struct live_state *s) {
     __atomic_store_n(&s->lock, 0u, __ATOMIC_RELEASE);
+}
+
+static int is_picker_event(uint32_t id) {
+    switch (id) {
+        case KEY_POWER_OFF:
+        case KEY_PLAYBACK:
+        case KEY_PLAYBACK_RETURN:
+        case KEY_MENU_EVENT:
+        case KEY_LEFT_PRESS:
+        case KEY_LEFT_REL:
+        case KEY_RIGHT_PRESS:
+        case KEY_RIGHT_REL:
+        case KEY_UP_PRESS:
+        case KEY_UP_REL:
+        case KEY_DOWN_PRESS:
+        case KEY_DOWN_REL:
+        case KEY_ENTER_PRESS:
+        case KEY_ENTER_REL:
+        case 0x15070300u:
+        case 0x15070190u:
+            return 1;
+        default:
+            return 0;
+    }
 }
 
 extern uint32_t live_original_event_push(void *mgr, void *ev, uint32_t notify)
@@ -670,6 +698,9 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
     volatile struct live_state *s = LIVE_STATE;
     if (ev && __atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) == LIVE_MAGIC) {
         uint32_t id = *(const volatile uint32_t *)((uintptr_t)ev + 4u);
+        if (!is_picker_event(id)) {
+            return live_original_event_push(mgr, ev, notify);
+        }
         live_lock(s);
         if (s->magic != LIVE_MAGIC) {
             live_unlock(s);
