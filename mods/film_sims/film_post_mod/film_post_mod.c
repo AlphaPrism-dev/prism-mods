@@ -68,6 +68,7 @@ struct fp_bss_state {
     uint32_t magic;
     uint8_t  cfg[8];         /* offset 4: synced by Mod Loader v2 SMNU (cfg[0..3]) */
     uint32_t active;         /* offset 12 */
+    volatile int32_t busy;
     uint32_t frames_ok;
     uint32_t frames_skip;
     uint32_t seed_counter;
@@ -76,6 +77,7 @@ struct fp_bss_state {
     uint32_t last_out_bytes;
     uint8_t  tile[FP_TILE_SIZE];
 };
+_Static_assert(sizeof(struct fp_bss_state) <= 69632u, "fp_bss_state fits --bss 69632");
 
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 #define FP_BSS ((struct fp_bss_state *)__smod_bss)
@@ -116,19 +118,88 @@ static void fp_munmap_anon(void *ptr, size_t len) {
     }
 }
 
-/* Uses SYS_mincore (219) to verify a user page is mapped before dereferencing it. */
-static int fp_addr_mapped(uintptr_t addr) {
-    if (addr < 0x00100000u) return 0;
-    uint8_t vec = 0u;
-    long r = sc3(219 /* SYS_mincore */, (long)(addr & ~(uintptr_t)4095u), 4096L, (long)(uintptr_t)&vec);
-    return (r == 0);
-}
-
 static int fp_range_mapped(uintptr_t addr, size_t len) {
     if (len == 0u || addr < 0x00100000u) return 0;
     uintptr_t end = addr + (uintptr_t)(len - 1u);
     if (end < addr) return 0;
-    return fp_addr_mapped(addr) && fp_addr_mapped(end);
+    uintptr_t p = addr & ~(uintptr_t)4095u;
+    uintptr_t last = end & ~(uintptr_t)4095u;
+    uint8_t vec[256];
+    for (;;) {
+        size_t rem_pages = ((last - p) >> 12) + 1u;
+        size_t chunk = rem_pages > sizeof(vec) ? sizeof(vec) : rem_pages;
+        long r = sc3(219 /* SYS_mincore */, (long)p, (long)(chunk << 12), (long)(uintptr_t)vec);
+        if (r != 0) return 0;
+        if (rem_pages == chunk) break;
+        p += chunk << 12;
+    }
+    return 1;
+}
+
+static uintptr_t fp_parse_hex_tok(const char *s, int *pos_inout) {
+    uintptr_t v = 0u;
+    int p = *pos_inout;
+    while (s[p]) {
+        char c = s[p];
+        uintptr_t d;
+        if (c >= '0' && c <= '9') d = (uintptr_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uintptr_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uintptr_t)(c - 'A' + 10);
+        else break;
+        v = (v << 4) | d;
+        p++;
+    }
+    *pos_inout = p;
+    return v;
+}
+
+static int fp_range_writable(uintptr_t addr, size_t len) {
+    if (len == 0u || addr < 0x00100000u) return 0;
+    uintptr_t end = addr + (uintptr_t)(len - 1u);
+    if (end < addr) return 0;
+    long fd = sc3(5 /* open */, (long)"/proc/self/maps", 0 /* O_RDONLY */, 0);
+    if (fd < 0) return 0;
+    uintptr_t cur = addr;
+    int ok = 0;
+    char rbuf[512];
+    char line[192];
+    int llen = 0;
+    for (;;) {
+        long nr = sc3(3 /* SYS_read */, fd, (long)rbuf, (long)sizeof(rbuf));
+        if (nr <= 0) break;
+        for (long i = 0; i < nr && !ok; ++i) {
+            char ch = rbuf[i];
+            if (ch != '\n') {
+                if (llen < (int)sizeof(line) - 1) line[llen++] = ch;
+                continue;
+            }
+            line[llen] = '\0';
+            llen = 0;
+            int p = 0;
+            uintptr_t lo = fp_parse_hex_tok(line, &p);
+            if (p == 0 || line[p] != '-') continue;
+            p++;
+            int p_hi0 = p;
+            uintptr_t hi = fp_parse_hex_tok(line, &p);
+            if (p == p_hi0 || line[p] != ' ' || hi <= lo) continue;
+            while (line[p] == ' ') p++;
+            if (!line[p] || line[p + 1] != 'w') continue;
+            if (lo <= cur && cur < hi) {
+                if (end < hi) {
+                    ok = 1;
+                    break;
+                }
+                cur = hi;
+            }
+        }
+        if (ok) break;
+    }
+    sc3(6 /* close */, fd, 0, 0);
+    return ok;
+}
+
+static void fp_sigprocmask(int how, const uint64_t *set, uint64_t *oldset) {
+    sc6(175 /* SYS_rt_sigprocmask */, how, (long)(uintptr_t)set, (long)(uintptr_t)oldset, 8L, 0, 0);
 }
 
 static uint32_t fp_now_ms(void) {
@@ -257,20 +328,6 @@ static inline __attribute__((always_inline)) uint8_t mul_u8(uint8_t a, uint8_t b
     uint32_t b256 = (uint32_t)b + ((uint32_t)b >> 7);
     return (uint8_t)(((uint32_t)a * b256 + 128u) >> 8);
 }
-/* Kept for the documented overlay formula; unused today. Marked unused so clang's
- * -Wunused-function (-Werror) accepts the same source GCC compiles. */
-static inline __attribute__((always_inline, unused)) uint8_t blend_overlay_u8(uint8_t base, uint8_t blend) {
-    if (base <= 127u) {
-        uint32_t v = 2u * (uint32_t)base * (uint32_t)blend;
-        uint32_t r = (v * 257u + 32768u) >> 16;
-        return r > 255u ? 255u : (uint8_t)r;
-    } else {
-        uint32_t inv = 2u * (uint32_t)(255u - base) * (uint32_t)(255u - blend);
-        uint32_t r = (inv * 257u + 32768u) >> 16;
-        return (uint8_t)(255u - (r > 255u ? 255u : r));
-    }
-}
-
 static uint32_t hash2d_u32(uint32_t x, uint32_t y) {
     uint32_t h = (x * 0x9E3779B1u) ^ (y * 0x85EBCA77u) ^ 0xC2B2AE3Du;
     h ^= h >> 16;
@@ -1011,10 +1068,7 @@ static void log_skip(struct fp_bss_state *s, const char *tag, uint32_t v0, uint3
     lb_flush(&l);
 }
 
-/* ---- MPR::StillInfo -> Main JPEG BufferArea discovery & streaming post-process ---- */
-static void process_still_info(uint8_t *still_info) {
-    struct fp_bss_state *s = FP_BSS;
-    if (!s->active || s->magic != FP_MAGIC) return;
+static void process_still_info_locked(uint8_t *still_info, struct fp_bss_state *s) {
 
     /* M4 recipe IPC consumer: Manual (the default) never opens the state file, so the SMNU bytes
      * stay authoritative even when a valid record exists. Follow consumes a valid record's packed
@@ -1196,7 +1250,7 @@ static void process_still_info(uint8_t *still_info) {
     size_t ctx_enc_bytes  = (sizeof(fp_jenc_ctx_t) + 15u) & ~(size_t)15u;
     size_t pool_bytes     = (sizeof(fp_pool_t) + 15u) & ~(size_t)15u;
     size_t wargs_bytes    = (sizeof(fp_worker_arg_t) * FP_WORKERS_MAX + 15u) & ~(size_t)15u;
-    size_t wstacks_bytes  = (size_t)FP_WORKERS_MAX * FP_WORKER_STACK;
+    size_t wstacks_bytes  = 4096u + (size_t)FP_WORKERS_MAX * (4096u + FP_WORKER_STACK);
     size_t y_strip_bytes  = ((size_t)FP_BATCH_MCUS * (size_t)pw * 16u + 15u) & ~(size_t)15u;
     size_t c_strip_bytes  = ((size_t)FP_BATCH_MCUS * (size_t)pw * 8u + 15u) & ~(size_t)15u;
     size_t x_q8_bytes     = gp ? (((size_t)W * sizeof(uint32_t) + 15u) & ~(size_t)15u) : 0u;
@@ -1218,7 +1272,9 @@ static void process_still_info(uint8_t *still_info) {
     fp_jenc_ctx_t *jenc      = (fp_jenc_ctx_t *)(mem + off); off += ctx_enc_bytes;
     fp_pool_t *pool          = (fp_pool_t *)(mem + off);     off += pool_bytes;
     fp_worker_arg_t *wargs   = (fp_worker_arg_t *)(mem + off); off += wargs_bytes;
-    uint8_t *w_stacks        = mem + off; off += wstacks_bytes;
+    uintptr_t wstack_aligned = ((uintptr_t)(mem + off) + 4095u) & ~(uintptr_t)4095u;
+    uint8_t *w_stacks        = (uint8_t *)wstack_aligned;
+    off += wstacks_bytes;
     uint8_t *y_strip         = mem + off; off += y_strip_bytes;
     uint8_t *cbcr_strip      = mem + off; off += c_strip_bytes;
     uint32_t *x_q8_lut       = gp ? (uint32_t *)(mem + off) : NULL; off += x_q8_bytes;
@@ -1234,7 +1290,8 @@ static void process_still_info(uint8_t *still_info) {
 
     fp_jpeg_info_t dec_info;
     if (hp) {
-        if (fp_jdec_begin(orig_buf, orig_size, jdec, &dec_info) != 0) {
+        if (fp_jdec_begin(orig_buf, orig_size, jdec, &dec_info) != 0 ||
+            dec_info.width != W || dec_info.height != H || dec_info.is_420 != is_420) {
             fp_munmap_anon(mem, total_mmap);
             log_skip(s, "dec1", orig_size, 0u);
             return;
@@ -1354,18 +1411,25 @@ static void process_still_info(uint8_t *still_info) {
     pool->x_q8_lut = x_q8_lut;
     pool->tile = s->tile;
 
+    uint64_t old_sigmask = 0ULL;
+    uint64_t all_sigs = ~0ULL;
+    fp_sigprocmask(0 /* SIG_BLOCK */, &all_sigs, &old_sigmask);
     for (int w = 0; w < FP_WORKERS_MAX; ++w) {
         wargs[w].pool = pool;
         wargs[w].wid = w;
         pool->ctid[w] = 1;
         __sync_synchronize();
-        uint8_t *stk_top = w_stacks + (size_t)(w + 1) * FP_WORKER_STACK;
+        uint8_t *guard = w_stacks + (size_t)w * (4096u + FP_WORKER_STACK);
+        sc3(125 /* SYS_mprotect */, (long)(uintptr_t)guard, 4096L, 0 /* PROT_NONE */);
+        uint8_t *stk_top = guard + 4096u + FP_WORKER_STACK;
         if (fp_spawn_thread(stk_top, fp_worker_main, &wargs[w], (int32_t *)&pool->ctid[w]) <= 0) {
+            sc3(125 /* SYS_mprotect */, (long)(uintptr_t)guard, 4096L, 3 /* PROT_READ|PROT_WRITE */);
             pool->ctid[w] = 0;
             break;
         }
         pool->n_workers = w + 1;
     }
+    fp_sigprocmask(2 /* SIG_SETMASK */, &old_sigmask, NULL);
 
     /* Diagnostic build only (E9272): FP_BASE_Q overrides the first-try quality so a single
      * pass can fit the destination budget. The default build is unchanged. */
@@ -1383,7 +1447,8 @@ static void process_still_info(uint8_t *still_info) {
 #else
     for (int t = 0; t < 3; ++t) {
 #endif
-        if (fp_jdec_begin(orig_buf, orig_size, jdec, &dec_info) != 0) break;
+        if (fp_jdec_begin(orig_buf, orig_size, jdec, &dec_info) != 0 ||
+            dec_info.width != W || dec_info.height != H || dec_info.is_420 != is_420) break;
         if (fp_jenc_begin(W, H, is_420, q_tries[t], best_info.has_soi, orig_buf, orig_size, out_jpg, orig_size, jenc) != 0) {
             continue;
         }
@@ -1455,11 +1520,18 @@ static void process_still_info(uint8_t *still_info) {
                 if (tid == 0) break;
                 fp_futex_wait(&pool->ctid[w], tid, 0 /* FUTEX_WAIT */);
             }
+            uint8_t *guard = w_stacks + (size_t)w * (4096u + FP_WORKER_STACK);
+            sc3(125 /* SYS_mprotect */, (long)(uintptr_t)guard, 4096L, 3 /* PROT_READ|PROT_WRITE */);
         }
     }
 
     if (new_size > 0u && new_size <= orig_size) {
         if (qual_idx != 4u) {
+            if (!fp_range_writable((uintptr_t)orig_buf, (size_t)orig_size)) {
+                log_skip(s, "robuf", (uint32_t)(uintptr_t)orig_buf, orig_size);
+                fp_munmap_anon(mem, total_mmap);
+                return;
+            }
             fp_copy_aligned32(orig_buf, out_jpg, new_size);
             best_slot[1] = (uint32_t)new_size;
         }
@@ -1483,7 +1555,7 @@ static void process_still_info(uint8_t *still_info) {
         lb_str(&l, " mm=");
         lb_hex(&l, (uint32_t)total_mmap, 8);
         lb_str(&l, " cfg=");
-        for (int i = 0; i < 4; ++i) lb_ch(&l, (char)('0' + (s->cfg[i] & 7u)));
+        for (int i = 0; i < 4; ++i) lb_ch(&l, (char)('0' + (cfg[i] & 7u)));
         uint32_t dt_ms = fp_now_ms() - t0_ms;
         lb_str(&l, " nw=");
         lb_ch(&l, (char)('0' + (n_workers_used & 7)));
@@ -1504,6 +1576,23 @@ static void process_still_info(uint8_t *still_info) {
     }
 
     fp_munmap_anon(mem, total_mmap);
+}
+
+static void process_still_info(uint8_t *still_info) {
+    struct fp_bss_state *s = FP_BSS;
+    if (!__atomic_load_n(&s->active, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) != FP_MAGIC) {
+        return;
+    }
+    if (__atomic_exchange_n(&s->busy, 1, __ATOMIC_ACQ_REL) != 0) {
+        log_skip(s, "busy", (uint32_t)(uintptr_t)still_info, 0u);
+        return;
+    }
+    if (__atomic_load_n(&s->active, __ATOMIC_ACQUIRE)) {
+        process_still_info_locked(still_info, s);
+    }
+    __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE);
+    fp_futex_wake(&s->busy, 1, 129 /* FUTEX_WAKE_PRIVATE */);
 }
 
 /* ---- SMOD v2 exported entry points ---- */
@@ -1559,11 +1648,11 @@ __attribute__((visibility("default"), used))
 void fp_on(int on) {
     (void)on;
     struct fp_bss_state *s = FP_BSS;
-    if (s->magic != FP_MAGIC) {
+    if (__atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) != FP_MAGIC) {
         init_grain_tile(s->tile);
-        s->magic = FP_MAGIC;
+        __atomic_store_n(&s->magic, FP_MAGIC, __ATOMIC_RELEASE);
     }
-    s->active = 1u;
+    __atomic_store_n(&s->active, 1u, __ATOMIC_RELEASE);
 
     lbuf_t l;
     l.n = 0;
@@ -1585,7 +1674,10 @@ __attribute__((visibility("default"), used))
 void fp_off(int on) {
     (void)on;
     struct fp_bss_state *s = FP_BSS;
-    s->active = 0u;
+    __atomic_store_n(&s->active, 0u, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&s->busy, __ATOMIC_ACQUIRE) != 0) {
+        fp_futex_wait(&s->busy, 1, 128 /* FUTEX_WAIT_PRIVATE */);
+    }
 
     lbuf_t l;
     l.n = 0;

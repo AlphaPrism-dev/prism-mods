@@ -159,9 +159,11 @@ def fit_cube_to_isp(
     lint_waivers: Sequence[str] | None = None,
     lint_domain: str = "photo",
     source: str | None = None,
+    *,
+    prefit=None,
 ) -> FittedISPTables:
     """Fit a Cube into EC/FC gamma, A0/A1/B2 matrices, and 1215-byte RefAdr[0]."""
-    preset = None if (edge_compression != 0.0 or source is not None) else _rust_preset(cube)
+    preset = None if (prefit is not None or edge_compression != 0.0 or source is not None) else _rust_preset(cube)
     return _fit_cube_python(
         cube,
         stock,
@@ -172,6 +174,7 @@ def fit_cube_to_isp(
         lint_waivers=lint_waivers,
         lint_domain=lint_domain,
         source=source,
+        prefit=prefit,
     )
 
 
@@ -207,9 +210,14 @@ def _fit_cube_python(
     lint_waivers: Sequence[str] | None = None,
     lint_domain: str = "photo",
     source: str | None = None,
+    *,
+    prefit=None,
 ) -> FittedISPTables:
     label = name or cube.title or "Custom LUT"
-    if preset is None:
+    if prefit is not None:
+        preset, decomp_report = prefit
+        fit_source = "python"
+    elif preset is None:
         preset, decomp_report = decompose(
             cube,
             a6400_profile,
@@ -306,6 +314,9 @@ def fit_fuji_cube_to_isp(
     name: str | None = None,
     lint_waivers: Sequence[str] | None = None,
     lint_domain: str = "photo",
+    *,
+    prebridged=None,
+    prefit=None,
 ) -> FittedISPTables:
     """Detect a Fujifilm .cube, re-base it onto S-Log3, then fit the ISP tables.
 
@@ -315,8 +326,9 @@ def fit_fuji_cube_to_isp(
     ``lint_waivers`` enables the M2 five-gate lint on the converted look; an
     unwaived failure raises before any table is returned.
     """
-    bridged = bridge_cube(cube, target=target, ev=ev, source=source,
-                          kelvin_body=kelvin_body, text=text)
+    bridged = prebridged if prebridged is not None else bridge_cube(
+        cube, target=target, ev=ev, source=source, kelvin_body=kelvin_body, text=text
+    )
     source_label = f"S-Log3 / {target}"
     fitted = fit_cube_to_isp(
         bridged.cube,
@@ -325,6 +337,7 @@ def fit_fuji_cube_to_isp(
         lint_waivers=lint_waivers,
         lint_domain=lint_domain,
         source=source_label,
+        prefit=prefit,
     )
     report = dict(fitted.report)
     report["fit_source"] = source_label

@@ -122,6 +122,7 @@ from mods.film_sims.lut_bridge import (  # noqa: E402
     _compose_stock_matrix,
     convert_fuji_look,
 )
+_DEFAULT_CONVERT_FUJI_LOOK = convert_fuji_look
 from mods.film_sims.studio_core import (  # noqa: E402
     STOCK_A0,
     STOCK_A1,
@@ -838,6 +839,7 @@ class CubeWork:
     space: FujiLogSpace | None = None
     bridged: Cube | None = None
     bridge_report: dict[str, Any] | None = None
+    bridge_obj: Any = None
     preset: Any = None
     fit_report: dict[str, Any] | None = None
     metrics: dict[str, Any] | None = None
@@ -885,6 +887,7 @@ def run_bridge(task: CubeWork, target: str = BRIDGE_TARGET, ev: float = BRIDGE_E
         return _error("bridge", exc)
     task.bridged = bridged.cube
     task.bridge_report = bridged.report
+    task.bridge_obj = bridged
     return {"status": "ok", "target": target, "ev": ev, "kelvin_body": kelvin_body,
             "report": bridged.report}
 
@@ -976,9 +979,16 @@ def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
         task.metrics_allowed = False
         task.metrics_reason = GATE_PARITY_REASON
     try:
-        fitted = convert_fuji_look(task.cube, stock.stock, waivers=(), domain=domain,
-                                   target=target, ev=ev, source=task.space,
-                                   text=task.text, name=task.path.stem)
+        kwargs: dict[str, Any] = dict(
+            waivers=(), domain=domain, target=target, ev=ev,
+            source=task.space, text=task.text, name=task.path.stem,
+        )
+        if convert_fuji_look is _DEFAULT_CONVERT_FUJI_LOOK:
+            # Reuse the bridged cube and decompose fit already computed above (C1).
+            if task.bridge_obj is not None:
+                kwargs["prebridged"] = task.bridge_obj
+            kwargs["prefit"] = (task.preset, decomp)
+        fitted = convert_fuji_look(task.cube, stock.stock, **kwargs)
     except LookLintError as exc:
         # The gate report is recomputed in the same log domain as convert_fuji_look
         # so the finding keeps its full per-gate evidence; nothing is waived or rewritten.
@@ -1000,6 +1010,14 @@ def run_fit(task: CubeWork, stock: StockState, domain: str = "photo",
         _clear_fit(task, f"fit+lint status error: {type(exc).__name__}: {exc}")
         return {**_error("fit+lint", exc), "target": stock.target,
                 "matrix_source": matrix}
+    if fitted.report.get("source") == "python":
+        # Since lut_bridge uses Python decompose() for source-labeled cubes, metrics parity holds
+        # even when bionz_isp is importable in the environment.
+        stage["gate_preset_source"] = MEASURED_PRESET_SOURCE
+        stage["metrics_allowed"] = True
+        stage.pop("metrics_reason", None)
+        task.metrics_allowed = True
+        task.metrics_reason = None
     task.fit_report = fitted.report
     stage["report"] = fitted.report
     return stage
@@ -1156,11 +1174,14 @@ def _pick_reference_cube(
     token: str,
     *,
     preferred_space: str = "flog2-rec2020",
+    require_bridged: bool = True,
 ) -> CubeWork | None:
     """Pick the best official simulation cube for ``token`` (65grid + F-Log2 preferred)."""
     matches: list[tuple[int, CubeWork]] = []
     for task in cubes:
-        if task.bridged is None or task.space is None:
+        if task.cube is None or task.space is None:
+            continue
+        if require_bridged and task.bridged is None:
             continue
         if simulation_token(task.path.name) != token:
             continue
@@ -1178,6 +1199,42 @@ def _pick_reference_cube(
         return None
     matches.sort(key=lambda item: item[0], reverse=True)
     return matches[0][1]
+
+
+def load_official_cubes(
+    drop: Path = DROP_DIR,
+    *,
+    bridge_tokens: Sequence[str] = (),
+) -> list[CubeWork]:
+    """Scan, extract, load, and classify all selected official ``.cube`` files under ``drop``.
+
+    When ``bridge_tokens`` is non-empty, only the best reference cube for each listed
+    simulation token (for example ``("provia",)``) is bridged to ``S-Log3 / S-Gamut3.Cine``.
+    """
+    drop = Path(drop)
+    extracted_root = confine_write(drop / EXTRACTED_DIRNAME, "extraction root")
+    cubes: list[CubeWork] = []
+    for src in scan_inputs(drop):
+        if src.kind == "cube":
+            if src.members[0].selection.keep:
+                task = load_and_classify(src.path)
+                task.source = {"kind": "cube", "grid": grid_marker(src.members[0].name)}
+                cubes.append(task)
+        else:
+            target_dir = extracted_root / src.path.stem
+            with zipfile.ZipFile(src.path) as zf:
+                for cand in src.members:
+                    if not cand.selection.keep:
+                        continue
+                    written = extract_member(zf, cand.name, target_dir)
+                    task = load_and_classify(written)
+                    task.source = {"kind": "zip", "grid": grid_marker(cand.name)}
+                    cubes.append(task)
+    for token in bridge_tokens:
+        ref = _pick_reference_cube(cubes, token, require_bridged=False)
+        if ref is not None and ref.bridged is None:
+            run_bridge(ref)
+    return cubes
 
 
 def _bzlook_parity(preset_slug: str | None, recipe_name: str) -> dict[str, Any] | None:

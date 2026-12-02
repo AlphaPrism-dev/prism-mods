@@ -27,7 +27,9 @@ _CONVERTER_ROOT = Path(__file__).resolve().parents[2] / "apps/lut-converter"
 if str(_CONVERTER_ROOT) not in sys.path:
     sys.path.insert(0, str(_CONVERTER_ROOT))
 
+from lut_core.color import srgb_eotf, srgb_oetf  # noqa: E402
 from lut_core.cube import Cube, cube_to_text  # noqa: E402
+from mods.film_sims import look_lint as _look_lint  # noqa: E402
 from mods.film_sims.film_recipes_3d import (  # noqa: E402
     RECIPES_3D,
     FilmRecipe3D,
@@ -1090,14 +1092,18 @@ def parse_fuji_recipe(
 # Color Math & FirmwareFilmModel Stage Composer (FujiRecipeOverlay)
 # ---------------------------------------------------------------------------
 
+_OKLAB_M1 = np.asarray(_look_lint._M1, dtype=np.float64)
+_OKLAB_M2 = np.asarray(_look_lint._M2, dtype=np.float64)
+_OKLAB_INV_M1 = np.asarray(_look_lint._INV_M1, dtype=np.float64)
+_OKLAB_INV_M2 = np.asarray(_look_lint._INV_M2, dtype=np.float64)
+
+
 def _srgb_to_linear(c: np.ndarray) -> np.ndarray:
-    c = np.clip(c, 0.0, 1.0)
-    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    return srgb_eotf(c)
 
 
 def _linear_to_srgb(c: np.ndarray) -> np.ndarray:
-    c = np.clip(c, 0.0, 1.0)
-    return np.where(c <= 0.0031308, 12.92 * c, 1.055 * (c ** (1.0 / 2.4)) - 0.055)
+    return srgb_oetf(c)
 
 
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
@@ -1146,31 +1152,15 @@ def _fritsch_carlson_eval(pts: list[tuple[float, float]], x: np.ndarray) -> np.n
 
 
 def _linear_rec709_to_oklab(rgb: np.ndarray) -> np.ndarray:
-    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-    l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
-    m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
-    s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
-    l_ = np.cbrt(np.maximum(l, 0.0))
-    m_ = np.cbrt(np.maximum(m, 0.0))
-    s_ = np.cbrt(np.maximum(s, 0.0))
-    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
-    a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
-    bb = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
-    return np.stack([L, a, bb], axis=-1)
+    lms = np.asarray(rgb, dtype=np.float64) @ _OKLAB_M1.T
+    lms_ = np.cbrt(np.maximum(lms, 0.0))
+    return lms_ @ _OKLAB_M2.T
 
 
 def _oklab_to_linear_rec709(lab: np.ndarray) -> np.ndarray:
-    L, a, bb = lab[..., 0], lab[..., 1], lab[..., 2]
-    l_ = L + 0.3963377774 * a + 0.2158037573 * bb
-    m_ = L - 0.1055613458 * a - 0.0638541728 * bb
-    s_ = L - 0.0894841775 * a - 1.2914855480 * bb
-    l = l_ * l_ * l_
-    m = m_ * m_ * m_
-    s = s_ * s_ * s_
-    r = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
-    g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
-    b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
-    return np.clip(np.stack([r, g, b], axis=-1), 0.0, 1.0)
+    lms_ = np.asarray(lab, dtype=np.float64) @ _OKLAB_INV_M2.T
+    lms = lms_ * lms_ * lms_
+    return np.clip(lms @ _OKLAB_INV_M1.T, 0.0, 1.0)
 
 
 @dataclass(frozen=True)
@@ -1204,7 +1194,8 @@ class FujiRecipeOverlay:
             gb = 2.0 ** (ev_per_step * r.wb_shift_blue)
             norm = 0.2126 * gr + 0.7152 + 0.0722 * gb
             gains = np.array([gr / norm, 1.0 / norm, gb / norm], dtype=np.float64)
-            lin = np.clip(lin * gains, 0.0, 1.0)
+            # Keep highlight headroom above 1.0 until Stage 2 DR200/DR400 compression runs.
+            lin = np.maximum(lin * gains, 0.0)
 
         # 2. Linear-light scalar luminance toneGain (FirmwareFilmModel mode)
         dr = r.effective_dynamic_range

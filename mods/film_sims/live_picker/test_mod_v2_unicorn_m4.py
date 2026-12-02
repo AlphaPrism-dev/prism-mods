@@ -205,7 +205,7 @@ class _SyscallMixin:
             return self.fs.close(r[0])
         if nr == 118:  # fsync
             return self.fs.fsync(r[0])
-        if nr == 20:  # getpid: the publish temporary name is `<path>.tmp<pid>`
+        if nr in (20, 224):  # getpid / gettid: the publish temporary name is `<path>.tmp<tid>`
             return self.fs.pid
         if nr == 38:  # rename
             old = bytes(mu.mem_read(r[0], 96)).split(b"\0")[0].decode(errors="replace")

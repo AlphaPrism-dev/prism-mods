@@ -93,6 +93,7 @@ const unsigned live_payload_offsets[] = {
     offsetof(struct live_payload, n_banks),
     offsetof(struct live_payload, bank_off),
     offsetof(struct live_payload, targets),
+    offsetof(struct live_payload, bss_rel_off),
 };
 EOF
 "$CC" "${FLAGS[@]}" -c "$OUT/payload_offsets.c" -o "$OUT/payload_offsets.o"

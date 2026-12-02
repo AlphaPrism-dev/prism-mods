@@ -32,7 +32,7 @@ movie_original_cc:
     mov r4, r1
     movw r12, #MOVIE_CC_CALLEE_LO
     movt r12, #MOVIE_CC_CALLEE_HI
-    add.w r12, r12, #1          /* Thumb bit: `blx Rm` switches to ARM without it */
+    orr.w r12, r12, #1          /* Thumb bit: `blx Rm` switches to ARM without it */
     blx r12
     mov r0, r5
     ldr.w pc, [pc, #0]

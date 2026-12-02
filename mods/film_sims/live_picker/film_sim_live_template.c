@@ -107,7 +107,9 @@ struct live_state {
     uint16_t cc_stock_valid;
     /* LVT1 multi-target index written by MLV2 TGT1 into __smod_bss + 48 before on() runs. */
     uint32_t target_idx;
-    uint32_t bank_idx;
+    uint8_t bank_idx;
+    uint8_t lock;
+    uint16_t _pad;
 };
 _Static_assert(sizeof(struct live_state) == 56, "the loader reserves 56 bytes of bss");
 
@@ -120,7 +122,25 @@ static const struct live_payload live_payload = { LIVE_PAYLOAD_MAGIC };
 #define LP ((const volatile struct live_payload *)&live_payload)
 
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
-#define LIVE_STATE ((volatile struct live_state *)__smod_bss)
+
+static volatile struct live_state *live_state_ptr(void) {
+    uint32_t off = LP->bss_rel_off;
+    if (off != 0u && (off & 3u) == 0u &&
+        off >= (uint32_t)sizeof(struct live_payload) && off <= 1024u * 1024u) {
+        return (volatile struct live_state *)((const volatile uint8_t *)LP + off);
+    }
+    return (volatile struct live_state *)__smod_bss;
+}
+#define LIVE_STATE (live_state_ptr())
+
+static void live_lock(volatile struct live_state *s) {
+    while (__atomic_exchange_n(&s->lock, 1u, __ATOMIC_ACQ_REL) != 0u) {
+    }
+}
+
+static void live_unlock(volatile struct live_state *s) {
+    __atomic_store_n(&s->lock, 0u, __ATOMIC_RELEASE);
+}
 
 extern uint32_t live_original_event_push(void *mgr, void *ev, uint32_t notify)
     __attribute__((visibility("hidden")));
@@ -178,21 +198,6 @@ static uint32_t parse_hex(const char *p, int *len) {
     return v;
 }
 
-static int hex8_matches(const char *p, const char *want) {
-    for (int i = 0; i < 8; i++) {
-        if (p[i] != want[i]) return 0;
-    }
-    return 1;
-}
-
-static void hex8(char *out, uint32_t v) {
-    for (int i = 0; i < 8; i++) {
-        unsigned d = (v >> (28 - i * 4)) & 0xfu;
-        out[i] = (char)(d < 10u ? '0' + d : 'a' + d - 10u);
-    }
-    out[8] = '\0';
-}
-
 static int is_universal_payload(void) {
     return LP->tgt_magic == LIVE_TARGETS_MAGIC && LP->n_targets > 0u;
 }
@@ -205,9 +210,12 @@ static const volatile struct live_target_desc *active_target(const volatile stru
 
 static const volatile struct live_sensor_bank *active_ext_bank(const volatile struct live_state *s) {
     if (!is_universal_payload()) return 0;
-    if (s->bank_idx == 0u || s->bank_idx >= LIVE_MAX_BANKS) return 0;
+    if (s->bank_idx == 0u || s->bank_idx >= LP->n_banks || s->bank_idx >= LIVE_MAX_BANKS) return 0;
     uint32_t off = LP->bank_off[s->bank_idx];
-    if (!off) return 0;
+    uint32_t bank_sz = (uint32_t)sizeof(struct live_sensor_bank);
+    if (!off || (off & 3u) != 0u || off < (uint32_t)sizeof(struct live_payload)) return 0;
+    if (off > 1024u * 1024u - bank_sz) return 0;
+    if (LP->bss_rel_off != 0u && off + bank_sz > LP->bss_rel_off) return 0;
     return (const volatile struct live_sensor_bank *)((const volatile uint8_t *)LP + off);
 }
 
@@ -234,39 +242,40 @@ static void find_osd_maps(volatile struct live_state *s) {
     uint32_t osd_a_pa = active_osd_a_pa(s);
     uint32_t osd_b_pa = active_osd_b_pa(s);
     if (osd_a_pa == 0u && osd_b_pa == 0u) return;
-    char want_a[9];
-    char want_b[9];
-    hex8(want_a, osd_a_pa);
-    hex8(want_b, osd_b_pa);
     int fd = (int)sc3(5, (long)"/proc/self/maps", 0, 0);
     if (fd < 0) return;
-    char buf[2048];
-    int fill = 0;
+    char rbuf[512];
+    char line[192];
+    int llen = 0;
+    const uint32_t min_osd_bytes = OSD_W * OSD_H * 2u;
     for (;;) {
-        int r = (int)sc3(3, fd, (long)(buf + fill), (long)(sizeof(buf) - 1u - (unsigned)fill));
+        int r = (int)sc3(3, fd, (long)rbuf, (long)sizeof(rbuf));
         if (r <= 0) break;
-        fill += r;
-        buf[fill] = '\0';
-        int pos = 0;
-        for (int i = 0; i < fill; i++) {
-            if (buf[i] != '\n') continue;
-            buf[i] = '\0';
-            const char *line = buf + pos;
-            int n1 = 0;
-            uint32_t lo = parse_hex(line, &n1);
-            if (n1 > 0 && line[n1] == '-') {
-                for (int k = n1; line[k]; k++) {
-                    if (osd_a_pa != 0u && hex8_matches(line + k, want_a)) s->osd_a = lo;
-                    if (osd_b_pa != 0u && hex8_matches(line + k, want_b)) s->osd_b = lo;
-                }
+        for (int i = 0; i < r; i++) {
+            char ch = rbuf[i];
+            if (ch != '\n') {
+                if (llen < (int)sizeof(line) - 1) line[llen++] = ch;
+                continue;
             }
-            pos = i + 1;
-        }
-        if (pos == 0 && fill == (int)sizeof(buf) - 1) fill = 0;
-        else {
-            int rem = fill - pos;
-            for (int i = 0; i < rem; i++) buf[i] = buf[pos + i];
-            fill = rem;
+            line[llen] = '\0';
+            llen = 0;
+            int n1 = 0, n2 = 0, n3 = 0;
+            uint32_t lo = parse_hex(line, &n1);
+            if (n1 <= 0 || line[n1] != '-') continue;
+            uint32_t hi = parse_hex(line + n1 + 1, &n2);
+            if (n2 <= 0 || line[n1 + 1 + n2] != ' ' || hi <= lo || (hi - lo) < min_osd_bytes) continue;
+            int p = n1 + 1 + n2;
+            while (line[p] == ' ') p++;
+            const char *perms = line + p;
+            int plen = 0;
+            while (perms[plen] && perms[plen] != ' ') plen++;
+            if (plen < 2 || perms[1] != 'w') continue;
+            p += plen;
+            while (line[p] == ' ') p++;
+            uint32_t pgoff = parse_hex(line + p, &n3);
+            if (n3 <= 0 || (line[p + n3] != ' ' && line[p + n3] != '\t' && line[p + n3] != '\0')) continue;
+            if (osd_a_pa != 0u && pgoff == osd_a_pa) s->osd_a = lo;
+            if (osd_b_pa != 0u && pgoff == osd_b_pa) s->osd_b = lo;
         }
     }
     sc3(6, fd, 0, 0);
@@ -299,7 +308,6 @@ static void write_table(int fd, uint32_t pa, int n, int sz, const volatile void 
         write_fail(pa);
         return;
     }
-    const volatile uint8_t *from = (const volatile uint8_t *)src;
     uint32_t first = 4096u - (pa & 0xfffu);
     if (first > total) first = total;
     long m0 = sc6(192, 0, 4096, 3, 1, fd, (long)page0);
@@ -316,49 +324,42 @@ static void write_table(int fd, uint32_t pa, int n, int sz, const volatile void 
             return;
         }
     }
-    volatile uint8_t *dst0 = (volatile uint8_t *)(m0 + (pa & 0xfffu));
-    for (uint32_t i = 0; i < first; i++) dst0[i] = from[i];
-    if (first < total) {
-        volatile uint8_t *dst1 = (volatile uint8_t *)m1;
-        for (uint32_t i = first; i < total; i++) dst1[i - first] = from[i];
-        __asm__ volatile("dsb" ::: "memory");
-        sc3(91, m1, 4096, 0);
-    }
-    __asm__ volatile("dsb" ::: "memory");
-    sc3(91, m0, 4096, 0);
-}
-
-static void write_refadr_bytes(int fd, uint32_t pa, const volatile uint8_t *lut) {
-    if (!pa_in_range(pa) || 1215u > PA_MAX - pa) {
-        write_fail(pa);
-        return;
-    }
-    uint32_t base = pa & ~0xfffu;
-    uint32_t off = pa & 0xfffu;
-    uint32_t first = 4096u - off;
-    if (first > 1215u) first = 1215u;
-    long m0 = sc6(192, 0, 4096, 3, 1, fd, (long)(base >> 12));
-    if (m0 < 0 && m0 > -4096) {
-        write_fail(pa);
-        return;
-    }
-    long m1 = 0;
-    if (first < 1215u) {
-        m1 = sc6(192, 0, 4096, 3, 1, fd, (long)((base + 4096u) >> 12));
-        if (m1 < 0 && m1 > -4096) {
-            sc3(91, m0, 4096, 0);
-            write_fail(pa);
-            return;
+    uint32_t off0 = pa & 0xfffu;
+    if (sz == 4 && (pa & 3u) == 0u) {
+        const volatile uint32_t *from32 = (const volatile uint32_t *)src;
+        volatile uint32_t *dst0 = (volatile uint32_t *)(m0 + off0);
+        uint32_t n0 = first >> 2;
+        uint32_t nt = total >> 2;
+        for (uint32_t i = 0; i < n0; i++) dst0[i] = from32 ? from32[i] : 0u;
+        if (first < total) {
+            volatile uint32_t *dst1 = (volatile uint32_t *)m1;
+            for (uint32_t i = n0; i < nt; i++) dst1[i - n0] = from32 ? from32[i] : 0u;
+        }
+    } else if (sz == 2 && (pa & 1u) == 0u) {
+        const volatile uint16_t *from16 = (const volatile uint16_t *)src;
+        volatile uint16_t *dst0 = (volatile uint16_t *)(m0 + off0);
+        uint32_t n0 = first >> 1;
+        uint32_t nt = total >> 1;
+        for (uint32_t i = 0; i < n0; i++) dst0[i] = from16 ? from16[i] : 0u;
+        if (first < total) {
+            volatile uint16_t *dst1 = (volatile uint16_t *)m1;
+            for (uint32_t i = n0; i < nt; i++) dst1[i - n0] = from16 ? from16[i] : 0u;
+        }
+    } else {
+        const volatile uint8_t *from = (const volatile uint8_t *)src;
+        volatile uint8_t *dst0 = (volatile uint8_t *)(m0 + off0);
+        for (uint32_t i = 0; i < first; i++) dst0[i] = from ? from[i] : 0u;
+        if (first < total) {
+            volatile uint8_t *dst1 = (volatile uint8_t *)m1;
+            for (uint32_t i = first; i < total; i++) dst1[i - first] = from ? from[i] : 0u;
         }
     }
-    for (uint32_t i = 0; i < first; i++) ((volatile uint8_t *)(m0 + off))[i] = lut ? lut[i] : 0u;
-    __asm__ volatile("dsb" ::: "memory");
-    sc3(91, m0, 4096, 0);
-    if (first < 1215u) {
-        for (uint32_t i = first; i < 1215u; i++) ((volatile uint8_t *)m1)[i - first] = lut ? lut[i] : 0u;
+    if (first < total) {
         __asm__ volatile("dsb" ::: "memory");
         sc3(91, m1, 4096, 0);
     }
+    __asm__ volatile("dsb" ::: "memory");
+    sc3(91, m0, 4096, 0);
 }
 
 /* Mandatory ORIL header preflight: the payload carries the two header words of the target
@@ -462,11 +463,11 @@ static void write_refadr(int fd, uint32_t refadr0_pa, uint32_t cc_tuning_pa,
                          int on, const volatile uint8_t *lut, uint16_t cc_off) {
     static const uint16_t cc_enable = 0x0000u;
     if (on && lut) {
-        write_refadr_bytes(fd, refadr0_pa, lut);
+        write_table(fd, refadr0_pa, 1215, 1, lut);
         write_table(fd, cc_tuning_pa, 1, 2, &cc_enable);
     } else {
         write_table(fd, cc_tuning_pa, 1, 2, &cc_off);
-        write_refadr_bytes(fd, refadr0_pa, 0);
+        write_table(fd, refadr0_pa, 1215, 1, 0);
     }
 }
 
@@ -488,16 +489,16 @@ static void apply_preset(uint32_t idx) {
      * and `live_life` logged `cc_stock_unread` once. */
     uint16_t cc_off = s->cc_stock_valid ? s->cc_stock : 0xffffu;
     uint16_t cc_want = cc_off;
-    update_status(LIVE_STATE, idx);
-    /* M4: the selection hand-off is a no-op until the payload carries a per-recipe film_post_cfg
-     * (see publish_state); it stays on this path so the producer is re-enabled in one place. The
-     * preset itself is applied below even if a later /dev/mem write fails, because the recipe
-     * choice is valid and fail-closed writes only drop tables. */
-    publish_state(idx);
+    const volatile struct live_target_desc *tgt = active_target(s);
+    if (is_universal_payload() && !tgt) return;
+    const volatile struct live_sensor_bank *eb = active_ext_bank(s);
+    if (s->bank_idx != 0u && !eb) return;
     int fd = (int)sc3(5, (long)"/dev/mem", 0x101002, 0);
     if (fd < 0) return;
-    const volatile struct live_target_desc *tgt = active_target(s);
-    if (is_universal_payload() && !tgt) { sc3(6, fd, 0, 0); return; }
+    update_status(s, idx);
+    /* M4: the selection hand-off is a no-op until the payload carries a per-recipe film_post_cfg
+     * (see publish_state); it stays on this path so the producer is re-enabled in one place. */
+    publish_state(idx);
     uint32_t ec_pa = tgt ? tgt->ec_gamma_pa : LP->ec_gamma_pa;
     uint32_t fc_pa = tgt ? tgt->fc_gamma_pa : LP->fc_gamma_pa;
     uint32_t a0_pa = tgt ? tgt->color_a0_pa : LP->color_a0_pa;
@@ -505,8 +506,6 @@ static void apply_preset(uint32_t idx) {
     uint32_t b2_pa = tgt ? tgt->color_b2_pa : LP->color_b2_pa;
     uint32_t cc_pa = tgt ? tgt->cc_tuning_pa : LP->cc_tuning_pa;
     uint32_t ref_pa = tgt ? tgt->refadr0_pa : LP->refadr0_pa;
-    const volatile struct live_sensor_bank *eb = active_ext_bank(s);
-    if (s->bank_idx != 0u && !eb) { sc3(6, fd, 0, 0); return; }
     if (idx == 0u) {
         write_table(fd, ec_pa, 96, 4, eb ? eb->ec_stock : LP->ec_stock);
         write_table(fd, fc_pa, 96, 2, eb ? eb->fc_stock : LP->fc_stock);
@@ -522,7 +521,7 @@ static void apply_preset(uint32_t idx) {
         write_table(fd, a1_pa, 9, 2, eb ? eb->a1[p] : LP->a1[p]);
         write_table(fd, b2_pa, 9, 2, eb ? eb->b2[p] : LP->b2[p]);
         int8_t li = LP->lut_idx[idx];
-        int refadr_on = (li >= 0) ? 1 : 0;
+        int refadr_on = (li >= 0 && (uint32_t)li < (uint32_t)LIVE_MAX_LOOKS) ? 1 : 0;
         const volatile uint8_t *lut_ptr = refadr_on ? (eb ? eb->refadr[li] : LP->refadr[li]) : 0;
         write_refadr(fd, ref_pa, cc_pa, refadr_on, lut_ptr, cc_off);
         cc_want = refadr_on ? 0u : cc_off;
@@ -653,7 +652,7 @@ static void draw_banner(volatile struct live_state *s) {
     int n = 0;
     msg[n++] = '<'; msg[n++] = ' ';
     const volatile char *name = LP->names[s->idx];
-    for (int i = 0; name[i] && n < 22; i++) msg[n++] = name[i];
+    for (int i = 0; i < 15 && name[i] && n < 22; i++) msg[n++] = name[i];
     msg[n++] = ' '; msg[n++] = '(';
     n = append_uint(msg, n, s->idx);
     msg[n++] = '/';
@@ -671,8 +670,27 @@ static void clear_banner(volatile struct live_state *s) {
 
 __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void *mgr, void *ev, uint32_t notify) {
     volatile struct live_state *s = LIVE_STATE;
-    if (s->magic == LIVE_MAGIC && ev) {
+    if (ev && __atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) == LIVE_MAGIC) {
         uint32_t id = *(const volatile uint32_t *)((uintptr_t)ev + 4u);
+        live_lock(s);
+        if (s->magic != LIVE_MAGIC) {
+            live_unlock(s);
+            return live_original_event_push(mgr, ev, notify);
+        }
+        /* BM-7.4 power-off half (E9256, H01): restore stock even when locked/MENU-exited/playback
+         * if a non-stock look is still applied in ISP RAM. */
+        if (id == KEY_POWER_OFF) {
+            if (s->armed != 0u || s->idx != 0u) {
+                uint32_t prev_idx = s->idx;
+                s->armed = 0u;
+                s->idx = 0u;
+                clear_banner(s);
+                apply_preset(0u);
+                log_line("power_off_disarm", prev_idx);
+            }
+            live_unlock(s);
+            return live_original_event_push(mgr, ev, notify);
+        }
         if (s->armed != LIVE_ARMED) {
             /* BM-7.4 Playback half (E9276): only a Playback disarm leaves the marker (bit 1 of
              * `armed`), so a return id arriving after MENU/lock/power-off never re-arms. The
@@ -681,35 +699,31 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             if (s->armed == LIVE_DISARMED_BY_PLAYBACK && id == KEY_PLAYBACK_RETURN) {
                 s->armed = LIVE_ARMED;
                 s->skip_first_menu = 0u;
+                find_osd_maps(s);
                 apply_preset(s->idx);
                 draw_banner(s);
                 log_line("playback_rearm", s->idx);
+                live_unlock(s);
                 return live_original_event_push(mgr, ev, notify);
             }
             if (s->swallow_enter_rel && id == KEY_ENTER_REL) {
                 s->swallow_enter_rel = 0u;
+                live_unlock(s);
                 return 0u;
             }
+            live_unlock(s);
             return live_original_event_push(mgr, ev, notify);
         }
         if (id == KEY_MENU_EVENT) {
             if (s->skip_first_menu) {
                 s->skip_first_menu = 0u;
+                live_unlock(s);
                 return live_original_event_push(mgr, ev, notify);
             }
             s->armed = 0u;
             clear_banner(s);
             log_line("menu_disarm", s->idx);
-            return live_original_event_push(mgr, ev, notify);
-        }
-        /* BM-7.4 power-off half (E9256): the lever latches one press-only id. Restore stock before
-         * the guest's shutdown path runs and still forward the event. This restore is defensive:
-         * the power-off -> backup flush ordering is still open (BM-2.2 / E9256). */
-        if (id == KEY_POWER_OFF) {
-            s->armed = 0u;
-            clear_banner(s);
-            apply_preset(0u);
-            log_line("power_off_disarm", s->idx);
+            live_unlock(s);
             return live_original_event_push(mgr, ev, notify);
         }
         /* BM-7.4 Playback half (E9276): entering Playback must NOT restore stock - the look stays
@@ -720,26 +734,34 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             s->armed = LIVE_DISARMED_BY_PLAYBACK;
             clear_banner(s);
             log_line("playback_disarm", s->idx);
+            live_unlock(s);
             return live_original_event_push(mgr, ev, notify);
         }
         if (id == KEY_LEFT_PRESS || id == KEY_UP_PRESS) {
-            s->skip_first_menu = 0u;
-            s->idx = (s->idx == 0u) ? (LP->n_presets - 1u) : (s->idx - 1u);
-            apply_preset(s->idx);
-            draw_banner(s);
-            log_line("preset", s->idx);
+            if (LP->n_presets >= 2u && LP->n_presets <= (uint32_t)LIVE_MAX_SLOTS) {
+                s->skip_first_menu = 0u;
+                s->idx = (s->idx == 0u) ? (LP->n_presets - 1u) : (s->idx - 1u);
+                apply_preset(s->idx);
+                draw_banner(s);
+                log_line("preset", s->idx);
+            }
+            live_unlock(s);
             return 0u;
         }
         if (id == KEY_RIGHT_PRESS || id == KEY_DOWN_PRESS) {
-            s->skip_first_menu = 0u;
-            s->idx = (s->idx + 1u >= LP->n_presets) ? 0u : (s->idx + 1u);
-            apply_preset(s->idx);
-            draw_banner(s);
-            log_line("preset", s->idx);
+            if (LP->n_presets >= 2u && LP->n_presets <= (uint32_t)LIVE_MAX_SLOTS) {
+                s->skip_first_menu = 0u;
+                s->idx = (s->idx + 1u >= LP->n_presets) ? 0u : (s->idx + 1u);
+                apply_preset(s->idx);
+                draw_banner(s);
+                log_line("preset", s->idx);
+            }
+            live_unlock(s);
             return 0u;
         }
         if (id == KEY_LEFT_REL || id == KEY_RIGHT_REL ||
             id == KEY_UP_REL || id == KEY_DOWN_REL) {
+            live_unlock(s);
             return 0u;
         }
         if (id == KEY_ENTER_PRESS) {
@@ -747,38 +769,54 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             s->swallow_enter_rel = 1u;
             clear_banner(s);
             log_line("lock", s->idx);
+            live_unlock(s);
             return 0u;
         }
         if (id == 0x15070300u || id == 0x15070190u) {
             draw_banner(s);
         }
+        live_unlock(s);
     }
     return live_original_event_push(mgr, ev, notify);
 }
 
 __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
-    (void)on;
     volatile struct live_state *s = LIVE_STATE;
+    live_lock(s);
+    if (!on) {
+        if (s->magic == LIVE_MAGIC) {
+            s->armed = 0u;
+            s->idx = 0u;
+            clear_banner(s);
+            apply_preset(0u);
+            log_line("live_off", 0u);
+        }
+        live_unlock(s);
+        return;
+    }
     if (LP->n_presets < 2u || LP->n_presets > (uint32_t)LIVE_MAX_SLOTS) {
-        s->magic = 0u;
+        __atomic_store_n(&s->magic, 0u, __ATOMIC_RELEASE);
         log_line("n_presets", LP->n_presets);
+        live_unlock(s);
         return;
     }
     if (is_universal_payload()) {
         const volatile struct live_target_desc *t = active_target(s);
         if (!t || t->bank_idx >= LP->n_banks || t->bank_idx >= LIVE_MAX_BANKS ||
             (t->bank_idx != 0u && LP->bank_off[t->bank_idx] == 0u)) {
-            s->magic = 0u;
+            __atomic_store_n(&s->magic, 0u, __ATOMIC_RELEASE);
             log_line("tgt_bad", s->target_idx);
+            live_unlock(s);
             return;
         }
-        s->bank_idx = t->bank_idx;
+        s->bank_idx = (uint8_t)t->bank_idx;
     } else {
         s->bank_idx = 0u;
     }
     if (!oril_header_ok(s)) {
-        s->magic = 0u;
+        __atomic_store_n(&s->magic, 0u, __ATOMIC_RELEASE);
         log_line("oril_mismatch", 0u);
+        live_unlock(s);
         return;
     }
     /* BM-7.3: capture the camera's own CC_TUNING word on the first arm since boot. A re-arm
@@ -794,8 +832,7 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
         }
     }
     uint32_t init_idx = (s->magic == LIVE_MAGIC && s->idx < LP->n_presets) ? s->idx : 1u;
-    s->magic = 0u;
-    __sync_synchronize();
+    __atomic_store_n(&s->magic, 0u, __ATOMIC_RELEASE);
     s->armed = LIVE_ARMED;
     s->skip_first_menu = 1u;
     s->swallow_enter_rel = 0u;
@@ -803,10 +840,9 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
     find_osd_maps(s);
     apply_preset(s->idx);
     draw_banner(s);
-    __sync_synchronize();
-    s->magic = LIVE_MAGIC;
-    log_line("live_on", (s->idx << 16) | (uint32_t)(LP->lut_idx[s->idx] >= 0 ? 1u : 0u));
-    __sync_synchronize();
+    __atomic_store_n(&s->magic, LIVE_MAGIC, __ATOMIC_RELEASE);
+    log_line("live_on", (s->idx << 16) | (uint32_t)(LP->lut_idx[s->idx] >= 0 && LP->lut_idx[s->idx] < LIVE_MAX_LOOKS ? 1u : 0u));
+    live_unlock(s);
 }
 
 #endif /* !LIVE_MOVIE */
@@ -881,8 +917,11 @@ static void movie_log(const char *tag, uint32_t v) {
 
 /* Lifecycle: validate the payload shape, arm the dispatch probe. */
 __attribute__((section(".text.arri_life"), used)) void movie_life(int on) {
-    (void)on;
     volatile struct movie_state *s = MV_STATE;
+    if (!on) {
+        s->magic = 0u;
+        return;
+    }
     uint32_t n = MOVIE_N_LOOKS;
     if (n < 1u || n > (uint32_t)MOVIE_LOOK_CAP) {
         s->magic = 0u;
@@ -905,7 +944,8 @@ __attribute__((section(".text.arri_life"), used))
 uint32_t movie_cc_hook(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
     volatile struct movie_state *s = MV_STATE;
     uint32_t n = s->dispatches;
-    if (s->magic == MOVIE_STATE_MAGIC && n < MOVIE_NOTE_LIMIT) {
+    if (s->magic == MOVIE_STATE_MAGIC && n < MOVIE_NOTE_LIMIT &&
+        a1 >= 0x00100000u && (a1 & 3u) == 0u && a1 <= 0xffffffffu - (uint32_t)MOVIE_CC_CTX_OFF) {
         uint32_t ctx = a1;
         uint32_t cc = *(const volatile uint32_t *)(uintptr_t)(ctx + (uint32_t)MOVIE_CC_CTX_OFF);
         movie_log("ccdispatch", ctx);

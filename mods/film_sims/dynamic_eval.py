@@ -713,6 +713,8 @@ def _eval_banks_photo(
     official_cube: Cube,
     banks: dict[str, Any],
     space_key: str,
+    *,
+    continuity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     exp_out: dict[str, Any] = {}
     skin_ev_pairs: dict[int, tuple[np.ndarray, np.ndarray]] = {}
@@ -749,11 +751,12 @@ def _eval_banks_photo(
     fg_ref = eval_official_lut_linear(official_cube, wb_bank["fgamutc_out_of_709"], src_gamut="F-Gamut C", space_key=space_key)
     fg_our = eval_photo_bzlook(photo_table, wb_bank["fgamutc_out_of_709"], src_gamut="F-Gamut C")
 
-    cont_bank = banks["continuity_ramps"]
-    cont = score_continuity(
-        eval_photo_bzlook(photo_table, cont_bank["neutral_512"]),
-        {tag: eval_photo_bzlook(photo_table, ring) for tag, ring in cont_bank["hue_rings"].items()},
-    )
+    if continuity is None:
+        cont_bank = banks["continuity_ramps"]
+        continuity = score_continuity(
+            eval_photo_bzlook(photo_table, cont_bank["neutral_512"]),
+            {tag: eval_photo_bzlook(photo_table, ring) for tag, ring in cont_bank["hue_rings"].items()},
+        )
 
     return {
         "provenance": PROVENANCE_LUT_GROUND_TRUTH,
@@ -770,17 +773,18 @@ def _eval_banks_photo(
             "fgamutc_out_of_709": score_rgb_pair(fg_ref, fg_our),
         },
         "skin_guardrail": score_skin_guardrail(skin_ev_pairs, skin_wb_pairs),
-        "continuity": cont,
+        "continuity": continuity,
     }
 
 
 def _eval_banks_movie(
     movie_table: CompiledTable,
-    photo_table: CompiledTable,
     official_cube: Cube,
     provia_bridged: Cube | None,
     banks: dict[str, Any],
     space_key: str,
+    *,
+    continuity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     exp_direct: dict[str, Any] = {}
     for ev in (-2, -1, 0):
@@ -789,17 +793,18 @@ def _eval_banks_movie(
         cc_dir = eval_movie_bzlook(movie_table, slices["colorchecker"], video_range="legal")
         exp_direct[f"{ev:+d}EV"] = score_rgb_pair(cc_ref, cc_dir)
 
-    cont_bank = banks["continuity_ramps"]
-    cont_direct = score_continuity(
-        eval_movie_bzlook(movie_table, cont_bank["neutral_512"], video_range="legal"),
-        {tag: eval_movie_bzlook(movie_table, ring, video_range="legal") for tag, ring in cont_bank["hue_rings"].items()},
-    )
+    if continuity is None:
+        cont_bank = banks["continuity_ramps"]
+        continuity = score_continuity(
+            eval_movie_bzlook(movie_table, cont_bank["neutral_512"], video_range="legal"),
+            {tag: eval_movie_bzlook(movie_table, ring, video_range="legal") for tag, ring in cont_bank["hue_rings"].items()},
+        )
 
     out: dict[str, Any] = {
         "provenance": PROVENANCE_LUT_GROUND_TRUTH,
         "movie_bzlook": {
             "exposure_sweep_0_to_neg2": exp_direct,
-            "continuity": cont_direct,
+            "continuity": continuity,
         },
     }
 
@@ -808,10 +813,10 @@ def _eval_banks_movie(
         skin_ev_pairs: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         for ev, slices in banks["exposure_sweep"].items():
             cc_ref = eval_official_lut_linear(official_cube, slices["colorchecker"], space_key=space_key)
-            cc_stk = eval_movie_slog3_ceiling(photo_table, provia_bridged, slices["colorchecker"], use_slog3_ext=False)
-            cc_ext = eval_movie_slog3_ceiling(photo_table, provia_bridged, slices["colorchecker"], use_slog3_ext=True)
+            cc_stk = eval_movie_slog3_ceiling(movie_table, provia_bridged, slices["colorchecker"], use_slog3_ext=False)
+            cc_ext = eval_movie_slog3_ceiling(movie_table, provia_bridged, slices["colorchecker"], use_slog3_ext=True)
             sk_ref = eval_official_lut_linear(official_cube, slices["skin"], space_key=space_key)
-            sk_stk = eval_movie_slog3_ceiling(photo_table, provia_bridged, slices["skin"], use_slog3_ext=False)
+            sk_stk = eval_movie_slog3_ceiling(movie_table, provia_bridged, slices["skin"], use_slog3_ext=False)
             skin_ev_pairs[ev] = (sk_ref, sk_stk)
             exp_slog3[f"{ev:+d}EV"] = {
                 "stock_803": score_rgb_pair(cc_ref, cc_stk),
@@ -820,12 +825,12 @@ def _eval_banks_movie(
 
         hs = banks["highlight_shoulder"]
         n_ref = eval_official_lut_linear(official_cube, hs["neutral_ramp"], space_key=space_key)
-        n_stk = eval_movie_slog3_ceiling(photo_table, provia_bridged, hs["neutral_ramp"], use_slog3_ext=False)
-        n_ext = eval_movie_slog3_ceiling(photo_table, provia_bridged, hs["neutral_ramp"], use_slog3_ext=True)
+        n_stk = eval_movie_slog3_ceiling(movie_table, provia_bridged, hs["neutral_ramp"], use_slog3_ext=False)
+        n_ext = eval_movie_slog3_ceiling(movie_table, provia_bridged, hs["neutral_ramp"], use_slog3_ext=True)
 
         s_ref = eval_official_lut_linear(official_cube, hs["saturated_highlights"], space_key=space_key)
-        s_stk = eval_movie_slog3_ceiling(photo_table, provia_bridged, hs["saturated_highlights"], use_slog3_ext=False)
-        s_ext = eval_movie_slog3_ceiling(photo_table, provia_bridged, hs["saturated_highlights"], use_slog3_ext=True)
+        s_stk = eval_movie_slog3_ceiling(movie_table, provia_bridged, hs["saturated_highlights"], use_slog3_ext=False)
+        s_ext = eval_movie_slog3_ceiling(movie_table, provia_bridged, hs["saturated_highlights"], use_slog3_ext=True)
 
         m_in = hs["neutral_in_slog3_headroom"]
         m_hi = hs["neutral_above_slog3_ceiling"]
@@ -837,9 +842,9 @@ def _eval_banks_movie(
         wb_slog3: dict[str, Any] = {}
         for label, slices in wb_bank["wb"].items():
             cc_ref = eval_official_lut_linear(official_cube, slices["colorchecker"], space_key=space_key)
-            cc_stk = eval_movie_slog3_ceiling(photo_table, provia_bridged, slices["colorchecker"], use_slog3_ext=False)
+            cc_stk = eval_movie_slog3_ceiling(movie_table, provia_bridged, slices["colorchecker"], use_slog3_ext=False)
             sk_ref = eval_official_lut_linear(official_cube, slices["skin"], space_key=space_key)
-            sk_stk = eval_movie_slog3_ceiling(photo_table, provia_bridged, slices["skin"], use_slog3_ext=False)
+            sk_stk = eval_movie_slog3_ceiling(movie_table, provia_bridged, slices["skin"], use_slog3_ext=False)
             skin_wb_pairs[label] = (sk_ref, sk_stk)
             wb_slog3[label] = score_rgb_pair(cc_ref, cc_stk)
 
@@ -871,20 +876,36 @@ def _check_preset_budget(slug: str, entry: dict[str, Any]) -> dict[str, Any]:
     photo = entry.get("photo") or {}
     if photo:
         p0 = (photo.get("exposure_sweep") or {}).get("+0EV", {}).get("colorchecker", {}).get("de00", {}).get("mean")
-        if p0 is not None and "photo_0ev_de00_max" in budget and p0 > budget["photo_0ev_de00_max"]:
-            violations.append(f"photo +0EV dE00 {p0:.3f} > {budget['photo_0ev_de00_max']}")
+        if "photo_0ev_de00_max" in budget:
+            if p0 is None:
+                violations.append("photo +0EV dE00 missing")
+            elif p0 > budget["photo_0ev_de00_max"]:
+                violations.append(f"photo +0EV dE00 {p0:.3f} > {budget['photo_0ev_de00_max']}")
         p2 = (photo.get("exposure_sweep") or {}).get("+2EV", {}).get("colorchecker", {}).get("de00", {}).get("mean")
-        if p2 is not None and "photo_2ev_de00_max" in budget and p2 > budget["photo_2ev_de00_max"]:
-            violations.append(f"photo +2EV dE00 {p2:.3f} > {budget['photo_2ev_de00_max']}")
+        if "photo_2ev_de00_max" in budget:
+            if p2 is None:
+                violations.append("photo +2EV dE00 missing")
+            elif p2 > budget["photo_2ev_de00_max"]:
+                violations.append(f"photo +2EV dE00 {p2:.3f} > {budget['photo_2ev_de00_max']}")
         skin_dh = (photo.get("skin_guardrail") or {}).get("max_abs_dh_deg")
-        if skin_dh is not None and "photo_skin_max_dh_max" in budget and skin_dh > budget["photo_skin_max_dh_max"]:
-            violations.append(f"photo skin max |dh| {skin_dh:.2f} > {budget['photo_skin_max_dh_max']}")
+        if "photo_skin_max_dh_max" in budget:
+            if skin_dh is None:
+                violations.append("photo skin max |dh| missing")
+            elif skin_dh > budget["photo_skin_max_dh_max"]:
+                violations.append(f"photo skin max |dh| {skin_dh:.2f} > {budget['photo_skin_max_dh_max']}")
+    elif any(k in budget for k in ("photo_0ev_de00_max", "photo_2ev_de00_max", "photo_skin_max_dh_max")):
+        violations.append("photo official LUT evaluation missing")
 
     movie_sl = (entry.get("movie") or {}).get("movie_slog3_ceiling") or {}
     if movie_sl:
         m0 = (movie_sl.get("exposure_sweep") or {}).get("+0EV", {}).get("stock_803", {}).get("de00", {}).get("mean")
-        if m0 is not None and "movie_0ev_de00_max" in budget and m0 > budget["movie_0ev_de00_max"]:
-            violations.append(f"movie +0EV dE00 {m0:.3f} > {budget['movie_0ev_de00_max']}")
+        if "movie_0ev_de00_max" in budget:
+            if m0 is None:
+                violations.append("movie +0EV dE00 missing")
+            elif m0 > budget["movie_0ev_de00_max"]:
+                violations.append(f"movie +0EV dE00 {m0:.3f} > {budget['movie_0ev_de00_max']}")
+    elif "movie_0ev_de00_max" in budget:
+        violations.append("movie S-Log3 official LUT evaluation missing")
 
     hw = entry.get("hardware_health") or {}
     for dom in ("photo", "movie"):
@@ -946,9 +967,13 @@ def evaluate_preset_dynamic(
     }
 
     if official_cube is not None and tables.photo is not None:
-        entry["photo"] = _eval_banks_photo(tables.photo, official_cube, banks, space_key)
-    if official_cube is not None and tables.movie is not None and tables.photo is not None:
-        entry["movie"] = _eval_banks_movie(tables.movie, tables.photo, official_cube, provia_bridged, banks, space_key)
+        entry["photo"] = _eval_banks_photo(
+            tables.photo, official_cube, banks, space_key, continuity=self_continuity.get("photo")
+        )
+    if official_cube is not None and tables.movie is not None:
+        entry["movie"] = _eval_banks_movie(
+            tables.movie, official_cube, provia_bridged, banks, space_key, continuity=self_continuity.get("movie")
+        )
 
     entry["budget"] = _check_preset_budget(slug, entry)
     return entry
@@ -961,10 +986,12 @@ def evaluate_all_presets(
     presets_dir: Path = PRESETS_DIR,
 ) -> dict[str, Any]:
     """Run Layer 1-2 dynamic evaluation across all 10 Fujifilm `.bzlook` presets."""
-    from mods.film_sims.verify_official_luts import _pick_reference_cube
+    from mods.film_sims import verify_official_luts as vol
 
     banks = build_probe_banks()
-    provia_task = _pick_reference_cube(cubes, "provia")
+    provia_task = vol._pick_reference_cube(cubes, "provia", require_bridged=False)
+    if provia_task is not None and provia_task.bridged is None:
+        vol.run_bridge(provia_task)
     provia_bridged = provia_task.bridged if provia_task is not None else None
 
     results: list[dict[str, Any]] = []
@@ -973,7 +1000,7 @@ def evaluate_all_presets(
         bz_path = presets_dir / f"{slug}.bzlook"
         if not bz_path.is_file():
             continue
-        off_task = _pick_reference_cube(cubes, token) if token else None
+        off_task = vol._pick_reference_cube(cubes, token, require_bridged=False) if token else None
         off_cube = off_task.cube if off_task is not None else None
         off_name = off_task.path.name if off_task is not None else None
         space_key = off_task.space.key if (off_task is not None and off_task.space is not None) else "flog2-rec2020"
@@ -1091,27 +1118,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"no .zip or .cube input under {drop}", file=sys.stderr)
         return 2
 
-    extracted_root = vol.confine_write(drop / vol.EXTRACTED_DIRNAME, "extraction root")
-    cubes = []
-    for src in sources:
-        if src.kind == "cube":
-            if src.members[0].selection.keep:
-                task = vol.load_and_classify(src.path)
-                task.source = {"kind": "cube", "grid": vol.grid_marker(src.members[0].name)}
-                cubes.append(task)
-        else:
-            target_dir = extracted_root / src.path.stem
-            with zipfile.ZipFile(src.path) as zf:
-                for cand in src.members:
-                    if not cand.selection.keep:
-                        continue
-                    written = vol.extract_member(zf, cand.name, target_dir)
-                    task = vol.load_and_classify(written)
-                    task.source = {"kind": "zip", "grid": vol.grid_marker(cand.name)}
-                    cubes.append(task)
-    provia = vol._pick_reference_cube(cubes, "provia")
-    if provia is not None and provia.cube is not None and provia.space is not None:
-        vol.run_bridge(provia)
+    cubes = vol.load_official_cubes(drop, bridge_tokens=("provia",))
 
     report = evaluate_all_presets(cubes, target=args.target)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")

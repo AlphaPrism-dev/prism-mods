@@ -12,7 +12,6 @@ import hashlib
 import json
 import subprocess
 import sys
-import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -302,25 +301,7 @@ def build_overview_grid(sheet_paths: Sequence[Path], out_path: Path, *, cols: in
 
 
 def _load_official_cubes(drop: Path) -> list[Any]:
-    extracted_root = vol.confine_write(drop / vol.EXTRACTED_DIRNAME, "extraction root")
-    cubes = []
-    for src in vol.scan_inputs(drop):
-        if src.kind == "cube":
-            if src.members[0].selection.keep:
-                task = vol.load_and_classify(src.path)
-                task.source = {"kind": "cube", "grid": vol.grid_marker(src.members[0].name)}
-                cubes.append(task)
-        else:
-            target_dir = extracted_root / src.path.stem
-            with zipfile.ZipFile(src.path) as zf:
-                for cand in src.members:
-                    if not cand.selection.keep:
-                        continue
-                    written = vol.extract_member(zf, cand.name, target_dir)
-                    task = vol.load_and_classify(written)
-                    task.source = {"kind": "zip", "grid": vol.grid_marker(cand.name)}
-                    cubes.append(task)
-    return cubes
+    return vol.load_official_cubes(drop)
 
 
 def evaluate_raw_scenes(
@@ -362,7 +343,7 @@ def evaluate_raw_scenes(
         token = tok_by_slug.get(slug)
         if not token:
             continue
-        off_task = vol._pick_reference_cube(cubes, token)
+        off_task = vol._pick_reference_cube(cubes, token, require_bridged=False)
         if off_task is None or off_task.cube is None or off_task.space is None:
             continue
         preset_path = de.PRESETS_DIR / f"{slug}.bzlook"

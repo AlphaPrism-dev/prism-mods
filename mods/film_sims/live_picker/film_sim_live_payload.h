@@ -75,6 +75,7 @@ struct live_payload {
         uint32_t osd_b_pa;
         uint32_t bank_idx;
     } targets[16];
+    uint32_t bss_rel_off;
 };
 
 #define LIVE_TARGETS_MAGIC 0x4C565431u /* "LVT1" */

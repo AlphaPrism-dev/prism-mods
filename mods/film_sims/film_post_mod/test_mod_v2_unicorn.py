@@ -325,7 +325,8 @@ class ModHarness:
         self.peak_mmap_bytes = 0
         self.logs: list[str] = []
         self.cur_log = bytearray()
-        self.maps_eof = False
+        self.maps_text = b""
+        self.maps_pos = 0
         self.frs_blob = None  # M4: valid 32-byte fuji_recipe_state.bin, or None
         self.frs_pos = 0
         self.fr_opens = 0  # M4: how often the consumer opened the state file (Manual must be 0)
@@ -406,7 +407,14 @@ class ModHarness:
             if b"fuji_recipe_state.bin" in path_raw:
                 self.fr_opens += 1
             if b"/proc/self/maps" in path_raw:
-                self.maps_eof = False
+                lines = []
+                for lo, hi, perm in sorted(self.uc.mem_regions()):
+                    r = "r" if (perm & 1) else "-"
+                    w = "w" if (perm & 2) else "-"
+                    x = "x" if (perm & 4) else "-"
+                    lines.append(f"{lo:08x}-{hi + 1:08x} {r}{w}{x}p 00000000 00:00 0 [unicorn]\n".encode("ascii"))
+                self.maps_text = b"".join(lines)
+                self.maps_pos = 0
                 uc.reg_write(UC_ARM_REG_R0, 4)
             elif b"fuji_recipe_state.bin" in path_raw and self.frs_blob is not None:
                 self.frs_pos = 0
@@ -424,11 +432,11 @@ class ModHarness:
                 if chunk:
                     uc.mem_write(buf, chunk)
                 uc.reg_write(UC_ARM_REG_R0, len(chunk))
-            elif fd == 4 and not self.maps_eof:
-                line = b"50000000-50040000 rw-p 00000000 00:00 0 [unicorn-test]\n"
-                chunk = line[:cnt]
-                uc.mem_write(buf, chunk)
-                self.maps_eof = True
+            elif fd == 4:
+                chunk = self.maps_text[self.maps_pos:self.maps_pos + cnt]
+                self.maps_pos += len(chunk)
+                if chunk:
+                    uc.mem_write(buf, chunk)
                 uc.reg_write(UC_ARM_REG_R0, len(chunk))
             else:
                 uc.reg_write(UC_ARM_REG_R0, 0)
@@ -453,6 +461,15 @@ class ModHarness:
             uc.reg_write(UC_ARM_REG_R0, 0)
         elif nr == 120:  # clone -> -ENOSYS in single-core Unicorn harness
             uc.reg_write(UC_ARM_REG_R0, (-38) & 0xFFFFFFFF)
+        elif nr == 125:  # mprotect
+            addr = uc.reg_read(UC_ARM_REG_R0)
+            length = uc.reg_read(UC_ARM_REG_R1)
+            prot = uc.reg_read(UC_ARM_REG_R2)
+            uc_perm = (1 if (prot & 1) else 0) | (2 if (prot & 2) else 0) | (4 if (prot & 4) else 0)
+            uc.mem_protect(addr, length, uc_perm)
+            uc.reg_write(UC_ARM_REG_R0, 0)
+        elif nr == 175:  # rt_sigprocmask
+            uc.reg_write(UC_ARM_REG_R0, 0)
         elif nr == 240:  # futex
             uc.reg_write(UC_ARM_REG_R0, 0)
         else:
@@ -780,6 +797,47 @@ def run_suite(build_dir: Path, target: str) -> None:
     h.uc.mem_write(still_addr + 0x08 + 0x90, struct.pack("<2I", 0x66660000, 65536))
     assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
     assert not h.active_mmaps
+
+    # Fail-closed check 4: read-only JPEG buffer is refused (robuf) without crashing
+    ro_base = 0x52000000
+    h.uc.mem_map(ro_base, 0x10000, 3)
+    h.uc.mem_write(ro_base, jpg_422)
+    h.uc.mem_protect(ro_base, 0x10000, 1)  # PROT_READ only
+    still_addr, _ = setup_still_info(h.uc, 0x50000000, jpg_422)
+    h.uc.mem_write(still_addr + 0x08 + 0x90, struct.pack("<2I", ro_base, len(jpg_422)))
+    assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
+    assert not h.active_mmaps
+    assert any("fp_skip robuf" in line for line in h.logs), h.logs
+    assert bytes(h.uc.mem_read(ro_base, len(jpg_422))) == jpg_422
+    h.uc.mem_unmap(ro_base, 0x10000)
+
+    # Fail-closed check 5: truncated JPEG mid-entropy must NOT overwrite original buffer
+    trunc_jpg = jpg_422[:-200]
+    still_addr, buf_addr = setup_still_info(h.uc, 0x50000000, trunc_jpg)
+    assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
+    assert not h.active_mmaps
+    _, trunc_sz = struct.unpack("<2I", h.uc.mem_read(still_addr + 0x08 + 0x90, 8))
+    assert trunc_sz == len(trunc_jpg)
+    assert bytes(h.uc.mem_read(buf_addr, trunc_sz)) == trunc_jpg
+
+    # Fail-closed check 6: malformed DHT (bits[1] = 3) fails cleanly without OOB write
+    bad_dht = bytearray(jpg_422)
+    dht_at = bad_dht.index(b"\xff\xc4")
+    bad_dht[dht_at + 5] = 3  # 3 codes of length 1 (impossible in binary Huffman)
+    still_addr, buf_addr = setup_still_info(h.uc, 0x50000000, bytes(bad_dht))
+    assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
+    assert not h.active_mmaps
+    assert bytes(h.uc.mem_read(buf_addr, len(bad_dht))) == bytes(bad_dht)
+
+    # 4:4:4 with width not a multiple of 16 (168x160) round-trips cleanly
+    im_444 = make_test_image(168, 160)
+    jpg_444 = encode_test_jpeg(im_444, subsampling=0, quality=95)
+    still_addr, buf_addr = setup_still_info(h.uc, 0x50000000, jpg_444)
+    assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
+    assert not h.active_mmaps
+    _, sz_444 = struct.unpack("<2I", h.uc.mem_read(still_addr + 0x08 + 0x90, 8))
+    dec_444 = Image.open(io.BytesIO(bytes(h.uc.mem_read(buf_addr, sz_444)))).convert("RGB")
+    assert dec_444.size == (168, 160)
 
     # Diag check 1: qual_idx == 3 (Diag: Probe Only) leaves JPEG untouched and emits fp_prb log with 0 mmaps
     h.set_cfg(0, 0, 0, 3)

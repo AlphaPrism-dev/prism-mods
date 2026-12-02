@@ -235,22 +235,33 @@ static inline int frs_load(const char *path, struct frs_state *out) {
     if (!path || !path[0] || !out) return -1;
     long fd = frs_sc3(5 /* open */, (long)path, 0 /* O_RDONLY */, 0);
     if (fd < 0) return -1;
-    uint8_t buf[FRS_SIZE];
-    long n = frs_sc3(3 /* read */, fd, (long)buf, (long)FRS_SIZE);
+    uint8_t buf[FRS_SIZE + 1u];
+    long n = frs_sc3(3 /* read */, fd, (long)buf, (long)(FRS_SIZE + 1u));
     frs_sc3(6 /* close */, fd, 0, 0);
     if (n != (long)FRS_SIZE) return -1;
     return frs_parse(buf, out);
 }
 
-/* Append `v` in decimal; returns the number of bytes written (1..10). */
+/* Append `v` in decimal without division instructions (__aeabi_uidivmod); returns 1..10 bytes. */
 static inline uint32_t frs_dec(char *dst, uint32_t v) {
-    char rev[10];
+    static const uint32_t p10[10] = {
+        1000000000u, 100000000u, 10000000u, 1000000u, 100000u,
+        10000u, 1000u, 100u, 10u, 1u
+    };
     uint32_t n = 0;
-    do {
-        rev[n++] = (char)('0' + (v % 10u));
-        v /= 10u;
-    } while (v != 0u);
-    for (uint32_t i = 0; i < n; i++) dst[i] = rev[n - 1u - i];
+    int started = 0;
+    for (int i = 0; i < 10; i++) {
+        uint32_t base = p10[i];
+        uint32_t d = 0;
+        while (v >= base) {
+            v -= base;
+            d++;
+        }
+        if (d != 0u || started || i == 9) {
+            dst[n++] = (char)('0' + d);
+            started = 1;
+        }
+    }
     return n;
 }
 
@@ -270,8 +281,9 @@ static inline int frs_publish(const char *path, uint32_t slot_idx, const uint8_t
     /* Per-process name: concurrent publishers (even ones racing on the same path) cannot write
      * into or rename each other's temporary file. See the residual single-producer invariant in
      * the ATOMICITY CONTRACT above: this fixes tmp-name collisions, not the seq race. */
-    long pid = frs_sc1(20 /* getpid */, 0);
-    uint32_t plen = frs_dec(tmp + len + 4u, pid > 0 ? (uint32_t)pid : 0u);
+    long tid = frs_sc1(224 /* gettid */, 0);
+    if (tid <= 0) tid = frs_sc1(20 /* getpid */, 0);
+    uint32_t plen = frs_dec(tmp + len + 4u, tid > 0 ? (uint32_t)tid : 0u);
     tmp[len + 4u + plen] = '\0';
 
     uint32_t seq = 1u;
