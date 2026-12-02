@@ -20,6 +20,12 @@
 #define COLOR_PA     0x0444fdc8u
 #define CC_TUNING_PA 0x0444ed96u
 #define REFADR0_PA   0x044b191bu
+#elif defined(TARGET_ZVE10)
+#define GAMMA_PA     0x03ea7a18u
+#define COLOR_PA     0x044b6f96u
+#define COLOR_WB_PA  0x044b6138u
+#define CC_TUNING_PA 0x044b5f5eu
+#define REFADR0_PA   0x0451c6d1u
 #else
 #define GAMMA_PA     0x03e5363cu
 #define COLOR_PA     0x0444b1d4u
@@ -199,6 +205,18 @@ void arri_life(int on) {
                 : swap(GAMMA_PA, 4, 96, GAMMA_ARRI, g_legacy, GAMMA_STOCK);
     char c = on ? swap(COLOR_PA, 2, 9, COLOR_STOCK, legacy, COLOR_ARRI)
                 : swap(COLOR_PA, 2, 9, COLOR_ARRI, legacy, COLOR_STOCK);
+#ifdef COLOR_HAS_WB
+    const int16_t *wb_legacy =
+#ifdef COLOR_HAS_LEGACY
+        COLOR_WB_LEGACY;
+#else
+        0;
+#endif
+    char c_wb = on ? swap(COLOR_WB_PA, 2, 27, COLOR_WB_STOCK, wb_legacy, COLOR_WB_ARRI)
+                   : swap(COLOR_WB_PA, 2, 27, COLOR_WB_ARRI, wb_legacy, COLOR_WB_STOCK);
+    if (c_wb != 'w' && c_wb != 'a' && c_wb != 'l') c = c_wb;
+    else if (c == 'a' && (c_wb == 'w' || c_wb == 'l')) c = c_wb;
+#endif
     char s = sync_sabin(on);
 #ifdef REFADR_EMBEDDED
     static const uint16_t cc_bypass = 0xffffu;

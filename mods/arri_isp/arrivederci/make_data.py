@@ -18,6 +18,12 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[3]
 V5_MOD_SHA256 = "46c41981e7b37231a6cadb0d033f514c5b05a17ecb38c85f68d909d64a0b64b7"
+ZVE10_B8_STOCK = (1355, -326, -5, -31, 1096, -41, 46, -218, 1196)
+ZVE10_WB_STOCK = (
+    1178, -51, -102, -205, 1346, -117, 122, -556, 1458,
+    1204, -102, -77, -210, 1490, -256, 75, -374, 1323,
+    1229, -102, -102, -256, 1328, -48, 7, -211, 1227,
+)
 
 
 def fmt(values, as_hex):
@@ -29,8 +35,12 @@ def _c_bytes(name: str, data: bytes) -> str:
     return f"static const uint8_t {name}[{len(data)}] = {{{hex_bytes}}};\n"
 
 
-if len(sys.argv) > 2 and sys.argv[2] == "--from-v5-mod":
-    mod_path = Path(sys.argv[3]) if len(sys.argv) > 3 else (root / "mods/arri_isp/arrivederci/Arrivederci.mod")
+if "--from-v5-mod" in sys.argv:
+    is_zve10 = "--zve10" in sys.argv
+    pos_args = [a for a in sys.argv[1:] if a not in ("--from-v5-mod", "--zve10")]
+    mod_path = Path(pos_args[1]) if len(pos_args) > 1 else (
+        root / "mods/arri_isp/arrivederci/Arrivederci.mod"
+    )
     blob = mod_path.read_bytes()
     actual = hashlib.sha256(blob).hexdigest()
     if actual != V5_MOD_SHA256:
@@ -40,7 +50,7 @@ if len(sys.argv) > 2 and sys.argv[2] == "--from-v5-mod":
     gamma_stock = struct.unpack_from("<96I", code, 0x0790)
     gamma_arri = struct.unpack_from("<96I", code, 0x0910)
     gamma_legacy = struct.unpack_from("<96I", code, 0x0A90)
-    color_stock = struct.unpack_from("<9h", code, 0x0C10)
+    color_stock = ZVE10_B8_STOCK if is_zve10 else struct.unpack_from("<9h", code, 0x0C10)
     color_arri = struct.unpack_from("<9h", code, 0x0C22)
     color_legacy = struct.unpack_from("<9h", code, 0x0C34)
     refadr_bytes = code[0x0C46 : 0x0C46 + 1215]
@@ -57,19 +67,29 @@ if len(sys.argv) > 2 and sys.argv[2] == "--from-v5-mod":
         + _c_bytes("SABIN_Y_TAP_2", sabin_y_tap_2)
     )
     refadr_hdr = "#define REFADR_EMBEDDED 1\n" + _c_bytes("REFADR_ARRI", refadr_bytes)
+    wb_hdr = ""
+    if is_zve10:
+        wb_arri = color_arri * 3
+        wb_legacy = color_legacy * 3
+        wb_hdr = (
+            "#define COLOR_HAS_WB 1\n"
+            f"static const int16_t COLOR_WB_STOCK[27] = {{{fmt(ZVE10_WB_STOCK, False)}}};\n"
+            f"static const int16_t COLOR_WB_ARRI[27] = {{{fmt(wb_arri, False)}}};\n"
+            f"static const int16_t COLOR_WB_LEGACY[27] = {{{fmt(wb_legacy, False)}}};\n"
+        )
     legacy = (
         "#define GAMMA_HAS_LEGACY 1\n"
         f"static const uint32_t GAMMA_LEGACY[96] = {{{fmt(gamma_legacy, True)}}};\n"
         "#define COLOR_HAS_LEGACY 1\n"
         f"static const int16_t COLOR_LEGACY[9] = {{{fmt(color_legacy, False)}}};\n"
     )
-    Path(sys.argv[1]).write_text(
+    Path(pos_args[0]).write_text(
         "#include <stdint.h>\n"
         f"static const uint32_t GAMMA_STOCK[96] = {{{fmt(gamma_stock, True)}}};\n"
         f"static const uint32_t GAMMA_ARRI[96] = {{{fmt(gamma_arri, True)}}};\n"
         f"static const int16_t COLOR_STOCK[9] = {{{fmt(color_stock, False)}}};\n"
         f"static const int16_t COLOR_ARRI[9] = {{{fmt(color_arri, False)}}};\n"
-        + legacy + sabin_hdr + refadr_hdr
+        + wb_hdr + legacy + sabin_hdr + refadr_hdr
     )
     raise SystemExit(0)
 
