@@ -80,3 +80,20 @@ python mods/arri_isp/arrivederci/test_mod_unicorn.py artifacts/tests/arrivederci
 Not included yet: the 5×9×9 YCbCr 3D LUT layer (no Movie target located). Encoder range and
 scale are unmeasured. A fully restart-reversible color layer would need a non-backed matrix
 source at recompute time; see E0505, "GOT-redirect feasibility".
+
+### Firmware data provenance (8.2.6.0 capture, checked against 8.2.5.7)
+
+`make_data.py` reads the 8.2.6.0 gamma blocks (`record31-stock.bin` and
+`record31-arri-classic-rec709.bin`, SHA-256 pinned at the top of the script) and the 8.2.6.0
+B8 matrix. A `-DTARGET_A6400_8257` build moves the physical addresses
+(`GAMMA_PA 0x03e3c9d8`, `CC_TUNING_PA 0x0442d8b8`, `REFADR0_PA 0x04490025`, no B8) and runs
+`make_data.py --target a6400_8257`, which aborts unless the 96 record-31 stock EC words at PA
+`0x03E3C9D8` of the packaged 8.2.5.7 `av-cam.bin` (SHA-256 `90d515cf…125e`) equal `GAMMA_STOCK`
+and `COLOR_STOCK` equals the recorded 8.2.5.7 stock B8 (E0802).
+
+Correction (E9277): earlier text said the 8.2.5.7 stock words differ, so `swap()` would report
+`x`. Measured: the record-31 stock EC on 8.2.5.7 is byte-identical to the 8.2.6.0 table (0 of 96
+words differ), so the content compare would accept it. The unproven part is an on-guest swap on
+8.2.5.7, and `COLOR_PA` stays unset (no B8 write) until one is recorded. `GAMMA_ARRI` and
+`COLOR_ARRI` are the look itself, not build data. Use the default build on the captured image;
+treat the 8.2.5.7 build as address-moved but unrun.

@@ -2,8 +2,8 @@
 
 | | |
 | :--- | :--- |
-| **Status** | **Proof of concept.** Test builds of this code ran on one ILCE-6400 (`8.2.5.7`) in supervised sessions: AP up on 36/80, `ap_health` 15; a camera suspend with the driver loaded rebooted the camera, which the suspend handling below addresses; build `b211c054`, with the same suspend handling, synced about 400 photos and resumed by itself after a real power-save sleep (owner's observation; its `/log` lines were not collected). This tree adds camera profiles: one package for the ILCE-6400 `8.2.5.7` and `8.2.6.0`, the ILCE-6400A 1.01, the ILCE-6100 and the ILCE-7RM3A (`8.2.6.0`); the ILCE-7C and ZV-E10 are refused. This revision's package (`3d9e46b3`) ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (owner's observation: Wi-Fi up after ON; a RAW+JPG burst taken during a sync arrived in full; the sync resumed by itself after a power-save sleep; no restart; no `/status` or log lines were collected). Not seen on hardware: OFF and the restore of the 12 bytes, OFF then ON, ON or OFF during a burst. No ILCE-6400 `8.2.6.0`, ILCE-6400A, ILCE-6100 or ILCE-7RM3A has run it (what backs each body: [Camera profiles](#camera-profiles)). It is verified offline (384 host checks (376 portable, 8 with real processes), 600 Unicorn checks with the files of the five profiles, 168 end-to-end TCP checks, 150 adapter-shim checks, 48 profile-tool tests), and this package ran in the ILCE-6400 `8.2.5.7` and ILCE-6400A 1.01 emulators (see [Camera profiles](#camera-profiles)); [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md) for the first version, [E2760](../../docs/evidence/2760-wifisync-power-save-suspend-dead-wifi-chip-and-pre-suspend-teardown.md) for the suspend crash |
-| **Tested on** | One ILCE-6400 `8.2.5.7`: this revision's package and earlier test builds (see Status); no other body or build |
+| **Status** | **Proof of concept.** Test builds of this code ran on one ILCE-6400 (`8.2.5.7`) in supervised sessions: AP up on 36/80, `ap_health` 15; a camera suspend with the driver loaded rebooted the camera, which the suspend handling below addresses; build `b211c054`, with the same suspend handling, synced about 400 photos and resumed by itself after a real power-save sleep (owner's observation; its `/log` lines were not collected). This tree adds camera profiles: one package for the ILCE-6400 `8.2.5.7` and `8.2.6.0`, the ILCE-6400A 1.01, the ILCE-6100, the ILCE-6600 1.10 and the ILCE-7RM3A (`8.2.6.0`), and the ILCE-7M3 4.04 (`8.2.7.6`), and, on offline proof only, the ILCE-7C 2.00 and ZV-E10 2.02 (a newer Fsys library; on the ZV-E10 ON is refused until its Wi-Fi power pin is known). The package `3d9e46b3` (commit `0c0248f5`: the five profiles before the ILCE-6600's, with the WL_REG_ON pin fixed at group 9, bit 18) ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (owner's observation: Wi-Fi up after ON; a RAW+JPG burst taken during a sync arrived in full; the sync resumed by itself after a power-save sleep; no restart; no `/status` or log lines were collected). This revision's package (`e88c78fd`) adds the ILCE-6600, ILCE-7M3, ILCE-7C and ZV-E10 profiles and their trampolines, and takes the WL_REG_ON pin from the profile (on the seven bodies before the ILCE-7C, the same ioctl bytes as `3d9e46b3`); it has not run on a camera or in an emulator. Not seen on hardware: OFF and the restore of the 12 bytes, OFF then ON, ON or OFF during a burst. No ILCE-6400 `8.2.6.0`, ILCE-6400A, ILCE-6100, ILCE-6600, ILCE-7RM3A, ILCE-7M3, ILCE-7C or ZV-E10 has run it (what backs each body: [Camera profiles](#camera-profiles)). It is verified offline (384 host checks (376 portable, 8 with real processes), 772 Unicorn checks with the files of the nine profiles, 355 Fsys contract checks on both library families, 168 end-to-end TCP checks, 161 adapter-shim checks, 62 profile-tool tests), and the package `3d9e46b3` ran in the ILCE-6400 `8.2.5.7` and ILCE-6400A 1.01 emulators (see [Camera profiles](#camera-profiles)); [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md) for the first version, [E2760](../../docs/evidence/2760-wifisync-power-save-suspend-dead-wifi-chip-and-pre-suspend-teardown.md) for the suspend crash |
+| **Tested on** | One ILCE-6400 `8.2.5.7`: the package `3d9e46b3` and earlier test builds (see Status); no other body or build |
 | **Known issues** | None reported. The physical 5 GHz gate stays open: the AP came up on that camera, but no throughput was measured and no clean OFF was seen |
 | **Not tested yet** | On a camera: OFF and the restore of the capture hook's 12 bytes, OFF then ON, ON or OFF during a burst, transfer speed, battery drain; any body or build but the ILCE-6400 `8.2.5.7` |
 | **How to revert** | Turn it OFF in `MENU → Mods`, or power off (RAM-only) |
@@ -11,7 +11,8 @@
 
 A RAM-only `SMOD v2` mod for the Sony **ILCE-6400** (`CXD90045`, firmware 2.00,
 builds `8.2.5.7` and `8.2.6.0`), **ILCE-6400A** (firmware 1.01, build `8.2.7.6`),
-**ILCE-6100** and **ILCE-7RM3A** (build `8.2.6.0`; one package for all of them, see
+**ILCE-6100**, **ILCE-6600** (firmware 1.10) and **ILCE-7RM3A** (build `8.2.6.0`), **ILCE-7M3** (firmware 4.04, build
+`8.2.7.6`), and, on offline proof only, **ILCE-7C** (firmware 2.00) and **ZV-E10** (firmware 2.02) (one package for all of them, see
 [Camera profiles](#camera-profiles) for what backs each body) that turns the camera into a 5 GHz Wi-Fi access point and serves newly captured
 photos over an HTTP/1.1 subset on TCP `:8765`, so a phone can fetch them in the
 background without leaving the shooting mode.
@@ -26,7 +27,7 @@ separate workstream.
 | Item | State |
 | --- | --- |
 | Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (384 checks: 376 portable, 8 with real processes), Cortex-A5 Unicorn-tested |
-| `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, no hook record, 5 camera profiles) | builds reproducibly; packaging and every profile checked offline against its own files; ran on one ILCE-6400 `8.2.5.7` (owner's observation, see Status) |
+| `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, no hook record, 9 camera profiles) | builds reproducibly; packaging and every profile checked offline against its own files; ran on one ILCE-6400 `8.2.5.7` (owner's observation, see Status) |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; the AP came up on one ILCE-6400 `8.2.5.7` (test builds: 36/80, `ap_health` 15; this package: up after ON, band and channel not collected) |
 | Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (168 checks, including OFF/ON, `/preview`, progress fields, cfg parsing, a 3,000-photo folder) |
@@ -64,14 +65,14 @@ One package for every camera profile in `camera_profiles/` (see
 `ilce_6400a` (and `MOD_TARGET`) are still accepted and build the same file, so
 older commands keep working.
 
-The output is `artifacts/tests/wifisync-build/WiFiSync.mod` (72,452 bytes at
-this revision, SHA-256 `3d9e46b30c22ce664116b8aed41f9d51c38523173784fd2b1e06237a6175075d`,
-reproduced by two builds in the Docker image of the checks) plus
+The output is `artifacts/tests/wifisync-build/WiFiSync.mod` (74,352 bytes at
+this revision, SHA-256 `e88c78fd9883aa9ed75e06f05ad510b25c2d081fc87d11ca030088f73609ddfe`,
+reproduced by three builds in the Docker image of the checks) plus
 `pack.json`, the disassembly and the symbol map. The build enforces: no
 absolute/GOT relocations, no libc/`__aeabi_*` helpers, no TBB/TBH jump table,
 no hook record and exactly two RLC1 words per profile (each trampoline's literal
 address and resume address, in `libmpr.so`), the profile table up to date with the JSON files, and
-an exact `--bss` derived from `sizeof(struct ws_mod_state)` (312,856 bytes,
+an exact `--bss` derived from `sizeof(struct ws_mod_state)` (312,912 bytes,
 315,392 page-aligned). Mod Loader v2 bounds an SMOD v2 file by code + bss <= 1 MiB
 (`tools/native_camera/mlv2/core.c`); the Unicorn packaging check keeps the
 file under 128 KiB and file + bss within that 1 MiB, as a tripwire for code
@@ -95,7 +96,11 @@ says how), and compiled into one table (`wifisync_camera_profiles.h`):
 | `ilce6400-fw200-8257` | ILCE-6400 2.00, `8.2.5.7` (Sony's public updater) | `ilce_6400_8257` | yes | the updater's files |
 | `ilce6400-fw200-8260` | ILCE-6400 2.00, `8.2.6.0` | `ilce_6400` | yes (the `8.2.5.7` ranges and GOT words, its own `im.elf`) | a read-only camera dump; every library value equals the one the former `ilce_6400` target pinned |
 | `ilce6400a-fw101-8276` | ILCE-6400A 1.01, `8.2.7.6` | `ilce_6400a` | yes | one owner's read-only dump |
+| `ilce6600-fw110-8260` | ILCE-6600 1.10, `8.2.6.0` | `ilce_6600` | yes (the `8.2.6.0` `im.elf`, same SHA-256) | Sony's public updater (`Update_ILCE6600V110.exe`); `libInfraFsys.so` is the `8.2.6.0` file, `libmpr.so` its own ([porting guide](../../docs/WIFISYNC_PORTING.md#ilce-6600-110-from-sonys-updater)) |
+| `ilce7c-fw200-8260` | ILCE-7C 2.00, `8.2.6.0` | `ilce_7c` | yes (its own `im.elf`, `hook_profile 4238570196`) | one owner's read-only dump, whose `/usr`, root and `/system` images are those of Sony's 2.00 updater; Fsys family B, offline proof only; WL_REG_ON group 7, bit 5 (the updater's factory presets) and radio file `2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt` ([porting guide](../../docs/WIFISYNC_PORTING.md#fsys-family-b-offline-proof-only)) |
+| `ilce7m3-fw404-8276` | ILCE-7M3 4.04, `8.2.7.6` (Sony's public updater) | `ilce_7m3` | yes (the ILCE-6400A 1.01 `im.elf`, same SHA-256) | the updater's files, whose `/usr` and root images [E0811](../../docs/evidence/0811-ilce-7m3-jiritsu-ram-route-and-read-only-partition-capture-on-the-camera.md) found byte-identical on a 4.04 camera; `libmpr.so` and `libInfraFsys.so` its own, the six Fsys entries at the ILCE-6400A offsets ([porting guide](../../docs/WIFISYNC_PORTING.md#ilce-7m3-404-from-sonys-updater)) |
 | `ilce7rm3a-fwunk-8260` | ILCE-7RM3A, menu version unknown, `8.2.6.0` | `ilce_7rm3a` | yes (the `8.2.6.0` `im.elf`, same SHA-256) | one owner's read-only dump; `libInfraFsys.so` is the `8.2.6.0` file, `libmpr.so` its own ([porting guide](../../docs/WIFISYNC_PORTING.md#more-bodies-from-camera-dumps)) |
+| `zve10-fw202-8276` | ZV-E10 2.02, `8.2.7.6` | `zv_e10` | yes (its own `im.elf`, `hook_profile 1070832054`) | one owner's read-only dump, settings removed; Fsys family B, offline proof only; WL_REG_ON not known, so ON is refused; radio file `2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt` ([porting guide](../../docs/WIFISYNC_PORTING.md#fsys-family-b-offline-proof-only)) |
 
 What backs each body, and whether Mod Loader v2 can load WiFiSync there:
 
@@ -105,8 +110,11 @@ What backs each body, and whether Mod Loader v2 can load WiFiSync there:
 | ILCE-6400 `8.2.6.0` (`ilce6400-fw200-8260`) | **offline only** (tool, Unicorn on a dump's files); its library values are the ones the former single-build package pinned | `ilce_6400` target |
 | ILCE-6400A 1.01 (`ilce6400a-fw101-8276`) | **emulator** (QEMU `sony-a6400a`); offline checks | `ilce_6400a` target; never run on a physical ILCE-6400A, which needs a debugger session or a service-shell bootstrap that is not qualified yet ([E0679](../../docs/evidence/0679-ilce-6400a-mod-loader-v2-and-mods-port.md)) |
 | ILCE-6100 (`ilce6100-fwunk-8260`) | **offline only**: never emulated (the `sony-a6100` QEMU machine has never booted ILCE-6100 firmware) | `a6100` target; its SD start ran on a physical ILCE-6100 1.00 ([E9104](../../docs/evidence/9104-a6100-photonbin-6mp-port.md)); whether that build fits this dump's firmware (menu version unknown) was not checked |
+| ILCE-6600 1.10 (`ilce6600-fw110-8260`) | **offline only** (tool, Unicorn on the updater's files): never emulated (the `sony-a6600` QEMU machine has never booted ILCE-6600 firmware) | **none**: no ILCE-6600 target, so WiFiSync cannot be loaded on this body today |
 | ILCE-7RM3A (`ilce7rm3a-fwunk-8260`) | **offline only**; there is no emulator machine | **none**: no ILCE-7RM3A target, so WiFiSync cannot be loaded on this body today |
-| ILCE-7C, ZV-E10 | no profile: ON is refused (`camera_profile_none`) | |
+| ILCE-7M3 4.04 (`ilce7m3-fw404-8276`) | **offline only** (tool, Unicorn on the updater's files); not run in the `sony-a7m3` QEMU machine | `ilce_7m3` target, run in QEMU only ([E0807](../../docs/evidence/0807-ilce-7m3-mod-loader-v2-port-loads-smod-from-sd-in-qemu.md), [E0808](../../docs/evidence/0808-ilce-7m3-volatile-ram-launcher-libjiritsu-404-and-hooked-smod-in-qemu.md)); on a physical 4.04 camera only a RAM-only worker and read-only partition reads have run, nothing of Mod Loader v2 ([E0811](../../docs/evidence/0811-ilce-7m3-jiritsu-ram-route-and-read-only-partition-capture-on-the-camera.md)), so no route that loads WiFiSync on this body has been tested on a camera |
+| ILCE-7C 2.00 (`ilce7c-fw200-8260`) | **offline only** (tool, Unicorn and the Fsys contract test on the dump's files); never emulated with this package. Its WL_REG_ON 7/5 comes from Sony's factory presets and code, not a real 7C: read units `0x00F905ED`/`0x00F905EE` on that camera, read-only, before its first ON ([porting guide](../../docs/WIFISYNC_PORTING.md#fsys-family-b-offline-proof-only)) | `a7c` target, another contributor's work, shown only in the `sony-a7c` QEMU machine ([E9203](../../docs/evidence/9203-ilce-7c-qemu-and-mlv2-port.md)); not checked here, so no route that loads WiFiSync on a 7C has been tested on a camera |
+| ZV-E10 2.02 (`zve10-fw202-8276`) | **offline only** (tool, Unicorn and the Fsys contract test on the dump's files) | **none** in this repository; and ON is refused there until its WL_REG_ON pin is known (`on_refused_wl_reg_on`) |
 
 So on an ILCE-6100 the package can start, and its first ON drives WL_REG_ON (group 9, bit
 18, the values read in the dump's settings), loads `bcmdhd` and writes the capture jump
@@ -119,19 +127,30 @@ request #1020, where both describe the same thing):
 
 * `identity`: `body`, `firmware`, `build`, the `target` name, and `system_version`, the
   first line of the root file system's `/version.txt` (its digits before `_` name the body:
-  `38111` ILCE-6400, `38115` ILCE-6100, `38117` ILCE-6400A, `37161` ILCE-7RM3A); `/status` reports the first four
+  `38111` ILCE-6400, `38114` ILCE-6600, `38115` ILCE-6100, `38117` ILCE-6400A, `37161` ILCE-7RM3A, `37114` ILCE-7M3, `39119` ILCE-7C, `30110` ZV-E10); `/status` reports the first four
   (`model` is the body);
 * `camera_id`, what `/status` reports as such, and which the phone maps to a body: on the
   ILCE-6400 `0xA64` and the low 24 bits of `libInfraFsys.so`'s 4 KiB FNV-1a, as the
   single-build packages had it (`a6e41f02` for `8.2.5.7`, `a6c5b626` for `8.2.6.0`); on any
   other body the FNV-1a of its body code is mixed in, since bodies share that library (the
-  ILCE-6100 and ILCE-7RM3A have the ILCE-6400 `8.2.6.0` one). The ILCE-6400A's is therefore
+  ILCE-6100, ILCE-6600 and ILCE-7RM3A have the ILCE-6400 `8.2.6.0` one). The ILCE-6400A's is therefore
   `a67af9ef`, no longer the `a6fb59f6` of earlier test builds of this change (the phone app
-  still names that id, #1024); the ILCE-6100's is `a6442ad5`, the ILCE-7RM3A's `a6e7a869`.
+  still names that id, #1024); the ILCE-6100's is `a6442ad5`, the ILCE-6600's `a6442d46`, the ILCE-7RM3A's `a6e7a869`, the ILCE-7M3's `a6e50571`, the ILCE-7C's `a6c9765c`, the ZV-E10's `a6ead6ce`.
   The generator refuses two profiles with one `camera_id`;
 * `radio`: `nvram`, the body's radio file under `/usr/share/network/nvram` that `ap.sh`
-  loads unless `wifisync.cfg` names one (`high/bcm4339_H_14.txt` in the five profiles here;
-  that file when a profile leaves it out);
+  loads unless `wifisync.cfg` names one (`high/bcm4339_H_14.txt` in seven of the nine
+  profiles here; `2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt` on the ILCE-7C and ZV-E10, which
+  have no `high/` folder; `high/bcm4339_H_14.txt` when a profile leaves it out);
+* `wl_reg_on`: `group` and `bit`, the Wi-Fi chip's power pin (WL_REG_ON) that the mod drives
+  through `/dev/gpio`, the two values Sony reads from Backup `0x00F905ED` and `0x00F905EE`.
+  Required: every profile states its own (9 and 18 in seven profiles, 7 and 5 on the
+  ILCE-7C), and the generator refuses a profile without it. `null` when the body's values
+  are not known: the mod then refuses ON on that body (`on_refused_wl_reg_on`) before any
+  GPIO, module load or hook write. By then it has written only in `/tmp_bt` (RAM): its
+  folder `/tmp_bt/wifisync` and its log lines. As for every refused ON, the menu still
+  shows ON and there is no `/status`: the refusal is visible only in
+  `/tmp_bt/mods/wifisync.log`. At ON the log gives the pin as
+  `wl_reg_on` (group times 256 plus bit: `2322` for 9 and 18);
 * `files`: size, SHA-256 and FNV-1a of the first 4096 bytes of `libmpr.so` and
   `libInfraFsys.so`;
 * `sites`: `WiFiSync.CON_PUT`, `MprMonCtrl::ConPutWriteStill` (`value`, the offset; `patch`,
@@ -185,7 +204,7 @@ barrier and a cache flush on every CPU: the first word becomes `bx lr; nop`,
 then a 30 ms pause; the words at `+4` and `+8` take their new value; the first
 word takes its new value. A thread entering at any moment runs the old code,
 the new code, or the stub, which returns to the caller: harmless, read in the
-five `libmpr.so` builds (the function only prints to Sony's monitor console;
+six `libmpr.so` builds (the function only prints to Sony's monitor console;
 its one caller ignores `r0` and keeps only callee-saved registers; no other
 module imports it); a capture in that moment is not noted by the hook, the
 card scan still finds it. The Unicorn suite runs each of those states on each
@@ -201,7 +220,7 @@ found by name), so the same file loads on the ILCE-6400 and the ILCE-6400A
 builds of Mod Loader v2.
 
 The replayed `ldr r1, [pc, #0x100]` reads its word (at `+0x10C`) from the
-running `libmpr.so`, through that word's address. In the five `libmpr.so`
+running `libmpr.so`, through that word's address. In the nine `libmpr.so`
 files the word carries `R_ARM_RELATIVE`: the dynamic linker added the library
 base to it, and it points at a log string that the callee reads when the
 `MprMonCtrl` byte at `[this+8]` is non-zero. The single-build packages and an
@@ -211,7 +230,7 @@ it, which fits that byte being 0 there. The Unicorn suite now runs the start of
 each firmware's `ConPutWriteStill` as it is and through the jump and
 trampoline, and compares every register and the stack at `+0x0E`.
 
-This revision's package (`3d9e46b3`) ran in both emulators on 2026-11-30, each with its
+The package `3d9e46b3` (the five profiles before the ILCE-6600's) ran in both emulators on 2026-11-30, each with its
 body's Mod Loader v2 build and the BCM4339 model: the ILCE-6400 `8.2.5.7` one (QEMU
 `sony-a6400`, public-updater inputs, a card of 1,508 `.JPG` and 1,488 `.ARW` files) and the
 ILCE-6400A 1.01 one (`sony-a6400a`, one owner's dump). On each, ON from the menu logged
@@ -230,7 +249,7 @@ either. Not seen there: a call through a trampoline (no still capture was delive
 HTTP after OFF then ON: once the driver was loaded again the emulated BCM4339 sent no frame
 (`wlan0`'s transmit count stayed put while frames came in, port 8765 listening), as after the
 low-power standby; the host matrix and the adapter shim cover OFF then ON, the emulator
-case was not investigated. On a camera: this package ran on one ILCE-6400 `8.2.5.7`, without
+case was not investigated. On a camera: that package ran on one ILCE-6400 `8.2.5.7`, without
 logs (see Status).
 
 The `8.2.5.7` and `8.2.6.0` profiles keep the addresses, checks and
@@ -244,10 +263,12 @@ One file for every body the package covers:
 
 | Bodies | File | Size (B) | SHA-256 |
 | :--- | :--- | ---: | :--- |
-| ILCE-6400 2.00 (`8.2.5.7`, `8.2.6.0`), ILCE-6400A 1.01, ILCE-6100, ILCE-7RM3A | [`mods/wifisync/WiFiSync.mod`](WiFiSync.mod) | `72,452` | `3d9e46b30c22ce664116b8aed41f9d51c38523173784fd2b1e06237a6175075d` |
+| ILCE-6400 2.00 (`8.2.5.7`, `8.2.6.0`), ILCE-6400A 1.01, ILCE-6100, ILCE-6600 1.10, ILCE-7RM3A, ILCE-7M3 4.04; ILCE-7C 2.00 and ZV-E10 2.02 on offline proof only | [`mods/wifisync/WiFiSync.mod`](WiFiSync.mod) | `74,352` | `e88c78fd9883aa9ed75e06f05ad510b25c2d081fc87d11ca030088f73609ddfe` |
 
-This is the file that ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (see Status); what backs
-each other body is in [Camera profiles](#camera-profiles). On any other body ON is refused
+This file is the one that ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (`3d9e46b3`, see
+Status) plus the ILCE-6600, ILCE-7M3, ILCE-7C and ZV-E10 profiles and the WL_REG_ON pin per
+profile; it has not run on a camera itself. What backs each other
+body is in [Camera profiles](#camera-profiles). On any other body ON is refused
 and nothing is written.
 
 Where to get it:
@@ -262,8 +283,11 @@ Where to get it:
   from the computer for now: no Mod Loader v2 build is published for it.
 * **By hand**: the steps below, with this file. This is the only way on an ILCE-6100 (Mod
   Loader v2's `a6100` target; neither the Mod Manager nor the phone has that body yet; make
-  the first ON a supervised session). The ILCE-7RM3A has no Mod Loader v2 target, so the
-  package cannot be loaded there today.
+  the first ON a supervised session). The ILCE-6600 and ILCE-7RM3A have no Mod Loader v2
+  target, so the package cannot be loaded there today. The ILCE-7M3's `ilce_7m3` target has run
+  only in QEMU, so on that body too the package is for offline checks until the loader runs on a
+  camera; so has the ILCE-7C's `a7c` target. The ZV-E10 has no target, and ON is refused there
+  until its WL_REG_ON pin is known.
 
 The Mod Manager and the phone copy only `WiFiSync.mod` into camera memory. `wifisync.cfg`
 goes on the card by hand (step 1). Without it the access point uses a published password
@@ -878,20 +902,26 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/
 # test_wifisync_host.py on Linux and by `python -m unittest discover -s tests`
 python3 -m unittest tests.test_wifisync_adapter_shim
 
-# Cortex-A5 Thumb + packaging + every camera profile against its firmware files (600 checks with
-# the 8.2.5.7 updater tree and the /usr trees of the 8.2.6.0, ILCE-6400A 1.01, ILCE-6100 and
-# ILCE-7RM3A dumps, each with its root version.txt beside it; a profile
+# Cortex-A5 Thumb + packaging + every camera profile against its firmware files (772 checks with
+# the 8.2.5.7, ILCE-6600 1.10 and ILCE-7C 2.00 updater trees, the /usr trees of the 8.2.6.0, ILCE-6400A 1.01,
+# ILCE-6100, ILCE-7RM3A and ZV-E10 2.02 dumps and the /usr tree of the ILCE-7M3 4.04 updater, each with its
+# root version.txt beside it; a profile
 # whose files are not given is a skip, which fails the run unless --allow-skip)
 # -> artifacts/tests/wifisync-unicorn/receipt.json
 # (--im-elf PATH also checks which suspend-hook section another im.elf would get)
 .\venv\Scripts\python.exe mods\wifisync\test_wifisync_unicorn.py artifacts\tests\wifisync-build --no-build \
     --firmware-dir PATH\fw-ilce6400-2.00-8.2.5.7 --firmware-dir PATH\fw-8260\usr --firmware-dir PATH\fw-ilce6400a-1.01\usr ^
-    --firmware-dir PATH\fw-ilce6100\usr --firmware-dir PATH\fw-ilce7rm3a\usr
+    --firmware-dir PATH\fw-ilce6100\usr --firmware-dir PATH\fw-ilce7rm3a\usr --firmware-dir PATH\fw-ilce6600-1.10\usr ^
+    --firmware-dir PATH\fw-ilce7m3-4.04\usr --firmware-dir PATH\fw-ilce7c-2.00 --firmware-dir PATH\fw-zve10-2.02\usr
+
+# the Fsys calling contract, family A against family B: Sony's own Fsys code in Unicorn on card
+# images built by the test (355 checks with the nine bodies' files; it needs one library of each family)
+python mods/wifisync/test_fsys_family_unicorn.py --firmware-dir PATH/fw-ilce6400-2.00-8.2.5.7 ... --firmware-dir PATH/fw-zve10-2.02/usr
 
 # profile tool (analyze, check, verify, libs), header generator and its refusals, the values the
 # former targets pinned, --from-dump; on synthetic ELF images, and on firmware folders listed in
-# WIFISYNC_FIRMWARE_DIRS (48 tests with the five folders, one skipped without an extra im.elf; WIFISYNC_EXTRA_IM_ELF=PATH adds one im.elf)
-WIFISYNC_FIRMWARE_DIRS=PATH/fw-ilce6400-2.00-8.2.5.7:PATH/fw-8260/usr:PATH/fw-ilce6400a-1.01/usr:PATH/fw-ilce6100/usr:PATH/fw-ilce7rm3a/usr \
+# WIFISYNC_FIRMWARE_DIRS (62 tests with the nine folders, one skipped without an extra im.elf; WIFISYNC_EXTRA_IM_ELF=PATH adds one im.elf)
+WIFISYNC_FIRMWARE_DIRS=PATH/fw-ilce6400-2.00-8.2.5.7:PATH/fw-8260/usr:PATH/fw-ilce6400a-1.01/usr:PATH/fw-ilce6100/usr:PATH/fw-ilce7rm3a/usr:PATH/fw-ilce6600-1.10/usr:PATH/fw-ilce7m3-4.04/usr:PATH/fw-ilce7c-2.00:PATH/fw-zve10-2.02/usr \
     python -m unittest tests.test_wifisync_hook_profile
 python -m tools.research.wifisync_camera_header --check
 

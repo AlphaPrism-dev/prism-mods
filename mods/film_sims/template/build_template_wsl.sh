@@ -57,6 +57,8 @@ const unsigned sim_payload_offsets[] = {
     offsetof(struct sim_payload, b2_sim),
     offsetof(struct sim_payload, refadr_sim),
     offsetof(struct sim_payload, _pad),
+    offsetof(struct sim_payload, oril_b8),
+    offsetof(struct sim_payload, oril_bc),
 };
 EOF
 arm-linux-gnueabi-gcc $FLAGS -c "$OUT/payload_offsets.c" -o "$OUT/payload_offsets.o"

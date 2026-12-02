@@ -14,8 +14,10 @@
 #include <stdint.h>
 
 #define LIVE_PAYLOAD_MAGIC 0x4C564C31u /* "LVL1" */
-/* Looks the payload can carry; slot 0 is "Stock (Off)", so the picker shows up to 16 entries. */
-#define LIVE_MAX_LOOKS 15
+/* Looks the payload can carry; slot 0 is "Stock (Off)", so the picker shows up to 21 entries.
+ * Twenty looks are 40,999 payload bytes, far inside the Mod Loader v2 1 MiB mod cap
+ * (`tools/native_camera/mlv2/core.c`, `MLV2_MAX_MOD`). */
+#define LIVE_MAX_LOOKS 20
 #define LIVE_MAX_SLOTS (LIVE_MAX_LOOKS + 1)
 
 struct live_payload {
@@ -33,6 +35,55 @@ struct live_payload {
     char     log_path[64];
     char     names[LIVE_MAX_SLOTS][16];
     int8_t   lut_idx[LIVE_MAX_SLOTS];
+    uint32_t ec_stock[96];
+    uint16_t fc_stock[96];
+    int16_t  a0_stock[9];
+    int16_t  a1_stock[9];
+    int16_t  b2_stock[9];
+    uint32_t ec[LIVE_MAX_LOOKS][96];
+    uint16_t fc[LIVE_MAX_LOOKS][96];
+    int16_t  a0[LIVE_MAX_LOOKS][9];
+    int16_t  a1[LIVE_MAX_LOOKS][9];
+    int16_t  b2[LIVE_MAX_LOOKS][9];
+    uint8_t  refadr[LIVE_MAX_LOOKS][1215];
+    /* Target identity and OSD mapping bases (BM-1.6/7.1). The packer writes these from the
+     * target profile; a payload that leaves `oril_b8`/`oril_bc` zero predates the preflight and
+     * the template skips it. `osd_a_pa`/`osd_b_pa` are the framebuffer mapping bases the banner
+     * searches for in /proc/self/maps (0 disables that banner). */
+    uint32_t oril_b8;
+    uint32_t oril_bc;
+    uint32_t osd_a_pa;
+    uint32_t osd_b_pa;
+    /* Optional LVT1 multi-target / multi-sensor-bank descriptor (appended at tail so all LVL1
+     * offsets stay identical). When tgt_magic == LIVE_TARGETS_MAGIC and n_targets > 0, the
+     * template uses targets[target_idx] (selected via SMOD v2 TGT1 in __smod_bss) and bank_off[]. */
+    uint32_t tgt_magic;
+    uint32_t n_targets;
+    uint32_t n_banks;
+    uint32_t bank_off[4];
+    struct live_target_desc {
+        uint32_t oril_b8;
+        uint32_t oril_bc;
+        uint32_t ec_gamma_pa;
+        uint32_t fc_gamma_pa;
+        uint32_t color_a0_pa;
+        uint32_t color_a1_pa;
+        uint32_t color_b2_pa;
+        uint32_t cc_tuning_pa;
+        uint32_t refadr0_pa;
+        uint32_t osd_a_pa;
+        uint32_t osd_b_pa;
+        uint32_t bank_idx;
+    } targets[16];
+    uint32_t bss_rel_off;
+    uint8_t  film_post_cfg[LIVE_MAX_SLOTS][4];
+};
+
+#define LIVE_TARGETS_MAGIC 0x4C565431u /* "LVT1" */
+#define LIVE_MAX_TARGETS   16u
+#define LIVE_MAX_BANKS     4u
+
+struct live_sensor_bank {
     uint32_t ec_stock[96];
     uint16_t fc_stock[96];
     int16_t  a0_stock[9];

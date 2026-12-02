@@ -66,13 +66,19 @@ static void chk(const char *name, int cond) {
     g_checks++;
     if (!cond) g_fail++;
     printf("%s %s\n", cond ? "PASS" : "FAIL", name);
+    shim_step = 0;                       /* the crash guard's names (test_adapter_shim.h) */
+    shim_last_check = name;
+    shim_checks = g_checks;
+    shim_fails = g_fail;
 }
 
 /* ---- fake Sony Fsys: no SD file (the adapter's ON reads none it needs) --- */
 static int  g_ff_file;                 /* 1: Fsys_Open works and Fsys_Read gives bytes */
 static void (*g_ff_on_read)(void);     /* called once, inside the first Fsys_Read */
+static uint32_t g_ff_opens;            /* Fsys_Open calls */
 static int ff_open(const char *path, uint32_t *handle, int flags) {
     (void)path; (void)flags;
+    g_ff_opens++;
     if (!g_ff_file) return -1;
     *handle = 77u;
     return 0;
@@ -254,6 +260,7 @@ static void fresh(void) {
     g_ff_file = 0;
     g_ff_text = 0;
     g_ff_on_read = 0;
+    g_ff_opens = 0;
     g_ff_entries = g_ff_pos = g_ff_nexts = g_ff_next_ms = g_ff_next_hook = g_ff_stat_ms = 0;
     g_ff_photos = g_ff_hit_ms = 0;
     g_ff_empty = 0;
@@ -1604,6 +1611,91 @@ static int step_is(uint32_t k, uint32_t w0, uint32_t w1, uint32_t w2) {
 static int site_is_orig(void) {
     return !memcmp(shim_mpr_lib + SHIM_CAPTURE_OFF, ws_con_put_orig, sizeof(ws_con_put_orig));
 }
+/* ---- WL_REG_ON: the chosen profile's pin, or none at all ------------------ */
+static int log_line_is(const char *line) {
+    shim_file *f = shim_file_get("/tmp_bt/mods/wifisync.log");
+    char needle[96];
+    size_t n;
+    if (!f) return 0;
+    f->data[f->len < sizeof(f->data) ? f->len : sizeof(f->data) - 1u] = 0;
+    n = (size_t)snprintf(needle, sizeof(needle), "%s\n", line);
+    if (!strncmp(f->data, needle, n)) return 1;
+    snprintf(needle, sizeof(needle), "\n%s\n", line);
+    return strstr(f->data, needle) != 0;
+}
+static void t_wl_reg_on(void) {
+    int opens, ioctls;
+    /* A profile with the ILCE-7C's pin: ON's cold start drives group 7, bit 5. */
+    profile_fresh();
+    shim_profiles[1].wl_reg_group = 7u;
+    shim_profiles[1].wl_reg_bit = 5u;
+    chosen_then_fake_fsys();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    g_sh.gpio_group = g_sh.gpio_bit = 0;
+    ws_on(1);
+    chk("wl_reg_on_drives_the_profile_pin", shim_log_has("mod_active") && log_line_is("wl_reg_on 1797") &&
+                                            shim_called(54) >= 2 && g_sh.gpio_group == 7u && g_sh.gpio_bit == 5u &&
+                                            g_sh.gpio_mode == GPIO_MODE_OUT_HIGH);
+    g_sh.next_child.polls_to_exit = 1;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+    ws_on(0);
+    chk("wl_reg_on_off_lowers_the_same_pin", g_sh.gpio_group == 7u && g_sh.gpio_bit == 5u &&
+                                             g_sh.gpio_mode == GPIO_MODE_OUT_LOW);
+
+    /* No profile chosen, or one whose pin is not known: /dev/gpio is not even opened. */
+    fresh();
+    WS_STATE->cam_profile = 0;
+    opens = shim_called(5);
+    ioctls = shim_called(54);
+    chk("wl_reg_on_none_without_a_profile", gpio_mode(GPIO_MODE_OUT_HIGH) == -1 &&
+                                            shim_called(5) == opens && shim_called(54) == ioctls);
+    fresh();
+    shim_profiles[1].wl_reg_group = WS_WL_REG_UNKNOWN;
+    shim_profiles[1].wl_reg_bit = WS_WL_REG_UNKNOWN;
+    opens = shim_called(5);
+    ioctls = shim_called(54);
+    chk("wl_reg_on_none_when_not_known", gpio_mode(GPIO_MODE_OUT_LOW) == -1 &&
+                                         shim_called(5) == opens && shim_called(54) == ioctls);
+    fresh();
+    shim_profiles[1].wl_reg_bit = WS_WL_REG_BIT_MAX + 1u;     /* out of range: not a pin either */
+    chk("wl_reg_on_none_out_of_range", gpio_mode(GPIO_MODE_OUT_LOW) == -1 && shim_called(54) == ioctls);
+
+    /* ON with such a profile: refused once the profile is chosen, before the
+     * suspend hook, the capture hook, the AP or the pin. Its resolved Fsys
+     * entries are the stand-in library's bytes (data): a missing refusal
+     * crashes here, which the crash guard reports as this check's FAIL. */
+    profile_fresh();
+    shim_profiles[1].wl_reg_group = WS_WL_REG_UNKNOWN;
+    shim_profiles[1].wl_reg_bit = WS_WL_REG_UNKNOWN;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    shim_step = "wl_reg_on_unknown_refuses_on";
+    ws_on(1);
+    chk("wl_reg_on_unknown_refuses_on", shim_log_has("camera_profile") && shim_log_has("on_refused_wl_reg_on") &&
+                                        !shim_log_has("wl_reg_on") && !shim_log_has("mod_active") &&
+                                        WS_STATE->cam_profile == 2u && WS_STATE->ready == 0u &&
+                                        site_is_orig() && shim_called(125) == 0 && shim_called(54) == 0 &&
+                                        shim_called(281) == 0 && g_sh.nchildren == 0u &&
+                                        shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0);
+    /* The refusal leaves the profile's Fsys unused: fsys.ready is 0, so a
+     * submenu change (the menu still shows ON) reads no wifisync.cfg through
+     * it and writes no effective config. The entry points are pointed at the
+     * counting fake to see a call instead of a crash. */
+    WS_STATE->fsys.open = ff_open;  WS_STATE->fsys.read = ff_read;
+    WS_STATE->fsys.close = ff_close; WS_STATE->fsys.stat = ff_stat;
+    WS_STATE->fsys.find_first = ff_first; WS_STATE->fsys.find_next = ff_next;
+    g_ff_opens = 0;
+    shim_step = "wl_reg_on_unknown_cfg_uses_no_fsys";
+    ws_cfg(1);
+    chk("wl_reg_on_unknown_cfg_uses_no_fsys", WS_STATE->fsys.ready == 0u && g_ff_opens == 0u &&
+                                              !shim_log_has("cfg_changed") && !shim_log_has("config_default") &&
+                                              shim_file_get("/tmp_bt/wifisync/wifisync.cfg") == 0);
+    ws_on(0);
+    chk("wl_reg_on_unknown_off_writes_nothing", site_is_orig() && shim_called(125) == 0 &&
+                                                shim_called(54) == 0 && shim_log_has("mod_off"));
+}
+
 /* A profile of the generated table by its id, or 0. */
 static const ws_camera_profile *profile_by_id(const char *id) {
     uint32_t i;
@@ -1620,12 +1712,17 @@ static void t_camera_profiles(void) {
     const ws_camera_profile *p8260 = profile_by_id("ilce6400-fw200-8260");
     const ws_camera_profile *p6400a = profile_by_id("ilce6400a-fw101-8276");
     const ws_camera_profile *p6100 = profile_by_id("ilce6100-fwunk-8260");
+    const ws_camera_profile *p6600 = profile_by_id("ilce6600-fw110-8260");
     const ws_camera_profile *p7rm3a = profile_by_id("ilce7rm3a-fwunk-8260");
+    const ws_camera_profile *p7m3 = profile_by_id("ilce7m3-fw404-8276");
+    /* Fsys family B, offline proof only (docs/WIFISYNC_PORTING.md). */
+    const ws_camera_profile *p7c = profile_by_id("ilce7c-fw200-8260");
+    const ws_camera_profile *pzve10 = profile_by_id("zve10-fw202-8276");
     int ok;
-    /* The generated table: five bodies and builds, every capture site the
+    /* The generated table: nine bodies and builds, every capture site the
      * 12 bytes the trampolines replay, ids unique, and no two profiles with
      * the same fingerprints on the same body. */
-    ok = WS_CAMERA_PROFILE_COUNT == 5u;
+    ok = WS_CAMERA_PROFILE_COUNT == 9u;
     for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
         const ws_camera_profile *c = &ws_camera_profiles[i];
         uint32_t h = fnv_bytes(ws_con_put_orig, sizeof(ws_con_put_orig));
@@ -1637,45 +1734,83 @@ static void t_camera_profiles(void) {
                   c->mpr.fnv_lo != ws_camera_profiles[k].mpr.fnv_lo || c->fsys.fnv_lo != ws_camera_profiles[k].fsys.fnv_lo ||
                   c->body_code != ws_camera_profiles[k].body_code);
     }
-    chk("profile_table_five_builds_one_trampoline_shape", ok && g_profile_8257_found);
-    chk("profile_ids_of_the_five_builds",
-        p8257 && p8260 && p6400a && p6100 && p7rm3a &&
+    chk("profile_table_nine_builds_one_trampoline_shape", ok && g_profile_8257_found);
+    chk("profile_ids_of_the_nine_builds",
+        p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && pzve10 &&
         p8257->has_suspend == 1u && p8260->has_suspend == 1u && p6400a->has_suspend == 1u &&
-        p6100->has_suspend == 1u && p7rm3a->has_suspend == 1u);
+        p6100->has_suspend == 1u && p6600->has_suspend == 1u && p7rm3a->has_suspend == 1u &&
+        p7m3->has_suspend == 1u && p7c->has_suspend == 1u && pzve10->has_suspend == 1u);
+    /* The ILCE-7C and ZV-E10 have their own im.elf, so their own suspend sections. */
+    chk("profile_7c_and_zve10_suspend_sections_are_their_own",
+        p7c && pzve10 && p8260 &&
+        (p7c->suspend.id_lo | p7c->suspend.id_hi << 16) == 0xFCA372D4u &&
+        memcmp(&p7c->suspend, &p8260->suspend, sizeof(p8260->suspend)) &&
+        memcmp(&pzve10->suspend, &p7c->suspend, sizeof(p7c->suspend)) &&
+        memcmp(&pzve10->suspend, &p8260->suspend, sizeof(p8260->suspend)));
     /* The ILCE-6400 8.2.6.0 im.elf (8.2.5.7's section, its own id) is also the
-     * ILCE-6100 and ILCE-7RM3A one. */
+     * ILCE-6100, ILCE-6600 1.10 and ILCE-7RM3A one. */
     chk("profile_8260_suspend_section_is_8257s_with_its_own_id",
         p8257 && p8260 &&
         !memcmp(p8257->suspend.range, p8260->suspend.range, sizeof(p8257->suspend.range)) &&
         p8257->suspend.open_got == p8260->suspend.open_got &&
         p8257->suspend.close_got == p8260->suspend.close_got &&
         (p8260->suspend.id_lo | p8260->suspend.id_hi << 16) == 0xAB7EED01u);
-    chk("profile_6100_and_7rm3a_suspend_section_is_8260s",
-        p8260 && p6100 && p7rm3a &&
+    chk("profile_6100_6600_and_7rm3a_suspend_section_is_8260s",
+        p8260 && p6100 && p6600 && p7rm3a &&
         !memcmp(&p6100->suspend, &p8260->suspend, sizeof(p8260->suspend)) &&
+        !memcmp(&p6600->suspend, &p8260->suspend, sizeof(p8260->suspend)) &&
         !memcmp(&p7rm3a->suspend, &p8260->suspend, sizeof(p8260->suspend)));
+    /* The ILCE-7M3 4.04 im.elf is the ILCE-6400A 1.01 file (same SHA-256), so
+     * the same section, id included. */
+    chk("profile_7m3_suspend_section_is_6400as",
+        p6400a && p7m3 && !memcmp(&p7m3->suspend, &p6400a->suspend, sizeof(p6400a->suspend)) &&
+        (p7m3->suspend.id_lo | p7m3->suspend.id_hi << 16) == 0xDE26C4B2u);
     /* camera_id: the ILCE-6400 keeps the value its single-build packages
      * derived (0xA64 | libInfraFsys FNV); another body mixes its body code in,
-     * so the ILCE-6100 and ILCE-7RM3A (the 8.2.6.0 libInfraFsys.so) differ. */
+     * so the ILCE-6100, ILCE-6600 and ILCE-7RM3A (the 8.2.6.0 libInfraFsys.so)
+     * differ. */
     chk("profile_camera_ids_as_before",
         camera_id_of(p8257) == 0xA6E41F02u && camera_id_of(p8260) == 0xA6C5B626u &&
         camera_id_of(p6400a) == 0xA67AF9EFu && camera_id_of(p6100) == 0xA6442AD5u &&
-        camera_id_of(p7rm3a) == 0xA6E7A869u);
+        camera_id_of(p6600) == 0xA6442D46u && camera_id_of(p7rm3a) == 0xA6E7A869u &&
+        camera_id_of(p7m3) == 0xA6E50571u && camera_id_of(p7c) == 0xA6C9765Cu &&
+        camera_id_of(pzve10) == 0xA6EAD6CEu);
     /* One camera_id per profile: the phone maps it to a body. */
     {
         uint32_t distinct = 1, radio = 1;
         for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
             for (k = 0; k < i; k++)
                 if (camera_id_of(&ws_camera_profiles[i]) == camera_id_of(&ws_camera_profiles[k])) distinct = 0;
-            if (strcmp(ws_camera_profiles[i].nvram, "high/bcm4339_H_14.txt")) radio = 0;
+            /* The ILCE-6400's radio file, but on the ILCE-7C and ZV-E10, which have
+             * no high/ folder: their 2.4+5 GHz high-power file at the same index. */
+            if (strcmp(ws_camera_profiles[i].nvram,
+                       (ws_camera_profiles[i].body_code == 39119u || ws_camera_profiles[i].body_code == 30110u)
+                           ? "2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt" : "high/bcm4339_H_14.txt"))
+                radio = 0;
         }
         chk("profile_camera_ids_distinct", distinct);
         chk("profile_radio_files", radio);
     }
-    chk("profile_body_codes", p8257 && p8260 && p6400a && p6100 && p7rm3a &&
+    chk("profile_body_codes", p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && pzve10 &&
                               p8257->body_code == 38111u && p8260->body_code == 38111u &&
                               p6400a->body_code == 38117u && p6100->body_code == 38115u &&
-                              p7rm3a->body_code == 37161u);
+                              p6600->body_code == 38114u && p7rm3a->body_code == 37161u &&
+                              p7m3->body_code == 37114u && p7c->body_code == 39119u &&
+                              pzve10->body_code == 30110u);
+    /* WL_REG_ON: the ILCE-6400's group 9, bit 18 on every body but the ILCE-7C
+     * (group 7, bit 5, its updater's factory presets) and the ZV-E10 (not known:
+     * ON refused there). */
+    {
+        uint32_t pins = 1;
+        for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
+            const ws_camera_profile *c = &ws_camera_profiles[i];
+            if (c == p7c || c == pzve10) continue;
+            if (c->wl_reg_group != 9u || c->wl_reg_bit != 18u) pins = 0;
+        }
+        chk("profile_wl_reg_on_pins", pins && p7c && pzve10 && p7c->wl_reg_group == 7u && p7c->wl_reg_bit == 5u &&
+                                      pzve10->wl_reg_group == WS_WL_REG_UNKNOWN &&
+                                      pzve10->wl_reg_bit == WS_WL_REG_UNKNOWN);
+    }
     /* The ILCE-6100 has the ILCE-6400 8.2.6.0 fingerprints: only its body code
      * tells them apart (the Unicorn suite runs the mod's pick on this table). */
     chk("profile_6100_shares_8260s_fingerprints",
@@ -1922,6 +2057,7 @@ int shim_run_all(void) {
     t_cfg_ap_keys();
     t_status_from_profile();
     t_camera_profiles();
+    t_wl_reg_on();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }

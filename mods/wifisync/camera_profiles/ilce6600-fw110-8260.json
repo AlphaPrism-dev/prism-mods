@@ -1,0 +1,206 @@
+{
+  "schema": "wifisync-camera-profile/1",
+  "id": "ilce6600-fw110-8260",
+  "label": "ILCE-6600 FW 1.10, Sony CE Linux 8.2.6.0 (Sony public updater)",
+  "identity": {
+    "body": "ILCE-6600",
+    "firmware": "1.10",
+    "build": "8.2.6.0",
+    "target": "ilce_6600",
+    "system_version": "38114_02.2020071501"
+  },
+  "camera_id": "0xa6442d46",
+  "radio": {
+    "nvram": "high/bcm4339_H_14.txt"
+  },
+  "wl_reg_on": {
+    "group": 9,
+    "bit": 18
+  },
+  "files": {
+    "libmpr.so": {
+      "size": 12741872,
+      "sha256": "0a57805b6c27ba5f107e7cb1bf4ff2be605967e22e22f08274d8ae3b78a6e67a",
+      "fnv1a32_first_4096": "0xe3ac9758"
+    },
+    "libInfraFsys.so": {
+      "size": 411504,
+      "sha256": "0cc7cd1f4cce3cbcc4359b3be9781bfb361f8cf828ec53cb703bee4a943e77c9",
+      "fnv1a32_first_4096": "0xe1c5b626"
+    }
+  },
+  "sites": {
+    "WiFiSync.CON_PUT": {
+      "lib": "libmpr.so",
+      "value": "0x008798cc",
+      "found_by": [
+        "name"
+      ],
+      "symbol": "_ZNK10MprMonCtrl16ConPutWriteStillEPN5MprIf13Cb_WriteStillE",
+      "patch": {
+        "len": 12,
+        "fnv1a32": "0x955cb16f"
+      },
+      "literal_word": "0x00b2d7ac"
+    },
+    "WiFiSync.FSYS_OPEN": {
+      "lib": "libInfraFsys.so",
+      "value": "0x0001bf84",
+      "found_by": [
+        "name"
+      ],
+      "symbol": "Fsys_Open",
+      "identity": {
+        "len": 6,
+        "fnv1a32": "0x7a7ee8e5"
+      }
+    },
+    "WiFiSync.FSYS_READ": {
+      "lib": "libInfraFsys.so",
+      "value": "0x00018588",
+      "found_by": [
+        "name"
+      ],
+      "symbol": "Fsys_Read",
+      "identity": {
+        "len": 6,
+        "fnv1a32": "0x99be8b36"
+      }
+    },
+    "WiFiSync.FSYS_CLOSE": {
+      "lib": "libInfraFsys.so",
+      "value": "0x00018388",
+      "found_by": [
+        "name"
+      ],
+      "symbol": "Fsys_Close",
+      "identity": {
+        "len": 8,
+        "fnv1a32": "0xc97c947e"
+      }
+    },
+    "WiFiSync.FSYS_STAT": {
+      "lib": "libInfraFsys.so",
+      "value": "0x0001a544",
+      "found_by": [
+        "name"
+      ],
+      "symbol": "Fsys_Stat",
+      "identity": {
+        "len": 6,
+        "fnv1a32": "0x536e3b2c"
+      }
+    },
+    "WiFiSync.FSYS_FINDFIRST": {
+      "lib": "libInfraFsys.so",
+      "value": "0x00019478",
+      "found_by": [
+        "name"
+      ],
+      "symbol": "Fsys_FindFirst",
+      "identity": {
+        "len": 6,
+        "fnv1a32": "0xebef8ecc"
+      }
+    },
+    "WiFiSync.FSYS_FINDNEXT": {
+      "lib": "libInfraFsys.so",
+      "value": "0x00019634",
+      "found_by": [
+        "name"
+      ],
+      "symbol": "Fsys_FindNext",
+      "identity": {
+        "len": 6,
+        "fnv1a32": "0x3713bc6a"
+      }
+    }
+  },
+  "suspend_hook": {
+    "im_elf": {
+      "size": 21820,
+      "sha256": "ab7eed01e7ac204f555298bdfd13c0ffa89b34d1f1cd399bd74ad734ede8d93e",
+      "type": "ET_EXEC",
+      "first_load": "0x00008000"
+    },
+    "log_id": 2877222145,
+    "ranges": [
+      {
+        "name": "suspend_fn",
+        "addr": "0x000093d8",
+        "len": 92,
+        "fnv1a32": "0x30bc56df"
+      },
+      {
+        "name": "path",
+        "addr": "0x0000bf5e",
+        "len": 17,
+        "fnv1a32": "0xed5e4459"
+      },
+      {
+        "name": "open_plt",
+        "addr": "0x00008e6c",
+        "len": 12,
+        "fnv1a32": "0x379a950d"
+      },
+      {
+        "name": "close_plt",
+        "addr": "0x00009024",
+        "len": 12,
+        "fnv1a32": "0xfcd32f4e"
+      }
+    ],
+    "got": {
+      "open": "0x00014c20",
+      "close": "0x00014cac"
+    },
+    "evidence": {
+      "suspend_fn_bounds": ".ARM.exidx",
+      "path_load": "0x000093e2",
+      "open_call": "0x000093e4",
+      "plt_calls": [
+        "close",
+        "open",
+        "write"
+      ],
+      "written": [
+        "warm",
+        "mem"
+      ],
+      "caller": {
+        "call_site": "0x00009c60",
+        "function": "0x00009a5c",
+        "case": "0x00009c48",
+        "message": "0x0092014f"
+      },
+      "direct_callers": 1,
+      "function_pointers": 0,
+      "superset_artefacts": 0
+    }
+  },
+  "notes": [
+    "Recomputed offline from Sony's public updater Update_ILCE6600V110.exe (326,069,208 bytes, SHA-256 67a1d92b...), unpacked as data by fwtool.py in a container without network, never run; body ILCE-6600 and menu version 1.10 from its FDAT header (model 0x81030014); system version 38114_02.2020071501 (the root file system's version.txt).",
+    "libInfraFsys.so and im.elf are byte-identical to ilce6400-fw200-8260's (same SHA-256). libmpr.so is its own file; ConPutWriteStill is exported with the 12 replayed bytes, and its code before the literal pool (98 instructions, the same 29 calls in the same order) is the ILCE-6400 8.2.6.0 one with addresses masked. One direct call reaches it, at +0x53acf6 (Thumb BL/BLX decoded at every 2-byte offset of .text, ARM BL/BLX at every 4-byte offset; no relocation names it; the only word equal to its address is its .dynsym entry); after that call the caller reads only callee-saved registers and ignores r0, as on the ILCE-6400. No other file of the 1.10 /usr tree contains the symbol's name (byte search of every file).",
+    "Wi-Fi stack: libWlanResource.so, dhcpd, BusyBox 1.29.3, the radio file high/bcm4339_H_14.txt and four of the six modules (wlanIrq, compat, mmc_core, mmcioWrapper) are byte-identical to the ILCE-6400 8.2.6.0 ones. cfg80211.ko and bcmdhd.ko are rebuilds with the same vermagic, bcmdhd driver version 1.141.67 and the same firmware_path, nvram_path and op_mode parameters. wpa_supplicant and wpa_cli (v2.1-devel), wl and iw are rebuilds of the same programs; wpa_cli is in /usr/bin. The chip firmware bcm4339.bin is the ILCE-6400 8.2.5.7 file (6.37.39.81).",
+    "WL_REG_ON: an updater carries no camera's settings. Sony's 22 per-region default settings presets in it all give group 9, bit 18 (Backup 0x00F905ED and 0x00F905EE, the only two units read), as the 11 presets of the ILCE-6400 2.00 updater do; read on a real ILCE-6600 it is not."
+  ],
+  "tool": {
+    "name": "tools/wifisync_hook_profile.py",
+    "version": 2
+  },
+  "method": [
+    "identity.system_version: the first line of the root file system's /version.txt. Its digits before '_' name the body (38111 ILCE-6400, 38115 ILCE-6100, 38117 ILCE-6400A); the mod reads /version.txt at ON and uses a profile only on that body, since two bodies can share library fingerprints.",
+    "files: libmpr.so and libInfraFsys.so, size, SHA-256 and 32-bit FNV-1a of the first 4096 bytes, the fingerprint the mod reads from /usr/lib at ON. The first profile of the running body (identity.system_version) with both fingerprints is used; with none, ON is refused.",
+    "sites, WiFiSync.CON_PUT: MprMonCtrl::ConPutWriteStill, the exported .dynsym symbol, else the 12 replayed bytes as a pattern with byte 10 (the ldr offset) wild, unique match only. patch: its 12 bytes, which must be the ones the trampoline replays; literal_word: the raw file word its 'ldr r1, [pc, #imm]' reads, for the offline checks; the trampoline reads that word from the running library, through its address.",
+    "sites, WiFiSync.FSYS_*: Fsys_Open, Fsys_Read, Fsys_Close, Fsys_Stat, Fsys_FindFirst, Fsys_FindNext, exported .dynsym symbols, else their identity bytes as a pattern, unique match only. identity: the bytes the mod hashes at each entry before calling it.",
+    "Site values are offsets from the library's load base (first PT_LOAD at 0), without the Thumb bit. The profile holds sizes, offsets, one pointer-sized literal and hashes, never code bytes. Field names follow tools/fw_profiles (pull request #1020) where both describe the same thing.",
+    "Every occurrence of the bytes 'power/state' in the file is listed; the candidates are the NUL-terminated '/sys/power/state' strings inside a loaded segment.",
+    "References to a candidate address S are searched exhaustively in all loaded bytes and all executable sections: (1) every 32-bit little-endian word equal to S at any byte offset of a loaded segment; (2) a Thumb decode at every 2-byte offset (superset disassembly): LDR/LDRD literal whose word is S, ADR (16- and 32-bit), MOVW (+MOVT), MOV.W/MVN immediates, and ADD Rd, PC; (3) an ARM decode at every 4-byte offset: LDR/LDRD literal, ADR (ADD/SUB Rd, PC, #imm), MOVW (+MOVT), MOV/MVN immediates, and ADD Rd, PC, Rm.",
+    "An ADD Rd, PC is resolved from the LDR literal or MOVW/MOVT that sets Rd in the 12 instructions before it; when none is found, the constant it would need (S - PC) is searched as a word at every byte offset and as a MOVW immediate: absent means the add cannot reach S.",
+    "Every hit must sit in one function, the suspend function, whose bounds come from .ARM.exidx (start of its entry to the start of the next). A hit elsewhere that is not on an instruction boundary of a linear sweep of its function is listed as a superset artefact; any other hit means the function is not the only one and no profile is written.",
+    "The suspend function is swept linearly (literal-pool words referenced by its own PC loads are skipped). S must be loaded into r0 and open@plt called next, with no branch, call or other write to r0 in between; write@plt and close@plt must follow.",
+    "PLT stubs are decoded (add ip, pc, #a; add ip, ip, #b; ldr pc, [ip, #c]!, optional Thumb veneer bx pc; nop): the GOT word they jump through must be the R_ARM_JUMP_SLOT of the same symbol in .rel.plt.",
+    "Callers of the suspend function: Thumb BL and ARM BLX at every offset, words equal to its address with the Thumb bit. The upm message of each direct call is the literal compared (LDR rA, =M; CMP rB, rA) closest before it.",
+    "Each range the mod checks is hashed with 32-bit FNV-1a, the hash the mod computes at ON. The profile holds addresses, lengths and hashes only, never firmware bytes."
+  ]
+}

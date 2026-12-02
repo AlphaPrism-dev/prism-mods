@@ -20,7 +20,30 @@
 #define COLOR_PA     0x0444fdc8u
 #define CC_TUNING_PA 0x0444ed96u
 #define REFADR0_PA   0x044b191bu
+#elif defined(TARGET_A6400_8257)
+/* ILCE-6400 retail updater 8.2.5.7 (`av-cam.bin` 90d515cf...): every address below belongs to that
+ * image. Movie record 31 S-Log3 EC at 0x03e3c9d8 was read from the packaged image ([0x1500, 0x2100,
+ * 0x29c0, 0x3040, ...]); 0x0442d8b8 / 0x04490025 are the 8.2.5.7 CC tuning and RefAdr[0] words.
+ * B8 (`COLOR_PA`) is mapped on 8.2.5.7 at 0x0442e8f8 (E0802). make_data.py --target a6400_8257
+ * proves GAMMA_STOCK against the packaged 8.2.5.7 image (the record-31 stock EC is byte-identical
+ * to the 8.2.6.0 one, E9277 correction of the earlier "tables differ" note), but this build still
+ * carries no COLOR_PA: the color swap stays compiled out until an on-guest 8.2.5.7 swap is
+ * recorded. */
+#define GAMMA_PA     0x03e3c9d8u
+#define CC_TUNING_PA 0x0442d8b8u
+#define REFADR0_PA   0x04490025u
+#elif defined(TARGET_ZVE10)
+#define GAMMA_PA     0x03ea7a18u
+#define COLOR_PA     0x044b6f96u
+#define COLOR_WB_PA  0x044b6138u
+#define CC_TUNING_PA 0x044b5f5eu
+#define REFADR0_PA   0x0451c6d1u
 #else
+/* ILCE-6400 captured 8.2.6.0 (`av-cam.bin` dd8f8d0c...): the default build, byte-identical to the
+ * one E0555 validated on the camera. Note: BM-1.4 records that the CC_TUNING/REFADR0 words here
+ * are the 8.2.5.7 ones (the 8.2.6.0 profile has 0x0444a19e / 0x044acd27). They stay unchanged until
+ * a live read confirms which pair the running build uses (BM-7.3); do not substitute them without
+ * that receipt. */
 #define GAMMA_PA     0x03e5363cu
 #define COLOR_PA     0x0444b1d4u
 #define CC_TUNING_PA 0x0442d8b8u
@@ -55,6 +78,9 @@ static uint32_t get_ref(const void *p, int sz, int i) {
 /* Guarded swap of n elements of size sz (1, 2, or 4 bytes) at physical address pa.
  * Passing from==0 or to==0 represents an all-zero reference buffer. */
 static char swap(uint32_t pa, int sz, int n, const void *from, const void *alt, const void *to) {
+    /* Physical addresses outside the LIRO/ISP image are unset or mis-packed: mapping page 0 (or a
+     * device page) aborts and Sony's exception monitor turns that into a warm reboot (E0647). */
+    if (pa < 0x035c6000u || pa >= 0x05000000u) return 'u';
     long fd = sc3(5, (long)"/dev/mem", 02 | 04010000 /* O_RDWR | O_SYNC */, 0);
     if (fd < 0) return 'o';
     long base = sc6(192 /* mmap2 */, 0, 4096, 3, 1 /* MAP_SHARED */, fd, (long)(pa >> 12));
@@ -197,8 +223,28 @@ void arri_life(int on) {
 #endif
     char g = on ? swap(GAMMA_PA, 4, 96, GAMMA_STOCK, g_legacy, GAMMA_ARRI)
                 : swap(GAMMA_PA, 4, 96, GAMMA_ARRI, g_legacy, GAMMA_STOCK);
+#ifdef COLOR_PA
     char c = on ? swap(COLOR_PA, 2, 9, COLOR_STOCK, legacy, COLOR_ARRI)
                 : swap(COLOR_PA, 2, 9, COLOR_ARRI, legacy, COLOR_STOCK);
+#ifdef COLOR_HAS_WB
+    const int16_t *wb_legacy =
+#ifdef COLOR_HAS_LEGACY
+        COLOR_WB_LEGACY;
+#else
+        0;
+#endif
+    char c_wb = on ? swap(COLOR_WB_PA, 2, 27, COLOR_WB_STOCK, wb_legacy, COLOR_WB_ARRI)
+                   : swap(COLOR_WB_PA, 2, 27, COLOR_WB_ARRI, wb_legacy, COLOR_WB_STOCK);
+    if (c_wb != 'w' && c_wb != 'a' && c_wb != 'l') c = c_wb;
+    else if (c == 'a' && (c_wb == 'w' || c_wb == 'l')) c = c_wb;
+#endif
+#else
+    /* No verified B8 on this build (BM-3.4): the color swap is compiled out, logged as 'u'. */
+    (void)legacy;
+    (void)COLOR_STOCK;
+    (void)COLOR_ARRI;
+    char c = 'u';
+#endif
     char s = sync_sabin(on);
 #ifdef REFADR_EMBEDDED
     static const uint16_t cc_bypass = 0xffffu;
