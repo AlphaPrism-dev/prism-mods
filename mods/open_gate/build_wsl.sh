@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build OpenGate32.mod (SMOD v2 + SMNU nested submenu) and OpenGateSensor.mod.
-# Usage: build_wsl.sh OUTPUT_DIR [--target ilce_6400|ilce_6400_8257|ilce_6400a]
+# Usage: build_wsl.sh OUTPUT_DIR [--target ilce_6400|ilce_6400_8257|ilce_6400a|ilce_6100]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
