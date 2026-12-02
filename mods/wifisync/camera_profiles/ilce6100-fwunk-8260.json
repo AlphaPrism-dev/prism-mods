@@ -13,6 +13,10 @@
   "radio": {
     "nvram": "high/bcm4339_H_14.txt"
   },
+  "wl_reg_on": {
+    "group": 9,
+    "bit": 18
+  },
   "files": {
     "libmpr.so": {
       "size": 12665872,

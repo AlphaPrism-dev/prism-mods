@@ -9,7 +9,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef __GNUC__
+#if defined(__GNUC__) && !defined(__clang__)
+/* GCC-only: keep the byte loops from being turned into memcpy/memset calls. Clang defines
+ * __GNUC__ too but rejects this attribute under -Werror, so the clang/macOS route compiles the
+ * same loops untouched (-ffreestanding -fno-builtin still suppresses the helper calls). */
 #define FP_NO_LOOP_DIST __attribute__((optimize("no-tree-loop-distribute-patterns")))
 #else
 #define FP_NO_LOOP_DIST
@@ -142,6 +145,7 @@ typedef struct {
     int bit_cnt;
     int eoi_hit;
     int rst_seen;
+    int decode_err;
     int32_t dc_pred[3];
     uint32_t mcu_cnt;
     uint32_t mcu_in_rst;
@@ -316,6 +320,7 @@ static int fp_jdec_parse_sof0(const uint8_t *seg, size_t len, fp_jpeg_info_t *in
         c[i].ta = 0u;
         if (c[i].hsf == 0u || c[i].vsf == 0u || c[i].tq >= 4u) return -1;
     }
+    if (c[0].id == c[1].id || c[0].id == c[2].id || c[1].id == c[2].id) return -1;
 
     int src_mode = -1;
     int is_420 = 0;
@@ -393,7 +398,7 @@ static int fp_jpeg_probe(const uint8_t *buf, size_t len, fp_jpeg_info_t *info) {
     return -1;
 }
 
-static void fp_jdec_build_huff(fp_huff_dec_t *h) {
+static int fp_jdec_build_huff(fp_huff_dec_t *h) {
     fp_memset(h->fast_len, 0u, sizeof(h->fast_len));
     fp_memset(h->fast_sym, 0u, sizeof(h->fast_sym));
     int32_t code = 0;
@@ -406,11 +411,13 @@ static void fp_jdec_build_huff(fp_huff_dec_t *h) {
         } else {
             h->valoffset[l] = idx - code;
             for (int j = 0; j < cnt; ++j) {
+                if (code >= (1 << l) || idx >= 256) return -1;
                 uint8_t sym = h->values[idx++];
                 if (l <= 8) {
                     int shift = 8 - l;
                     int base = code << shift;
                     int reps = 1 << shift;
+                    if (base < 0 || base + reps > 256) return -1;
                     for (int r = 0; r < reps; ++r) {
                         h->fast_sym[base + r] = sym;
                         h->fast_len[base + r] = (uint8_t)l;
@@ -424,6 +431,7 @@ static void fp_jdec_build_huff(fp_huff_dec_t *h) {
     }
     h->maxcode[17] = 0x7FFFFFFF;
     h->valid = 1u;
+    return 0;
 }
 
 static __attribute__((noinline)) uint8_t fp_jdec_refill(fp_jdec_ctx_t *d, size_t pos) {
@@ -468,6 +476,8 @@ static inline uint8_t fp_jdec_next_byte(fp_jdec_ctx_t *d) {
             d->eoi_hit = 1;
             return 0u;
         }
+        d->decode_err = 1;
+        d->eoi_hit = 1;
         return 0u;
     }
     return b;
@@ -514,9 +524,11 @@ static inline int fp_jdec_huff_decode(fp_jdec_ctx_t *d, const fp_huff_dec_t *h) 
         if (code <= h->maxcode[l]) {
             int idx = h->valoffset[l] + code;
             if (idx >= 0 && idx < 256) return h->values[idx];
+            d->decode_err = 1;
             return 0;
         }
     }
+    d->decode_err = 1;
     return 0;
 }
 
@@ -641,8 +653,14 @@ static int fp_jdec_decode_block(
     int out_stride,
     int dc_only
 ) {
+    if (d->decode_err) return -1;
     int s = fp_jdec_huff_decode(d, dc_h);
+    if (d->decode_err) return -1;
     int nbits = s & 0x0F;
+    if (nbits > 11) {
+        d->decode_err = 1;
+        return -1;
+    }
     int32_t diff = fp_jdec_extend(fp_jdec_get_bits(d, nbits), nbits);
     *dc_pred += diff;
     int32_t coef0 = (*dc_pred) * (int32_t)qtab[0];
@@ -651,6 +669,7 @@ static int fp_jdec_decode_block(
         int k = 1;
         while (k < 64) {
             int rs = fp_jdec_huff_decode(d, ac_h);
+            if (d->decode_err) return -1;
             int r = (rs >> 4) & 0x0F;
             int sz = rs & 0x0F;
             if (sz == 0) {
@@ -660,8 +679,15 @@ static int fp_jdec_decode_block(
                 }
                 break;
             }
+            if (sz > 10) {
+                d->decode_err = 1;
+                return -1;
+            }
             k += r;
-            if (k >= 64) break;
+            if (k >= 64) {
+                d->decode_err = 1;
+                return -1;
+            }
             (void)fp_jdec_get_bits(d, sz);
             k++;
         }
@@ -676,6 +702,7 @@ static int fp_jdec_decode_block(
     int k = 1;
     while (k < 64) {
         int rs = fp_jdec_huff_decode(d, ac_h);
+        if (d->decode_err) return -1;
         int r = (rs >> 4) & 0x0F;
         int sz = rs & 0x0F;
         if (sz == 0) {
@@ -685,8 +712,15 @@ static int fp_jdec_decode_block(
             }
             break;
         }
+        if (sz > 10) {
+            d->decode_err = 1;
+            return -1;
+        }
         k += r;
-        if (k >= 64) break;
+        if (k >= 64) {
+            d->decode_err = 1;
+            return -1;
+        }
         int32_t val = fp_jdec_extend(fp_jdec_get_bits(d, sz), sz);
         coef[FP_ZIGZAG[k]] = val * (int32_t)qtab[k];
         k++;
@@ -700,14 +734,19 @@ static void fp_jdec_skip_restart(fp_jdec_ctx_t *d) {
     d->bit_cnt = 0;
     d->bit_buf = 0u;
     d->rst_seen = 0;
-    while (d->pos < d->src_len && fp_jdec_read_src(d, d->pos) != 0xFFu) d->pos++;
-    while (d->pos < d->src_len && fp_jdec_read_src(d, d->pos) == 0xFFu) d->pos++;
-    if (d->pos < d->src_len) {
-        uint8_t m = fp_jdec_read_src(d, d->pos);
-        if (m >= 0xD0u && m <= 0xD7u) {
-            d->pos++;
-        }
+    while (d->pos < d->src_len) {
+        while (d->pos < d->src_len && fp_jdec_read_src(d, d->pos) != 0xFFu) d->pos++;
+        while (d->pos < d->src_len && fp_jdec_read_src(d, d->pos) == 0xFFu) d->pos++;
+        if (d->pos >= d->src_len) break;
+        uint8_t m = fp_jdec_read_src(d, d->pos++);
+        if (m == 0x00u) continue;
+        if (m >= 0xD0u && m <= 0xD7u) return;
+        d->eoi_hit = 1;
+        if (m != 0xD9u) d->decode_err = 1;
+        return;
     }
+    d->eoi_hit = 1;
+    d->decode_err = 1;
 }
 
 /* Parses JPEG headers through SOS so MCU rows can be streamed one strip at a time. */
@@ -789,11 +828,12 @@ static int fp_jdec_begin(
                 if (total > 256 || p + (size_t)total > slen) return -1;
                 fp_memcpy(ht->values, seg + p, (size_t)total);
                 p += (size_t)total;
-                fp_jdec_build_huff(ht);
+                if (fp_jdec_build_huff(ht) != 0) return -1;
             }
         } else if (m == 0xDDu) { /* DRI */
             if (slen >= 2u) d->restart_interval = fp_be16(seg);
         } else if (m == 0xC0u) { /* SOF0 */
+            if (seen_sof) return -1;
             fp_jpeg_info_t info;
             if (fp_jdec_parse_sof0(seg, slen, &info, d->comp) != 0) return -1;
             info.has_soi = d->has_soi;
@@ -877,8 +917,10 @@ static int fp_jdec_decode_mcu_row(
                 int c = d->scan_order[si];
                 const fp_comp_t *cp = &d->comp[c];
                 uint8_t *dst_blk = (c == 0) ? blk_y : ((c == 1) ? blk_cb : blk_cr);
-                fp_jdec_decode_block(d, &d->dc_pred[c], &d->dc_huff[cp->td], &d->ac_huff[cp->ta],
-                                     d->qtab[cp->tq], dst_blk, 8, dc_only);
+                if (fp_jdec_decode_block(d, &d->dc_pred[c], &d->dc_huff[cp->td], &d->ac_huff[cp->ta],
+                                         d->qtab[cp->tq], dst_blk, 8, dc_only) != 0) {
+                    return -1;
+                }
             }
             int bx = mx * 8;
             if (dc_only) {
@@ -906,16 +948,20 @@ static int fp_jdec_decode_mcu_row(
                         for (int hx = 0; hx < (int)cp->hsf; ++hx) {
                             int py = vy * 8;
                             int px = mx * 16 + hx * 8;
-                            fp_jdec_decode_block(d, &d->dc_pred[0], &d->dc_huff[cp->td], &d->ac_huff[cp->ta],
-                                                 d->qtab[cp->tq],
-                                                 y_strip + (size_t)py * (size_t)y_stride + px,
-                                                 y_stride, dc_only);
+                            if (fp_jdec_decode_block(d, &d->dc_pred[0], &d->dc_huff[cp->td], &d->ac_huff[cp->ta],
+                                                     d->qtab[cp->tq],
+                                                     y_strip + (size_t)py * (size_t)y_stride + px,
+                                                     y_stride, dc_only) != 0) {
+                                return -1;
+                            }
                         }
                     }
                 } else {
                     uint8_t *dst_blk = (c == 1) ? blk_cb : blk_cr;
-                    fp_jdec_decode_block(d, &d->dc_pred[c], &d->dc_huff[cp->td], &d->ac_huff[cp->ta],
-                                         d->qtab[cp->tq], dst_blk, 8, dc_only);
+                    if (fp_jdec_decode_block(d, &d->dc_pred[c], &d->dc_huff[cp->td], &d->ac_huff[cp->ta],
+                                             d->qtab[cp->tq], dst_blk, 8, dc_only) != 0) {
+                        return -1;
+                    }
                 }
             }
             int c_col_base = mx * 16;
@@ -946,8 +992,30 @@ static int fp_jdec_decode_mcu_row(
                 }
             }
         }
+        if (d->decode_err || (d->eoi_hit && (my < d->mcus_y - 1 || mx < d->mcus_x - 1))) {
+            d->decode_err = 1;
+            return -1;
+        }
         d->mcu_cnt++;
         d->mcu_in_rst++;
+    }
+    if (d->src_mode == 0 && !dc_only && d->width > 0 && d->width < y_stride) {
+        int last_x = d->width - 1;
+        int last_cx = last_x & ~1;
+        for (int r = 0; r < 8; ++r) {
+            uint8_t *yr = y_strip + (size_t)r * (size_t)y_stride;
+            uint8_t *cr = cbcr_strip + (size_t)r * (size_t)cbcr_stride;
+            uint8_t yv = yr[last_x];
+            uint8_t cbv = cr[last_cx];
+            uint8_t crv = cr[last_cx + 1];
+            for (int x = d->width; x < y_stride; ++x) {
+                yr[x] = yv;
+            }
+            for (int x = (d->width + 1) & ~1; x + 1 < cbcr_stride; x += 2) {
+                cr[x] = cbv;
+                cr[x + 1] = crv;
+            }
+        }
     }
     return 0;
 }

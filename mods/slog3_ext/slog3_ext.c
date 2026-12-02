@@ -28,6 +28,21 @@
  */
 #include <stdint.h>
 
+#if defined(TARGET_ZVE10)
+#define AVCAM_PHYS_BASE     0x035C6000u
+#define ORIL_MAGIC_0        0xEA00000Au
+#define ORIL_MAGIC_1        0x4C49524Fu /* "ORIL" */
+#define ORIL_VERSION        0x00000004u
+#define ORIL_DATA_VA_EXP    0x64560700u /* ZV-E10 2.02/2.03 av-cam.bin */
+#define ORIL_DATA_SZ_EXP    0x000D7A20u
+#define VA2PA               0x60000000u
+
+#ifndef REC31_VA
+#define REC31_VA            0x63EA7A18u
+#endif
+#define SLOT63_PA           0x045F5D24u /* curve table + 63*4 */
+#define REC_FNV_EXP         0x0F64E280u /* FNV-1a of words 0..87 and 96..104 (retail) */
+#else
 #define AVCAM_PHYS_BASE     0x035C6000u
 #define ORIL_MAGIC_0        0xEA00000Au
 #define ORIL_MAGIC_1        0x4C49524Fu /* "ORIL" */
@@ -41,6 +56,7 @@
 #endif
 #define SLOT63_PA           0x04564FC4u /* curve table 0x64564EC8 + 63*4 */
 #define REC_FNV_EXP         0x0F64E280u /* FNV-1a of words 0..87 and 96..104 (retail) */
+#endif
 #define STOCK_TOP           (803u << 6)
 
 static const uint16_t ext_codes[8] = {816u, 828u, 839u, 849u, 858u, 867u, 874u, 882u};

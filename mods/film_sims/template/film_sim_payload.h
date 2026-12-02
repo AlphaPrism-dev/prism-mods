@@ -35,6 +35,8 @@ struct sim_payload {
     int16_t  b2_sim[9];
     uint8_t  refadr_sim[1215];
     uint8_t  _pad;
+    uint32_t oril_b8;
+    uint32_t oril_bc;
 };
 
 #endif /* FILM_SIM_PAYLOAD_H */

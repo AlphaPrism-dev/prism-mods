@@ -54,6 +54,38 @@
 #define ORIL_MAGIC_0        0xEA00000Au
 #define ORIL_MAGIC_1        0x4C49524Fu /* "ORIL" */
 #define ORIL_VERSION        0x00000004u
+
+#if defined(TARGET_ZVE10)
+/* ZV-E10 30110_05.2025031501 (FW 2.02/2.03) av-cam.bin bc6cba98... */
+#define ORIL_DATA_VA_EXP    0x64560700u
+#define ORIL_DATA_SZ_EXP    0x000D7A20u
+
+#ifndef NR_GOT_SLOT_PA
+#define NR_GOT_SLOT_PA      0x0463CB48u /* GOT slot read by NR::CalcOnOff & CAMNRSTL (GOT base 0x64638120 + 0x4a28) */
+#endif
+#define NR_WORK_VA          0x643C4540u /* expected slot value */
+#define NR_WORK_LEN         0x3100u     /* 12,544 B: size of Backup property 0x3002E / 0x300D7 */
+#define VA2PA               0x60000000u
+
+/* block 2 (CAMNRSTL) words inside the working copy */
+#define S2_SW_OFF           0x0A60u     /* switches +0xA60..+0xA65 (+0xA66/0xA67 kept) */
+#define S2_THR_WORDS        24u         /* 6 tables x 8 halfwords */
+static const uint16_t s2_thr_off[6] = {0x1B00u, 0x1B10u, 0x1B20u, 0x1B30u, 0x1B40u, 0x2FA0u};
+#define S2_THR_LT_TABLES    2u          /* the first two are "q < t" gates: off = 0; the rest "q >= t": off = 0xFFFF */
+
+/* CamShadow: index 131 of its id (0x645D0BB8/0x645D0E6C) and pointer (0x645D112C) tables */
+#ifndef CS_PTR_NR_PA
+#define CS_PTR_NR_PA        0x045D1338u /* pointer table 0x645D112C + 131*4 */
+#endif
+#define CS_ID_NTSC_PA       0x045D0DC4u /* id table 0x645D0BB8 + 131*4 = 0x0003002E */
+#define CS_ID_PAL_PA        0x045D1078u /* id table 0x645D0E6C + 131*4 = 0x000300D7 */
+#define CS_ID_NTSC          0x0003002Eu
+#define CS_ID_PAL           0x000300D7u
+#define CS_IS_PAL_PA        0x043BD430u /* byte 0: 0 NTSC, 1 PAL (selects the id table) */
+#define BK_RAM_PA           0x02E80000u /* Backup RAM image (Backup.bin layout) */
+#define BK_LIVE_NTSC_OFF    0x0003CB88u /* live data of 0x3002E */
+#define BK_LIVE_PAL_OFF     0x00051554u /* live data of 0x300D7 */
+#else
 #define ORIL_DATA_VA_EXP    0x644D3380u /* 8.2.5.7 av-cam.bin 90d515cf... */
 #define ORIL_DATA_SZ_EXP    0x000CEE64u
 
@@ -82,6 +114,7 @@ static const uint16_t s2_thr_off[6] = {0x1B00u, 0x1B10u, 0x1B20u, 0x1B30u, 0x1B4
 #define BK_RAM_PA           0x02E80000u /* Backup RAM image (Backup.bin layout) */
 #define BK_LIVE_NTSC_OFF    0x00036448u /* live data of 0x3002E */
 #define BK_LIVE_PAL_OFF     0x0004ADD4u /* live data of 0x300D7 */
+#endif
 
 struct nr_bss_state {
     uint32_t magic;

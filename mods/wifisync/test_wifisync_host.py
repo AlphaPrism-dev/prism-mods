@@ -862,10 +862,17 @@ def run_adapter_shim() -> None:
     from tests.test_wifisync_adapter_shim import build_and_run
     with tempfile.TemporaryDirectory(prefix="wifisync-shim-") as out:
         r = build_and_run(Path(out))
-    for line in r.stdout.splitlines():
+    lines = r.stdout.splitlines()
+    seen = 0
+    for line in lines:
         verdict, _, name = line.partition(" ")
         if verdict in ("PASS", "FAIL"):
+            seen += 1
             check("shim_" + name, verdict == "PASS")
+    # A shim that died without its summary line, or lost lines, fails too.
+    last = lines[-1] if lines else ""
+    check("shim_output_complete", r.returncode == 0 and last.startswith(f"checks={seen} failures=0"),
+          f"exit {r.returncode}, last line {last!r}, {seen} PASS/FAIL lines")
 
 
 def _get(port: int, path: str, method: str = "GET") -> tuple[int, dict, bytes]:

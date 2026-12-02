@@ -677,7 +677,20 @@ def resolve_isp_tables(
                 build_recipe_cube(p.name) if p.name in RECIPES_3D else None
             )
             if target_cube is not None:
-                fitted = fit_cube_to_isp(target_cube, stock, name=p.name)
+                if cube is None:
+                    from mods.film_sims import look_lint
+
+                    recipe = RECIPES_3D[p.name]
+                    # Recipes are gated at the M2 plan's 65^3 intermediate (a 33^3 lattice reads
+                    # banding the shipped table does not have); the tables still ship at 33^3.
+                    lint = look_lint.lint_recipe(
+                        recipe, waivers=look_lint.waivers_for_recipe(recipe)
+                    )
+                    fitted = fit_cube_to_isp(target_cube, stock, name=p.name)
+                    fitted.report["lint"] = lint.as_dict()
+                else:
+                    # A caller's cube has no recipe to rebuild at 65^3, so gate the fitted look.
+                    fitted = fit_cube_to_isp(target_cube, stock, name=p.name, lint_waivers=())
                 return (
                     fitted.ec_sim,
                     fitted.fc_sim,
