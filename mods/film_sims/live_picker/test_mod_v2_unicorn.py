@@ -1420,6 +1420,11 @@ class TestKernelRoute(unittest.TestCase):
 
 MOVIE_LIVE_MOD = ROOT / "mods/film_sims/MovieFilmSims.mod"
 MOVIE_SMNU_JSON = DEFAULT_ASSETS / "movie_smnu_template.json"
+MOVIE_8257_STD_EC_PA = 0x03E3E6CC
+MOVIE_8257_STD_FC_PA = 0x03E784F0
+MOVIE_8257_A0_PA = 0x0442D968
+MOVIE_8257_A1_PA = 0x0442D97A
+MOVIE_8257_B2_PA = 0x0442E88C
 MOVIE_8257_EC_PA = 0x03E3C9D8
 MOVIE_8257_B8_PA = 0x0442E8F8
 MOVIE_8257_CC_PA = 0x0442D8B8
@@ -1427,7 +1432,7 @@ MOVIE_8257_REFADR_PA = 0x04490025
 
 
 class TestMovieLivePicker(unittest.TestCase):
-    """Unicorn verification of the shipped hookless SMNU S-Log3 MovieFilmSims.mod (8.2.5.7)."""
+    """Unicorn verification of the shipped hookless SMNU dual-mode MovieFilmSims.mod (8.2.5.7)."""
 
     @classmethod
     def setUpClass(cls):
@@ -1456,9 +1461,12 @@ class TestMovieLivePicker(unittest.TestCase):
                     self.record["payload"]["fields"], self.on_off, self.bss)
         oril = h.page(ORIL_PA)
         struct.pack_into("<II", oril, 0xB8, ORIL_B8, ORIL_BC)
-        h.page(MOVIE_8257_EC_PA)
-        h.page(MOVIE_8257_B8_PA)
-        h.page(MOVIE_8257_REFADR_PA)
+        for pa in (
+            MOVIE_8257_STD_EC_PA, MOVIE_8257_STD_FC_PA,
+            MOVIE_8257_A0_PA, MOVIE_8257_A1_PA, MOVIE_8257_B2_PA,
+            MOVIE_8257_EC_PA, MOVIE_8257_B8_PA, MOVIE_8257_REFADR_PA,
+        ):
+            h.page(pa)
         cc_page = h.page(MOVIE_8257_CC_PA)
         off = MOVIE_8257_CC_PA & 0xFFF
         cc_page[off] = stock_b0
@@ -1466,41 +1474,58 @@ class TestMovieLivePicker(unittest.TestCase):
         cc_page[off + 2] = stock_b2
         return h
 
-    def test_header_is_hookless_smnu_and_applies_slog3_tables(self):
+    def test_header_and_default_standard_mode_writes_without_touching_slog3(self):
         self.assertEqual(self.mod_name, "MovieFilmSims")
         self.assertEqual(self.flags, 32, "SMOD_V2_FLAG_SUBMENU only")
         self.assertEqual(self.hooks, 0, "hookless mod must carry 0 hooks")
         self.assertEqual(self.on_off, self.off_off, "off_off must call movie_smnu_life(0)")
         self.assertEqual(self.trailer[:4], b"SMNU")
+        self.assertEqual(self.trailer[4], 5, "Mode + Group + 3 look rows")
 
         h = self.harness(stock_b0=0x02, stock_b1=0xA5, stock_b2=0x01)
         h.live_life(1)
 
+        # Default Mode 0 = Standard (PP Off): writes EC_REC28, FC, A0/A1/B2, RefAdr[0], LutMode.
         cc_page = h.page(MOVIE_8257_CC_PA)
         off = MOVIE_8257_CC_PA & 0xFFF
         self.assertEqual(cc_page[off], 0x00, "+0x150 MOV LutMode must be enabled (0x00)")
         self.assertEqual(cc_page[off + 1], 0xA5, "+0x151 neighbouring byte must stay untouched")
         self.assertEqual(cc_page[off + 2], 0x00, "+0x152 MOV split LutMode must be enabled (0x00)")
+        self.assertNotEqual(
+            bytes(h.page(MOVIE_8257_STD_EC_PA)[MOVIE_8257_STD_EC_PA & 0xFFF:(MOVIE_8257_STD_EC_PA & 0xFFF) + 16]),
+            b"\x00" * 16,
+        )
+        self.assertNotEqual(
+            struct.unpack_from("<9h", h.page(MOVIE_8257_A0_PA), MOVIE_8257_A0_PA & 0xFFF),
+            (0,) * 9,
+        )
+        self.assertNotIn(MOVIE_8257_EC_PA >> 12, h.mmaps, "Mode 0 must not touch Record-31 S-Log3 EC")
+        self.assertNotIn(MOVIE_8257_B8_PA >> 12, h.mmaps, "Mode 0 must not touch COLOR_B8")
 
-        ec_page = h.page(MOVIE_8257_EC_PA)
-        b8_page = h.page(MOVIE_8257_B8_PA)
-        ref_page = h.page(MOVIE_8257_REFADR_PA)
-        self.assertNotEqual(bytes(ec_page[MOVIE_8257_EC_PA & 0xFFF:(MOVIE_8257_EC_PA & 0xFFF) + 16]), b"\x00" * 16)
-        b8_classic = struct.unpack_from("<9h", b8_page, MOVIE_8257_B8_PA & 0xFFF)
-        self.assertNotEqual(b8_classic, (0,) * 9)
-        self.assertTrue(any(ref_page[(MOVIE_8257_REFADR_PA & 0xFFF) + i] != 0 for i in range(1215)))
-
-        # Switch submenu Group -> Film & B&W (sub_vals[0] = 2, sub_vals[3] = 0 -> Acros) and call cmd=2.
-        h.m.mem_write(BASE + h.state, bytes([2, 0, 0, 0]))
+    def test_switch_to_slog3_mode_restores_standard_and_fixes_midgray_exposure(self):
+        h = self.harness(stock_b0=0xFF, stock_b1=0x5A, stock_b2=0xFF)
+        h.live_life(1)
+        # Switch Mode -> S-Log3 (PP8) (sub_vals[0] = 1), Group -> Film & B&W (sub_vals[1] = 2), Acros (sub_vals[4] = 0).
+        h.m.mem_write(BASE + h.state, bytes([1, 2, 0, 0, 0]))
         h.live_life(2)
+
+        # Standard EC_REC28 must be restored to 8.2.5.7 stock (word 0 == 2432 == 38 << 6).
+        std_ec0 = struct.unpack_from("<I", h.page(MOVIE_8257_STD_EC_PA), MOVIE_8257_STD_EC_PA & 0xFFF)[0]
+        self.assertEqual(std_ec0, 2432, "switching to S-Log3 must restore Standard EC_REC28 stock")
+
+        # S-Log3 Record-31 EC must be exposure-remapped so knot 32 (18% gray) is 440..=490 (10-bit).
+        sl_ec32 = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)[32] >> 6
+        self.assertTrue(440 <= sl_ec32 <= 490, f"expected remapped S-Log3 knot 32 in 440..=490, got {sl_ec32}")
+
+        # Acros monochrome B8 matrix must be written.
         b8_acros = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
-        self.assertNotEqual(b8_acros, b8_classic, "selecting Acros via SMNU must update COLOR_B8")
-        # Acros monochrome matrix: R/G/B rows are nearly equal luminance weights.
         self.assertLess(abs(b8_acros[0] - b8_acros[6]), 20)
 
     def test_off_restores_stock_b8_ec_lutmode_and_refadr(self):
         h = self.harness(stock_b0=0xFF, stock_b1=0x5A, stock_b2=0xFF)
         h.live_life(1)
+        h.m.mem_write(BASE + h.state, bytes([1, 2, 0, 0, 0]))
+        h.live_life(2)
         h.live_life(0)
 
         cc_page = h.page(MOVIE_8257_CC_PA)
@@ -1521,6 +1546,7 @@ class TestMovieLivePicker(unittest.TestCase):
         struct.pack_into("<I", h.page(ORIL_PA), 0xB8, 0xDEADBEEF)
         h.live_life(1)
         self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0xFF)
+        self.assertNotIn(MOVIE_8257_STD_EC_PA >> 12, h.mmaps)
         self.assertNotIn(MOVIE_8257_EC_PA >> 12, h.mmaps)
         self.assertNotIn(MOVIE_8257_B8_PA >> 12, h.mmaps)
 

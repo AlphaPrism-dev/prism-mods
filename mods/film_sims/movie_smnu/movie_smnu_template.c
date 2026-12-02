@@ -1,16 +1,17 @@
-/* Hookless SMNU S-Log3 MovieFilmSims SMOD v2 template for ILCE-6400 (8.2.5.7).
+/* Hookless SMNU dual-mode MovieFilmSims SMOD v2 template for ILCE-6400 (8.2.5.7).
  *
  * Runs purely from MENU -> Mods -> MovieFilmSims > (SMOD_V2_FLAG_SUBMENU, 0 hooks, 0 relocs):
  *   - Row 1 (loader): Enable: ON / OFF
- *   - Submenu rows (sub_vals[0..3] at __smod_bss + 0):
- *       [0] Group        : Fuji Classic / Fuji Modern / Film & B&W
- *       [1] Fuji Classic : Classic Chrome / Classic Neg / Velvia / Astia / Pro Negative
- *       [2] Fuji Modern  : ETERNA / Eterna Bleach / Reala Ace / Nostalgic Neg
- *       [3] Film & B&W   : Acros / Portra 400 / Gold 200 / Vision3 800T
+ *   - Submenu rows (sub_vals[0..4] at __smod_bss + 0):
+ *       [0] Mode         : Standard (PP Off) / S-Log3 (PP8)
+ *       [1] Group        : Fuji Classic / Fuji Modern / Film & B&W
+ *       [2] Fuji Classic : Classic Chrome / Classic Neg / Velvia / Astia / Pro Negative
+ *       [3] Fuji Modern  : ETERNA / Eterna Bleach / Reala Ace / Nostalgic Neg
+ *       [4] Film & B&W   : Acros / Portra 400 / Gold 200 / Vision3 800T
  *
- * Because this mod has zero hooks, it never conflicts with Photo FilmSimulations.mod and never
- * triggers Sony's Movie-mode ACTION popup. Exiting MENU automatically triggers Sony's E0555
- * B8 matrix recompute so both Record-31 EC and COLOR_B8 apply immediately in PP8 S-Log3.
+ * Mode 0 (Standard PP Off, default) writes EC_REC28, FC, A0/A1/B2, RefAdr[0], and MOV/MON LutMode.
+ * Mode 1 (S-Log3 PP8) restores Standard tables if dirty and writes Record-31 EC, composed B8,
+ * RefAdr[0], and MOV/MON LutMode. Switching modes or turning OFF cleanly restores outgoing tables.
  */
 #include <stdint.h>
 #include "movie_smnu_payload.h"
@@ -22,14 +23,17 @@
 #define ORIL_OFF_BC 0xBCu
 
 struct movie_smnu_state {
-    uint8_t sub_vals[4];       /* Written by MLV2 sync_sub_config() at __smod_bss + 0 */
-    uint8_t prev_vals[4];      /* Last seen sub_vals to detect which look row was tapped */
+    uint8_t sub_vals[5];       /* Written by MLV2 sync_sub_config() at __smod_bss + 0 */
+    uint8_t prev_vals[5];      /* Last seen sub_vals to detect which look row was tapped */
     uint8_t active_look;       /* Currently applied look index (0..n_looks-1) */
+    uint8_t active_mode;       /* 0 = Standard (PP Off), 1 = S-Log3 (PP8) */
     uint8_t armed;             /* 1 while ON and tables are applied */
+    uint8_t dirty_std;         /* 1 if Standard tables were modified */
+    uint8_t dirty_slog3;       /* 1 if S-Log3 tables were modified */
     uint8_t cc_stock_b0;       /* Captured live MOV/MON LutMode byte at +0x150 */
     uint8_t cc_stock_b2;       /* Captured live MOV/MON LutMode byte at +0x152 */
     uint8_t cc_stock_valid;
-    uint8_t _pad[19];
+    uint8_t _pad[14];
 };
 _Static_assert(sizeof(struct movie_smnu_state) == 32, "loader reserves 32 bytes of bss");
 
@@ -187,16 +191,55 @@ static void write_lutmode(int fd, uint32_t pa, uint8_t b0, uint8_t b2) {
     sc3(91, m, 4096, 0);
 }
 
-static void apply_look(uint32_t look_idx) {
+static void restore_std_tables(int fd) {
+    write_table(fd, MP->std_ec_pa, 96, 4, MP->std_ec_stock);
+    write_table(fd, MP->std_fc_pa, 96, 2, MP->std_fc_stock);
+    write_table(fd, MP->color_a0_pa, 9, 2, MP->a0_stock);
+    write_table(fd, MP->color_a1_pa, 9, 2, MP->a1_stock);
+    write_table(fd, MP->color_b2_pa, 9, 2, MP->b2_stock);
+}
+
+static void restore_slog3_tables(int fd) {
+    write_table(fd, MP->record31_ec_pa, 96, 4, MP->slog3_ec_stock);
+    write_table(fd, MP->color_b8_pa, 9, 2, MP->b8_stock);
+}
+
+static void apply_look(uint32_t mode, uint32_t look_idx) {
     if (MP->n_looks == 0u || MP->n_looks > MOVIE_SMNU_MAX_LOOKS) return;
     if (look_idx >= MP->n_looks) return;
     volatile struct movie_smnu_state *s = MS;
     int fd = (int)sc3(5, (long)"/dev/mem", 0x101002, 0);
     if (fd < 0) return;
-    write_table(fd, MP->record31_ec_pa, 96, 4, MP->ec[look_idx]);
-    write_table(fd, MP->color_b8_pa, 9, 2, MP->b8[look_idx]);
-    if (MP->lut_enabled[look_idx]) {
-        write_table(fd, MP->refadr0_pa, 1215, 1, MP->refadr[look_idx]);
+
+    int lut_on;
+    const volatile uint8_t *lut_ptr;
+    if (mode == 0u) {
+        if (s->dirty_slog3) {
+            restore_slog3_tables(fd);
+            s->dirty_slog3 = 0u;
+        }
+        write_table(fd, MP->std_ec_pa, 96, 4, MP->std_ec[look_idx]);
+        write_table(fd, MP->std_fc_pa, 96, 2, MP->std_fc[look_idx]);
+        write_table(fd, MP->color_a0_pa, 9, 2, MP->a0[look_idx]);
+        write_table(fd, MP->color_a1_pa, 9, 2, MP->a1[look_idx]);
+        write_table(fd, MP->color_b2_pa, 9, 2, MP->b2[look_idx]);
+        s->dirty_std = 1u;
+        lut_on = MP->std_lut_enabled[look_idx] != 0;
+        lut_ptr = MP->std_refadr[look_idx];
+    } else {
+        if (s->dirty_std) {
+            restore_std_tables(fd);
+            s->dirty_std = 0u;
+        }
+        write_table(fd, MP->record31_ec_pa, 96, 4, MP->slog3_ec[look_idx]);
+        write_table(fd, MP->color_b8_pa, 9, 2, MP->b8[look_idx]);
+        s->dirty_slog3 = 1u;
+        lut_on = MP->slog3_lut_enabled[look_idx] != 0;
+        lut_ptr = MP->slog3_refadr[look_idx];
+    }
+
+    if (lut_on) {
+        write_table(fd, MP->refadr0_pa, 1215, 1, lut_ptr);
         write_lutmode(fd, MP->movie_cc_pa, 0x00u, 0x00u);
     } else {
         uint8_t b0 = s->cc_stock_valid ? s->cc_stock_b0 : 0xffu;
@@ -205,6 +248,7 @@ static void apply_look(uint32_t look_idx) {
         write_table(fd, MP->refadr0_pa, 1215, 1, 0);
     }
     sc3(6, fd, 0, 0);
+    s->active_mode = (uint8_t)(mode ? 1u : 0u);
     s->active_look = (uint8_t)look_idx;
 }
 
@@ -216,8 +260,14 @@ static void restore_stock(void) {
     uint8_t b2 = s->cc_stock_valid ? s->cc_stock_b2 : 0xffu;
     write_lutmode(fd, MP->movie_cc_pa, b0, b2);
     write_table(fd, MP->refadr0_pa, 1215, 1, 0);
-    write_table(fd, MP->record31_ec_pa, 96, 4, MP->ec_stock);
-    write_table(fd, MP->color_b8_pa, 9, 2, MP->b8_stock);
+    if (s->dirty_std) {
+        restore_std_tables(fd);
+        s->dirty_std = 0u;
+    }
+    if (s->dirty_slog3) {
+        restore_slog3_tables(fd);
+        s->dirty_slog3 = 0u;
+    }
     sc3(6, fd, 0, 0);
 }
 
@@ -259,27 +309,29 @@ __attribute__((section(".text.arri_life"), used)) void movie_smnu_life(int cmd) 
                 log_line("cc_stock_unread", 0u);
             }
         }
-        for (int i = 0; i < 4; i++) s->prev_vals[i] = s->sub_vals[i];
-        uint32_t g = s->sub_vals[0] < MOVIE_SMNU_GROUPS ? s->sub_vals[0] : 0u;
-        uint32_t look = resolve_look(g, s->sub_vals[1u + g]);
+        for (int i = 0; i < 5; i++) s->prev_vals[i] = s->sub_vals[i];
+        uint32_t mode = s->sub_vals[0] ? 1u : 0u;
+        uint32_t g = s->sub_vals[1] < MOVIE_SMNU_GROUPS ? s->sub_vals[1] : 0u;
+        uint32_t look = resolve_look(g, s->sub_vals[2u + g]);
         s->armed = 1u;
-        apply_look(look);
-        log_line("movie_on", (g << 16) | look);
+        apply_look(mode, look);
+        log_line("movie_on", (mode << 24) | (g << 16) | look);
         return;
     }
     if (cmd == 2) {
         if (!s->armed) return;
-        uint32_t g = s->sub_vals[0] < MOVIE_SMNU_GROUPS ? s->sub_vals[0] : 0u;
+        uint32_t mode = s->sub_vals[0] ? 1u : 0u;
+        uint32_t g = s->sub_vals[1] < MOVIE_SMNU_GROUPS ? s->sub_vals[1] : 0u;
         /* If the user tapped one of the 3 named look rows directly, activate that row's group. */
         for (uint32_t r = 0; r < MOVIE_SMNU_GROUPS; r++) {
-            if (s->sub_vals[1u + r] != s->prev_vals[1u + r]) {
+            if (s->sub_vals[2u + r] != s->prev_vals[2u + r]) {
                 g = r;
                 break;
             }
         }
-        for (int i = 0; i < 4; i++) s->prev_vals[i] = s->sub_vals[i];
-        uint32_t look = resolve_look(g, s->sub_vals[1u + g]);
-        apply_look(look);
-        log_line("movie_look", (g << 16) | look);
+        for (int i = 0; i < 5; i++) s->prev_vals[i] = s->sub_vals[i];
+        uint32_t look = resolve_look(g, s->sub_vals[2u + g]);
+        apply_look(mode, look);
+        log_line("movie_look", (mode << 24) | (g << 16) | look);
     }
 }

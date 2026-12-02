@@ -37,9 +37,14 @@ cat > "$OUT/offsets.c" <<'EOF'
 #include <stddef.h>
 #include "movie_smnu_payload.h"
 #define E(f) const size_t off_##f = offsetof(struct movie_smnu_payload, f)
-E(magic); E(oril_b8); E(oril_bc); E(record31_ec_pa); E(color_b8_pa);
-E(movie_cc_pa); E(refadr0_pa); E(n_looks); E(log_path); E(lut_enabled);
-E(group_map); E(ec_stock); E(b8_stock); E(ec); E(b8); E(refadr);
+E(magic); E(oril_b8); E(oril_bc);
+E(std_ec_pa); E(std_fc_pa); E(color_a0_pa); E(color_a1_pa); E(color_b2_pa);
+E(record31_ec_pa); E(color_b8_pa); E(movie_cc_pa); E(refadr0_pa);
+E(n_looks); E(log_path); E(std_lut_enabled); E(slog3_lut_enabled); E(group_map);
+E(std_ec_stock); E(std_fc_stock); E(a0_stock); E(a1_stock); E(b2_stock);
+E(slog3_ec_stock); E(b8_stock);
+E(std_ec); E(std_fc); E(a0); E(a1); E(b2); E(std_refadr);
+E(slog3_ec); E(b8); E(slog3_refadr);
 const size_t sizeof_payload = sizeof(struct movie_smnu_payload);
 EOF
 "$CC" "${FLAGS[@]}" -c "$OUT/offsets.c" -o "$OUT/offsets.o"
@@ -56,10 +61,10 @@ if len(code) % 4:
     code += b"\x00" * (4 - len(code) % 4)
 on_off = syms["movie_smnu_life"] | 1
 
-magic_bytes = struct.pack("<I", 0x4D565331)
+magic_bytes = struct.pack("<I", 0x4D565332)
 payload_off = syms["movie_payload"]
 if code[payload_off:payload_off + 4] != magic_bytes:
-    raise SystemExit(f"movie_payload at {payload_off:#x} does not start with MVS1")
+    raise SystemExit(f"movie_payload at {payload_off:#x} does not start with MVS2")
 
 fields = {}
 payload_size = 0
@@ -93,7 +98,7 @@ meta = {
     "code_len": len(code),
     "code_fnv1a_32": f"0x{fnv:08x}",
     "payload": {
-        "magic": "0x4d565331",
+        "magic": "0x4d565332",
         "offset": payload_off,
         "size": payload_size,
         "fields": fields,
