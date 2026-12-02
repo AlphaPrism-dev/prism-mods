@@ -1,13 +1,22 @@
 """Emit hash-checked gamma and color data for Arrivederci (offline).
 
 Usage:
-  make_data.py OUT_HEADER [MATRIX_FIT_JSON]
-  make_data.py OUT_HEADER --from-v5-mod [ARRIVEDERCI_MOD_PATH]
+  make_data.py [--target a6400|a6400_8257] [--avcam PATH] OUT_HEADER [MATRIX_FIT_JSON]
+  make_data.py [--target a6400|a6400_8257] [--avcam PATH] OUT_HEADER --from-v5-mod [ARRIVEDERCI_MOD_PATH]
 Without a fit, COLOR_ARRI is the camera-tested Rec.709 primary matrix (2026-11-16). With the
 output of fit_matrix.py, COLOR_ARRI is its "classic_fit" candidate and the earlier matrix is
 emitted as COLOR_LEGACY, so ON and OFF also recognize a B8 that still holds the old values.
 With --from-v5-mod, extracts the identical verified tables from the tracked v5 Arrivederci.mod
 when local intermediate analysis directories are absent.
+
+--target a6400 (default) emits exactly the tables the camera-tested 8.2.6.0 build uses.
+--target a6400_8257 emits the same tables but first proves them against the packaged retail
+8.2.5.7 image (`emulators/qemu-a6400/data/av-cam.bin`, SHA-256 pinned below): the 96 record-31
+S-Log3 stock EC words at PA 0x03E3C9D8 must equal GAMMA_STOCK, and COLOR_STOCK must equal the
+8.2.5.7 stock B8 recorded in bionz-target/profiles/a6400_8257.toml (E0802; B8 lives in .bss, so
+it is not in the file). Any mismatch aborts, so the 8.2.5.7 build never embeds an unverified
+table. The data are build-independent for these stock tables; this only replaces the old
+"pinned to 8.2.6.0" provenance with a check against the image the build targets.
 """
 import hashlib
 import json
@@ -18,6 +27,50 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[3]
 V5_MOD_SHA256 = "46c41981e7b37231a6cadb0d033f514c5b05a17ecb38c85f68d909d64a0b64b7"
+
+# Packaged retail 8.2.5.7 av-cam.bin (ILCE-6400 2.00 updater): identity and table location.
+AVCAM_8257_SHA256 = "90d515cfec8b936f1ba9a69dcac462816b880297752a652474d67c4bba39125e"
+AVCAM_8257_LOAD_PA = 0x035C6000
+RECORD31_STOCK_PA_8257 = 0x03E3C9D8
+# 8.2.5.7 stock Movie B8 (a6400_8257.toml color_b8_pa 0x0442E8F8, E0802 live read; .bss in the file).
+COLOR_STOCK_8257 = [1181, -188, 31, 51, 1024, -51, 118, -356, 1263]
+TARGETS = ("a6400", "a6400_8257")
+
+
+def _pop_option(argv, name, default):
+    """Remove `name VALUE` from argv and return VALUE (or default); keeps positional parsing intact."""
+    if name not in argv:
+        return default
+    i = argv.index(name)
+    if i + 1 >= len(argv):
+        raise SystemExit(f"{name} needs a value")
+    value = argv[i + 1]
+    del argv[i:i + 2]
+    return value
+
+
+TARGET = _pop_option(sys.argv, "--target", "a6400")
+AVCAM_PATH = Path(_pop_option(sys.argv, "--avcam", str(root / "emulators/qemu-a6400/data/av-cam.bin")))
+if TARGET not in TARGETS:
+    raise SystemExit(f"unknown --target {TARGET!r} (expected one of {', '.join(TARGETS)})")
+
+
+def verify_target(gamma_stock, color_stock):
+    """For --target a6400_8257, prove the stock tables against the packaged 8.2.5.7 image."""
+    if TARGET != "a6400_8257":
+        return
+    if not AVCAM_PATH.is_file():
+        raise SystemExit(f"--target a6400_8257 needs the packaged av-cam.bin: {AVCAM_PATH}")
+    image = AVCAM_PATH.read_bytes()
+    digest = hashlib.sha256(image).hexdigest()
+    if digest != AVCAM_8257_SHA256:
+        raise SystemExit(f"Unexpected av-cam.bin SHA-256 for 8.2.5.7: {digest}")
+    offset = RECORD31_STOCK_PA_8257 - AVCAM_8257_LOAD_PA
+    words = struct.unpack_from("<96I", image, offset)
+    if list(words) != list(gamma_stock):
+        raise SystemExit("record-31 stock EC at PA 0x03E3C9D8 differs from GAMMA_STOCK")
+    if list(color_stock) != COLOR_STOCK_8257:
+        raise SystemExit("COLOR_STOCK differs from the recorded 8.2.5.7 stock B8")
 
 
 def fmt(values, as_hex):
@@ -63,6 +116,7 @@ if len(sys.argv) > 2 and sys.argv[2] == "--from-v5-mod":
         "#define COLOR_HAS_LEGACY 1\n"
         f"static const int16_t COLOR_LEGACY[9] = {{{fmt(color_legacy, False)}}};\n"
     )
+    verify_target(gamma_stock, color_stock)
     Path(sys.argv[1]).write_text(
         "#include <stdint.h>\n"
         f"static const uint32_t GAMMA_STOCK[96] = {{{fmt(gamma_stock, True)}}};\n"
@@ -138,6 +192,7 @@ legacy = ("#define GAMMA_HAS_LEGACY 1\n"
 if color_legacy:
     legacy += ("#define COLOR_HAS_LEGACY 1\n"
                f"static const int16_t COLOR_LEGACY[9] = {{{fmt(color_legacy, False)}}};\n")
+verify_target(words["record31-stock.bin"][:96], color_stock)
 Path(sys.argv[1]).write_text(
     "#include <stdint.h>\n"
     f"static const uint32_t GAMMA_STOCK[96] = {{{fmt(words['record31-stock.bin'][:96], True)}}};\n"

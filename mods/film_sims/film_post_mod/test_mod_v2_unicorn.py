@@ -1,13 +1,25 @@
 #!/usr/bin/env python3
-"""End-to-end ARM Thumb-2 Unicorn verification for FilmPost.mod (SMOD v2 + SMNU + RLC1)."""
+"""End-to-end ARM Thumb-2 Unicorn verification for FilmPost.mod (SMOD v2 + SMNU + RLC1).
+
+The M4 recipe-IPC consumer has two builds: Manual (the shipped default, never opens the state
+file) and Follow FilmSim (a qualification build, `build_macos.sh --follow-filmsim`, which consumes
+a valid `/tmp_bt/mods/fuji_recipe_state.bin` record and fails closed to Manual otherwise).
+`run_suite` detects the compiled mode from the `fp_mode` log line, and `TestConsumerModeUnicorn`
+covers the Manual/Follow x valid/stale matrix on both builds.
+"""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import math
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
+import unittest
 
 from PIL import Image, ImageCms
 from unicorn import (
@@ -55,24 +67,65 @@ _SUBMENU_ITEM = struct.Struct("<BB2x24s108s")
 
 TARGETS = {
     "ilce_6400": {
+        "oril_b8": 0x644F1000,
+        "oril_bc": 0x000D0798,
         "hook_va": 0x079D0A1A,
+        "enc_hook_va": 0x079D099C,
         "resume_va": 0x079D0A27,
         "libmpr_range": (0x07144000, 0x07E2C000),
     },
     "ilce_6400a": {
+        "oril_b8": 0x644F5B80,
+        "oril_bc": 0x000D079C,
         "hook_va": 0x07E3FBE6,
+        "enc_hook_va": 0x07E3FB68,
         "resume_va": 0x07E3FBF3,
         "libmpr_range": (0x075CE000, 0x082B6000),
+    },
+    "ilce_6400_8257": {
+        # Retail 2.00 updater libmpr.so (40a86215…). Carries the same 12-byte
+        # WriteStill/EncodeStill prologue sequences as the captured 8.2.6.0 library, at file
+        # offsets 0xF480 higher: 0x89BE9A / 0x89BE1C under the reference layout base 0x07144000
+        # (E0756/E0757), so both hook VAs move +0xF480 from the ilce_6400 pair. libmpr_range
+        # bounds the updater file extent (base + 0xC26700 = the recorded 12,740,352 bytes),
+        # unlike the sibling entries, whose end bounds the whole mapped image.
+        "oril_b8": 0x644D3380,
+        "oril_bc": 0x000CEE64,
+        "hook_va": 0x079DFE9A,
+        "enc_hook_va": 0x079DFE1C,
+        "resume_va": 0x079DFEA7,
+        "libmpr_range": (0x07144000, 0x07D6A700),
+    },
+    "ilce_6400_8257_qemu": {
+        # DIAGNOSTIC / PROBE-CONTROL variant (E9258), not the BM-4.2 enablement fix. The
+        # packaged QEMU capture boot under `norandmaps` maps the same 8.2.5.7 libmpr.so at the
+        # fixed 0x06D00000-0x07900000 r-xp (0xC00000), so the updater prologues at file
+        # offsets 0x89BE9A / 0x89BE1C address as 0x0759BE9A / 0x0759BE1C — 0x444000 below the
+        # camera-layout pair because 0x07144000 - 0x06D00000 = 0x444000. The RLC1 reference
+        # stays 0x07144000 (the loader rebases through it), so this build is the right
+        # probe/trace control for the norandmaps boot and must not be installed as an AON
+        # target: the same slide would move its words off the prologues. The mod flags
+        # (0x24 = RELOC|SUBMENU, no AUTO_ON bit 8) are what kept the camera-layout mod
+        # disabled in E9258.
+        "hook_va": 0x0759BE9A,
+        "enc_hook_va": 0x0759BE1C,
+        "resume_va": 0x0759BEA7,
+        "libmpr_range": (0x06D00000, 0x07900000),
     },
 }
 
 EXPECTED_ORIG_HEX = "b0b582b000af044608463a60"
+EXPECTED_ENC_HEX = "b0b50c46054600af03c9a269"
+UPDATER_LIBMPR_SHA256 = "40a86215a4a03d30be0f12a492739898c509a5eb221586e774478c545b09bb12"
 MOD_BASE = 0x20000000
 RETURN_SENTINEL = 0xDEAD0000
 STACK_BASE = 0x40000000
 STACK_SIZE = 0x00040000
 ASLR_SLIDE = 0x01234000
 ORIG_RET_SENTINEL = 0x12345678
+BUILD_SCRIPT = Path(__file__).resolve().parent / "build_macos.sh"
+FOLLOW_MODE = "follow"
+MANUAL_MODE = "manual"
 
 
 def parse_mod_sections(raw: bytes) -> dict:
@@ -131,6 +184,35 @@ def parse_mod_sections(raw: bytes) -> dict:
             "cfg_call_off": cfg_call_off,
             "items": items,
         }
+        trail = pos + 4
+
+    targets = None
+    if flags & 64:
+        tmagic, tcount, _tflags, bss_idx_off, _ = struct.unpack_from("<IHHII", raw, trail)
+        assert tmagic == 0x31544754
+        pos = trail + 16
+        targets = []
+        for _ in range(tcount):
+            ob8, obc, hc, pc, _ = struct.unpack_from("<IIBBH", raw, pos)
+            pos += 12
+            thooks = []
+            for _ in range(hc):
+                rlib, loff, ps, fx, _, ob, tb = struct.unpack_from("<24sIBBH16s16s", raw, pos)
+                pos += 64
+                thooks.append({
+                    "lib": rlib.split(b"\x00", 1)[0].decode("ascii"),
+                    "offset": loff,
+                    "patch_size": ps,
+                    "fixup": fx,
+                    "orig_hex": ob[:ps].hex(),
+                    "tmpl": tb[:ps],
+                })
+            twords = []
+            for _ in range(pc):
+                coff, rlib, val = struct.unpack_from("<I24sI", raw, pos)
+                pos += 32
+                twords.append((coff, rlib.split(b"\x00", 1)[0].decode("ascii"), val))
+            targets.append({"oril_b8": ob8, "oril_bc": obc, "hooks": thooks, "words": twords})
 
     return {
         "flags": flags,
@@ -143,37 +225,65 @@ def parse_mod_sections(raw: bytes) -> dict:
         "reloc_libs": reloc_libs,
         "reloc_offs": reloc_offs,
         "submenu": submenu,
+        "targets": targets,
     }
 
 
 class ModHarness:
     def __init__(self, mod_path: Path, target_cfg: dict) -> None:
         raw = mod_path.read_bytes()
-        info = parse_smod(raw, filename="FilmPost.mod")
-        assert info.version == 2
-        assert info.name == "Film Post"
-        assert info.has_reloc
-        assert info.flags & SMOD_V2_FLAG_SUBMENU
-        assert info.hook_count == 2
-        assert info.hooks[0]["target"] == f"{target_cfg['hook_va']:#010x}"
-        assert info.hooks[0]["orig_hex"] == EXPECTED_ORIG_HEX
-
         parsed = parse_mod_sections(raw)
-        assert len(parsed["reloc_offs"]) == 2, f"Expected 2 relocs, got {parsed['reloc_offs']}"
         assert parsed["submenu"] is not None
         items = parsed["submenu"]["items"]
         assert len(items) == 4
         assert [it[0] for it in items] == ["Halation", "Halation Mix", "Film Grain", "JPEG Quality"]
-        assert [it[1] for it in items] == [0, 0, 0, 0]
+        assert [it[1] for it in items] == [4, 0, 0, 0], "Halation defaults to Off (4)"
 
-        # Apply RLC1 ASLR slide to mod code
-        for rel_off in parsed["reloc_offs"]:
-            val = struct.unpack_from("<I", parsed["code"], rel_off)[0]
-            lo, hi = target_cfg["libmpr_range"]
-            assert lo <= val < hi, f"Unexpected reloc word {val:#x}"
-            struct.pack_into("<I", parsed["code"], rel_off, val + ASLR_SLIDE)
+        target = next(name for name, cfg in TARGETS.items() if cfg is target_cfg)
+        if parsed["targets"] is not None:
+            assert parsed["flags"] & SMOD_V2_FLAG_SUBMENU
+            assert parsed["flags"] & 64
+            assert len(parsed["hooks"]) == 0
+            ob8, obc = target_cfg["oril_b8"], target_cfg["oril_bc"]
+            match = [t for t in parsed["targets"] if t["oril_b8"] == ob8 and t["oril_bc"] == obc]
+            assert len(match) == 1, f"No TGT1 match for {target} ({ob8:#x}, {obc:#x})"
+            tgt = match[0]
+            assert len(tgt["hooks"]) == 2
+            libmpr_base = target_cfg["libmpr_range"][0]
+            assert libmpr_base + tgt["hooks"][0]["offset"] == target_cfg["hook_va"]
+            assert tgt["hooks"][0]["orig_hex"] == EXPECTED_ORIG_HEX
+            for coff, lib_name, val in tgt["words"]:
+                assert lib_name == "libmpr.so"
+                struct.pack_into("<I", parsed["code"], coff, libmpr_base + val + ASLR_SLIDE)
+            hook0 = tgt["hooks"][0]
+        else:
+            info = parse_smod(raw, filename="FilmPost.mod")
+            assert info.version == 2
+            assert info.name == "Film Post"
+            assert info.has_reloc
+            assert info.flags & SMOD_V2_FLAG_SUBMENU
+            assert info.hook_count == 2
+            assert info.hooks[0]["target"] == f"{target_cfg['hook_va']:#010x}"
+            assert info.hooks[0]["orig_hex"] == EXPECTED_ORIG_HEX
+            assert len(parsed["reloc_offs"]) == 2, f"Expected 2 relocs, got {parsed['reloc_offs']}"
 
-        hook0 = parsed["hooks"][0]
+            # The pre-slide RLC1 words must be exactly this target's two resume literals, so a mod
+            # built for another layout cannot pass the harness silently.
+            expected_resume = {target_cfg["resume_va"], target_cfg["enc_hook_va"] + 0xD}
+            words = {struct.unpack_from("<I", parsed["code"], off)[0] for off in parsed["reloc_offs"]}
+            assert words == expected_resume, (
+                f"RLC1 words {{{', '.join(f'{w:#x}' for w in sorted(words))}}} are not the "
+                f"{target} resume literals {{{', '.join(f'{w:#x}' for w in sorted(expected_resume))}}}"
+            )
+
+            # Apply RLC1 ASLR slide to mod code
+            for rel_off in parsed["reloc_offs"]:
+                val = struct.unpack_from("<I", parsed["code"], rel_off)[0]
+                lo, hi = target_cfg["libmpr_range"]
+                assert lo <= val < hi, f"Unexpected reloc word {val:#x}"
+                struct.pack_into("<I", parsed["code"], rel_off, val + ASLR_SLIDE)
+
+            hook0 = parsed["hooks"][0]
         self.hook_entry_off = struct.unpack_from("<I", hook0["tmpl"], hook0["fixup"])[0]
         assert self.hook_entry_off & 1
 
@@ -215,7 +325,11 @@ class ModHarness:
         self.peak_mmap_bytes = 0
         self.logs: list[str] = []
         self.cur_log = bytearray()
-        self.maps_eof = False
+        self.maps_text = b""
+        self.maps_pos = 0
+        self.frs_blob = None  # M4: valid 32-byte fuji_recipe_state.bin, or None
+        self.frs_pos = 0
+        self.fr_opens = 0  # M4: how often the consumer opened the state file (Manual must be 0)
         self.orig_calls: list[dict[str, int]] = []
 
         self.uc.hook_add(UC_HOOK_INTR, self._on_intr)
@@ -289,10 +403,22 @@ class ModHarness:
                 uc.reg_write(UC_ARM_REG_R0, 0)
         elif nr == 5:  # open
             path_ptr = uc.reg_read(UC_ARM_REG_R0)
-            path_raw = bytes(uc.mem_read(path_ptr, 32)).split(b"\x00", 1)[0]
+            path_raw = bytes(uc.mem_read(path_ptr, 64)).split(b"\x00", 1)[0]
+            if b"fuji_recipe_state.bin" in path_raw:
+                self.fr_opens += 1
             if b"/proc/self/maps" in path_raw:
-                self.maps_eof = False
+                lines = []
+                for lo, hi, perm in sorted(self.uc.mem_regions()):
+                    r = "r" if (perm & 1) else "-"
+                    w = "w" if (perm & 2) else "-"
+                    x = "x" if (perm & 4) else "-"
+                    lines.append(f"{lo:08x}-{hi + 1:08x} {r}{w}{x}p 00000000 00:00 0 [unicorn]\n".encode("ascii"))
+                self.maps_text = b"".join(lines)
+                self.maps_pos = 0
                 uc.reg_write(UC_ARM_REG_R0, 4)
+            elif b"fuji_recipe_state.bin" in path_raw and self.frs_blob is not None:
+                self.frs_pos = 0
+                uc.reg_write(UC_ARM_REG_R0, 6)
             else:
                 self.cur_log.clear()
                 uc.reg_write(UC_ARM_REG_R0, 3)
@@ -300,11 +426,17 @@ class ModHarness:
             fd = uc.reg_read(UC_ARM_REG_R0)
             buf = uc.reg_read(UC_ARM_REG_R1)
             cnt = uc.reg_read(UC_ARM_REG_R2)
-            if fd == 4 and not self.maps_eof:
-                line = b"50000000-50040000 rw-p 00000000 00:00 0 [unicorn-test]\n"
-                chunk = line[:cnt]
-                uc.mem_write(buf, chunk)
-                self.maps_eof = True
+            if fd == 6 and self.frs_blob is not None:
+                chunk = self.frs_blob[self.frs_pos:self.frs_pos + cnt]
+                self.frs_pos += len(chunk)
+                if chunk:
+                    uc.mem_write(buf, chunk)
+                uc.reg_write(UC_ARM_REG_R0, len(chunk))
+            elif fd == 4:
+                chunk = self.maps_text[self.maps_pos:self.maps_pos + cnt]
+                self.maps_pos += len(chunk)
+                if chunk:
+                    uc.mem_write(buf, chunk)
                 uc.reg_write(UC_ARM_REG_R0, len(chunk))
             else:
                 uc.reg_write(UC_ARM_REG_R0, 0)
@@ -329,6 +461,15 @@ class ModHarness:
             uc.reg_write(UC_ARM_REG_R0, 0)
         elif nr == 120:  # clone -> -ENOSYS in single-core Unicorn harness
             uc.reg_write(UC_ARM_REG_R0, (-38) & 0xFFFFFFFF)
+        elif nr == 125:  # mprotect
+            addr = uc.reg_read(UC_ARM_REG_R0)
+            length = uc.reg_read(UC_ARM_REG_R1)
+            prot = uc.reg_read(UC_ARM_REG_R2)
+            uc_perm = (1 if (prot & 1) else 0) | (2 if (prot & 2) else 0) | (4 if (prot & 4) else 0)
+            uc.mem_protect(addr, length, uc_perm)
+            uc.reg_write(UC_ARM_REG_R0, 0)
+        elif nr == 175:  # rt_sigprocmask
+            uc.reg_write(UC_ARM_REG_R0, 0)
         elif nr == 240:  # futex
             uc.reg_write(UC_ARM_REG_R0, 0)
         else:
@@ -458,6 +599,17 @@ def setup_still_info(
     return still_info, main_buf_addr
 
 
+
+def frs_record(slot: int, cfg: tuple[int, int, int, int]) -> bytes:
+    """A valid 32-byte fuji_recipe_state.bin record (mirrors mods/film_sims/include)."""
+    body = struct.pack("<III4b3b9s", 0x31435246, 1, slot, *cfg, 0, 0, 0, b"\0" * 9)
+    assert len(body) == 28
+    check = 2166136261
+    for byte in body:
+        check = ((check ^ byte) * 16777619) & 0xFFFFFFFF
+    return body + struct.pack("<I", check)
+
+
 def run_suite(build_dir: Path, target: str) -> None:
     mod_path = build_dir / "FilmPost.mod"
     cfg = TARGETS[target]
@@ -469,6 +621,48 @@ def run_suite(build_dir: Path, target: str) -> None:
 
     # Activate mod
     h.call_thumb(h.parsed["on_off"], 1)
+    # The M4 default is Halation Off (SMNU default 4); pin the legacy 35mm+grain config explicitly
+    # so the halation/grain pixel checks below stay meaningful.
+    h.set_cfg(0, 0, 0, 0)
+
+    # M4 recipe IPC consumer (Fix 1): Manual is the shipped default and never opens the state file,
+    # so a valid record cannot override the SMNU bytes; the Follow qualification build consumes the
+    # record's cfg (cfg[2] = Fuji Weak Small) and logs frs_follow. Both builds must fail closed on a
+    # corrupt record.
+    mode = "follow" if any("fp_mode follow" in line for line in h.logs) else MANUAL_MODE
+    h.frs_blob = frs_record(3, (4, 0, 1, 0))  # Halation Off, 100%, Weak Small, High
+    jpg_follow = encode_test_jpeg(src_im, subsampling=1, quality=95)
+    still_addr, buf_addr = setup_still_info(h.uc, 0x50000000, jpg_follow, thumb_jpg=thumb_jpg,
+                                            slot_off=0x90)
+    opens_before = h.fr_opens
+    assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
+    assert not h.active_mmaps
+    _, follow_sz = struct.unpack("<2I", h.uc.mem_read(still_addr + 0x08 + 0x90, 8))
+    assert follow_sz <= len(jpg_follow)
+    follow_stats = region_stats(
+        Image.open(io.BytesIO(bytes(h.uc.mem_read(buf_addr, follow_sz)))).convert("RGB"))
+    base_stats_ipc = region_stats(Image.open(io.BytesIO(jpg_follow)).convert("RGB"))
+    if mode == "follow":
+        assert any("frs_follow 00000003 cfg=04000100" in line for line in h.logs), h.logs
+        assert h.fr_opens > opens_before, "Follow must read the record"
+        # The record says Halation Off, so the manual 35mm halo must NOT appear.
+        assert follow_stats["halo_r"] <= follow_stats["halo_b"] + 1.0, follow_stats
+        assert abs(follow_stats["halo_r"] - base_stats_ipc["halo_r"]) < 5.0, follow_stats
+        assert follow_stats["mid_std"] > 1.0, "Fuji Weak Small grain expected"
+    else:
+        assert not any("frs_follow" in line for line in h.logs), h.logs
+        assert h.fr_opens == opens_before == 0, "Manual must never open the state file"
+        # The manual SMNU cfg (35mm halation) stays in force despite the valid record.
+        assert follow_stats["halo_r"] > base_stats_ipc["halo_r"] + 3.0, follow_stats
+        assert follow_stats["halo_r"] > follow_stats["halo_b"] + 3.0, follow_stats
+    follow_logs = len([line for line in h.logs if "frs_follow" in line])
+    h.frs_blob = b"\x00" * 32  # invalid magic/checksum -> manual cfg, no frs_follow
+    still_addr, buf_addr = setup_still_info(h.uc, 0x50000000, jpg_follow, thumb_jpg=thumb_jpg,
+                                            slot_off=0x90)
+    assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
+    assert not h.active_mmaps
+    assert len([line for line in h.logs if "frs_follow" in line]) == follow_logs
+    h.frs_blob = None
 
     for label, sub in [("4:2:2", 1), ("4:2:0", 2)]:
         jpg_bytes = encode_test_jpeg(src_im, subsampling=sub, quality=95)
@@ -604,6 +798,47 @@ def run_suite(build_dir: Path, target: str) -> None:
     assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
     assert not h.active_mmaps
 
+    # Fail-closed check 4: read-only JPEG buffer is refused (robuf) without crashing
+    ro_base = 0x52000000
+    h.uc.mem_map(ro_base, 0x10000, 3)
+    h.uc.mem_write(ro_base, jpg_422)
+    h.uc.mem_protect(ro_base, 0x10000, 1)  # PROT_READ only
+    still_addr, _ = setup_still_info(h.uc, 0x50000000, jpg_422)
+    h.uc.mem_write(still_addr + 0x08 + 0x90, struct.pack("<2I", ro_base, len(jpg_422)))
+    assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
+    assert not h.active_mmaps
+    assert any("fp_skip robuf" in line for line in h.logs), h.logs
+    assert bytes(h.uc.mem_read(ro_base, len(jpg_422))) == jpg_422
+    h.uc.mem_unmap(ro_base, 0x10000)
+
+    # Fail-closed check 5: truncated JPEG mid-entropy must NOT overwrite original buffer
+    trunc_jpg = jpg_422[:-200]
+    still_addr, buf_addr = setup_still_info(h.uc, 0x50000000, trunc_jpg)
+    assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
+    assert not h.active_mmaps
+    _, trunc_sz = struct.unpack("<2I", h.uc.mem_read(still_addr + 0x08 + 0x90, 8))
+    assert trunc_sz == len(trunc_jpg)
+    assert bytes(h.uc.mem_read(buf_addr, trunc_sz)) == trunc_jpg
+
+    # Fail-closed check 6: malformed DHT (bits[1] = 3) fails cleanly without OOB write
+    bad_dht = bytearray(jpg_422)
+    dht_at = bad_dht.index(b"\xff\xc4")
+    bad_dht[dht_at + 5] = 3  # 3 codes of length 1 (impossible in binary Huffman)
+    still_addr, buf_addr = setup_still_info(h.uc, 0x50000000, bytes(bad_dht))
+    assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
+    assert not h.active_mmaps
+    assert bytes(h.uc.mem_read(buf_addr, len(bad_dht))) == bytes(bad_dht)
+
+    # 4:4:4 with width not a multiple of 16 (168x160) round-trips cleanly
+    im_444 = make_test_image(168, 160)
+    jpg_444 = encode_test_jpeg(im_444, subsampling=0, quality=95)
+    still_addr, buf_addr = setup_still_info(h.uc, 0x50000000, jpg_444)
+    assert h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3) == ORIG_RET_SENTINEL
+    assert not h.active_mmaps
+    _, sz_444 = struct.unpack("<2I", h.uc.mem_read(still_addr + 0x08 + 0x90, 8))
+    dec_444 = Image.open(io.BytesIO(bytes(h.uc.mem_read(buf_addr, sz_444)))).convert("RGB")
+    assert dec_444.size == (168, 160)
+
     # Diag check 1: qual_idx == 3 (Diag: Probe Only) leaves JPEG untouched and emits fp_prb log with 0 mmaps
     h.set_cfg(0, 0, 0, 3)
     still_addr, buf_addr = setup_still_info(h.uc, 0x50000000, jpg_422)
@@ -642,10 +877,165 @@ def run_suite(build_dir: Path, target: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("build_dir", type=Path)
-    ap.add_argument("--target", choices=sorted(TARGETS), default="ilce_6400")
+    ap.add_argument("--target", choices=sorted([*TARGETS, "universal"]), default="ilce_6400")
     args = ap.parse_args()
-    run_suite(args.build_dir, args.target)
+    if args.target == "universal":
+        for t in ("ilce_6400", "ilce_6400_8257", "ilce_6400a"):
+            run_suite(args.build_dir, t)
+    else:
+        run_suite(args.build_dir, args.target)
     return 0
+
+
+def build_filmpost(out_dir: Path, *, follow: bool) -> Path:
+    """Build FilmPost for the retail 8.2.5.7 body into out_dir; return the mod path."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = ["bash", str(BUILD_SCRIPT), str(out_dir), "--target", "ilce_6400_8257"]
+    if follow:
+        cmd.append("--follow-filmsim")
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    mods = sorted(out_dir.glob("FilmPost*.mod"))
+    if len(mods) != 1:
+        raise AssertionError(f"expected one packed mod in {out_dir}, found {mods}")
+    shutil.copy(mods[0], out_dir / "FilmPost.mod")
+    return out_dir / "FilmPost.mod"
+
+
+class TestConsumerModeUnicorn(unittest.TestCase):
+    """M4 Fix 1: Manual is the shipped default and ignores the record entirely; the Follow
+    qualification build consumes a valid record and fails closed to Manual on a stale one."""
+
+    MANUAL_CFG = (0, 0, 0, 0)   # 35mm halation + 35mm ISO 250 grain
+    RECORD = (4, 0, 1, 0)       # Halation Off, 100%, Fuji Weak Small grain, quality High
+    STALE = b"\x00" * 32        # valid length, unknown magic/checksum -> fail closed
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("unicorn is not installed")
+        for tool in ("/opt/homebrew/opt/llvm@22/bin/clang", "/opt/homebrew/opt/lld@22/bin/ld.lld"):
+            if not Path(tool).is_file():
+                raise unittest.SkipTest(f"{tool} missing (brew install llvm@22 lld@22)")
+        cls.tmp = Path(tempfile.mkdtemp(prefix="filmpost-mode-"))
+        cls.manual_mod = build_filmpost(cls.tmp / "manual", follow=False)
+        cls.follow_mod = build_filmpost(cls.tmp / "follow", follow=True)
+        cls.src_im = make_test_image(160, 160)
+        cls.thumb_jpg = encode_test_jpeg(cls.src_im.resize((64, 64)), subsampling=1, quality=85)
+
+    def capture(self, mod_path: Path, blob):
+        """One WriteStill capture with the given state-file content; returns (harness, stats)."""
+        h = ModHarness(mod_path, TARGETS["ilce_6400_8257"])
+        h.call_thumb(h.parsed["on_off"], 1)
+        h.set_cfg(*self.MANUAL_CFG)
+        h.frs_blob = blob
+        jpg = encode_test_jpeg(self.src_im, subsampling=1, quality=95)
+        still_addr, buf_addr = setup_still_info(
+            h.uc, 0x50000000, jpg, thumb_jpg=self.thumb_jpg, slot_off=0x90)
+        self.assertEqual(h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3), ORIG_RET_SENTINEL)
+        self.assertFalse(h.active_mmaps)
+        _, size = struct.unpack("<2I", h.uc.mem_read(still_addr + 0x08 + 0x90, 8))
+        out = bytes(h.uc.mem_read(buf_addr, size))
+        return h, region_stats(Image.open(io.BytesIO(out)).convert("RGB"))
+
+    def test_manual_is_the_shipped_default(self):
+        h, _stats = self.capture(self.manual_mod, None)
+        self.assertIn("fp_mode manual", "".join(h.logs))
+
+    def test_manual_keeps_the_manual_config_with_a_valid_record(self):
+        h, stats = self.capture(self.manual_mod, frs_record(3, self.RECORD))
+        self.assertEqual(h.fr_opens, 0, "Manual must never open the state file")
+        self.assertNotIn("frs_follow", "".join(h.logs))
+        # The record asks for Halation Off; Manual still applies the SMNU 35mm halo.
+        self.assertGreater(stats["halo_r"], stats["halo_b"] + 3.0, stats)
+
+    def test_manual_keeps_the_manual_config_with_a_stale_record(self):
+        for blob in (self.STALE, b"\x00" * 12):
+            with self.subTest(length=len(blob)):
+                h, stats = self.capture(self.manual_mod, blob)
+                self.assertEqual(h.fr_opens, 0)
+                self.assertNotIn("frs_follow", "".join(h.logs))
+                self.assertGreater(stats["halo_r"], stats["halo_b"] + 3.0, stats)
+
+    def test_follow_consumes_a_valid_record(self):
+        h, stats = self.capture(self.follow_mod, frs_record(3, self.RECORD))
+        self.assertIn("fp_mode follow", "".join(h.logs))
+        self.assertIn("frs_follow 00000003 cfg=04000100", "".join(h.logs))
+        self.assertGreaterEqual(h.fr_opens, 1)
+        self.assertLessEqual(stats["halo_r"], stats["halo_b"] + 1.0,
+                            "the record's Halation Off must win over the manual cfg")
+        self.assertGreater(stats["mid_std"], 1.0, "Fuji Weak Small grain expected")
+
+    def test_follow_falls_back_to_manual_on_a_stale_record(self):
+        h, stats = self.capture(self.follow_mod, self.STALE)
+        self.assertNotIn("frs_follow", "".join(h.logs))
+        self.assertGreater(stats["halo_r"], stats["halo_b"] + 3.0,
+                           "a stale record must keep the SMNU halation")
+
+
+class TestUpdaterLibmprPrologues(unittest.TestCase):
+    """BM-4.1: the declared ilce_6400_8257 hook VAs must land on the real 12-byte prologues
+    inside the retail 8.2.5.7 libmpr.so (40a86215...) at the reference layout base 0x07144000
+    (E0756/E0757). Pure offline check: no Unicorn, no built mod, no network."""
+
+    UPDATER = Path(__file__).resolve().parents[3] / (
+        "firmware/extracted_FirmwareData_ILCE6400V200/firmware.tar_unpacked/"
+        "0700_part_image/dev/nflasha15_unpacked/lib/libmpr.so"
+    )
+    BASE = 0x07144000
+
+    def setUp(self):
+        if not self.UPDATER.is_file():
+            self.skipTest("the 8.2.5.7 updater libmpr.so is not present")
+
+    def test_8257_hook_vas_match_the_updater_prologues(self):
+        data = self.UPDATER.read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(), UPDATER_LIBMPR_SHA256)
+        cfg = TARGETS["ilce_6400_8257"]
+        for name, va, pattern in (
+            ("WriteStill", cfg["hook_va"], EXPECTED_ORIG_HEX),
+            ("EncodeStill", cfg["enc_hook_va"], EXPECTED_ENC_HEX),
+        ):
+            off = va - self.BASE
+            self.assertEqual(data[off:off + 12].hex(), pattern,
+                             f"{name}: the updater prologue must sit at file offset {off:#x}")
+
+    def test_8257_hooks_are_the_ilce_6400_pair_shifted(self):
+        lo, hi = TARGETS["ilce_6400"], TARGETS["ilce_6400_8257"]
+        self.assertEqual(hi["hook_va"] - lo["hook_va"], 0xF480)
+        self.assertEqual(hi["enc_hook_va"] - lo["enc_hook_va"], 0xF480)
+        self.assertEqual(hi["hook_va"] - hi["enc_hook_va"], 0x7E)
+
+    def test_8257_qemu_vas_are_the_norandmaps_mapping_of_the_same_prologues(self):
+        """E9258: the diagnostic QEMU variant addresses the fixed `norandmaps` capture-boot
+        libmpr base 0x06D00000, so its VAs are the updater file offsets seen from that base,
+        exactly 0x444000 (the base delta) below the camera-layout pair."""
+        data = self.UPDATER.read_bytes()
+        cfg = TARGETS["ilce_6400_8257_qemu"]
+        qemu_base = cfg["libmpr_range"][0]
+        self.assertEqual(qemu_base, 0x06D00000)
+        for name, va, pattern in (
+            ("WriteStill", cfg["hook_va"], EXPECTED_ORIG_HEX),
+            ("EncodeStill", cfg["enc_hook_va"], EXPECTED_ENC_HEX),
+        ):
+            off = va - qemu_base
+            self.assertEqual(data[off:off + 12].hex(), pattern,
+                             f"{name}: the updater prologue must sit at file offset {off:#x}")
+        camera = TARGETS["ilce_6400_8257"]
+        self.assertEqual(camera["hook_va"] - cfg["hook_va"], 0x444000)
+        self.assertEqual(camera["enc_hook_va"] - cfg["enc_hook_va"], 0x444000)
+        self.assertEqual(cfg["resume_va"], (cfg["hook_va"] & ~1) + 0xD)
+        self.assertEqual(cfg["enc_hook_va"] + 0xD, 0x0759BE29)
+
+    def test_each_prologue_pattern_is_unique_in_the_updater(self):
+        data = self.UPDATER.read_bytes()
+        for pattern in (EXPECTED_ORIG_HEX, EXPECTED_ENC_HEX):
+            blob = bytes.fromhex(pattern)
+            first = data.find(blob)
+            self.assertNotEqual(first, -1)
+            self.assertEqual(data.find(blob, first + 1), -1,
+                             f"{pattern}: the pattern must occur exactly once")
 
 
 if __name__ == "__main__":
