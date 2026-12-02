@@ -1505,8 +1505,13 @@ class TestMovieLivePicker(unittest.TestCase):
     def test_switch_to_slog3_mode_restores_standard_and_fixes_midgray_exposure(self):
         h = self.harness(stock_b0=0xFF, stock_b1=0x5A, stock_b2=0xFF)
         h.live_life(1)
-        # Switch Mode -> S-Log3 (PP8) (sub_vals[0] = 1), Group -> Film & B&W (sub_vals[1] = 2), Acros (sub_vals[4] = 0).
-        h.m.mem_write(BASE + h.state, bytes([1, 2, 0, 0, 0]))
+        # Tap Film & B&W look row twice (leaving Group sub_vals[1] == 0) to pick Acros (idx 0).
+        h.m.mem_write(BASE + h.state, bytes([0, 0, 0, 0, 1]))
+        h.live_life(2)
+        h.m.mem_write(BASE + h.state, bytes([0, 0, 0, 0, 0]))
+        h.live_life(2)
+        # Toggle ONLY Mode -> S-Log3 (PP8) while Group sub_vals[1] is still 0: must keep Acros!
+        h.m.mem_write(BASE + h.state, bytes([1, 0, 0, 0, 0]))
         h.live_life(2)
 
         # Standard EC_REC28 must be restored to 8.2.5.7 stock (word 0 == 2432 == 38 << 6).
@@ -1517,7 +1522,7 @@ class TestMovieLivePicker(unittest.TestCase):
         sl_ec32 = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)[32] >> 6
         self.assertTrue(440 <= sl_ec32 <= 490, f"expected remapped S-Log3 knot 32 in 440..=490, got {sl_ec32}")
 
-        # Acros monochrome B8 matrix must be written.
+        # Acros monochrome B8 matrix must be written (proving Mode toggle kept active_group == Film & B&W).
         b8_acros = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
         self.assertLess(abs(b8_acros[0] - b8_acros[6]), 20)
 

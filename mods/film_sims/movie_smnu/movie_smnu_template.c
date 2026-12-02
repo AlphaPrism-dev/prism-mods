@@ -27,13 +27,14 @@ struct movie_smnu_state {
     uint8_t prev_vals[5];      /* Last seen sub_vals to detect which look row was tapped */
     uint8_t active_look;       /* Currently applied look index (0..n_looks-1) */
     uint8_t active_mode;       /* 0 = Standard (PP Off), 1 = S-Log3 (PP8) */
+    uint8_t active_group;      /* Last selected group (0..2), preserved when Mode toggles */
     uint8_t armed;             /* 1 while ON and tables are applied */
     uint8_t dirty_std;         /* 1 if Standard tables were modified */
     uint8_t dirty_slog3;       /* 1 if S-Log3 tables were modified */
     uint8_t cc_stock_b0;       /* Captured live MOV/MON LutMode byte at +0x150 */
     uint8_t cc_stock_b2;       /* Captured live MOV/MON LutMode byte at +0x152 */
     uint8_t cc_stock_valid;
-    uint8_t _pad[14];
+    uint8_t _pad[13];
 };
 _Static_assert(sizeof(struct movie_smnu_state) == 32, "loader reserves 32 bytes of bss");
 
@@ -313,6 +314,7 @@ __attribute__((section(".text.arri_life"), used)) void movie_smnu_life(int cmd) 
         uint32_t mode = s->sub_vals[0] ? 1u : 0u;
         uint32_t g = s->sub_vals[1] < MOVIE_SMNU_GROUPS ? s->sub_vals[1] : 0u;
         uint32_t look = resolve_look(g, s->sub_vals[2u + g]);
+        s->active_group = (uint8_t)g;
         s->armed = 1u;
         apply_look(mode, look);
         log_line("movie_on", (mode << 24) | (g << 16) | look);
@@ -321,14 +323,19 @@ __attribute__((section(".text.arri_life"), used)) void movie_smnu_life(int cmd) 
     if (cmd == 2) {
         if (!s->armed) return;
         uint32_t mode = s->sub_vals[0] ? 1u : 0u;
-        uint32_t g = s->sub_vals[1] < MOVIE_SMNU_GROUPS ? s->sub_vals[1] : 0u;
-        /* If the user tapped one of the 3 named look rows directly, activate that row's group. */
-        for (uint32_t r = 0; r < MOVIE_SMNU_GROUPS; r++) {
-            if (s->sub_vals[2u + r] != s->prev_vals[2u + r]) {
-                g = r;
-                break;
+        uint32_t g = s->active_group < MOVIE_SMNU_GROUPS ? s->active_group : 0u;
+        if (s->sub_vals[1] != s->prev_vals[1]) {
+            g = s->sub_vals[1] < MOVIE_SMNU_GROUPS ? s->sub_vals[1] : 0u;
+        } else {
+            /* If the user tapped one of the 3 named look rows directly, activate that row's group. */
+            for (uint32_t r = 0; r < MOVIE_SMNU_GROUPS; r++) {
+                if (s->sub_vals[2u + r] != s->prev_vals[2u + r]) {
+                    g = r;
+                    break;
+                }
             }
         }
+        s->active_group = (uint8_t)g;
         for (int i = 0; i < 5; i++) s->prev_vals[i] = s->sub_vals[i];
         uint32_t look = resolve_look(g, s->sub_vals[2u + g]);
         apply_look(mode, look);
