@@ -88,6 +88,7 @@ const unsigned live_payload_offsets[] = {
     offsetof(struct live_payload, bank_off),
     offsetof(struct live_payload, targets),
     offsetof(struct live_payload, bss_rel_off),
+    offsetof(struct live_payload, film_post_cfg),
 };
 EOF
 arm-linux-gnueabi-gcc $FLAGS -c "$OUT/payload_offsets.c" -o "$OUT/payload_offsets.o"

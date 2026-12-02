@@ -44,7 +44,7 @@ OFFSET_FIELDS = (
     "ec_stock", "fc_stock", "a0_stock", "a1_stock", "b2_stock",
     "ec", "fc", "a0", "a1", "b2", "refadr",
     "oril_b8", "oril_bc", "osd_a_pa", "osd_b_pa",
-    "tgt_magic", "n_targets", "n_banks", "bank_off", "targets", "bss_rel_off",
+    "tgt_magic", "n_targets", "n_banks", "bank_off", "targets", "bss_rel_off", "film_post_cfg",
 )
 # (name, element size, elements per look or 1 for the shared stock tables)
 ARRAYS = {

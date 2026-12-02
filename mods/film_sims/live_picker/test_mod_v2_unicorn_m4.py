@@ -312,6 +312,8 @@ class Harness(_SyscallMixin):
                     if page_no not in self.drop_cb_pages:
                         self.pages[page_no] = bytearray(mu.mem_read(addr, 0x1000))
             ret = 0
+        elif nr in (118, 20, 224, 38, 10):  # fsync, getpid, gettid, rename, unlink
+            ret = self._fs_syscall(nr, r, mu, A)
         else:
             raise AssertionError(f"unexpected syscall {nr}")
         mu.reg_write(A.UC_ARM_REG_R0, ret)
@@ -504,26 +506,33 @@ class TestIpc(M4Base):
         p = self.probe(Fs())
         self.assertEqual(p.u32("probe_frs_size"), FRS_SIZE)
 
-    def test_picker_does_not_publish_without_per_recipe_config(self):
-        """Fix 2: the LVL1 payload has no film_post_cfg (film_sim_live_payload.h), so apply_preset
-        must not publish the shipped default {4,0,0,0} as if it were the selected recipe."""
+    def test_picker_publishes_per_recipe_film_post_cfg(self):
+        """M4 producer: apply_preset publishes LP->film_post_cfg[slot] atomically to the IPC file."""
         h = self.harness()
+        cfg_off = self.payload + self.fields["film_post_cfg"]
+        # Picker starts on slot 1; slot 2 gets Weak Small Fuji grain (4, 0, 1, 0), slot 1 stays 0 -> default (4, 0, 0, 0).
+        h.m.mem_write(BASE + cfg_off + 2 * 4, bytes([4, 0, 1, 0]))
         h.live_life(1)
         h.event(KEY_RIGHT_PRESS)
-        h.event(KEY_LEFT_PRESS)
-        self.assertIsNone(h.state_file(), "no record may be published")
-        touching = [op for op in h.fs.ops
-                    if any(isinstance(x, str) and x.startswith(STATE_PATH) for x in op[1:])]
-        self.assertEqual(touching, [], "the picker must not even open the state file")
-        self.assertNotIn("frs_pub", "".join(h.log))
+        blob = h.state_file()
+        self.assertIsNotNone(blob, "slot 2 must publish fuji_recipe_state.bin")
+        ok, slot, cfg = self.probe(h.fs).parse(blob)
+        self.assertEqual((ok, slot, cfg), (1, 2, bytes([4, 0, 1, 0])))
+        self.assertIn("frs_pub 00000002", "".join(h.log))
 
-    def test_cycling_slots_applies_presets_without_publishing(self):
+        h.event(KEY_LEFT_PRESS)
+        blob1 = h.state_file()
+        self.assertIsNotNone(blob1)
+        ok1, slot1, cfg1 = self.probe(h.fs).parse(blob1)
+        self.assertEqual((ok1, slot1, cfg1), (1, 1, bytes([4, 0, 0, 0])))
+
+    def test_cycling_slots_applies_presets_and_publishes(self):
         h = self.harness()
         h.live_life(1)
         for key in (KEY_RIGHT_PRESS, KEY_LEFT_PRESS):
             h.event(key)
-        self.assertIsNone(h.state_file())
-        self.assertNotIn("frs_pub", "".join(h.log))
+        self.assertIsNotNone(h.state_file())
+        self.assertIn("frs_pub", "".join(h.log))
         self.assertIn("cc_verify_ok", "".join(h.log), "the preset path still runs")
 
     def test_consumer_reads_a_published_record(self):
