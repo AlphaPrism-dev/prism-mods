@@ -96,6 +96,9 @@ class Harness:
         self.uc, self.A = uc, A
         self.code, self.payload, self.fields = code, payload, fields
         self.on_off, self.bss = on_off, bss
+        self.event_push_off = int(record.get("event_push_offset", "0x1"), 16)
+        self.render_hook_off = int(record.get("render_hook_offset", "0x0"), 16)
+        self.resume_render_end_off = int(record.get("resume_render_end_offset", "0x0"), 16)
         self.fields_at = dict(fields)
         self.log = []
         self.files = {}
@@ -126,10 +129,22 @@ class Harness:
         self.m.mem_write(resume, b"\x70\x47")
         self.orig_calls = 0
         self.m.hook_add(uc.UC_HOOK_CODE, self._on_orig, begin=resume, end=resume)
+        self.render_resume = 0x063041D0
+        self.m.mem_map(self.render_resume & ~0xFFF, 0x1000)
+        # Replay epilogue for live_original_render_end's `push {r4,r5,r7,lr}; sub sp, #0x50`:
+        # add sp, #0x50 (14 b0); pop {r4, r5, r7, pc} (b0 bd)
+        self.m.mem_write(self.render_resume, b"\x14\xb0\xb0\xbd")
+        self.render_orig_calls = 0
+        self.m.hook_add(uc.UC_HOOK_CODE, self._on_render_orig, begin=self.render_resume, end=self.render_resume)
+        if self.resume_render_end_off:
+            self.m.mem_write(BASE + self.resume_render_end_off, struct.pack("<I", self.render_resume | 1))
         self.m.hook_add(uc.UC_HOOK_INTR, self._intr)
 
     def _on_orig(self, _mu, _address, _size, _user):
         self.orig_calls += 1
+
+    def _on_render_orig(self, _mu, _address, _size, _user):
+        self.render_orig_calls += 1
 
     # -- payload ---------------------------------------------------------------
     def set_field(self, name, value):
@@ -246,7 +261,11 @@ class Harness:
     def event(self, event_id):
         ev = STACK + 0x8000
         self.m.mem_write(ev, struct.pack("<II", event_id, event_id))
-        self._run(0x1, (0x1234, ev, 0))  # live_event_push is the first .text.arri_life symbol
+        self._run(self.event_push_off, (0x1234, ev, 0))
+
+    def render(self, gfx_engine=STACK + 0x7000):
+        self.m.mem_write(gfx_engine, bytes(0x60))
+        self._run(self.render_hook_off, (gfx_engine,))
 
 
 class TestLivePicker(unittest.TestCase):
@@ -397,10 +416,10 @@ class TestLivePicker(unittest.TestCase):
         h.live_life(1)
         self.assertEqual(h.state_u32(36), OSD_VA_A, "osd_a is the payload address's mapping base")
         self.assertEqual(h.state_u32(40), OSD_VA_B, "osd_b is the payload address's mapping base")
-        # The center ribbon pill's top-edge border pixel (y=376, x=206) proves the framebuffer was drawn.
+        # The center ribbon pill's top-edge border pixel (y=332, x=206) proves the framebuffer was drawn.
         for base in (OSD_VA_A, OSD_VA_B):
-            at = base + (376 * 640 + 206) * 2
-            self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xD888)
+            at = base + (332 * 640 + 206) * 2
+            self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xAAAF)
         # A payload without OSD addresses leaves the banner off instead of guessing.
         empty = self.harness()
         empty.set_field("osd_a_pa", 0)
@@ -417,9 +436,9 @@ class TestLivePicker(unittest.TestCase):
         h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0xFF, 0, 1, 2]))
         h.live_life(1)
 
-        # Category 1 (B&W Acros) uses border 0xFFFB at (y=376, x=206).
-        at = OSD_VA_A + (376 * 640 + 206) * 2
-        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFFFB)
+        # Category 1 (B&W Acros) uses border 0xFFFF at (y=332, x=206).
+        at = OSD_VA_A + (332 * 640 + 206) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFFFF)
 
         # Published /tmp_bt/mods/.live_touch_cb carries LVTC magic + Thumb callback address.
         cb_blob = bytes(h.files["/tmp_bt/mods/.live_touch_cb"])
@@ -443,37 +462,62 @@ class TestLivePicker(unittest.TestCase):
             h.m.emu_start((BASE + (cb_off & ~1)) | 1, STOP, count=1500000)
             return h.m.reg_read(A.UC_ARM_REG_R0)
 
-        # Pre-forward hit-test: Touch AF at center (320, 200) returns 0; ribbon (320, 400) returns 1.
+        # Pre-forward hit-test: Touch AF at center (320, 200) returns 0; ribbon (320, 350) returns 1.
         self.assertEqual(call_touch(0, 320, 200, 320, 200), 0)
-        self.assertEqual(call_touch(0, 320, 400, 320, 400), 1)
+        self.assertEqual(call_touch(0, 320, 350, 320, 350), 1)
 
-        # Swipe left steps idx 1 -> 2 (Classic Chrome, border 0xFC62).
-        call_touch(1, 400, 400, 300, 400)
+        # Swipe left steps idx 1 -> 2 (Classic Chrome, border 0xFA2F).
+        call_touch(1, 400, 350, 300, 350)
         self.assertEqual(h.state_u32(32), 2)
-        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFC62)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFA2F)
 
-        # Tap [Grain] chip (250, 360) cycles grain_override -> 1 and republishes FRC1.
-        call_touch(1, 250, 360, 250, 360)
+        # Tap [Grain] chip (250, 315) cycles grain_override -> 1 and republishes FRC1.
+        call_touch(1, 250, 315, 250, 315)
         self.assertIn("touch_grain 00000001", "".join(h.log))
 
-        # Tap [A/B] chip (460, 360) toggles peek_stock -> 1, then tapping again restores look.
-        call_touch(1, 460, 360, 460, 360)
+        # Tap [A/B] chip (460, 315) toggles peek_stock -> 1, then tapping again restores look.
+        call_touch(1, 460, 315, 460, 315)
         self.assertIn("touch_peek 00000001", "".join(h.log))
-        call_touch(1, 460, 360, 460, 360)
+        call_touch(1, 460, 315, 460, 315)
         self.assertIn("touch_peek 00000000", "".join(h.log))
 
-        # Half/full shutter S2 (0x15010032) auto-hides ribbon (armed=0) and draws corner badge.
+        # Half/full shutter S2 (0x15010032) auto-hides ribbon (armed=0) and draws lower-left corner pill.
         h.event(0x15010032)
         self.assertEqual(h.state_u32(20), 0)
         self.assertIn("s2_hide", "".join(h.log))
-        badge_at = OSD_VA_A + (398 * 640 + 566) * 2
-        self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFC62)
+        badge_at = OSD_VA_A + (374 * 640 + 14) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFA2F)
 
-        # Tap corner badge (590, 410) re-summons ribbon (armed=1).
-        self.assertEqual(call_touch(0, 590, 410, 590, 410), 1)
-        call_touch(1, 590, 410, 590, 410)
+        # Tap lower-left corner pill (60, 386) re-summons ribbon (armed=1).
+        self.assertEqual(call_touch(0, 60, 386, 60, 386), 1)
+        call_touch(1, 60, 386, 60, 386)
         self.assertEqual(h.state_u32(20), 1)
         self.assertIn("touch_summon", "".join(h.log))
+
+        # Render-thread hook: simulated Sony OSD wipe while armed -> render() repaints immediately.
+        h.m.mem_write(OSD_VA_A + (332 * 640) * 2, bytes(640 * 50 * 2))
+        h.render()
+        self.assertEqual(h.render_orig_calls, 1)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFA2F)
+
+        # Collapse via S2, wipe only corner pill area, keep sentinel pixel at (300, 350) -> render()
+        # refreshes ONLY the corner pill without wiping surrounding Sony HUD/OSD pixels.
+        h.event(0x15010032)
+        sentinel_at = OSD_VA_A + (350 * 640 + 300) * 2
+        h.m.mem_write(sentinel_at, struct.pack("<H", 0x1234))
+        h.m.mem_write(badge_at, struct.pack("<H", 0x0000))
+        h.m.mem_write(OSD_VA_A + ((374 + 2) * 640 + (12 + 12)) * 2, struct.pack("<H", 0x0000))
+        h.render()
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFA2F)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(sentinel_at, 2))[0], 0x1234)
+
+        # Menu open hides corner pill and suppresses touch/render until menu closes.
+        h.event(KEY_MENU_EVENT)  # open menu -> menu_hidden = 1
+        self.assertEqual(call_touch(0, 60, 386, 60, 386), 0)
+        h.render()
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0x0000)
+        h.event(KEY_MENU_EVENT)  # close menu -> corner pill returns
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFA2F)
 
     def cc_word(self, h):
         return struct.unpack_from("<H", h.page_bytes(PA["cc"]), PA["cc"] & 0xFFF)[0]
@@ -501,9 +545,9 @@ class TestLivePicker(unittest.TestCase):
 
     def assert_banner_cleared(self, h):
         for base in (OSD_VA_A, OSD_VA_B):
-            for y in range(350, 350 + 94):
-                row = bytes(h.m.mem_read(base + (y * 640 + 36) * 2, 592 * 2))
-                self.assertEqual(row, bytes(592 * 2), f"ribbon row {y} at {base:#x} is cleared")
+            for y in range(304, 304 + 98):
+                row = bytes(h.m.mem_read(base + (y * 640 + 12) * 2, 600 * 2))
+                self.assertEqual(row, bytes(600 * 2), f"ribbon row {y} at {base:#x} is cleared")
 
     def test_stock_restores_the_live_cc_word(self):
         # BM-7.3: Stock (Off) restores the CC_TUNING word captured on the first arm, not 0xFFFF.
@@ -569,8 +613,8 @@ class TestLivePicker(unittest.TestCase):
         h.live_life(1)  # applies look 1: CC on, EC = the look's table, banner up
         self.assertEqual(self.ec_table(h), struct.pack("<96I", *range(96)))
         self.assertEqual(self.cc_word(h), 0x0000, "the applied look enables CC while it is on")
-        at = OSD_VA_A + (376 * 640 + 206) * 2
-        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xD888,
+        at = OSD_VA_A + (332 * 640 + 206) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xAAAF,
                          "the ribbon border is drawn while armed")
         h.event(KEY_POWER_OFF)
         self.assertEqual(h.state_u32(20), 0, "the power lever disarms the picker")
@@ -666,8 +710,8 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual(h.state_u32(20), ARMED, "the return marker re-arms the picker")
         self.assertEqual(h.state_u32(24), 0, "a re-armed picker disarms on the next MENU")
         self.assertEqual(self.ec_table_live(h), look_ec, "the look is re-applied on return")
-        at = OSD_VA_A + (376 * 640 + 206) * 2
-        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xD888,
+        at = OSD_VA_A + (332 * 640 + 206) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xAAAF,
                          "the ribbon is redrawn on return")
         self.assertIn("playback_rearm", "".join(h.log))
 

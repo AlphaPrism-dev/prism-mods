@@ -149,6 +149,12 @@ def main() -> None:
     resume_off = syms.get("live_resume_event_push", -1)
     if resume_off < 0 or (resume_off % 4) != 0 or resume_off + 4 > code_len:
         raise SystemExit(f"live_resume_event_push offset invalid (got {resume_off:#x})")
+    render_entry = syms.get("live_render_hook", 0)
+    if not render_entry & 1 or render_entry >= code_len:
+        raise SystemExit(f"live_render_hook is not a Thumb entry inside the code (got {render_entry:#x})")
+    resume_render_off = syms.get("live_resume_render_end", -1)
+    if resume_render_off < 0 or (resume_render_off % 4) != 0 or resume_render_off + 4 > code_len:
+        raise SystemExit(f"live_resume_render_end offset invalid (got {resume_render_off:#x})")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "film_sim_live_template.mod").write_bytes(blob)
@@ -173,6 +179,8 @@ def main() -> None:
         "reloc": {"libs": nlib, "words": nrel, "bytes": reloc_len + 4},
         "event_push_offset": f"{entry:#x}",
         "resume_event_push_offset": f"{resume_off:#x}",
+        "render_hook_offset": f"{render_entry:#x}",
+        "resume_render_end_offset": f"{resume_render_off:#x}",
         "payload": {
             "magic": f"{PAYLOAD_MAGIC:#010x}",
             "offset": payload_off,

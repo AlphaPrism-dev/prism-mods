@@ -27,6 +27,22 @@ live_resume_event_push:
  * straight after the word, so the packer's relocation scan swallows the payload into one data
  * region and the resume address is never relocated (clang/lld, macOS build). Never called. */
 .balign 4
+.global live_original_render_end
+.hidden live_original_render_end
+.thumb_func
+live_original_render_end:
+    push {r4, r5, r7, lr}
+    sub sp, #0x50
+    mov r4, r0
+    add r7, sp, #8
+    ldrb.w r3, [r0, #0x38]
+    ldr.w pc, [pc, #0]
+.global live_resume_render_end
+.hidden live_resume_render_end
+live_resume_render_end:
+    .word 0x00000000
+
+.balign 4
 .global live_trampoline_end
 .hidden live_trampoline_end
 .thumb_func
