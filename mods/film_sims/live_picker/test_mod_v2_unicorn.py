@@ -98,6 +98,8 @@ class Harness:
         self.on_off, self.bss = on_off, bss
         self.fields_at = dict(fields)
         self.log = []
+        self.files = {}
+        self.open_paths = {}
         self.mmaps = []
         self.mapped = {}
         self.maps_text = MAPS
@@ -167,9 +169,14 @@ class Harness:
             if path == "/proc/self/maps":
                 self.maps_pos = 0
                 ret = FD_MAPS
+            elif path in ("/dev/mem", "/tmp_bt/mods/film_sim_live.log"):
+                ret = {"/dev/mem": FD_DEV_MEM, "/tmp_bt/mods/film_sim_live.log": FD_LOG}[path]
             else:
-                ret = {"/dev/mem": FD_DEV_MEM,
-                       "/tmp_bt/mods/film_sim_live.log": FD_LOG}.get(path, -1)
+                fd = 20 + len(self.open_paths)
+                self.open_paths[fd] = path
+                if (r[1] & 0x240) != 0:
+                    self.files[path] = bytearray()
+                ret = fd
         elif nr == 3:  # read
             if r[0] == FD_MAPS:
                 chunk = self.maps_text[self.maps_pos:self.maps_pos + r[2]].encode()
@@ -182,6 +189,8 @@ class Harness:
             data = bytes(mu.mem_read(r[1], r[2]))
             if r[0] == FD_LOG:
                 self.log.append(data.decode(errors="replace"))
+            elif r[0] in self.open_paths:
+                self.files.setdefault(self.open_paths[r[0]], bytearray()).extend(data)
             ret = len(data)
         elif nr == 192:  # mmap2
             assert r[1] == 4096 and r[2] == 3 and r[3] == 1, f"unexpected mmap2 args {r}"
@@ -207,14 +216,23 @@ class Harness:
                     self.pages[page_no] = bytearray(mu.mem_read(addr, 0x1000))
         elif nr in (20, 224):  # getpid, gettid
             ret = 143
-        elif nr in (118, 38, 10):  # fsync, rename, unlink
+        elif nr == 10:  # unlink
+            path = bytes(mu.mem_read(r[0], 96)).split(b"\0")[0].decode(errors="replace")
+            self.files.pop(path, None)
+            ret = 0
+        elif nr in (118, 38):  # fsync, rename
+            if nr == 38:
+                src = bytes(mu.mem_read(r[0], 96)).split(b"\0")[0].decode(errors="replace")
+                dst = bytes(mu.mem_read(r[1], 96)).split(b"\0")[0].decode(errors="replace")
+                if src in self.files:
+                    self.files[dst] = self.files.pop(src)
             ret = 0
         elif nr != 6:
             raise AssertionError(f"unexpected syscall {nr}")
         mu.reg_write(A.UC_ARM_REG_R0, ret)
 
     # -- entry points ----------------------------------------------------------
-    def _run(self, entry, args=(), count=400000):
+    def _run(self, entry, args=(), count=1500000):
         A = self.A
         for reg, value in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2), args):
             self.m.reg_write(reg, value)
@@ -379,10 +397,10 @@ class TestLivePicker(unittest.TestCase):
         h.live_life(1)
         self.assertEqual(h.state_u32(36), OSD_VA_A, "osd_a is the payload address's mapping base")
         self.assertEqual(h.state_u32(40), OSD_VA_B, "osd_b is the payload address's mapping base")
-        # The banner's top-left border pixel proves the framebuffer was touched at those bases.
+        # The center ribbon pill's top-edge border pixel (y=376, x=206) proves the framebuffer was drawn.
         for base in (OSD_VA_A, OSD_VA_B):
-            at = base + (42 * 640 + 120) * 2
-            self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFC2F)
+            at = base + (376 * 640 + 206) * 2
+            self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xD888)
         # A payload without OSD addresses leaves the banner off instead of guessing.
         empty = self.harness()
         empty.set_field("osd_a_pa", 0)
@@ -391,6 +409,71 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual((empty.state_u32(36), empty.state_u32(40)), (0, 0))
         self.assertEqual(bytes(empty.m.mem_read(OSD_VA_A, 0x1000)), b"\x00" * 0x1000,
                          "no banner without a payload address")
+
+    def test_ribbon_category_themes_s2_hide_and_touch_dispatch(self):
+        h = self.harness(presets=4)
+        h.set_field("names", b"Stock (Off)\0\0\0\0\0Acros\0\0\0\0\0\0\0\0\0\0\0Classic Chrome\0\0ETERNA\0\0\0\0\0\0\0\0\0\0")
+        h.m.mem_write(BASE + h.payload + h.fields["categories"], bytes([0, 1, 2, 3]))
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0xFF, 0, 1, 2]))
+        h.live_life(1)
+
+        # Category 1 (B&W Acros) uses border 0xFFFB at (y=376, x=206).
+        at = OSD_VA_A + (376 * 640 + 206) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFFFB)
+
+        # Published /tmp_bt/mods/.live_touch_cb carries LVTC magic + Thumb callback address.
+        cb_blob = bytes(h.files["/tmp_bt/mods/.live_touch_cb"])
+        self.assertEqual(len(cb_blob), 12)
+        magic, fn_addr, _crc = struct.unpack("<3I", cb_blob)
+        self.assertEqual(magic, 0x4C565443)
+        self.assertEqual(fn_addr & 1, 1)
+        cb_off = fn_addr - BASE
+
+        def call_touch(kind, px, py, rx, ry):
+            A = h.A
+            h.m.reg_write(A.UC_ARM_REG_R3, ry)
+            sp = 0x70000000 + 0xF000
+            h.m.mem_write(sp - 4, struct.pack("<i", ry))
+            # Pass 5th arg [sp] via stack
+            for reg, val in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3),
+                                (kind, px, py, rx)):
+                h.m.reg_write(reg, val)
+            h.m.reg_write(A.UC_ARM_REG_SP, sp - 4)
+            h.m.reg_write(A.UC_ARM_REG_LR, STOP | 1)
+            h.m.emu_start((BASE + (cb_off & ~1)) | 1, STOP, count=1500000)
+            return h.m.reg_read(A.UC_ARM_REG_R0)
+
+        # Pre-forward hit-test: Touch AF at center (320, 200) returns 0; ribbon (320, 400) returns 1.
+        self.assertEqual(call_touch(0, 320, 200, 320, 200), 0)
+        self.assertEqual(call_touch(0, 320, 400, 320, 400), 1)
+
+        # Swipe left steps idx 1 -> 2 (Classic Chrome, border 0xFC62).
+        call_touch(1, 400, 400, 300, 400)
+        self.assertEqual(h.state_u32(32), 2)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFC62)
+
+        # Tap [Grain] chip (250, 360) cycles grain_override -> 1 and republishes FRC1.
+        call_touch(1, 250, 360, 250, 360)
+        self.assertIn("touch_grain 00000001", "".join(h.log))
+
+        # Tap [A/B] chip (460, 360) toggles peek_stock -> 1, then tapping again restores look.
+        call_touch(1, 460, 360, 460, 360)
+        self.assertIn("touch_peek 00000001", "".join(h.log))
+        call_touch(1, 460, 360, 460, 360)
+        self.assertIn("touch_peek 00000000", "".join(h.log))
+
+        # Half/full shutter S2 (0x15010032) auto-hides ribbon (armed=0) and draws corner badge.
+        h.event(0x15010032)
+        self.assertEqual(h.state_u32(20), 0)
+        self.assertIn("s2_hide", "".join(h.log))
+        badge_at = OSD_VA_A + (398 * 640 + 566) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFC62)
+
+        # Tap corner badge (590, 410) re-summons ribbon (armed=1).
+        self.assertEqual(call_touch(0, 590, 410, 590, 410), 1)
+        call_touch(1, 590, 410, 590, 410)
+        self.assertEqual(h.state_u32(20), 1)
+        self.assertIn("touch_summon", "".join(h.log))
 
     def cc_word(self, h):
         return struct.unpack_from("<H", h.page_bytes(PA["cc"]), PA["cc"] & 0xFFF)[0]
@@ -418,9 +501,9 @@ class TestLivePicker(unittest.TestCase):
 
     def assert_banner_cleared(self, h):
         for base in (OSD_VA_A, OSD_VA_B):
-            for y in range(42, 42 + 26):
-                row = bytes(h.m.mem_read(base + (y * 640 + 120) * 2, 400 * 2))
-                self.assertEqual(row, bytes(800), f"banner row {y} at {base:#x} is cleared")
+            for y in range(350, 350 + 94):
+                row = bytes(h.m.mem_read(base + (y * 640 + 36) * 2, 592 * 2))
+                self.assertEqual(row, bytes(592 * 2), f"ribbon row {y} at {base:#x} is cleared")
 
     def test_stock_restores_the_live_cc_word(self):
         # BM-7.3: Stock (Off) restores the CC_TUNING word captured on the first arm, not 0xFFFF.
@@ -486,9 +569,9 @@ class TestLivePicker(unittest.TestCase):
         h.live_life(1)  # applies look 1: CC on, EC = the look's table, banner up
         self.assertEqual(self.ec_table(h), struct.pack("<96I", *range(96)))
         self.assertEqual(self.cc_word(h), 0x0000, "the applied look enables CC while it is on")
-        at = OSD_VA_A + (42 * 640 + 120) * 2
-        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFC2F,
-                         "the banner border is drawn while armed")
+        at = OSD_VA_A + (376 * 640 + 206) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xD888,
+                         "the ribbon border is drawn while armed")
         h.event(KEY_POWER_OFF)
         self.assertEqual(h.state_u32(20), 0, "the power lever disarms the picker")
         self.assertEqual(self.cc_word(h), 0x1234, "the captured stock CC word is restored")
@@ -498,10 +581,7 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual(ec, struct.pack("<96I", *stock_ec))
         self.assertNotEqual(ec, struct.pack("<96I", *range(96)), "the look's table is gone")
         self.assertIn("power_off_disarm", "".join(h.log))
-        for base in (OSD_VA_A, OSD_VA_B):
-            for y in range(42, 42 + 26):
-                row = bytes(h.m.mem_read(base + (y * 640 + 120) * 2, 400 * 2))
-                self.assertEqual(row, bytes(800), f"banner row {y} at {base:#x} is cleared")
+        self.assert_banner_cleared(h)
 
     def test_power_off_restores_when_locked_and_is_inert_on_stock(self):
         # H01 persistence hazard: even after ENTER lock or MENU disarm, a non-stock look stays in
@@ -570,7 +650,7 @@ class TestLivePicker(unittest.TestCase):
         log = "".join(h.log)
         self.assertIn("playback_disarm", log)
         self.assertNotIn("power_off_disarm", log, "Playback is not the lever path")
-        self.assertEqual(h.bss, 56, "the state stays inside the loader's 56-byte bss")
+        self.assertEqual(h.bss, 96, "the state stays inside the loader's 96-byte bss")
 
     def test_playback_return_rearms(self):
         # E9276: the shooting return (0x150702A2) re-arms and re-applies the current look.
@@ -586,9 +666,9 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual(h.state_u32(20), ARMED, "the return marker re-arms the picker")
         self.assertEqual(h.state_u32(24), 0, "a re-armed picker disarms on the next MENU")
         self.assertEqual(self.ec_table_live(h), look_ec, "the look is re-applied on return")
-        at = OSD_VA_A + (42 * 640 + 120) * 2
-        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFC2F,
-                         "the banner is redrawn on return")
+        at = OSD_VA_A + (376 * 640 + 206) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xD888,
+                         "the ribbon is redrawn on return")
         self.assertIn("playback_rearm", "".join(h.log))
 
     def test_playback_release_is_forwarded_while_disarmed(self):
@@ -897,6 +977,8 @@ class MovieHarness:
         self.tmpl = tmpl
         self.state = 0
         self.log = []
+        self.files = {}
+        self.open_paths = {}
         self.resume_hits = 0
         self.callee_hits = 0
         self.replay_hits = 0
@@ -945,7 +1027,16 @@ class MovieHarness:
             ret = len(data)
         elif nr in (20, 224):  # getpid, gettid
             ret = 143
-        elif nr in (118, 38, 10):  # fsync, rename, unlink
+        elif nr == 10:  # unlink
+            path = bytes(mu.mem_read(r[0], 96)).split(b"\0")[0].decode(errors="replace")
+            self.files.pop(path, None)
+            ret = 0
+        elif nr in (118, 38):  # fsync, rename
+            if nr == 38:
+                src = bytes(mu.mem_read(r[0], 96)).split(b"\0")[0].decode(errors="replace")
+                dst = bytes(mu.mem_read(r[1], 96)).split(b"\0")[0].decode(errors="replace")
+                if src in self.files:
+                    self.files[dst] = self.files.pop(src)
             ret = 0
         elif nr != 6:
             raise AssertionError(f"unexpected syscall {nr}")
@@ -1480,9 +1571,12 @@ class TestMovieLivePicker(unittest.TestCase):
         self.assertEqual(self.hooks, 0, "hookless mod must carry 0 hooks")
         self.assertEqual(self.on_off, self.off_off, "off_off must call movie_smnu_life(0)")
         self.assertEqual(self.trailer[:4], b"SMNU")
-        self.assertEqual(self.trailer[4], 4, "Mode + 3 look rows")
+        self.assertEqual(self.trailer[4], 4, "3 radio chunks (14 entries) + 1 Mode toggle")
+        self.assertEqual(struct.unpack_from("<H", self.trailer, 6)[0], 3, "RADIO | AUTO_CLOSE")
 
         h = self.harness(stock_b0=0x02, stock_b1=0xA5, stock_b2=0x01)
+        # Default radio_idx=1 is Acros in S-Log3 (PP8) Mode=0.
+        h.m.mem_write(BASE + h.state, bytes([1, 0]))
         h.live_life(1)
 
         # Default Mode 0 = S-Log3 (PP8): writes BT.709-remapped Record-31 EC, B8, RefAdr[0], LutMode.
@@ -1492,33 +1586,32 @@ class TestMovieLivePicker(unittest.TestCase):
         self.assertEqual(cc_page[off + 1], 0xA5, "+0x151 neighbouring byte must stay untouched")
         self.assertEqual(cc_page[off + 2], 0x00, "+0x152 MOV split LutMode must be enabled (0x00)")
         sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
-        sl_k16, sl_k32 = sl_ec[16] >> 6, sl_ec[32] >> 6
-        self.assertTrue(235 <= sl_k16 <= 275, f"expected Classic Chrome knot 16 in 235..=275, got {sl_k16}")
-        self.assertTrue(400 <= sl_k32 <= 440, f"expected Classic Chrome knot 32 in 400..=440, got {sl_k32}")
-        self.assertNotEqual(
-            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
-            (0,) * 9,
-        )
-        self.assertNotIn(MOVIE_8257_STD_EC_PA >> 12, h.mmaps, "Mode 0 must not touch Standard EC_REC28")
-        self.assertNotIn(MOVIE_8257_A0_PA >> 12, h.mmaps, "Mode 0 must not touch Standard A0")
-
-    def test_one_tap_acros_mode_toggle_to_standard_and_fallback_to_classic(self):
-        h = self.harness(stock_b0=0xFF, stock_b1=0x5A, stock_b2=0xFF)
-        h.live_life(1)
-        # 1 tap on Film & B&W (sub_vals = [0, 0, 0, 1]) immediately activates Acros!
-        h.m.mem_write(BASE + h.state, bytes([0, 0, 0, 1]))
-        h.live_life(2)
-
-        sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
         sl_k16, sl_k32, sl_k56 = sl_ec[16] >> 6, sl_ec[32] >> 6, sl_ec[56] >> 6
         self.assertTrue(240 <= sl_k16 <= 275, f"expected Acros knot 16 in 240..=275, got {sl_k16}")
         self.assertTrue(390 <= sl_k32 <= 425, f"expected Acros knot 32 in 390..=425, got {sl_k32}")
         self.assertTrue(720 <= sl_k56 <= 790, f"expected Acros knot 56 in 720..=790, got {sl_k56}")
         b8_acros = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
         self.assertLess(abs(b8_acros[0] - b8_acros[6]), 20, "Acros B8 must be monochrome")
+        self.assertNotIn(MOVIE_8257_STD_EC_PA >> 12, h.mmaps, "Mode 0 must not touch Standard EC_REC28")
+        self.assertNotIn(MOVIE_8257_A0_PA >> 12, h.mmaps, "Mode 0 must not touch Standard A0")
 
-        # Toggle Mode -> Standard (PP Off) (sub_vals = [1, 0, 0, 1]): restores S-Log3 stock, writes Standard, keeps Acros.
-        h.m.mem_write(BASE + h.state, bytes([1, 0, 0, 1]))
+    def test_one_tap_radio_select_and_mode_toggle_to_standard(self):
+        h = self.harness(stock_b0=0xFF, stock_b1=0x5A, stock_b2=0xFF)
+        h.m.mem_write(BASE + h.state, bytes([1, 0]))
+        h.live_life(1)
+
+        # Select radio_idx=2 (Classic Chrome in S-Log3 Mode=0).
+        h.m.mem_write(BASE + h.state, bytes([2, 0]))
+        h.live_life(2)
+        sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
+        sl_k16, sl_k32 = sl_ec[16] >> 6, sl_ec[32] >> 6
+        self.assertTrue(235 <= sl_k16 <= 275, f"expected Classic Chrome knot 16 in 235..=275, got {sl_k16}")
+        self.assertTrue(400 <= sl_k32 <= 440, f"expected Classic Chrome knot 32 in 400..=440, got {sl_k32}")
+        b8_cc = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertGreater(abs(b8_cc[0] - b8_cc[6]), 100, "Classic Chrome B8 must be color")
+
+        # Toggle Mode -> Standard (PP Off) while Acros (radio_idx=1) is selected.
+        h.m.mem_write(BASE + h.state, bytes([1, 1]))
         h.live_life(2)
 
         sl_ec32_restored = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)[32] >> 6
@@ -1531,19 +1624,10 @@ class TestMovieLivePicker(unittest.TestCase):
         a0_acros = struct.unpack_from("<9h", h.page(MOVIE_8257_A0_PA), MOVIE_8257_A0_PA & 0xFFF)
         self.assertLess(abs(a0_acros[0] - a0_acros[6]), 20, "Mode toggle must keep Acros active in Standard")
 
-        # Switch back to S-Log3 and cycle Film & B&W back to "---" (sub_vals = [0, 0, 0, 0]): falls back to Classic Chrome.
-        h.m.mem_write(BASE + h.state, bytes([0, 0, 0, 1]))
-        h.live_life(2)
-        h.m.mem_write(BASE + h.state, bytes([0, 0, 0, 0]))
-        h.live_life(2)
-        b8_cc = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
-        self.assertGreater(abs(b8_cc[0] - b8_cc[6]), 100, "cycling Film & B&W to --- must fall back to Classic Chrome")
-
     def test_off_restores_stock_b8_ec_lutmode_and_refadr(self):
         h = self.harness(stock_b0=0xFF, stock_b1=0x5A, stock_b2=0xFF)
+        h.m.mem_write(BASE + h.state, bytes([1, 0]))
         h.live_life(1)
-        h.m.mem_write(BASE + h.state, bytes([0, 0, 0, 1]))
-        h.live_life(2)
         h.live_life(0)
 
         cc_page = h.page(MOVIE_8257_CC_PA)

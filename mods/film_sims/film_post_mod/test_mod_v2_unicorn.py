@@ -235,9 +235,11 @@ class ModHarness:
         parsed = parse_mod_sections(raw)
         assert parsed["submenu"] is not None
         items = parsed["submenu"]["items"]
-        assert len(items) == 4
-        assert [it[0] for it in items] == ["Halation", "Halation Mix", "Film Grain", "JPEG Quality"]
-        assert [it[1] for it in items] == [4, 0, 0, 0], "Halation defaults to Off (4)"
+        assert len(items) in (4, 5)
+        assert [it[0] for it in items[:4]] == ["Halation", "Halation Mix", "Film Grain", "JPEG Quality"]
+        assert [it[1] for it in items[:4]] == [4, 0, 0, 0], "Halation defaults to Off (4)"
+        if len(items) == 5:
+            assert items[4][0] == "Mode"
 
         target = next(name for name, cfg in TARGETS.items() if cfg is target_cfg)
         if parsed["targets"] is not None:

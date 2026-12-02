@@ -512,12 +512,72 @@ static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system,
     }
 }
 
+typedef uint32_t (*live_touch_cb_t)(uint32_t kind, int32_t px, int32_t py, int32_t rx, int32_t ry);
+
+static long mtf_sc3(long n, long a, long b, long c) {
+    register long r0 __asm__("r0") = a, r1 __asm__("r1") = b, r2 __asm__("r2") = c;
+    register long r7 __asm__("r7") = n;
+    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r7) : "memory");
+    return r0;
+}
+
+static int is_menu_active(void) {
+    uint32_t err = ~0u;
+    uint32_t (*lookup)(uint32_t, uint32_t, uint32_t, uint32_t *) = (void *)MT_WGT_LOOKUP;
+    uint32_t menu = lookup(0xaadca2c7u, 0xdfdc8dddu, 0xa056f604u, &err);
+    if (err || !menu || rd32(menu, 0u) != MT_VT_MENU_TAB || rd32(menu, 0x1cu) != menu) {
+        return 0;
+    }
+    int (*inherited_mode)(uint32_t) = (void *)MT_WGT_INH_MODE;
+    if (rd8(menu, 0x21u) != 2u || inherited_mode(menu) > 2) {
+        return 0;
+    }
+    return 1;
+}
+
+static live_touch_cb_t read_live_touch_cb(void) {
+    int fd = (int)mtf_sc3(5, (long)"/tmp_bt/mods/.live_touch_cb", 0, 0);
+    if (fd < 0) return (live_touch_cb_t)0;
+    uint32_t rec[3] = {0u, 0u, 0u};
+    long n = mtf_sc3(3, fd, (long)rec, 12);
+    mtf_sc3(6, fd, 0, 0);
+    if (n != 12 || rec[0] != 0x4C565443u || (rec[1] & 1u) == 0u || rec[1] < 0x00100000u) {
+        return (live_touch_cb_t)0;
+    }
+    uint32_t h = 2166136261u;
+    const uint8_t *b = (const uint8_t *)rec;
+    for (uint32_t i = 0; i < 8u; i++) {
+        h ^= b[i];
+        h *= 16777619u;
+    }
+    if (h != rec[2]) return (live_touch_cb_t)0;
+    return (live_touch_cb_t)(uintptr_t)rec[1];
+}
+
 uint32_t mt_full_press(void *system, void *message) {
     volatile struct mt_full_state *s = MT_STATE;
     if (s->magic != MT_FULL_MAGIC || s->version != MT_FULL_VERSION) {
         return mt_original_press(system, message);
     }
     __sync_fetch_and_add(&s->inflight, 1u);
+    if (s->enabled && system && message && (uint32_t)system == primary_widget_system()) {
+        unsigned mouse = ((const uint8_t *)message)[0x14];
+        if (mouse < 4u && !is_menu_active()) {
+            live_touch_cb_t cb = read_live_touch_cb();
+            if (cb) {
+                int16_t px = 0, py = 0;
+                void (*get_pos)(uint32_t, unsigned, int16_t *, int16_t *) = (void *)MT_GET_POS;
+                get_pos((uint32_t)system, mouse, &px, &py);
+                if (px != 32767 && py != 32767 && cb(0u, px, py, px, py) != 0u) {
+                    s->press_x = px;
+                    s->press_y = py;
+                    s->press_valid = 2u;
+                    __sync_fetch_and_sub(&s->inflight, 1u);
+                    return 0u;
+                }
+            }
+        }
+    }
     uint32_t result = mt_original_press(system, message);
     if (s->enabled && system && message && (uint32_t)system == primary_widget_system()) {
         unsigned mouse = ((const uint8_t *)message)[0x14];
@@ -542,6 +602,25 @@ uint32_t mt_full_release(void *system, void *message) {
         return mt_original_release(system, message);
     }
     __sync_fetch_and_add(&s->inflight, 1u);
+    if (s->enabled && system && message && (uint32_t)system == primary_widget_system() && s->press_valid == 2u) {
+        unsigned mouse = ((const uint8_t *)message)[0x14];
+        int32_t px = s->press_x;
+        int32_t py = s->press_y;
+        s->press_valid = 0u;
+        if (mouse < 4u && !is_menu_active()) {
+            live_touch_cb_t cb = read_live_touch_cb();
+            if (cb) {
+                int16_t rx = 0, ry = 0;
+                void (*get_pos)(uint32_t, unsigned, int16_t *, int16_t *) = (void *)MT_GET_POS;
+                get_pos((uint32_t)system, mouse, &rx, &ry);
+                if (rx != 32767 && ry != 32767) {
+                    cb(1u, px, py, rx, ry);
+                }
+            }
+        }
+        __sync_fetch_and_sub(&s->inflight, 1u);
+        return 0u;
+    }
     uint32_t result = mt_original_release(system, message);
     if (s->enabled && system && message && (uint32_t)system == primary_widget_system()) {
         unsigned mouse = ((const uint8_t *)message)[0x14];

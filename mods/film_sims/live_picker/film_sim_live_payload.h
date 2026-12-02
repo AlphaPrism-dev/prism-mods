@@ -77,6 +77,7 @@ struct live_payload {
     } targets[16];
     uint32_t bss_rel_off;
     uint8_t  film_post_cfg[LIVE_MAX_SLOTS][4];
+    uint8_t  categories[LIVE_MAX_SLOTS];
 };
 
 #define LIVE_TARGETS_MAGIC 0x4C565431u /* "LVT1" */

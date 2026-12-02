@@ -33,8 +33,9 @@ ORIG_REL = bytes.fromhex("2de9f04788b04ff014080122")
 ORIG_PRS = bytes.fromhex("2de9f04788b04ff014090122")
 GET_POS = 0x0659A164 if IS_A6400A else 0x06309018
 GET_SYSTEM = 0x06599E7C if IS_A6400A else 0x06308D30
+WGT_LOOKUP = 0x06574E1A if IS_A6400A else 0x062E27DE
 PHYSICAL_SYSTEM = 0x956F0
-STACK, STOP, MSG = 0x50000000, 0x5F000000, 0x52000000
+STACK, STOP, MSG, LIVE_CB = 0x50000000, 0x5F000000, 0x52000000, 0x54000000
 STATE_BYTES = 632
 
 
@@ -70,11 +71,15 @@ class Loaded:
         self.calls = []
         self.pos = (100, 200)
         self.system = system
+        self.live_cb_bytes = None
+        self.live_cb_pos = 0
+        self.cb_ret = 0
         m = self.m = uc.Uc(uc.UC_ARCH_ARM, uc.UC_MODE_THUMB)
         m.mem_map(base, (code_size + bss + 0x1FFF) & ~0xFFF)
         m.mem_write(base, code)
         m.mem_write(base + code_size + bss, b"\xa5" * 64)          # sentinel after the bss
         m.mem_map(GET_SYSTEM & ~0xFFF, 0x1000)
+        m.mem_map(WGT_LOOKUP & ~0xFFF, 0x1000)
         m.mem_map(FW, 0x1000)
         # Firmware continuation after each replayed prologue: check the replayed registers, then
         # add sp,#0x20; movs r0,#0x5a (rel) / #0x6b (prs); pop.w {r4-r10,pc}
@@ -90,6 +95,8 @@ class Loaded:
         m.mem_map(STACK - 0x10000, 0x10000)
         m.mem_map(STOP, 0x1000)
         m.mem_map(MSG, 0x1000)
+        m.mem_map(LIVE_CB, 0x1000)
+        m.mem_write(LIVE_CB, b"\x70\x47")  # bx lr
         m.hook_add(uc.UC_HOOK_CODE, self.code)
         m.hook_add(uc.UC_HOOK_INTR, self.intr)
         m.hook_add(uc.UC_HOOK_MEM_UNMAPPED, self.unmapped)
@@ -99,9 +106,29 @@ class Loaded:
 
     def intr(self, m, intno, _):
         n = m.reg_read(A.UC_ARM_REG_R7)
-        if n != 224:
+        if n == 224:
+            m.reg_write(A.UC_ARM_REG_R0, 777)
+        elif n == 5:  # SYS_open
+            ptr = m.reg_read(A.UC_ARM_REG_R0)
+            path = bytes(m.mem_read(ptr, 64)).split(b"\0", 1)[0]
+            if self.live_cb_bytes is not None and path == b"/tmp_bt/mods/.live_touch_cb":
+                self.live_cb_pos = 0
+                m.reg_write(A.UC_ARM_REG_R0, 42)
+            else:
+                m.reg_write(A.UC_ARM_REG_R0, 0xFFFFFFFE)  # -ENOENT
+        elif n == 3:  # SYS_read
+            fd, buf, count = (m.reg_read(r) for r in (A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2))
+            if fd == 42 and self.live_cb_bytes is not None:
+                chunk = self.live_cb_bytes[self.live_cb_pos:self.live_cb_pos + count]
+                m.mem_write(buf, chunk)
+                self.live_cb_pos += len(chunk)
+                m.reg_write(A.UC_ARM_REG_R0, len(chunk))
+            else:
+                m.reg_write(A.UC_ARM_REG_R0, 0xFFFFFFF7)  # -EBADF
+        elif n == 6:  # SYS_close
+            m.reg_write(A.UC_ARM_REG_R0, 0)
+        else:
             raise AssertionError(f"unexpected syscall {n}")
-        m.reg_write(A.UC_ARM_REG_R0, 777)
 
     def code(self, m, pc, size, _):
         if pc == STOP:
@@ -119,6 +146,20 @@ class Loaded:
             self.calls.append(("get_pos", r0, r1))
             m.mem_write(r2, struct.pack("<h", self.pos[0]))
             m.mem_write(r3, struct.pack("<h", self.pos[1]))
+            m.reg_write(A.UC_ARM_REG_PC, m.reg_read(A.UC_ARM_REG_LR))
+        elif pc == WGT_LOOKUP:
+            err_ptr = m.reg_read(A.UC_ARM_REG_R3)
+            m.mem_write(err_ptr, struct.pack("<I", 1))
+            m.reg_write(A.UC_ARM_REG_R0, 0)
+            m.reg_write(A.UC_ARM_REG_PC, m.reg_read(A.UC_ARM_REG_LR))
+        elif pc == LIVE_CB:
+            act, px, py, rx = (m.reg_read(r) for r in (A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3))
+            sp = m.reg_read(A.UC_ARM_REG_SP)
+            ry = struct.unpack("<i", bytes(m.mem_read(sp, 4)))[0]
+            def s16(v):
+                return v - 0x100000000 if v >= 0x80000000 else v
+            self.calls.append(("live_cb", act, s16(px), s16(py), s16(rx), ry))
+            m.reg_write(A.UC_ARM_REG_R0, self.cb_ret)
             m.reg_write(A.UC_ARM_REG_PC, m.reg_read(A.UC_ARM_REG_LR))
         elif FW <= pc < FW + 0x1000 and not (HOOK_REL <= pc < HOOK_REL + 20 or HOOK_PRS <= pc < HOOK_PRS + 20):
             raise AssertionError(f"unexpected firmware call {pc:#x}")
@@ -210,5 +251,33 @@ for base, system in ((0x40000000, PHYSICAL_SYSTEM), (0x48123000, 0x28AC8)):
     L.pos = (10, 20)
     check(L.run(HOOK_PRS, system, L.message(1)) == 0x6B and L.calls == [("orig_prs", True)],
           "after OFF a thread still entering the hook only forwards")
+
+    # Pre-forward Live View touch dispatch (Phase 2C): suppress Touch-AF when .live_touch_cb consumes
+    L.run(base + on_off, 1)
+    hdr = struct.pack("<II", 0x4C565443, LIVE_CB | 1)  # "LVTC"
+    fnv_cb = 2166136261
+    for b_val in hdr:
+        fnv_cb = ((fnv_cb ^ b_val) * 16777619) & 0xFFFFFFFF
+    L.live_cb_bytes = hdr + struct.pack("<I", fnv_cb)
+    L.cb_ret = 1
+    L.pos = (320, 400)
+    L.calls.clear()
+    check(L.run(HOOK_PRS, system, L.message(1)) == 0, "live touch press consumed returns 0 without Touch-AF")
+    st, _ = L.state()
+    check(st["press_valid"] == 2 and L.calls == [("get_pos", system, 1), ("live_cb", 0, 320, 400, 320, 400)],
+          "live touch press sets press_valid=2 and skips orig_prs")
+    L.pos = (324, 400)
+    L.calls.clear()
+    check(L.run(HOOK_REL, system, L.message(1)) == 0, "live touch release consumed returns 0 without Touch-AF")
+    st, _ = L.state()
+    check(st["press_valid"] == 0 and L.calls == [("get_pos", system, 1), ("live_cb", 1, 320, 400, 324, 400)],
+          "live touch release clears press_valid and skips orig_rel")
+    L.cb_ret = 0
+    L.pos = (200, 150)
+    L.calls.clear()
+    check(L.run(HOOK_PRS, system, L.message(1)) == 0x6B and L.calls[0] == ("get_pos", system, 1)
+          and L.calls[1] == ("live_cb", 0, 200, 150, 200, 150) and ("orig_prs", True) in L.calls,
+          "live touch outside ribbon forwards to Sony Touch-AF")
+    L.run(base + off_off, 0)
 
 print("ALL MTF v2 CHECKS PASSED")

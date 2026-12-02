@@ -45,7 +45,7 @@ done
 grep -q "live_life$" "$OUT/live.sym" || { echo "live_life is not in .text" >&2; exit 1; }
 
 python3 -m tools.research.pack_mod_v2 --elf "$OUT/live.elf" --name "Film Simulations" \
-  --on live_life --bss 56 --action \
+  --on live_life --bss 96 --action \
   --hook "${HOOK_ADDR}:${HOOK_ORIG}:live_event_push" \
   --reloc-layout tools/native_camera/mlv2/reference_layout_ilce6400.txt \
   --data-symbol live_payload --data-symbol live_font \
@@ -95,6 +95,7 @@ const unsigned live_payload_offsets[] = {
     offsetof(struct live_payload, targets),
     offsetof(struct live_payload, bss_rel_off),
     offsetof(struct live_payload, film_post_cfg),
+    offsetof(struct live_payload, categories),
 };
 EOF
 "$CC" "${FLAGS[@]}" -c "$OUT/payload_offsets.c" -o "$OUT/payload_offsets.o"

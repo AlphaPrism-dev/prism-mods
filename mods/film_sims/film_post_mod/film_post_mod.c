@@ -1076,7 +1076,17 @@ static void process_still_info_locked(uint8_t *still_info, struct fp_bss_state *
      * this capture. `frs_follow` is logged only when a record is actually used, so the manual
      * path's log stays unchanged. */
     uint8_t cfg[4];
-#if FP_FOLLOW_FILMSIM == FP_CONSUMER_FOLLOW
+#if defined(FP_RUNTIME_MODE) && FP_RUNTIME_MODE
+    uint8_t rmode = s->cfg[4];
+    if (rmode == 2u) return;
+    struct frs_state frs;
+    int follow = (rmode == 0u) && (frs_load(FRS_DEFAULT_PATH, &frs) == 0);
+    if (follow) {
+        for (int i = 0; i < 4; i++) cfg[i] = frs.film_post_cfg[i];
+    } else {
+        for (int i = 0; i < 4; i++) cfg[i] = s->cfg[i];
+    }
+#elif FP_FOLLOW_FILMSIM == FP_CONSUMER_FOLLOW
     struct frs_state frs;
     int follow = (frs_load(FRS_DEFAULT_PATH, &frs) == 0);
     if (follow) {
@@ -1096,7 +1106,7 @@ static void process_still_info_locked(uint8_t *still_info, struct fp_bss_state *
     int hal_on = (hal_idx < 4u);
     int grain_on = follow ? (frs_grain_index(grain_idx) >= 0) : (grain_idx < 4u);
     if (!hal_on && !grain_on) return;
-#if FP_FOLLOW_FILMSIM == FP_CONSUMER_FOLLOW
+#if (defined(FP_RUNTIME_MODE) && FP_RUNTIME_MODE) || (FP_FOLLOW_FILMSIM == FP_CONSUMER_FOLLOW)
     if (follow) {
         lbuf_t fl;
         fl.n = 0;
@@ -1658,14 +1668,18 @@ void fp_on(int on) {
     l.n = 0;
     /* The consumer mode is a build constant (M4); log it once so a receipt shows which build ran. */
     lb_str(&l, "fp_mode ");
-#if FP_FOLLOW_FILMSIM == FP_CONSUMER_FOLLOW
+#if defined(FP_RUNTIME_MODE) && FP_RUNTIME_MODE
+    if (s->cfg[4] == 2u) lb_str(&l, "off");
+    else if (s->cfg[4] == 1u) lb_str(&l, "manual");
+    else lb_str(&l, "follow");
+#elif FP_FOLLOW_FILMSIM == FP_CONSUMER_FOLLOW
     lb_str(&l, "follow");
 #else
     lb_str(&l, "manual");
 #endif
     lb_ch(&l, '\n');
     lb_str(&l, "fp_on cfg=");
-    for (int i = 0; i < 4; ++i) lb_ch(&l, (char)('0' + (s->cfg[i] & 7u)));
+    for (int i = 0; i < 5; ++i) lb_ch(&l, (char)('0' + (s->cfg[i] & 7u)));
     lb_ch(&l, '\n');
     lb_flush(&l);
 }
@@ -1697,7 +1711,7 @@ void fp_cfg(int reason) {
     lb_str(&l, "fp_cfg rsn=");
     lb_hex(&l, (uint32_t)reason, 2);
     lb_str(&l, " cfg=");
-    for (int i = 0; i < 4; ++i) lb_ch(&l, (char)('0' + (s->cfg[i] & 7u)));
+    for (int i = 0; i < 5; ++i) lb_ch(&l, (char)('0' + (s->cfg[i] & 7u)));
     lb_ch(&l, '\n');
     lb_flush(&l);
 }

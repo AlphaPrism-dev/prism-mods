@@ -44,7 +44,7 @@ OFFSET_FIELDS = (
     "ec_stock", "fc_stock", "a0_stock", "a1_stock", "b2_stock",
     "ec", "fc", "a0", "a1", "b2", "refadr",
     "oril_b8", "oril_bc", "osd_a_pa", "osd_b_pa",
-    "tgt_magic", "n_targets", "n_banks", "bank_off", "targets", "bss_rel_off", "film_post_cfg",
+    "tgt_magic", "n_targets", "n_banks", "bank_off", "targets", "bss_rel_off", "film_post_cfg", "categories",
 )
 # (name, element size, elements per look or 1 for the shared stock tables)
 ARRAYS = {
@@ -81,8 +81,8 @@ def main() -> None:
         raise SystemExit(f"{args.mod}: the live skeleton needs FLAG_ACTION and FLAG_RELOC, flags={flags:#x}")
     if hooks != 1:
         raise SystemExit(f"{args.mod}: expected exactly one hook, got {hooks}")
-    if bss_size != 56:
-        raise SystemExit(f"{args.mod}: expected 56 bytes of bss, got {bss_size}")
+    if bss_size != 96:
+        raise SystemExit(f"{args.mod}: expected 96 bytes of bss, got {bss_size}")
     if not on_off & 1:
         raise SystemExit(f"{args.mod}: lifecycle entry {on_off:#x} is not Thumb")
     code_off = SMOD_HEADER_SIZE + hooks * SMOD_HOOK_SIZE
@@ -120,7 +120,7 @@ def main() -> None:
             need = elem * count
         elif name == "names":
             need = 16 * LIVE_MAX_SLOTS
-        elif name == "lut_idx":
+        elif name in ("lut_idx", "categories"):
             need = LIVE_MAX_SLOTS
         elif name == "log_path":
             need = 64

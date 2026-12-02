@@ -1,17 +1,11 @@
 /* Hookless SMNU dual-mode MovieFilmSims SMOD v2 template for ILCE-6400 (8.2.5.7).
  *
- * Runs purely from MENU -> Mods -> MovieFilmSims > (SMOD_V2_FLAG_SUBMENU, 0 hooks, 0 relocs):
- *   - Row 1 (loader): Enable: ON / OFF
- *   - Submenu rows (sub_vals[0..3] at __smod_bss + 0):
- *       [0] Mode         : S-Log3 (PP8) / Standard (PP Off)
- *       [1] Fuji Classic : Classic Chrome / Classic Neg / Velvia / Astia / Pro Negative
- *       [2] Fuji Modern  : --- / ETERNA / Eterna Bleach / Reala Ace / Nostalgic Neg
- *       [3] Film & B&W   : --- / Acros / Portra 400 / Gold 200 / Vision3 800T
- *
- * Mode 0 (S-Log3 PP8, default) restores Standard tables if dirty and writes Record-31 EC,
- * composed B8, RefAdr[0], and MOV/MON LutMode. Mode 1 (Standard PP Off) restores S-Log3 tables
- * if dirty and writes EC_REC28, FC, A0/A1/B2, RefAdr[0], and MOV/MON LutMode.
- * Switching modes or turning OFF cleanly restores outgoing tables.
+ * Runs purely from MENU -> Mods -> MovieFilmSims > (SMOD_V2_FLAG_SUBMENU + RADIO + AUTO_CLOSE):
+ *   - Flat single-list radio rows: Off (Stock PP8) + 13 category-ordered looks (1-tap select & exit)
+ *   - Trailing toggle row: Mode : S-Log3 (PP8) / Standard (PP Off)
+ *   - Submenu config written by MLV2 sync_sub_config() at __smod_bss + 0:
+ *       sub_vals[0]: radio index (0 = Off, 1..n_looks mapped via flat group_map[0..17])
+ *       sub_vals[1]: Mode (0 = S-Log3 PP8, 1 = Standard PP Off)
  */
 #include <stdint.h>
 #include "movie_smnu_payload.h"
@@ -23,18 +17,16 @@
 #define ORIL_OFF_BC 0xBCu
 
 struct movie_smnu_state {
-    uint8_t sub_vals[4];       /* Written by MLV2 sync_sub_config() at __smod_bss + 0 */
-    uint8_t prev_vals[4];      /* Last seen sub_vals to detect which look row was tapped */
+    uint8_t sub_vals[2];       /* Written by MLV2 sync_sub_config() at __smod_bss + 0 */
     uint8_t active_look;       /* Currently applied look index (0..n_looks-1) */
     uint8_t active_mode;       /* 0 = S-Log3 (PP8), 1 = Standard (PP Off) */
-    uint8_t active_group;      /* Last selected group (0..2), preserved when Mode toggles */
     uint8_t armed;             /* 1 while ON and tables are applied */
     uint8_t dirty_std;         /* 1 if Standard tables were modified */
     uint8_t dirty_slog3;       /* 1 if S-Log3 tables were modified */
     uint8_t cc_stock_b0;       /* Captured live MOV/MON LutMode byte at +0x150 */
     uint8_t cc_stock_b2;       /* Captured live MOV/MON LutMode byte at +0x152 */
     uint8_t cc_stock_valid;
-    uint8_t _pad[15];
+    uint8_t _pad[22];
 };
 _Static_assert(sizeof(struct movie_smnu_state) == 32, "loader reserves 32 bytes of bss");
 
@@ -249,6 +241,15 @@ static void apply_look(uint32_t mode, uint32_t look_idx) {
         write_table(fd, MP->refadr0_pa, 1215, 1, 0);
     }
     sc3(6, fd, 0, 0);
+    {
+        /* Interim RefAdr[0] ownership marker ('M') for cross-mode coordination with Photo mod. */
+        int ofd = (int)sc3(5, (long)"/tmp_bt/mods/refadr_owner.bin", 0x241, 0644);
+        if (ofd >= 0) {
+            char owner = 'M';
+            sc3(4, ofd, (long)&owner, 1);
+            sc3(6, ofd, 0, 0);
+        }
+    }
     s->active_mode = (uint8_t)(mode ? 1u : 0u);
     s->active_look = (uint8_t)look_idx;
 }
@@ -272,20 +273,12 @@ static void restore_stock(void) {
     sc3(6, fd, 0, 0);
 }
 
-static int32_t try_resolve_look(uint32_t group, uint32_t opt) {
-    if (group >= MOVIE_SMNU_GROUPS || opt >= MOVIE_SMNU_MAX_PER_GROUP) return -1;
-    int8_t idx = MP->group_map[group][opt];
-    if (idx < 0 || (uint32_t)idx >= MP->n_looks) return -1;
-    return (int32_t)idx;
-}
-
-static uint32_t pick_active_group(const volatile struct movie_smnu_state *s) {
-    for (int r = (int)MOVIE_SMNU_GROUPS - 1; r >= 0; r--) {
-        if (try_resolve_look((uint32_t)r, s->sub_vals[1 + r]) >= 0) {
-            return (uint32_t)r;
-        }
-    }
-    return 0u;
+static uint32_t resolve_radio_look(uint32_t radio_idx) {
+    if (radio_idx == 0u || radio_idx > MOVIE_SMNU_GROUPS * MOVIE_SMNU_MAX_PER_GROUP) return 0u;
+    const volatile int8_t *flat = (const volatile int8_t *)MP->group_map;
+    int8_t idx = flat[radio_idx - 1u];
+    if (idx < 0 || (uint32_t)idx >= MP->n_looks) return 0u;
+    return (uint32_t)idx;
 }
 
 __attribute__((section(".text.arri_life"), used)) void movie_smnu_life(int cmd) {
@@ -318,39 +311,20 @@ __attribute__((section(".text.arri_life"), used)) void movie_smnu_life(int cmd) 
                 log_line("cc_stock_unread", 0u);
             }
         }
-        for (int i = 0; i < 4; i++) s->prev_vals[i] = s->sub_vals[i];
-        uint32_t mode = s->sub_vals[0] ? 1u : 0u;
-        uint32_t g = pick_active_group(s);
-        int32_t idx = try_resolve_look(g, s->sub_vals[1u + g]);
-        uint32_t look = idx >= 0 ? (uint32_t)idx : 0u;
-        s->active_group = (uint8_t)g;
+        uint32_t radio_idx = s->sub_vals[0];
+        uint32_t mode = s->sub_vals[1] ? 1u : 0u;
+        uint32_t look = resolve_radio_look(radio_idx);
         s->armed = 1u;
         apply_look(mode, look);
-        log_line("movie_on", (mode << 24) | (g << 16) | look);
+        log_line("movie_on", (mode << 24) | (radio_idx << 16) | look);
         return;
     }
     if (cmd == 2) {
         if (!s->armed) return;
-        uint32_t mode = s->sub_vals[0] ? 1u : 0u;
-        uint32_t g = s->active_group < MOVIE_SMNU_GROUPS ? s->active_group : 0u;
-        uint32_t look = s->active_look < MP->n_looks ? s->active_look : 0u;
-        for (uint32_t r = 0; r < MOVIE_SMNU_GROUPS; r++) {
-            if (s->sub_vals[1u + r] != s->prev_vals[1u + r]) {
-                int32_t idx = try_resolve_look(r, s->sub_vals[1u + r]);
-                if (idx >= 0) {
-                    g = r;
-                    look = (uint32_t)idx;
-                } else {
-                    g = pick_active_group(s);
-                    int32_t fb = try_resolve_look(g, s->sub_vals[1u + g]);
-                    look = fb >= 0 ? (uint32_t)fb : 0u;
-                }
-                break;
-            }
-        }
-        s->active_group = (uint8_t)g;
-        for (int i = 0; i < 4; i++) s->prev_vals[i] = s->sub_vals[i];
+        uint32_t radio_idx = s->sub_vals[0];
+        uint32_t mode = s->sub_vals[1] ? 1u : 0u;
+        uint32_t look = resolve_radio_look(radio_idx);
         apply_look(mode, look);
-        log_line("movie_look", (mode << 24) | (g << 16) | look);
+        log_line("movie_look", (mode << 24) | (radio_idx << 16) | look);
     }
 }
