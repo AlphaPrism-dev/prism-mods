@@ -205,6 +205,10 @@ class Harness:
             for page_no, addr in list(self.mapped.items()):
                 if addr == r[0]:
                     self.pages[page_no] = bytearray(mu.mem_read(addr, 0x1000))
+        elif nr in (20, 224):  # getpid, gettid
+            ret = 143
+        elif nr in (118, 38, 10):  # fsync, rename, unlink
+            ret = 0
         elif nr != 6:
             raise AssertionError(f"unexpected syscall {nr}")
         mu.reg_write(A.UC_ARM_REG_R0, ret)
@@ -939,6 +943,10 @@ class MovieHarness:
             if r[0] == MOVIE_LOG_FD:
                 self.log.append(data.decode(errors="replace"))
             ret = len(data)
+        elif nr in (20, 224):  # getpid, gettid
+            ret = 143
+        elif nr in (118, 38, 10):  # fsync, rename, unlink
+            ret = 0
         elif nr != 6:
             raise AssertionError(f"unexpected syscall {nr}")
         mu.reg_write(A.UC_ARM_REG_R0, ret)

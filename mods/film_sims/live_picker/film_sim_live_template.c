@@ -445,12 +445,19 @@ static void verify_cc_write(const volatile struct live_state *s, uint16_t want) 
  *
  * Failure stays silent and fail-closed: the preset still applies in ISP RAM and FilmPost keeps its
  * manual SMNU configuration (its consumer defaults to Manual, `film_post_mod.c`). */
-#define LIVE_PUBLISH_FILM_POST_CFG 0
+#define LIVE_PUBLISH_FILM_POST_CFG 1
 
 static void publish_state(uint32_t slot) {
 #if LIVE_PUBLISH_FILM_POST_CFG
+    if (slot >= LIVE_MAX_SLOTS) return;
     uint8_t cfg[4];
-    frs_default_cfg(cfg);
+    cfg[0] = LP->film_post_cfg[slot][0];
+    cfg[1] = LP->film_post_cfg[slot][1];
+    cfg[2] = LP->film_post_cfg[slot][2];
+    cfg[3] = LP->film_post_cfg[slot][3];
+    if ((cfg[0] | cfg[1] | cfg[2] | cfg[3]) == 0u) {
+        frs_default_cfg(cfg);
+    }
     if (frs_publish(FRS_DEFAULT_PATH, slot, cfg) == 0) {
         log_line("frs_pub", slot);
     }
