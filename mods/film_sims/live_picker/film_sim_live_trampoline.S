@@ -13,11 +13,25 @@ live_original_event_push:
     add r7, sp, #8
     mov r0, r1
     ldr.w pc, [pc, #0]
+.global live_resume_event_push
+.hidden live_resume_event_push
+live_resume_event_push:
 #ifdef TARGET_A6400_V1
     .word 0x0655a5a5
 #else
     /* Both ILCE-6400 Ver.2.00 (live/captured) and ILCE-6100 Ver.1.00 resume at libObj + 0x842535. */
     .word 0x0655a535
 #endif
+
+/* Ends the literal's "$d" mapping-symbol region. Without it some linkers place the payload
+ * straight after the word, so the packer's relocation scan swallows the payload into one data
+ * region and the resume address is never relocated (clang/lld, macOS build). Never called. */
+.balign 4
+.global live_trampoline_end
+.hidden live_trampoline_end
+.thumb_func
+live_trampoline_end:
+    bx lr
+    .balign 4
 
 .section .note.GNU-stack,"",%progbits
