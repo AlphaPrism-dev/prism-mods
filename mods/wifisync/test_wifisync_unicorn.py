@@ -370,6 +370,7 @@ def verify_mod() -> None:
         check(f"trampoline_{pid}:literal_address_relocated", t["lit_at"] in [w & 0xFFFFFF for w in rel]
               and ref_lo <= t["lit_addr"] < ref_hi, hex(t["lit_at"]))
     check_profiles_against_firmware(vals, list(rel), ref_lo)
+    check_gpio_requests(vals, code, info.code_size, info.bss_size)
     # Mod Loader v2's only size bound on an SMOD v2 file is code + bss <= 1 MiB
     # (tools/native_camera/mlv2/core.c, parse_mod; checked above), and the
     # phone's installer applies the same bound. The 64 KiB of MLV2_CORE_MAX
@@ -441,6 +442,95 @@ def run_mod_fn(name: str, args: list[int], data: list[tuple[int, bytes]]) -> int
     uc.reg_write(UC_ARM_REG_LR, STOP | 1)
     uc.emu_start((MOD_BASE + symbol(name)) | 1, STOP, 0, 20_000_000)
     return uc.reg_read(UC_ARM_REG_R0)
+
+
+SONY_GPIO_SET_MODE = 0xC0104702        # wifisync_mod.c SONY_GPIO_CMD_SET_MODE
+GPIO_MODES = (9, 17)                   # output high, output low (GPIO_MODE_OUT_HIGH, _LOW)
+GPIO_FD = 7
+
+
+def run_package_fn(code: bytes, bss_size: int, name: str, args: list[int], bss_words: dict[int, int],
+                   watch_bss: bool = False) -> tuple[int, list[tuple], set[int]]:
+    """One of the package's functions run from the .mod's own code bytes (linked at 0, the
+    bss right after the code, as Mod Loader v2 maps them): r0, its syscalls and, with
+    watch_bss, the bss words it reads. open gives GPIO_FD, ioctl and close 0; the ioctl's
+    16 argument bytes are taken as it is made. The stack is filled with 0xAA, so a request
+    byte the code did not write shows."""
+    from unicorn import UC_HOOK_INTR, UC_HOOK_MEM_READ
+    from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R7
+    uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+    lo, hi = MOD_BASE + len(code), MOD_BASE + len(code) + bss_size
+    uc.mem_map(MOD_BASE, (hi - MOD_BASE + 0xFFF) & ~0xFFF)
+    uc.mem_write(MOD_BASE, code)
+    for off, word in bss_words.items():
+        uc.mem_write(lo + off, struct.pack("<I", word))
+    uc.mem_map(0x40800000, 0x100000)
+    uc.mem_write(0x40800000, b"\xAA" * 0x100000)
+    uc.mem_map(STOP, 0x1000)
+    calls: list[tuple] = []
+    reads: set[int] = set()
+
+    def on_intr(uc_, _intno, _data):
+        nr = uc_.reg_read(UC_ARM_REG_R7)
+        r0, r1, r2 = (uc_.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))
+        ret = 0
+        if nr == 5:
+            calls.append(("open", bytes(uc_.mem_read(r0, 32)).split(b"\0")[0].decode(errors="replace"), r1))
+            ret = GPIO_FD
+        elif nr == 54:
+            calls.append(("ioctl", r0, r1, bytes(uc_.mem_read(r2, 16))))
+        elif nr == 6:
+            calls.append(("close", r0))
+        else:
+            calls.append(("syscall", nr))
+        uc_.reg_write(UC_ARM_REG_R0, ret)
+
+    def on_read(_uc, _access, addr, _size, _value, _data):
+        reads.add((addr - lo) & ~3)
+
+    uc.hook_add(UC_HOOK_INTR, on_intr)
+    if watch_bss:
+        uc.hook_add(UC_HOOK_MEM_READ, on_read, begin=lo, end=hi - 1)
+    for reg, val in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2), args):
+        uc.reg_write(reg, val & 0xFFFFFFFF)
+    uc.reg_write(UC_ARM_REG_SP, 0x408FF000)
+    uc.reg_write(UC_ARM_REG_LR, STOP | 1)
+    uc.emu_start((MOD_BASE + symbol(name)) | 1, STOP, 0, 100_000)
+    return uc.reg_read(UC_ARM_REG_R0), calls, reads
+
+
+def check_gpio_requests(vals: list[dict], code: bytes, code_size: int, bss_size: int) -> None:
+    """WL_REG_ON as the package drives it: gpio_mode() run from the .mod's code for every
+    profile and both modes. A profile with a pin: open("/dev/gpio", O_RDWR), ioctl 0xC0104702
+    with exactly 00000000 GG000000 BB000000 <mode>, the group and bit of its JSON file, then
+    close. A profile whose pin is not known, no profile, or an index past the table: nothing
+    opened, nothing driven, -1."""
+    check("gpio_package_bss_follows_code", symbol("__smod_bss") == code_size == len(code),
+          f"__smod_bss {symbol('__smod_bss'):#x}, code {code_size:#x}")
+    # The state word gpio_mode() reads (WS_STATE->cam_profile): with 0 it returns at once.
+    rc, calls, reads = run_package_fn(code, bss_size, "gpio_mode", [GPIO_MODES[0]], {}, watch_bss=True)
+    check("gpio_mode_reads_one_state_word", len(reads) == 1 and rc == 0xFFFFFFFF and not calls,
+          f"reads {sorted(hex(r) for r in reads)}, rc {rc:#x}, calls {calls}")
+    (cam_off,) = reads
+    for i, v in enumerate(vals):
+        group, bit = v["wl_reg"]
+        got = []
+        for mode in GPIO_MODES:
+            rc, calls, _ = run_package_fn(code, bss_size, "gpio_mode", [mode], {cam_off: i + 1})
+            got.append((mode, rc, calls))
+        if (group, bit) == (0xFF, 0xFF):
+            check(f"gpio_{v['id']}:pin_not_known_nothing_driven",
+                  all(rc == 0xFFFFFFFF and not calls for _, rc, calls in got), str(got))
+            continue
+        want = [(mode, 0, [("open", "/dev/gpio", 2),
+                           ("ioctl", GPIO_FD, SONY_GPIO_SET_MODE, struct.pack("<IBxxxBxxxI", 0, group, bit, mode)),
+                           ("close", GPIO_FD)]) for mode in GPIO_MODES]
+        check(f"gpio_{v['id']}:ioctl_bytes_group_{group}_bit_{bit}", got == want,
+              f"{got} != {want}")
+    outside = [run_package_fn(code, bss_size, "gpio_mode", [GPIO_MODES[1]], {cam_off: k})[:2]
+               for k in (0, len(vals) + 1, 0xFFFFFFFF)]
+    check("gpio_no_profile_nothing_driven", all(rc == 0xFFFFFFFF and not calls for rc, calls in outside),
+          str(outside))
 
 
 def relative_reloc_at(lib: bytes, va: int) -> bool:

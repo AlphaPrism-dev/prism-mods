@@ -1,5 +1,6 @@
 /* WiFiSync: 5 GHz background .JPG/.ARW transfer in Sony's im.elf. One package for every
- * camera profile: ILCE-6400 (8.2.5.7, 8.2.6.0), ILCE-6400A, ILCE-6100, ILCE-7RM3A.
+ * camera profile (camera_profiles/: ILCE-6400 8.2.5.7 and 8.2.6.0, ILCE-6400A, ILCE-6100,
+ * ILCE-6600, ILCE-7M3, ILCE-7RM3A, and the ILCE-7C and ZV-E10 on offline proof only).
  *
  * SMOD v2 mod (RAM-only). Responsibilities:
  *   - one ON/OFF row in the MLV2 Mods tab plus a SMNU submenu for the AP
@@ -22,6 +23,8 @@
  *     ON is refused (camera_profile_none);
  *   - Fsys entry points and the ConPutWriteStill site are identity-checked
  *     (profile offsets, FNV-1a of the bytes there) before use;
+ *   - the WL_REG_ON GPIO pin is the profile's; a profile without one gets
+ *     no ON (on_refused_wl_reg_on);
  *   - any failed check leaves the mod OFF (fail-closed).
  */
 #include <stdint.h>
@@ -931,9 +934,12 @@ static int wfs_close(void *ctx, void *handle) {
 }
 
 /* ---- GPIO (WL_REG_ON) --------------------------------------------------- */
-/* /dev/gpio ioctl 0xC0104702 (GPIO_CMD_SET_MODE), group 9 bit 18: mode 9 =
- * output high, 17 = output low. Same contract as the physically verified
- * custom_os/launcher/wlan_gpio.c helper; no /dev/mem. */
+/* /dev/gpio ioctl 0xC0104702 (GPIO_CMD_SET_MODE) on the chosen profile's
+ * WL_REG_ON pin (group 9 bit 18 on the ILCE-6400, group 7 bit 5 on the
+ * ILCE-7C: Sony's initializePort_bcm4339 reads them from Backup
+ * 0x00F905ED/0x00F905EE): mode 9 = output high, 17 = output low. Same
+ * contract as the physically verified custom_os/launcher/wlan_gpio.c helper;
+ * no /dev/mem. */
 struct sony_gpio_req {
     uint32_t reserved0;
     uint8_t group;
@@ -946,18 +952,27 @@ struct sony_gpio_req {
 #define SONY_GPIO_CMD_SET_MODE 0xC0104702u
 #define GPIO_MODE_OUT_HIGH 9u
 #define GPIO_MODE_OUT_LOW  17u
-#define WLAN_GPIO_GROUP 9u
-#define WLAN_GPIO_BIT   18u
+
+/* The profile's WL_REG_ON pin, or 0 when no profile is chosen or the profile
+ * does not know it: then no pin is ever driven (ON refuses such a profile). */
+static int wl_reg_pin(const ws_camera_profile *p, uint32_t *group, uint32_t *bit) {
+    if (!p || p->wl_reg_group > WS_WL_REG_GROUP_MAX || p->wl_reg_bit > WS_WL_REG_BIT_MAX) return 0;
+    *group = p->wl_reg_group;
+    *bit = p->wl_reg_bit;
+    return 1;
+}
 
 static int gpio_mode(uint32_t mode) {
-    int fd = sc3(SYS_open, (int)"/dev/gpio", 2 /*O_RDWR*/, 0);
     struct sony_gpio_req req;
-    int rc;
+    uint32_t group, bit;
+    int fd, rc;
+    if (!wl_reg_pin(camera_profile(), &group, &bit)) return -1;
+    fd = sc3(SYS_open, (int)"/dev/gpio", 2 /*O_RDWR*/, 0);
     if (fd < 0) return -1;
     req.reserved0 = 0;
-    req.group = WLAN_GPIO_GROUP;
+    req.group = (uint8_t)group;
     req.pad1[0] = req.pad1[1] = req.pad1[2] = 0;
-    req.bit = WLAN_GPIO_BIT;
+    req.bit = (uint8_t)bit;
     req.pad2[0] = req.pad2[1] = req.pad2[2] = 0;
     req.mode = mode;
     rc = sc3(SYS_ioctl, fd, (int)SONY_GPIO_CMD_SET_MODE, (int)&req);
@@ -2722,6 +2737,21 @@ __attribute__((used)) void ws_on(int on) {
             platform_log("on_refused_fsys", 0);
             return;
         }
+    }
+    {
+        /* The Wi-Fi chip's power pin is the body's own (camera_profiles/,
+         * wl_reg_on); a profile that does not know it gets no ON, before
+         * any GPIO, module or hook write: another body's pin may drive
+         * something else. Its Fsys entries are not used either: fsys.ready
+         * back to 0, so a later submenu change (ws_cfg) does not read
+         * wifisync.cfg through them. */
+        uint32_t group, bit;
+        if (!wl_reg_pin(camera_profile(), &group, &bit)) {
+            WS_STATE->fsys.ready = 0;
+            platform_log("on_refused_wl_reg_on", 0);
+            return;
+        }
+        platform_log("wl_reg_on", group << 8 | bit);
     }
     {
         /* The suspend hook needs an im.elf one of its hook profiles matches
