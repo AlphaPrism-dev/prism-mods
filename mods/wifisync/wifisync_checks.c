@@ -18,7 +18,7 @@ typedef struct ws_check_result {
     uint32_t pass;
 } ws_check_result;
 
-#define WS_MAX_CHECKS 448u
+#define WS_MAX_CHECKS 512u
 
 ws_check_result g_checks[WS_MAX_CHECKS];
 uint32_t g_check_count;
@@ -42,6 +42,7 @@ typedef struct fake_file {
     uint8_t  used;
     const uint8_t *data;             /* optional real bytes; zeros past data_len */
     uint32_t data_len;
+    uint32_t gen;                    /* rewrites of the file: part of the mtime Fsys_Stat gives */
 } fake_file;
 
 #define FAKE_FILES 16u
@@ -134,18 +135,21 @@ static void fake_put(uint32_t index, uint8_t ext, uint32_t size) {
     fake_put_data(index, ext, size, 0, 0);
 }
 
+static char g_last_stat_path[WS_PATH_MAX];  /* the last path Fsys_Stat was asked for */
 static int fs_stat(void *ctx, const char *path, uint32_t *size, uint32_t *mtime) {
-    uint32_t index;
+    uint32_t index, i;
     uint8_t ext;
     fake_file *f;
     (void)ctx;
     g_fs.stats++;
+    for (i = 0; path[i] && i + 1u < WS_PATH_MAX; i++) g_last_stat_path[i] = path[i];
+    g_last_stat_path[i] = 0;
     g_fs.now += g_fs.pace_stat_ms;
     if (fake_parse(path, &index, &ext) != 0) return -1;
     f = fake_lookup(index, ext);
     if (!f) return -1;
     *size = f->size;
-    *mtime = 0x20260000u + index;
+    *mtime = 0x20260000u + index + (f->gen << 16);
     return 0;
 }
 
@@ -167,6 +171,7 @@ static uint8_t pattern_byte(uint32_t index, uint32_t pos) {
 }
 
 static uint32_t g_zero_at_read;   /* zero the whole server inside that fs.read (0 = never) */
+static uint32_t g_rewrite_at_read; /* the file being read is written again at that fs.read (0 = never) */
 static int fs_read(void *ctx, void *handle, void *buf, uint32_t len) {
     fake_file *f = (fake_file *)handle;
     uint8_t *out = (uint8_t *)buf;
@@ -177,6 +182,7 @@ static int fs_read(void *ctx, void *handle, void *buf, uint32_t len) {
     g_fs.reads++;
     if (g_zero_at_read && g_fs.reads == g_zero_at_read)
         ws_memset(&g_srv, 0, sizeof(g_srv));     /* Mod Loader v2 load_code() at an ON */
+    if (g_rewrite_at_read && g_fs.reads == g_rewrite_at_read) f->gen++;
     g_fs.now += g_fs.pace_read_ms;
     if (g_read_fail_at && f->pos >= g_read_fail_at) return -1;
     if (g_read_eof_at && f->pos >= g_read_eof_at) return 0;
@@ -236,13 +242,18 @@ typedef struct fake_conn {
     int   wait_wakes;
     int   overflow;
     uint32_t gone_at_read;           /* the client is gone once g_fs.reads reaches it (0 = never) */
+    uint32_t gone_at_entry;          /* ... or once g_cat_entries reaches it (0 = never) */
+    uint32_t gone_calls;             /* gone() calls */
 } fake_conn;
 
 static fake_conn g_conn;
 static uint32_t g_stop_at_read;      /* should_stop() once g_fs.reads reaches it (0 = never) */
+static uint32_t g_cat_entries;       /* entries the fake card listings gave */
 
 static int fc_gone(void *ctx) {
     fake_conn *c = (fake_conn *)ctx;
+    c->gone_calls++;
+    if (c->gone_at_entry && g_cat_entries >= c->gone_at_entry) return 1;
     return (c->gone_at_read && g_fs.reads >= c->gone_at_read) ? 1 : 0;
 }
 
@@ -384,6 +395,8 @@ static void reset_all(void) {
     plat.ctx = &g_fs; plat.now_ms = now_ms; plat.log = plog; plat.set_power = set_power;
     plat.should_stop = fake_should_stop;
     g_stop_at_read = 0;
+    g_rewrite_at_read = 0;
+    g_cat_entries = 0;
     plat.yield = fake_yield;
     ws_init(&g_srv, &cfg, &fs, &plat, g_io, sizeof(g_io));
     ws_memcpy(g_srv.fw, "test-1", 7);
@@ -409,7 +422,10 @@ static void run_protocol_checks(void) {
         chk("http_status_dead_chip", contains(c.resp, "\"chip_dead\":0,\"restart_needed\":0,\"wakes\":0,"));
         chk("http_status_suspend", contains(c.resp, "\"suspend_hook\":0,\"suspend_protection\":\"none\","
                                                    "\"presuspends\":0,"
-                                                   "\"last_presuspend_rc\":0}"));
+                                                   "\"last_presuspend_rc\":0,"));
+        /* reset_all() gives no catalog: the app keeps the queue alone. */
+        chk("http_status_catalog_none", contains(c.resp, "\"catalog\":0,\"catalog_pages\":0,\"catalog_cut\":0,"
+                                                         "\"cfiles_served\":0,\"cpreviews_served\":0}"));
     }
 
     /* Manifest lists the queued ARW only. */
@@ -1570,6 +1586,750 @@ static void run_zeroed_state_checks(void) {
     chk("zeroed_scan_does_nothing", ws_scan(&g_srv) == 0 && ws_crc_step(&g_srv) == 0);
 }
 
+/* ---- card catalog: /catalog pages, /cfile, /cpreview, /cinfo ------------- */
+/* A fake card for the catalog: A:/DCIM lists "." and "..", "MISC" (a folder
+ * with no DCF name), a file named like a folder ("199MSDCF") and the folders
+ * 10<i>MSDCF, i < nfolders, last first. Folder i lists "." and "..", then
+ * (folder 0 only) the odd entries, then stems 1..stems[i]: a .JPG each
+ * (2000 + stem bytes) and a .ARW for even stems (200000 + stem bytes), in
+ * stem order or scrambled. Each entry costs cost_ms of clock; a listing
+ * stops (1, cut) once the clock reaches its deadline. */
+#define FC_FOLDERS 4u
+#define FC_ODD     10u
+static struct {
+    uint32_t nfolders;
+    uint32_t stems[FC_FOLDERS];
+    uint32_t scramble;               /* list the files in a scrambled order */
+    uint32_t meta;                   /* give the FAT date, time and attributes */
+    uint32_t cost_ms;
+    uint32_t calls;                  /* list() calls */
+    uint32_t dcim_missing;
+    uint32_t lower;                  /* folder 0 lists its names in lower case */
+    uint32_t fail_dir;               /* 1: A:/DCIM, 2 + i: folder i lists nothing and says "cut" */
+    char     odd[FC_ODD][16];
+    uint32_t odd_size[FC_ODD];
+    uint8_t  odd_attr[FC_ODD];
+    uint32_t nodd;
+} g_fc;
+
+static void fc_reset(void) {
+    ws_memset(&g_fc, 0, sizeof(g_fc));
+    g_fc.meta = 1;
+}
+
+static void fc_odd(const char *name, uint32_t size, uint8_t attr) {
+    uint32_t i = 0;
+    if (g_fc.nodd >= FC_ODD) return;
+    while (name[i] && i < 15u) { g_fc.odd[g_fc.nodd][i] = name[i]; i++; }
+    g_fc.odd[g_fc.nodd][i] = 0;
+    g_fc.odd_size[g_fc.nodd] = size;
+    g_fc.odd_attr[g_fc.nodd] = attr;
+    g_fc.nodd++;
+}
+
+static void fc_folder_name(uint32_t i, char out[9]) {
+    const char *t = "10?MSDCF";
+    uint32_t k;
+    for (k = 0; k < 8u; k++) out[k] = t[k];
+    out[2] = (char)('0' + i);
+    out[8] = 0;
+}
+
+static uint16_t fc_date(uint32_t stem) { return (uint16_t)((46u << 9) | (11u << 5) | (stem % 28u + 1u)); }
+static uint16_t fc_time(uint32_t stem) { return (uint16_t)((12u << 11) | (34u << 5) | (stem % 30u)); }
+
+/* Emit one entry; 1 when the listing must stop (its deadline, or each()
+ * asked to stop). */
+static int fc_emit(int (*each)(void *, const ws_cat_item *), void *arg, const char *name,
+                   uint32_t size, uint32_t stem, uint8_t attr, uint32_t deadline) {
+    ws_cat_item it;
+    it.name = name;
+    it.size_lo = size;
+    it.size_hi = 0;
+    it.has_meta = g_fc.meta ? 1u : 0u;
+    it.attr = g_fc.meta ? attr : 0u;
+    it.fat_date = (g_fc.meta && stem) ? fc_date(stem) : 0u;
+    it.fat_time = (g_fc.meta && stem) ? fc_time(stem) : 0u;
+    g_cat_entries++;
+    if (each(arg, &it)) return 1;
+    g_fs.now += g_fc.cost_ms;
+    return (int32_t)(g_fs.now - deadline) >= 0 ? 1 : 0;
+}
+
+static int cat_list(void *ctx, const char *dir, uint32_t deadline,
+                    int (*each)(void *arg, const ws_cat_item *it), void *arg) {
+    char name[16], f[9];
+    uint32_t i, j, n, p, fi = 0xFFu;
+    (void)ctx;
+    g_fc.calls++;
+    if (ws_streq(dir, "A:/DCIM")) {
+        if (g_fc.dcim_missing) return -1;
+        if (g_fc.fail_dir == 1u) return 1;          /* a file-system error: cut, never empty */
+        if (fc_emit(each, arg, ".", 0, 0, 0x10, deadline) || fc_emit(each, arg, "..", 0, 0, 0x10, deadline) ||
+            fc_emit(each, arg, "MISC", 0, 0, 0x10, deadline) ||
+            fc_emit(each, arg, "199MSDCF", 100, 0, 0x20, deadline))
+            return 1;
+        for (i = g_fc.nfolders; i > 0u; i--) {
+            fc_folder_name(i - 1u, f);
+            if (fc_emit(each, arg, f, 0, 0, 0x10, deadline)) return 1;
+        }
+        return 0;
+    }
+    for (i = 0; i < g_fc.nfolders; i++) {
+        char want[24] = "A:/DCIM/";
+        fc_folder_name(i, f);
+        ws_memcpy(want + 8, f, 9);
+        if (ws_streq(dir, want)) fi = i;
+    }
+    if (fi == 0xFFu) return -1;
+    if (g_fc.fail_dir == fi + 2u) return 1;          /* a file-system error in that folder */
+    if (fc_emit(each, arg, ".", 0, 0, 0x10, deadline) || fc_emit(each, arg, "..", 0, 0, 0x10, deadline)) return 1;
+    if (fi == 0u)
+        for (i = 0; i < g_fc.nodd; i++)
+            if (fc_emit(each, arg, g_fc.odd[i], g_fc.odd_size[i], 9u, g_fc.odd_attr[i], deadline)) return 1;
+    n = g_fc.stems[fi] + g_fc.stems[fi] / 2u;
+    for (p = 1; p < n; p <<= 1) { }
+    for (j = 0; j < p; j++) {
+        /* an odd multiplier modulo a power of two: a permutation of 0..p-1 */
+        uint32_t k = g_fc.scramble ? ((j * 2654435761u + 12345u) & (p - 1u)) : j, stem, arw;
+        if (k >= n) continue;
+        arw = (k >= g_fc.stems[fi]) ? 1u : 0u;
+        stem = arw ? 2u * (k - g_fc.stems[fi] + 1u) : k + 1u;
+        if (ws_build_name(stem, arw ? WS_EXT_ARW : WS_EXT_JPG, name) != 0) continue;
+        if (fi == 0u && g_fc.lower)
+            for (i = 0; name[i]; i++) if (name[i] >= 'A' && name[i] <= 'Z') name[i] = (char)(name[i] + 32);
+        if (fc_emit(each, arg, name, (arw ? 200000u : 2000u) + stem, stem,
+                    (uint8_t)((stem % 7u) ? 0x20u : 0x21u), deadline))
+            return 1;
+    }
+    return 0;
+}
+
+static const char *after_of(const char *hay, const char *needle) {
+    const char *p = strstr_local(hay, needle);
+    return p ? p + ws_strlen(needle) : 0;
+}
+
+/* One /catalog request; its page in g_conn.resp. */
+static int cat_get(const char *after, uint32_t limit) {
+    char req[160];
+    ws_buf_lite b;
+    ws_conn k;
+    blite_init(&b, req, sizeof(req));
+    blite_puts(&b, "GET /catalog?after=");
+    blite_puts(&b, after);
+    blite_puts(&b, "&limit=");
+    blite_putu(&b, limit);
+    blite_puts(&b, " HTTP/1.1\r\n\r\n");
+    conn_init(&g_conn, &g_srv, req);
+    k = conn_ops(&g_conn);
+    return ws_http_serve(&g_srv, &k);
+}
+
+/* Every key of the page in order, each above the previous one: the number
+ * listed, or -1 when the order breaks. The next key and done flag too. */
+static uint32_t g_cat_hash;
+static int cat_page_keys(char *prev, char next[24], uint32_t *done) {
+    const char *p = g_conn.resp, *q;
+    int n = 0;
+    uint32_t i;
+    while ((p = after_of(p, "{\"folder\":\"")) != 0) {
+        char key[22];
+        ws_memcpy(key, p, 8);
+        key[8] = '/';
+        q = after_of(p, "\"name\":\"");
+        if (!q) return -1;
+        ws_memcpy(key + 9, q, 12);
+        key[21] = 0;
+        if (prev[0] && ws_memcmp(prev, key, 21) >= 0) return -1;
+        ws_memcpy(prev, key, 22);
+        for (i = 0; i < 21u; i++) g_cat_hash = (g_cat_hash ^ (uint8_t)key[i]) * 16777619u;
+        n++;
+    }
+    q = after_of(g_conn.resp, "\"next\":\"");
+    next[0] = 0;
+    for (i = 0; q && q[i] && q[i] != '"' && i < 23u; i++) next[i] = q[i];
+    next[i] = 0;
+    *done = contains(g_conn.resp, "\"done\":true") ? 1u : 0u;
+    return n;
+}
+
+/* Page through the whole catalog: the number of entries, or 0xFFFFFFFF when
+ * a page broke the order or an answer was not a page. */
+static uint32_t cat_walk_all(uint32_t limit, uint32_t *pages) {
+    char prev[24], after[24];
+    uint32_t total = 0, done = 0;
+    prev[0] = 0;
+    after[0] = 0;
+    g_cat_hash = 2166136261u;
+    *pages = 0;
+    while (!done && *pages < 400u) {
+        int n;
+        if (cat_get(after, limit) != 0 || !contains(g_conn.resp, "HTTP/1.1 200 OK")) return 0xFFFFFFFFu;
+        n = cat_page_keys(prev, after, &done);
+        if (n < 0) return 0xFFFFFFFFu;
+        total += (uint32_t)n;
+        (*pages)++;
+    }
+    return total;
+}
+
+static void cat_setup(void) {
+    reset_all();
+    fc_reset();
+    g_srv.cat.ctx = 0;
+    g_srv.cat.list = cat_list;
+}
+
+static void run_catalog_name_checks(void) {
+    char d[20];
+    uint32_t toff = 0, tlen = 0;
+    static const uint8_t no_exif[] = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x02 };
+    static const uint8_t xmp_then_exif[] = { 0xFF, 0xD8, 0xFF, 0xFF, 0xE1, 0x00, 0x08, 'h', 't', 't', 'p', 0, 0,
+                                             0xFF, 0xE1, 0x00, 0x10, 'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0,
+                                             8, 0, 0, 0 };
+    static const uint8_t tiff[] = { 'I', 'I', 42, 0, 8, 0, 0, 0 };
+    chk("cat_folder_ok", ws_cat_folder_ok("100MSDCF") && ws_cat_folder_ok("999_TEST") && ws_cat_folder_ok("101ABCDE"));
+    chk("cat_folder_refused", !ws_cat_folder_ok("099MSDCF") && !ws_cat_folder_ok("100MSDCFX") &&
+                              !ws_cat_folder_ok("100MSDC") && !ws_cat_folder_ok("100msdcf") &&
+                              !ws_cat_folder_ok("100MS.CF") && !ws_cat_folder_ok("100MSDC/") &&
+                              !ws_cat_folder_ok("..") && !ws_cat_folder_ok("") && !ws_cat_folder_ok("A:/DCIM"));
+    chk("cat_name_ok", ws_cat_name_ok("DSC00001.JPG") && ws_cat_name_ok("_DSC9999.ARW") && ws_cat_name_ok("IMG_0001.JPG"));
+    chk("cat_name_refused", !ws_cat_name_ok("DSC00000.JPG") && !ws_cat_name_ok("DSC00001.jpg") &&
+                            !ws_cat_name_ok("DSC00001.TIF") && !ws_cat_name_ok("DSC0001.JPG") &&
+                            !ws_cat_name_ok("DSC000001.JPG") && !ws_cat_name_ok("DSC0000A.JPG") &&
+                            !ws_cat_name_ok("../00001.JPG") && !ws_cat_name_ok("DSC00001.JPG/") &&
+                            !ws_cat_name_ok("DSC-0001.JPG") && !ws_cat_name_ok(""));
+    chk("fat_datetime", ws_fat_datetime(fc_date(1), fc_time(1), d) == 0 && ws_streq(d, "2026-11-02T12:34:02") &&
+                        ws_fat_datetime((uint16_t)((1u << 5) | 1u), 0, d) == 0 &&
+                        ws_streq(d, "1980-01-01T00:00:00"));
+    chk("fat_datetime_invalid", ws_fat_datetime(0, 0, d) != 0 &&
+                                ws_fat_datetime((uint16_t)((46u << 9) | (13u << 5) | 1u), 0, d) != 0 &&
+                                ws_fat_datetime((uint16_t)((46u << 9) | (1u << 5)), 0, d) != 0 &&
+                                ws_fat_datetime(fc_date(1), (uint16_t)(24u << 11), d) != 0 &&
+                                ws_fat_datetime(fc_date(1), (uint16_t)(60u << 5), d) != 0);
+    chk("exif_not_jpeg", ws_jpeg_exif_tiff(tiff, sizeof(tiff), &toff, &tlen) == WS_PV_NOT_JPEG);
+    chk("exif_absent_before_sos", ws_jpeg_exif_tiff(no_exif, sizeof(no_exif), &toff, &tlen) == WS_PV_NONE);
+    chk("exif_after_fill_and_other_app1", ws_jpeg_exif_tiff(xmp_then_exif, sizeof(xmp_then_exif), &toff, &tlen) == 0 &&
+                                          toff == 23u && tlen == 8u);
+    chk("exif_cut_head", ws_jpeg_exif_tiff(xmp_then_exif, 16, &toff, &tlen) == WS_PV_NONE);
+}
+
+static void run_catalog_page_checks(void) {
+    uint32_t total, pages, done = 0, h1;
+    char prev[24], next[24];
+    int n;
+    /* Three folders, 112 photos, 7 a page: each page in order, the last one says done. */
+    cat_setup();
+    g_fc.nfolders = 3;
+    g_fc.stems[0] = 40; g_fc.stems[1] = 25; g_fc.stems[2] = 10;
+    total = cat_walk_all(7, &pages);
+    chk("cat_pages_complete_in_order", total == 112u && pages == 16u);
+    h1 = g_cat_hash;
+    g_fc.scramble = 1;
+    total = cat_walk_all(7, &pages);
+    chk("cat_scrambled_listing_same_pages", total == 112u && pages == 16u && g_cat_hash == h1);
+    total = cat_walk_all(1, &pages);
+    chk("cat_limit_1", total == 112u && pages == 112u && g_cat_hash == h1);
+    chk("cat_pages_counted", g_srv.catalog_pages == 16u + 16u + 112u);
+
+    /* The first page, field by field. */
+    g_fc.calls = 0;
+    chk("cat_first_page_200", cat_get("", 3) == 0 && contains(g_conn.resp, "Content-Type: application/json") &&
+                              resp_content_length(g_conn.resp) == ws_strlen(resp_body(g_conn.resp)));
+    chk("cat_first_entry_fields", contains(g_conn.resp, "\"files\":[{\"folder\":\"100MSDCF\",\"name\":\"DSC00001.JPG\","
+                                                        "\"ext\":\"JPG\",\"size\":2001,\"date\":\"2026-11-02T12:34:02\","
+                                                        "\"protected\":false},{\"folder\":\"100MSDCF\",\"name\":\"DSC00002.ARW\","
+                                                        "\"ext\":\"ARW\",\"size\":200002,"));
+    chk("cat_first_page_tail", contains(g_conn.resp, "],\"count\":3,\"next\":\"100MSDCF/DSC00002.JPG\",\"done\":false,\"seen\":"));
+    chk("cat_page_two_listings", g_fc.calls == 2u);
+    chk("cat_echo_after_limit", contains(g_conn.resp, "{\"after\":\"\",\"limit\":3,"));
+    chk("cat_protected_readonly", cat_get("100MSDCF/DSC00006.JPG", 1) == 0 &&
+                                  contains(g_conn.resp, "\"name\":\"DSC00007.JPG\",\"ext\":\"JPG\",\"size\":2007,"
+                                                        "\"date\":\"2026-11-08T12:34:14\",\"protected\":true}"));
+    g_fc.meta = 0;
+    chk("cat_no_meta_nulls", cat_get("", 1) == 0 && contains(g_conn.resp, "\"size\":2001,\"date\":null,\"protected\":null}"));
+    g_fc.meta = 1;
+
+    /* after: a whole folder, the last name of a folder, past the end, lower case, %2F. */
+    chk("cat_after_folder_skips_it", cat_get("100MSDCF", 1) == 0 &&
+                                     contains(g_conn.resp, "\"files\":[{\"folder\":\"101MSDCF\",\"name\":\"DSC00001.JPG\""));
+    chk("cat_after_last_of_folder", cat_get("100MSDCF/DSC00040.JPG", 1) == 0 &&
+                                    contains(g_conn.resp, "\"files\":[{\"folder\":\"101MSDCF\",\"name\":\"DSC00001.JPG\""));
+    chk("cat_after_past_end", cat_get("102MSDCF/DSC09999.JPG", 5) == 0 &&
+                              contains(g_conn.resp, "\"files\":[],\"count\":0,\"next\":\"102MSDCF/DSC09999.JPG\",\"done\":true"));
+    chk("cat_after_past_last_folder", cat_get("999MSDCF", 5) == 0 && contains(g_conn.resp, "\"count\":0,") &&
+                                      contains(g_conn.resp, "\"done\":true"));
+    chk("cat_after_lower_case", cat_get("100msdcf/dsc00039.jpg", 1) == 0 &&
+                                contains(g_conn.resp, "\"after\":\"100MSDCF/DSC00039.JPG\"") &&
+                                contains(g_conn.resp, "\"name\":\"DSC00040.ARW\""));
+    chk("cat_after_percent_2f", cat_get("100MSDCF%2FDSC00039.JPG", 1) == 0 &&
+                                contains(g_conn.resp, "\"name\":\"DSC00040.ARW\""));
+    {
+        static const char bad[6][28] = { "../DCIM/x", "100MSDCF/DSC00001.JPGX", "100MSDCF\\DSC00001.JPG",
+                                         "99XXXXXX", "100MSDCF/DSC0000A.JPG", "100MSDCF/../../DSC1.JPG" };
+        uint32_t i, ok = 0;
+        for (i = 0; i < 6u; i++)
+            if (cat_get(bad[i], 5) == 0 && contains(g_conn.resp, "400 Bad Request") &&
+                contains(g_conn.resp, "bad_after")) ok++;
+        chk("cat_bad_after_400", ok == 6u);
+    }
+    {
+        ws_conn k;
+        conn_init(&g_conn, &g_srv, "GET /catalog?limit=abc HTTP/1.1\r\n\r\n");
+        k = conn_ops(&g_conn);
+        chk("cat_bad_limit_400", ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "bad_limit"));
+        conn_init(&g_conn, &g_srv, "GET /catalog?limit=-1 HTTP/1.1\r\n\r\n");
+        k = conn_ops(&g_conn);
+        chk("cat_negative_limit_400", ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "bad_limit"));
+    }
+    chk("cat_limit_clamped", cat_get("", 99999) == 0 && contains(g_conn.resp, "\"limit\":500,"));
+    chk("cat_limit_0_default", cat_get("", 0) == 0 && contains(g_conn.resp, "\"limit\":100,"));
+    /* The 4 KiB streaming buffer of these checks holds about 20 entries: a
+     * page stops there, in order, and its next key is its last entry. */
+    prev[0] = 0;
+    n = (cat_get("", 500) == 0) ? cat_page_keys(prev, next, &done) : -1;
+    chk("cat_page_bounded_by_buffer", n > 5 && n < 40 && !done && resp_content_length(g_conn.resp) < 4096u &&
+                                      ws_memcmp(prev, next, 21) == 0);
+    {
+        ws_conn k;
+        conn_init(&g_conn, &g_srv, "POST /catalog HTTP/1.1\r\n\r\n");
+        k = conn_ops(&g_conn);
+        chk("cat_post_405", ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "405"));
+        conn_init(&g_conn, &g_srv, "GET /catalogue HTTP/1.1\r\n\r\n");
+        k = conn_ops(&g_conn);
+        chk("cat_other_route_404", ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "no_route"));
+    }
+
+    /* A folder appears between two pages: listed, as it comes after the cursor. */
+    g_fc.nfolders = 1;
+    g_fc.scramble = 0;
+    prev[0] = 0;
+    n = (cat_get("", 7) == 0) ? cat_page_keys(prev, next, &done) : -1;
+    g_fc.nfolders = 2;
+    total = (n > 0) ? (uint32_t)n : 0u;
+    while (n > 0 && !done) {
+        char after[24];
+        ws_memcpy(after, next, 24);
+        n = (cat_get(after, 7) == 0) ? cat_page_keys(prev, next, &done) : -1;
+        if (n > 0) total += (uint32_t)n;
+    }
+    chk("cat_folder_appearing", n >= 0 && total == 60u + 37u && done);
+
+    /* Odd entries of a folder: only DCF photos, complete, in upper case. */
+    cat_setup();
+    g_fc.nfolders = 1;
+    g_fc.stems[0] = 3;
+    g_fc.lower = 1;
+    fc_odd("DSC0001.JPG", 5000, 0x20);
+    fc_odd("DSC000001.JPG", 5000, 0x20);
+    fc_odd("DSC00000.JPG", 5000, 0x20);
+    fc_odd("DSC0A001.JPG", 5000, 0x20);
+    fc_odd("DSC09998.JPG", 10, 0x20);               /* still being written */
+    fc_odd("DSC09997.MP4", 5000, 0x20);
+    fc_odd("SUBDIR", 0, 0x10);
+    fc_odd("DSC09996.JPG", 5000, 0x10);             /* a folder with a photo's name */
+    fc_odd("IMG_0001.JPG", 5000, 0x20);
+    fc_odd("DSC1~001.JPG", 5000, 0x20);
+    total = cat_walk_all(50, &pages);
+    chk("cat_odd_names_left_out", total == 5u && pages == 1u);
+    chk("cat_lower_case_listed_upper", cat_get("", 50) == 0 && contains(g_conn.resp, "\"name\":\"DSC00001.JPG\"") &&
+                                       contains(g_conn.resp, "\"name\":\"IMG_0001.JPG\"") &&
+                                       !contains(g_conn.resp, "dsc0"));
+
+    /* No A:/DCIM: an empty catalog. No catalog ops: 404. */
+    g_fc.dcim_missing = 1;
+    chk("cat_no_dcim_empty", cat_get("", 5) == 0 && contains(g_conn.resp, "\"count\":0,") &&
+                             contains(g_conn.resp, "\"done\":true"));
+    g_srv.cat.list = 0;
+    chk("cat_no_ops_404", cat_get("", 5) == 0 && contains(g_conn.resp, "404") && contains(g_conn.resp, "no_catalog"));
+
+    /* The time bound: a first folder that cannot be walked in time is a 503
+     * (nothing of it used); a later one ends the page after the folders
+     * walked whole; an empty folder walked whole still moves the cursor. */
+    cat_setup();
+    g_fc.nfolders = 2;
+    g_fc.stems[0] = 5; g_fc.stems[1] = 100;
+    g_fc.cost_ms = 50;                               /* 152 entries in folder 101: 7.6 s */
+    prev[0] = 0;
+    n = (cat_get("", 50) == 0) ? cat_page_keys(prev, next, &done) : -1;
+    chk("cat_cut_later_folder_partial_page", n == 7 && !done && ws_streq(next, "100MSDCF/DSC00005.JPG") &&
+                                             g_srv.catalog_cut == 1u);
+    chk("cat_cut_first_folder_503", cat_get("100MSDCF", 50) == 0 && contains(g_conn.resp, "503") &&
+                                    contains(g_conn.resp, "\"error\":\"busy\"") && g_srv.catalog_cut == 2u);
+    g_fc.stems[0] = 0;
+    prev[0] = 0;
+    n = (cat_get("", 50) == 0) ? cat_page_keys(prev, next, &done) : -1;
+    chk("cat_cut_after_empty_folder_moves_on", n == 0 && !done && ws_streq(next, "100MSDCF") &&
+                                               contains(g_conn.resp, "200 OK"));
+    g_fc.cost_ms = 7000;                             /* the A:/DCIM walk itself */
+    chk("cat_cut_dcim_503", cat_get("", 50) == 0 && contains(g_conn.resp, "\"error\":\"busy\""));
+    g_fc.cost_ms = 0;
+    {
+        ws_conn k;
+        conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+        k = conn_ops(&g_conn);
+        chk("cat_status_fields", ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "\"catalog\":1,") &&
+                                 contains(g_conn.resp, "\"catalog_cut\":4,"));
+    }
+
+    /* A file-system error (a card not mounted, a failed read) is a cut,
+     * never an empty card nor the end of a folder: on A:/DCIM a 503; on a
+     * later folder the page ends before it, done false, and from there the
+     * answer is 503 until the error goes. */
+    {
+        uint32_t cut0 = g_srv.catalog_cut;
+        g_fc.nfolders = 3;
+        g_fc.stems[0] = 3; g_fc.stems[1] = 3; g_fc.stems[2] = 3;
+        g_fc.fail_dir = 1;
+        chk("cat_fsys_error_dcim_503", cat_get("", 50) == 0 && contains(g_conn.resp, "503 Service Unavailable") &&
+                                       ws_streq(resp_body(g_conn.resp), "{\"error\":\"busy\"}"));
+        g_fc.fail_dir = 3;                           /* 101MSDCF */
+        prev[0] = 0;
+        n = (cat_get("", 50) == 0) ? cat_page_keys(prev, next, &done) : -1;
+        chk("cat_fsys_error_folder_partial_page", n == 4 && !done && ws_streq(next, "100MSDCF/DSC00003.JPG") &&
+                                                  contains(g_conn.resp, "200 OK"));
+        n = (cat_get(next, 50) == 0) ? cat_page_keys(prev, next, &done) : -1;
+        chk("cat_fsys_error_cursor_to_folder", n == 0 && !done && ws_streq(next, "100MSDCF"));
+        chk("cat_fsys_error_folder_503", cat_get("100MSDCF", 50) == 0 && contains(g_conn.resp, "503") &&
+                                         contains(g_conn.resp, "\"error\":\"busy\""));
+        g_fc.fail_dir = 0;
+        n = (cat_get("100MSDCF", 50) == 0) ? cat_page_keys(prev, next, &done) : -1;
+        chk("cat_fsys_error_over_resumes", n == 8 && done && g_srv.catalog_cut == cut0 + 4u);
+    }
+
+    /* The client leaves: inside a long walk the page stops within
+     * WS_CAT_GONE_EVERY entries, between folders at once; no answer. */
+    cat_setup();
+    g_fc.nfolders = 2;
+    g_fc.stems[0] = 2000; g_fc.stems[1] = 10;
+    {
+        ws_conn k;
+        uint32_t entries;
+        conn_init(&g_conn, &g_srv, "GET /catalog?limit=50 HTTP/1.1\r\n\r\n");
+        g_conn.gone_at_entry = 300;
+        k = conn_ops(&g_conn);
+        chk("cat_client_gone_inside_walk", ws_http_serve(&g_srv, &k) != 0 && g_conn.resp_len == 0u &&
+                                           g_cat_entries < 300u + WS_CAT_GONE_EVERY && g_fc.calls == 2u &&
+                                           g_srv.client_gone == 1u && g_srv.catalog_pages == 0u);
+        g_fc.stems[0] = 3;
+        g_fc.calls = 0;
+        entries = g_cat_entries;
+        conn_init(&g_conn, &g_srv, "GET /catalog?limit=50 HTTP/1.1\r\n\r\n");
+        g_conn.gone_at_entry = entries + 8u;        /* during the first folder, a short one */
+        k = conn_ops(&g_conn);
+        chk("cat_client_gone_between_folders", ws_http_serve(&g_srv, &k) != 0 && g_conn.resp_len == 0u &&
+                                               g_fc.calls == 2u && g_srv.client_gone == 2u);
+    }
+}
+
+/* A fake JPEG with an EXIF thumbnail: SOI, APP0, APP1 Exif (its TIFF at
+ * byte 20: IFD0, then IFD1 with the thumbnail inside the segment), SOS. */
+static uint8_t g_jpg[TIFF_BUF + 32u];   /* t_begin() clears TIFF_BUF bytes from the TIFF on */
+#define JPG_TIFF  20u                  /* TIFF offset in the file */
+#define JPG_THUMB 200u                 /* thumbnail offset in the TIFF */
+#define JPG_TLEN  600u
+static void make_exif_jpeg(void) {
+    uint32_t seg = 2u + 6u + JPG_THUMB + JPG_TLEN;   /* APP1 length field: itself, "Exif\0\0", the TIFF */
+    ws_memset(g_jpg, 0, sizeof(g_jpg));
+    g_jpg[0] = 0xFF; g_jpg[1] = 0xD8;
+    g_jpg[2] = 0xFF; g_jpg[3] = 0xE0; g_jpg[4] = 0; g_jpg[5] = 6;          /* APP0, 4 bytes of payload */
+    g_jpg[10] = 0xFF; g_jpg[11] = 0xE1;
+    g_jpg[12] = (uint8_t)(seg >> 8); g_jpg[13] = (uint8_t)seg;
+    ws_memcpy(g_jpg + 14, "Exif\0\0", 6);
+    t_begin(g_jpg + JPG_TIFF, 0, 8);
+    t_ifd(g_jpg + JPG_TIFF, 8, 1, 30);
+    t_entry(g_jpg + JPG_TIFF, 8, 0, 0x0100, 3, 1, 6000);
+    t_jpeg_ifd(g_jpg + JPG_TIFF, 30, JPG_THUMB, JPG_TLEN, 0);
+    t_jpeg(g_jpg + JPG_TIFF, JPG_THUMB, JPG_TLEN);
+    g_jpg[12u + seg] = 0xFF; g_jpg[13u + seg] = 0xDA;
+}
+
+static void hex8(uint32_t v, char out[9]) {
+    uint32_t i;
+    for (i = 0; i < 8u; i++) out[i] = "0123456789abcdef"[(v >> (28u - 4u * i)) & 15u];
+    out[8] = 0;
+}
+
+static void run_catalog_file_checks(void) {
+    ws_conn k;
+    const char *body;
+    static uint8_t ref[5000];
+    uint32_t i, crc;
+    char hex[9], want[48];
+    ws_buf_lite b;
+#define c g_conn
+    cat_setup();
+    fake_put(5, WS_EXT_JPG, 5000);
+    for (i = 0; i < 5000u; i++) ref[i] = pattern_byte(5, i);
+    crc = ref_crc32(ref, 5000);
+    hex8(crc, hex);
+
+    conn_init(&c, &g_srv, "GET /cfile/100MSDCF/DSC00005.JPG HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    body = (ws_http_serve(&g_srv, &k) == 0) ? resp_body(c.resp) : 0;
+    chk("cfile_200_whole", body && contains(c.resp, "HTTP/1.1 200 OK") && contains(c.resp, "Content-Type: image/jpeg") &&
+                           contains(c.resp, "X-File-Size: 5000") && contains(c.resp, "X-CRC32: pending") &&
+                           contains(c.resp, "Accept-Ranges: bytes") && contains(c.resp, "X-File-Name: DSC00005.JPG") &&
+                           resp_content_length(c.resp) == 5000u &&
+                           (uint32_t)(c.resp + c.resp_len - body) == 5000u && !ws_memcmp(body, ref, 5000));
+    chk("cfile_path_under_dcim", ws_streq(g_last_stat_path, "A:/DCIM/100MSDCF/DSC00005.JPG"));
+    chk("cfile_counted_not_queue", g_srv.cfiles_served == 1u && g_srv.files_served == 0u && g_srv.q.head == 0u);
+    blite_init(&b, want, sizeof(want));
+    blite_puts(&b, "\"size\":5000,\"crc32\":\"");
+    blite_puts(&b, hex);
+    blite_puts(&b, "\"}");
+    conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00005.JPG HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("cinfo_crc_after_stream", ws_http_serve(&g_srv, &k) == 0 &&
+                                  contains(c.resp, "{\"folder\":\"100MSDCF\",\"name\":\"DSC00005.JPG\",\"ext\":\"JPG\",") &&
+                                  contains(c.resp, want));
+    conn_init(&c, &g_srv, "GET /cfile/100MSDCF/DSC00005.JPG HTTP/1.1\r\nRange: bytes=1000-\r\n\r\n");
+    k = conn_ops(&c);
+    body = (ws_http_serve(&g_srv, &k) == 0) ? resp_body(c.resp) : 0;
+    blite_init(&b, want, sizeof(want));
+    blite_puts(&b, "X-CRC32: ");
+    blite_puts(&b, hex);
+    chk("cfile_range_206_known_crc", body && contains(c.resp, "206 Partial Content") && contains(c.resp, want) &&
+                                     contains(c.resp, "Content-Range: bytes 1000-4999/5000") &&
+                                     resp_content_length(c.resp) == 4000u && !ws_memcmp(body, ref + 1000, 4000));
+    conn_init(&c, &g_srv, "GET /cfile/100MSDCF/DSC00005.JPG HTTP/1.1\r\nRange: bytes=5000-\r\n\r\n");
+    k = conn_ops(&c);
+    chk("cfile_range_past_end_416", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "416") &&
+                                    contains(c.resp, "Content-Range: bytes */5000"));
+
+    /* A resume (Range to the end) of a file never read whole: one pass,
+     * the skipped prefix counted into the CRC. */
+    fake_put(8, WS_EXT_JPG, 4000);
+    conn_init(&c, &g_srv, "GET /cfile/100MSDCF/DSC00008.JPG HTTP/1.1\r\nRange: bytes=1500-\r\n\r\n");
+    k = conn_ops(&c);
+    {
+        uint32_t crc8 = 0xFFFFFFFFu, j, bit;
+        for (j = 0; j < 4000u; j++) {
+            crc8 ^= pattern_byte(8, j);
+            for (bit = 0; bit < 8u; bit++) crc8 = (crc8 & 1u) ? (0xEDB88320u ^ (crc8 >> 1)) : (crc8 >> 1);
+        }
+        hex8(crc8 ^ 0xFFFFFFFFu, hex);
+        chk("cfile_resume_pending", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "206") &&
+                                    contains(c.resp, "X-CRC32: pending") && resp_content_length(c.resp) == 2500u);
+        conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00008.JPG HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("cinfo_crc_after_resume", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, hex));
+    }
+
+    /* A bounded range leaves the CRC unknown; /cinfo?crc=1 computes it. */
+    fake_put(6, WS_EXT_ARW, 150000);
+    conn_init(&c, &g_srv, "GET /cfile/101MSDCF/DSC00006.ARW HTTP/1.1\r\nRange: bytes=100-199\r\n\r\n");
+    k = conn_ops(&c);
+    body = (ws_http_serve(&g_srv, &k) == 0) ? resp_body(c.resp) : 0;
+    chk("cfile_bounded_range", body && contains(c.resp, "206") && contains(c.resp, "Content-Type: image/x-sony-arw") &&
+                               resp_content_length(c.resp) == 100u && (uint8_t)body[0] == pattern_byte(6, 100) &&
+                               (uint8_t)body[99] == pattern_byte(6, 199));
+    conn_init(&c, &g_srv, "GET /cinfo/101MSDCF/DSC00006.ARW HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("cinfo_null_crc", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "\"size\":150000,\"crc32\":null}"));
+    {
+        uint32_t reads, crc6 = 0xFFFFFFFFu, j, bit;
+        for (j = 0; j < 150000u; j++) {
+            crc6 ^= pattern_byte(6, j);
+            for (bit = 0; bit < 8u; bit++) crc6 = (crc6 & 1u) ? (0xEDB88320u ^ (crc6 >> 1)) : (crc6 >> 1);
+        }
+        hex8(crc6 ^ 0xFFFFFFFFu, hex);
+        reads = g_fs.reads;
+        conn_init(&c, &g_srv, "GET /cinfo/101MSDCF/DSC00006.ARW?crc=1 HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("cinfo_crc_computed", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, hex) && g_fs.reads > reads);
+        reads = g_fs.reads;
+        conn_init(&c, &g_srv, "GET /cinfo/101MSDCF/DSC00006.ARW HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("cinfo_crc_cached", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, hex) && g_fs.reads == reads);
+        conn_init(&c, &g_srv, "GET /cinfo/101MSDCF/DSC00006.ARW?crc=1 HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("cinfo_crc1_always_reads", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, hex) && g_fs.reads > reads);
+    }
+
+    /* The kept CRC follows the file, not only its name and size: a file
+     * written again with the same size gets pending and null, not the old
+     * CRC; ?crc=1 reads it again. */
+    {
+        static uint8_t a[5000], b2[5000];
+        char hexa[9], hexb[9];
+        fake_file *ff;
+        for (i = 0; i < 5000u; i++) { a[i] = (uint8_t)(i * 3u); b2[i] = (uint8_t)(i * 7u + 1u); }
+        fake_put_data(9, WS_EXT_JPG, 5000, a, 5000);
+        hex8(ref_crc32(a, 5000), hexa);
+        hex8(ref_crc32(b2, 5000), hexb);
+        conn_init(&c, &g_srv, "GET /cfile/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        (void)ws_http_serve(&g_srv, &k);
+        conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("ccrc_setup_kept", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, hexa));
+        ff = fake_lookup(9, WS_EXT_JPG);
+        ff->data = b2;                               /* same name, same size, new content */
+        ff->gen++;
+        conn_init(&c, &g_srv, "GET /cfile/100MSDCF/DSC00009.JPG HTTP/1.1\r\nRange: bytes=0-99\r\n\r\n");
+        k = conn_ops(&c);
+        chk("ccrc_rewritten_file_pending", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "X-CRC32: pending") &&
+                                           !contains(c.resp, hexa));
+        conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("ccrc_rewritten_file_null", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "\"crc32\":null}"));
+        conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG?crc=1 HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("ccrc_rewritten_file_crc1_new", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, hexb) &&
+                                            !contains(c.resp, hexa));
+        /* Written again during a whole stream: that CRC is not kept (the
+         * file is looked at again once read: two Fsys_Stat calls). */
+        {
+            uint32_t stats = g_fs.stats;
+            ff->gen++;
+            g_rewrite_at_read = g_fs.reads + 1u;
+            conn_init(&c, &g_srv, "GET /cfile/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
+            k = conn_ops(&c);
+            chk("ccrc_stat_again_after_stream", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "X-CRC32: pending") &&
+                                                g_fs.stats == stats + 2u);
+        }
+        conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("ccrc_changed_during_stream_null", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "\"crc32\":null}"));
+        /* ... and during a ?crc=1 read: 409 file_changed, nothing kept. */
+        g_rewrite_at_read = g_fs.reads + 1u;
+        conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG?crc=1 HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("cinfo_crc1_changed_409", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "409 Conflict") &&
+                                      ws_streq(resp_body(c.resp), "{\"error\":\"file_changed\"}"));
+        g_rewrite_at_read = 0;
+        conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("cinfo_crc1_changed_not_kept", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "\"crc32\":null}"));
+    }
+
+    /* Names: case folded, everything else refused before Fsys sees it. */
+    conn_init(&c, &g_srv, "GET /cfile/100msdcf/dsc00005.jpg HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("cfile_lower_case_ok", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "200 OK") &&
+                               ws_streq(g_last_stat_path, "A:/DCIM/100MSDCF/DSC00005.JPG"));
+    {
+        static const char bad[12][48] = {
+            "/cfile/../DCIM/100MSDCF/DSC00005.JPG", "/cfile/100MSDCF/../../DSC00005.JPG",
+            "/cfile/100MSDCF/DSC00005.JPG/", "/cfile/100MSDCF//DSC0005.JPG",
+            "/cfile/A:/DCIM/100MSDCF/DSC00005.JPG", "/cfile/100MSDCF/DSC00005.JPG?x=1",
+            "/cfile/100MSDCF/DSC00005.TXT", "/cfile/100MSDCF/DSC%2e%2e.JPG",
+            "/cpreview/100MSDCF\\DSC00005.JPG", "/cinfo/100MSDCF/DSC00005.JPGX",
+            "/cfile/..%2F..%2Fmods/wifisy", "/cfile/MODS0000/DSC00005.JPG" };
+        uint32_t ok = 0, stats = g_fs.stats;
+        for (i = 0; i < 12u; i++) {
+            char req[96];
+            blite_init(&b, req, sizeof(req));
+            blite_puts(&b, "GET ");
+            blite_puts(&b, bad[i]);
+            blite_puts(&b, " HTTP/1.1\r\n\r\n");
+            conn_init(&c, &g_srv, req);
+            k = conn_ops(&c);
+            if (ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "400 Bad Request") && contains(c.resp, "bad_path")) ok++;
+        }
+        chk("cfile_bad_paths_400", ok == 12u && g_fs.stats == stats);
+    }
+    conn_init(&c, &g_srv, "GET /cfile/100MSDCF/DSC00099.JPG HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("cfile_absent_404", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "404") && contains(c.resp, "not_found"));
+    conn_init(&c, &g_srv, "POST /cfile/100MSDCF/DSC00005.JPG HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("cfile_post_405", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "405"));
+
+    /* Previews by name: an .ARW's IFD0 JPEG, a .JPG's EXIF thumbnail. */
+    t_begin(g_tiff, 0, 8);
+    t_jpeg_ifd(g_tiff, 8, 5000, 3000, 0);
+    t_jpeg(g_tiff, 5000, 3000);
+    fake_put_data(70, WS_EXT_ARW, 120000, g_tiff, TIFF_BUF);
+    conn_init(&c, &g_srv, "GET /cpreview/100MSDCF/DSC00070.ARW HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    body = (ws_http_serve(&g_srv, &k) == 0) ? resp_body(c.resp) : 0;
+    chk("cpreview_arw", body && contains(c.resp, "200 OK") && resp_content_length(c.resp) == 3000u &&
+                        contains(c.resp, "X-Preview-Offset: 5000") && !ws_memcmp(body, g_tiff + 5000, 3000));
+    make_exif_jpeg();
+    fake_put_data(71, WS_EXT_JPG, 900000, g_jpg, sizeof(g_jpg));
+    conn_init(&c, &g_srv, "GET /cpreview/100MSDCF/DSC00071.JPG HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    body = (ws_http_serve(&g_srv, &k) == 0) ? resp_body(c.resp) : 0;
+    chk("cpreview_jpg_exif_thumbnail", body && contains(c.resp, "200 OK") && resp_content_length(c.resp) == JPG_TLEN &&
+                                       contains(c.resp, "X-Preview-Offset: 220") &&
+                                       !ws_memcmp(body, g_jpg + JPG_TIFF + JPG_THUMB, JPG_TLEN));
+    g_jpg[12] = 0; g_jpg[13] = 64;                    /* the APP1 segment too short for its thumbnail */
+    conn_init(&c, &g_srv, "GET /cpreview/100MSDCF/DSC00071.JPG HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("cpreview_jpg_thumbnail_outside_segment", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "422"));
+    fake_put(72, WS_EXT_JPG, 5000);                   /* pattern bytes: no SOI */
+    conn_init(&c, &g_srv, "GET /cpreview/100MSDCF/DSC00072.JPG HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("cpreview_not_jpeg_422", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "422") &&
+                                 contains(c.resp, "not_jpeg"));
+    {
+        static const uint8_t jfif[] = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x02 };
+        fake_put_data(73, WS_EXT_JPG, 5000, jfif, sizeof(jfif));
+        conn_init(&c, &g_srv, "GET /cpreview/100MSDCF/DSC00073.JPG HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("cpreview_jpg_without_exif_404", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "404") &&
+                                             contains(c.resp, "no_preview"));
+    }
+    conn_init(&c, &g_srv, "GET /cpreview/100MSDCF/DSC00099.ARW HTTP/1.1\r\n\r\n");
+    k = conn_ops(&c);
+    chk("cpreview_absent_404", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "not_found"));
+    chk("cpreview_counted", g_srv.cpreviews_served == 2u && g_srv.previews_served == 0u && g_srv.q.head == 0u);
+
+    /* The owner's choice: a published passphrase (weak_passphrase in
+     * /status) does not lock the catalog; anyone on the AP can list and fetch. */
+    g_srv.weak_passphrase = 1;
+    g_fc.nfolders = 1;
+    g_fc.stems[0] = 3;
+    {
+        int page_ok = cat_get("", 1) == 0 && contains(c.resp, "200 OK") && contains(c.resp, "\"count\":1,");
+        conn_init(&c, &g_srv, "GET /cfile/100MSDCF/DSC00005.JPG HTTP/1.1\r\n\r\n");
+        k = conn_ops(&c);
+        chk("cat_served_with_published_passphrase", page_ok && ws_http_serve(&g_srv, &k) == 0 &&
+                                                     contains(c.resp, "200 OK"));
+    }
+    g_srv.weak_passphrase = 0;
+#undef c
+}
+
+/* /manifest names each entry's DCF folder, last in the entry (additive):
+ * the folder the scan found it in, kept when dcim_dir switches later; null
+ * when dcim_dir does not end in a DCF folder. /cfile then reaches the same
+ * photo by <folder>/<name>. */
+static void run_manifest_folder_checks(void) {
+    ws_conn k;
+    reset_all();
+    fake_put(1, WS_EXT_JPG, 5000);
+    (void)ws_scan(&g_srv);
+    conn_init(&g_conn, &g_srv, "GET /manifest?since=0 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("manifest_entry_folder", ws_http_serve(&g_srv, &k) == 0 &&
+                                 contains(g_conn.resp, "{\"seq_id\":1,\"name\":\"DSC00001.JPG\",\"ext\":\"JPG\","
+                                                       "\"size\":5000,") &&
+                                 contains(g_conn.resp, ",\"crc32\":null,\"folder\":\"100MSDCF\"}]}"));
+    conn_init(&g_conn, &g_srv, "GET /cfile/100MSDCF/DSC00001.JPG HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("manifest_folder_names_cfile", ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "200 OK") &&
+                                       ws_streq(g_last_stat_path, "A:/DCIM/100MSDCF/DSC00001.JPG"));
+    ws_memcpy(g_srv.cfg.dcim_dir, "A:/DCIM/101MSDCF", 17);
+    fake_put(2, WS_EXT_JPG, 5000);
+    (void)ws_scan(&g_srv);
+    conn_init(&g_conn, &g_srv, "GET /manifest?since=0 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("manifest_folder_kept_after_switch", ws_http_serve(&g_srv, &k) == 0 &&
+                                             contains(g_conn.resp, "\"folder\":\"100MSDCF\"},{\"seq_id\":2,") &&
+                                             contains(g_conn.resp, "\"folder\":\"101MSDCF\"}]}"));
+    ws_memcpy(g_srv.cfg.dcim_dir, "A:/DCIM/PHOTOS", 15);
+    fake_put(3, WS_EXT_JPG, 5000);
+    (void)ws_scan(&g_srv);
+    conn_init(&g_conn, &g_srv, "GET /manifest?since=2 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("manifest_folder_null_not_dcf", ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "\"seq_id\":3,") &&
+                                        contains(g_conn.resp, "\"folder\":null}]}"));
+}
+
 /* /status with every field at its widest: a full ring of 4 GiB files,
  * every counter at 4294967295, the longest folder, fw string and action.
  * It must be served, with WS_STATUS_MARGIN bytes to spare for new fields. */
@@ -1614,11 +2374,14 @@ static void run_status_widest_checks(void) {
     g_srv.suspend_hook = 0;                              /* the longest suspend_protection */
     g_srv.suspend_unavail = 1;
     g_srv.listing_abandoned = 0xFFFFFFFFu;
+    g_srv.cat.list = cat_list;
+    g_srv.catalog_pages = g_srv.catalog_cut = g_srv.cfiles_served = g_srv.cpreviews_served = 0xFFFFFFFFu;
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
     k = conn_ops(&g_conn);
     body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;
     chk("status_widest_served", body != 0xFFFFFFFFu && contains(g_conn.resp, "\"bytes_pending\":4398046510080,") &&
-                                contains(g_conn.resp, "\"last_presuspend_rc\":4294967295}"));
+                                contains(g_conn.resp, "\"last_presuspend_rc\":4294967295,\"catalog\":1,") &&
+                                contains(g_conn.resp, "\"cpreviews_served\":4294967295}"));
     chk("status_widest_has_margin", body != 0xFFFFFFFFu && body + WS_STATUS_MARGIN <= WS_STATUS_MAX);
     chk("status_widest_has_identity", contains(g_conn.resp, "\"target\":\"TTTTTTTTTTTTTTT\",") &&
                                       contains(g_conn.resp, "\"firmware\":\"VVVVVVV\",") &&
@@ -2282,7 +3045,7 @@ static void run_timing_checks(void) {
                                      contains(g_conn.resp, "\"tcp_sndbuf\":4294967295,") &&
                                      contains(g_conn.resp, "\"last_recover_rc\":4294967295,") &&
                                      contains(g_conn.resp, "\"wakes\":4294967295,") &&
-                                     contains(g_conn.resp, "\"last_presuspend_rc\":4294967295}"));
+                                     contains(g_conn.resp, "\"last_presuspend_rc\":4294967295,"));
     g_fs.read_cost_ms = 0;
 }
 
@@ -2597,6 +3360,27 @@ int ws_run_checks(void) {
         for (i = 0; i < sizeof(buf); i++) buf[i] = (uint8_t)(i * 7u + 3u);
         chk("crc32_matches_bitwise", ws_crc32(&g_srv, buf, sizeof(buf)) == ref_crc32(buf, sizeof(buf)));
     }
+    {
+        /* Word loads on aligned data, bytes around them: every start
+         * alignment and every length up to 41, and one stream fed in pieces
+         * that start and stop anywhere. */
+        static uint32_t words[80];            /* 4-aligned */
+        uint8_t *buf = (uint8_t *)words;
+        uint32_t i, off, len, bad = 0, crc = 0xFFFFFFFFu, at = 0, piece = 1;
+        for (i = 0; i < sizeof(words); i++) buf[i] = (uint8_t)(i * 131u + 17u);
+        for (off = 0; off < 8u; off++)
+            for (len = 0; len <= 41u; len++)
+                if (ws_crc32(&g_srv, buf + off, len) != ref_crc32(buf + off, len)) bad++;
+        chk("crc32_every_alignment_and_length", bad == 0u);
+        while (at < sizeof(words)) {
+            uint32_t n = piece;
+            if (n > (uint32_t)sizeof(words) - at) n = (uint32_t)sizeof(words) - at;
+            crc = ws_crc32_update(&g_srv, crc, buf + at, n);
+            at += n;
+            piece = piece % 13u + 3u;         /* 1, 4, 7, 10, 13, 3, 6, ... */
+        }
+        chk("crc32_in_pieces", (crc ^ 0xFFFFFFFFu) == ref_crc32(buf, sizeof(words)));
+    }
 
     /* ---- names/paths ---- */
     {
@@ -2834,6 +3618,10 @@ int ws_run_checks(void) {
     run_dead_chip_checks();
     run_log_checks();
     run_status_widest_checks();
+    run_catalog_name_checks();
+    run_catalog_page_checks();
+    run_catalog_file_checks();
+    run_manifest_folder_checks();
     run_request_deadline_checks();
     run_zeroed_state_checks();
 

@@ -16,6 +16,7 @@
 
 #define WS_QUEUE_CAP        1024u
 #define WS_NAME_MAX         13u          /* "DSC01234.ARW" + NUL */
+#define WS_FOLDER_LEN       8u           /* a DCF folder: "100MSDCF" */
 #define WS_PATH_MAX         72u
 #define WS_CHUNK_DEFAULT    (256u * 1024u)
 #define WS_REQ_MAX          2048u
@@ -26,7 +27,7 @@
 #define WS_LOG_LINES        32u          /* RAM log ring served at /log */
 #define WS_LOG_MSG          24u          /* message bytes kept per line, NUL included */
 #define WS_REQ_DEADLINE_MS  10000u       /* a request's head and /ack body, in all */
-#define WS_STATUS_MAX       1792u        /* /status body buffer (on the worker's stack) */
+#define WS_STATUS_MAX       2048u        /* /status body buffer (on the worker's stack) */
 #define WS_STATUS_MARGIN    256u         /* room the widest /status must leave for new fields */
 #define WS_CFG_MAX          2048u        /* wifisync.cfg bytes read, NUL included */
 #define WS_CFG_MAX_LINES    2048u        /* lines ws_parse_cfg() looks at, at most */
@@ -92,6 +93,8 @@ typedef struct ws_entry {
     char     name[WS_NAME_MAX];
     uint8_t  done;                   /* 1 = acknowledged by its own /ack (it may sit above
                                       * the watermark until the older records are acked) */
+    char     folder[WS_FOLDER_LEN];  /* the DCF folder the scan found it in (the end of
+                                      * dcim_dir then), no NUL; zeros when not a DCF folder */
 } ws_entry;
 
 typedef struct ws_queue {
@@ -176,6 +179,59 @@ typedef struct ws_config {
     uint8_t  allow_2g;
     uint8_t  reserved2[3];
 } ws_config;
+
+/* ---- card catalog: GET /catalog, /cpreview, /cfile, /cinfo ----------------
+ * A read-only view of every photo of the card (A:/DCIM/<DCF folder>/<DCF
+ * name>), in pages, independent of the send queue: the phone browses the
+ * card and fetches previews or files by name. Built from directory listings
+ * only (no file content is read for it), bounded in time like the folder
+ * listings. */
+#define WS_CAT_KEY_MAX      22u          /* "100MSDCF/DSC00001.ARW" + NUL */
+#define WS_CAT_LIMIT_DEFAULT 100u        /* entries of a page when limit= is absent or 0 */
+#define WS_CAT_LIMIT_MAX    500u         /* a larger limit= is clamped */
+#define WS_CAT_BUDGET_MS    6000u        /* card listing work of one /catalog request, at most
+                                          * (the worker serves nothing meanwhile; the app
+                                          * waits 10 s for an answer) */
+#define WS_CAT_FOLDERS_MAX  1000u        /* DCF folders looked at, at most (100..999) */
+#define WS_CAT_GONE_EVERY   128u         /* a walk asks whether the client left every that many entries */
+#define WS_CAT_ATTR_UNKNOWN 0xFFu        /* the listing gave no attribute: "protected" is null */
+#define WS_CRC_CACHE        16u          /* CRCs of /cfile streams kept for /cinfo */
+
+/* One entry of a listing, as the adapter's walk gives it. */
+typedef struct ws_cat_item {
+    const char *name;                /* as the card lists it (an 8.3 name for a DCF file) */
+    uint32_t    size_lo, size_hi;    /* file size; size_hi != 0 (4 GiB or more) is never listed */
+    uint16_t    fat_date, fat_time;  /* the FAT directory entry's write date and time, as
+                                      * stored on the card (0 = not given) */
+    uint8_t     attr;                /* FAT attributes: 0x01 read-only, 0x10 directory */
+    uint8_t     has_meta;            /* 1: fat_date, fat_time and attr come from the card */
+} ws_cat_item;
+
+typedef struct ws_cat_ops {
+    void *ctx;
+    /* Call each(arg, item) for every entry of `dir` ("A:/DCIM" or
+     * "A:/DCIM/<folder>"), stopping at `deadline` (platform ms, as
+     * ws_platform.now_ms) or as soon as each() returns non-zero (the client
+     * left). 0: listed to its end; -1: the file system said there is no such
+     * directory (nothing to list); 1: cut part way (OFF, the deadline, a
+     * cap, each() asking to stop, or any other file-system error: a card
+     * that is not mounted or not readable is never "empty"). Nothing of a
+     * cut listing is used. */
+    int (*list)(void *ctx, const char *dir, uint32_t deadline,
+                int (*each)(void *arg, const ws_cat_item *it), void *arg);
+    /* Optional: the size of a file and a change stamp, a value that changes
+     * when the file is written again (its dates and times). 0 found, else not
+     * found. NULL: ws_fs_ops.stat, its mtime as the stamp. */
+    int (*stat)(void *ctx, const char *path, uint32_t *size, uint32_t *stamp);
+} ws_cat_ops;
+
+/* "NNNXXXXX": a DCF folder, 100..999 then five of A-Z, 0-9, '_'. */
+int ws_cat_folder_ok(const char *s);
+/* "XXXXNNNN.JPG" or ".ARW": four of A-Z, 0-9, '_', a number 0001..9999. */
+int ws_cat_name_ok(const char *s);
+/* FAT date and time as "YYYY-MM-DDTHH:MM:SS" (camera local time, no zone)
+ * into out (20 bytes). 0, or -1 for a value that is not a valid date. */
+int ws_fat_datetime(uint16_t fat_date, uint16_t fat_time, char out[20]);
 
 #define WS_PEND_MAX 4u               /* process groups of ours tracked until they are gone */
 
@@ -308,6 +364,24 @@ typedef struct ws_server {
     uint32_t    xfer_precrc_ms;      /* whole-file CRC pass outside a stream (an /ack with a
                                       * CRC for a file only fetched in bounded ranges) */
     uint32_t    tcp_sndbuf;          /* set by the adapter: SO_SNDBUF the kernel granted */
+    /* Card catalog (set by the adapter after ws_init; list 0 = no catalog). */
+    ws_cat_ops  cat;
+    uint32_t    catalog_pages;       /* /catalog pages answered */
+    uint32_t    catalog_cut;         /* /catalog requests whose listing was cut (time bound, file-system error) */
+    uint32_t    cfiles_served;       /* /cfile streams that reached their end */
+    uint32_t    cpreviews_served;    /* /cpreview 200 answers */
+    /* CRC-32 of the last /cfile streams that read their file to the end, for
+     * /cinfo: key "<folder>/<name>", with the size and change stamp the file
+     * had before and after that read (ws_cat_ops.stat). */
+    struct {
+        char     key[WS_CAT_KEY_MAX];
+        uint8_t  used;
+        uint8_t  pad;
+        uint32_t size;
+        uint32_t stamp;
+        uint32_t crc;
+    } ccrc[WS_CRC_CACHE];
+    uint32_t    ccrc_next;
 } ws_server;
 
 /* ---- initialisation ---------------------------------------------------- */
@@ -419,7 +493,8 @@ enum ws_preview_rc {
     WS_PV_TOO_MANY     = -4,   /* IFD entry count over the cap       -> 422 ifd_too_many_entries */
     WS_PV_LOOP         = -5,   /* an IFD pointer revisits an IFD     -> 422 ifd_loop */
     WS_PV_OUT_OF_RANGE = -6,   /* JPEG offset/length past the file   -> 422 preview_out_of_range */
-    WS_PV_TOO_LARGE    = -7    /* only JPEGs over WS_PREVIEW_MAX     -> 422 preview_too_large */
+    WS_PV_TOO_LARGE    = -7,   /* only JPEGs over WS_PREVIEW_MAX     -> 422 preview_too_large */
+    WS_PV_NOT_JPEG     = -8    /* a .JPG that does not start with SOI -> 422 not_jpeg */
 };
 typedef struct ws_preview_loc {
     uint32_t offset;
@@ -438,6 +513,12 @@ typedef struct ws_preview_loc {
  * Returns WS_PV_OK and fills *out, or a negative WS_PV_* code. */
 int ws_preview_find(const uint8_t *head, uint32_t head_len, uint32_t file_size,
                     ws_preview_loc *out);
+/* The TIFF of a JPEG's EXIF APP1 segment, from the file's first `head_len`
+ * bytes: its file offset (*tiff_off) and length (*tiff_len, the rest of the
+ * segment). WS_PV_NOT_JPEG when the head does not start with SOI, WS_PV_NONE
+ * when no EXIF APP1 segment comes before the image data within the head.
+ * ws_preview_find() on that TIFF gives the EXIF thumbnail (IFD1). */
+int ws_jpeg_exif_tiff(const uint8_t *head, uint32_t head_len, uint32_t *tiff_off, uint32_t *tiff_len);
 
 /* ---- capture hook and scanning ---------------------------------------- */
 /* Called from the ConPutWriteStill interposition: O(1), no I/O, no locks. */
