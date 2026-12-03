@@ -1845,8 +1845,8 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
 
         # Slot 1 is Acros in PP8: Record-31 EC, B8, all 4 cc_out copies, RefAdr[0], LutMode.
         sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
-        self.assertTrue(240 <= (sl_ec[16] >> 6) <= 275)
-        self.assertTrue(390 <= (sl_ec[32] >> 6) <= 425)
+        self.assertTrue(240 <= (sl_ec[16] >> 6) <= 345)
+        self.assertTrue(440 <= (sl_ec[32] >> 6) <= 490)
         b8 = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
         self.assertLess(abs(b8[0] - b8[6]), 20, "Acros B8 must be monochrome")
         for copy in self.cc_copies(h):
@@ -1854,8 +1854,11 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
 
         cc_page = h.page(MOVIE_8257_CC_PA)
         cc_off = MOVIE_8257_CC_PA & 0xFFF
-        self.assertEqual(cc_page[cc_off], 0x00)
+        self.assertEqual(cc_page[cc_off], 0x02, "Acros disables RefAdr so movie_cc_pa stays stock")
         self.assertEqual(cc_page[cc_off + 1], 0xA5)
+        h.event(0x15010082)  # slot 2 (Astia, color LUT enabled)
+        cc_page = h.page(MOVIE_8257_CC_PA)
+        self.assertEqual(cc_page[cc_off], 0x00)
         self.assertEqual(cc_page[cc_off + 2], 0x00)
         self.assertNotIn(MOVIE_8257_STD_EC_PA >> 12, h.mmaps, "PP8 must not touch Photo EC_REC28")
 
@@ -1946,6 +1949,32 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         c0_1, _, _, c1_2 = self.cc_copies(h)
         self.assertEqual(c0_1, sentinel, "cc_out0 Copy 1 must stay untouched when index != 23")
         self.assertEqual(c1_2, sentinel, "cc_out1 Copy 2 must stay untouched when index != 23")
+
+    def test_movie_cc_lutmode_alternates_00_80_and_std_updates_cc_out(self):
+        h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23)
+        h._run(int(self.record["on_off"], 16), (1,))  # slot 1 = Acros (lut_en=0 in PP8!)
+        # Acros disables RefAdr -> movie_cc_pa stays at stock (0x02)
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x02)
+        h.event(0x15010082)  # slot 2 -> 0x00
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x00)
+        h.event(0x15010082)  # slot 3 -> 0x80 (forces Create3DLUT repack!)
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x80)
+        h.event(0x15010082)  # slot 4 -> 0x00
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x00)
+
+        # In LIVE_PIPE_STD with Movie PP Off (cc_idx=1 -> A1), cc_out copies must update live!
+        h_std = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=1)
+        h_std._run(int(self.record["on_off"], 16), (1,))  # slot 1 (Acros)
+        a1_acros = struct.unpack_from("<9h", h_std.page(MOVIE_8257_A0_PA + 0x12), (MOVIE_8257_A0_PA + 0x12) & 0xFFF)
+        cc0 = struct.unpack_from("<9h", h_std.page(CC_OUT0_IDX_PA_8257 + 0x50), (CC_OUT0_IDX_PA_8257 + 0x50) & 0xFFF)
+        cc1_cp2 = struct.unpack_from("<9h", h_std.page(CC_OUT1_COPY2_PA_8257), CC_OUT1_COPY2_PA_8257 & 0xFFF)
+        self.assertEqual(cc0, a1_acros)
+        self.assertEqual(cc1_cp2, a1_acros)
+        # Disarm / restore to stock restores stock A1 into cc_out
+        h_std.event(KEY_POWER_OFF)
+        stock_a1 = struct.unpack_from("<9h", h_std.page(MOVIE_8257_A0_PA + 0x12), (MOVIE_8257_A0_PA + 0x12) & 0xFFF)
+        cc0_after = struct.unpack_from("<9h", h_std.page(CC_OUT0_IDX_PA_8257 + 0x50), (CC_OUT0_IDX_PA_8257 + 0x50) & 0xFFF)
+        self.assertEqual(cc0_after, stock_a1)
 
     def test_auto_on_silent_pill_and_video_touch_activation(self):
         self.assertEqual(self.flags, 0x40, "FilmSimulations.mod must carry TARGETS only (0x40, no AUTO_ON)")

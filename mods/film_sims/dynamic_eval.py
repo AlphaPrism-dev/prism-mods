@@ -1086,6 +1086,245 @@ def render_dynamic_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+LIVE_MOD_DEFAULT = ROOT / "mods/film_sims/FilmSimulations.mod"
+LIVE_TEMPLATE_JSON = ROOT / "apps/isp-studio/crates/bionz-preset/assets/film_sim_live_template.json"
+
+_MOD_NAME_TO_SLUG = {
+    "Acros": "acros",
+    "Astia": "astia",
+    "Classic Chrome": "classic-chrome",
+    "Classic Neg": "classic-neg",
+    "ETERNA": "eterna",
+    "Eterna Bleach B": "eterna-bleach-bypass",
+    "Gold 200": "gold-200",
+    "Nostalgic Neg": "nostalgic-neg",
+    "Portra 400": "portra-400",
+    "Pro Negative": "pro-negative",
+    "Reala Ace": "reala-ace",
+    "Velvia": "velvia",
+    "Vision3 800T": "vision3-800t",
+}
+
+MOVIE_PP8_REGRESSION_BUDGETS: dict[str, dict[str, float]] = {
+    "acros": {"max_chroma": 0.05, "de00_0ev": 4.2, "de00_neg2ev": 2.5, "de00_pos2ev": 3.0, "vs_stills": 3.5},
+    "astia": {"de00_0ev": 3.5, "sat_ratio_min": 0.88, "sat_ratio_max": 1.08, "skin_hue_mean_deg": 6.5, "skin_hue_max_deg": 10.0, "vs_stills": 3.0},
+    "classic-chrome": {"de00_0ev": 3.5, "sat_ratio_min": 0.88, "sat_ratio_max": 1.08, "skin_hue_mean_deg": 6.5, "skin_hue_max_deg": 10.0, "vs_stills": 3.0},
+    "classic-neg": {"de00_0ev": 4.3, "sat_ratio_min": 0.88, "sat_ratio_max": 1.08, "skin_hue_mean_deg": 6.5, "skin_hue_max_deg": 10.0, "vs_stills": 3.0},
+    "eterna": {"de00_0ev": 3.5, "sat_ratio_min": 0.88, "sat_ratio_max": 1.08, "skin_hue_mean_deg": 6.5, "skin_hue_max_deg": 10.0, "vs_stills": 3.0},
+    "eterna-bleach-bypass": {"de00_0ev": 4.3, "sat_ratio_min": 0.88, "sat_ratio_max": 1.08, "skin_hue_mean_deg": 6.5, "skin_hue_max_deg": 10.0, "vs_stills": 3.0},
+    "pro-negative": {"de00_0ev": 3.5, "sat_ratio_min": 0.88, "sat_ratio_max": 1.08, "skin_hue_mean_deg": 6.5, "skin_hue_max_deg": 10.0, "vs_stills": 3.0},
+    "reala-ace": {"de00_0ev": 3.5, "sat_ratio_min": 0.88, "sat_ratio_max": 1.08, "skin_hue_mean_deg": 6.5, "skin_hue_max_deg": 10.0, "vs_stills": 3.0},
+    "velvia": {"de00_0ev": 3.5, "sat_ratio_min": 0.88, "sat_ratio_max": 1.08, "skin_hue_mean_deg": 6.5, "skin_hue_max_deg": 10.0, "vs_stills": 3.0},
+    "gold-200": {"vs_stills": 3.0},
+    "nostalgic-neg": {"vs_stills": 3.0},
+    "portra-400": {"vs_stills": 3.0},
+    "vision3-800t": {"vs_stills": 3.0},
+}
+
+
+def _sg3c_matrices() -> tuple[np.ndarray, np.ndarray]:
+    """Return `(M_SG3C_TO_709, M_709_TO_SG3C)` from SMPTE RP 177 primaries (D65)."""
+    from lut_core import aces_fuji as af
+
+    def _rgb_to_xyz(prim: Any, wp: tuple[float, float] = (0.3127, 0.3290)) -> np.ndarray:
+        (rx, ry), (gx, gy), (bx, by) = prim
+        wx, wy = wp
+        m = np.array(
+            [
+                [rx / ry, gx / gy, bx / by],
+                [1.0, 1.0, 1.0],
+                [(1.0 - rx - ry) / ry, (1.0 - gx - gy) / gy, (1.0 - bx - by) / by],
+            ],
+            dtype=np.float64,
+        )
+        w = np.array([wx / wy, 1.0, (1.0 - wx - wy) / wy], dtype=np.float64)
+        return m * np.linalg.solve(m, w)
+
+    m_sg3c_to_709 = np.linalg.inv(_rgb_to_xyz(af.PRIMARIES["Rec.709"])) @ _rgb_to_xyz(
+        af.PRIMARIES["S-Gamut3.Cine"]
+    )
+    return m_sg3c_to_709, np.linalg.inv(m_sg3c_to_709)
+
+
+def parse_film_simulations_mod_pp8(
+    mod_path: Path = LIVE_MOD_DEFAULT,
+    template_json_path: Path = LIVE_TEMPLATE_JSON,
+) -> dict[str, Any]:
+    """Parse packed `LVM2` PP8 tables (`b8`, `slog3_ec`, `slog3_refadr`, `slog3_lut_enabled`)."""
+    meta = json.loads(Path(template_json_path).read_text(encoding="utf-8"))
+    mod = Path(mod_path).read_bytes()
+    code_size, _csum, _bss, _on, _off, num_hooks = struct.unpack_from("<6I", mod, 44)
+    code_off = 68 + num_hooks * 40
+    code = mod[code_off : code_off + code_size]
+
+    pl_off = meta["payload"]["offset"]
+    flds = meta["payload"]["fields"]
+    n_presets = struct.unpack_from("<I", code, pl_off + flds["n_presets"])[0]
+    names = [
+        code[pl_off + flds["names"] + i * 16 : pl_off + flds["names"] + (i + 1) * 16]
+        .split(b"\0", 1)[0]
+        .decode("ascii")
+        for i in range(n_presets)
+    ]
+    b8_stock = np.array(struct.unpack_from("<9h", code, pl_off + flds["b8_stock"]), dtype=np.int16).reshape(3, 3)
+    slog3_ec_stock = np.array(struct.unpack_from("<96I", code, pl_off + flds["slog3_ec_stock"]), dtype=np.uint32)
+    lut_en = struct.unpack_from(f"<{n_presets - 1}B", code, pl_off + flds["slog3_lut_enabled"])
+
+    slots: list[dict[str, Any]] = []
+    for p in range(n_presets - 1):
+        b8 = np.array(struct.unpack_from("<9h", code, pl_off + flds["b8"] + p * 18), dtype=np.int16).reshape(3, 3)
+        ec = np.array(struct.unpack_from("<96I", code, pl_off + flds["slog3_ec"] + p * 384), dtype=np.uint32)
+        raw_ref = np.frombuffer(
+            code[pl_off + flds["slog3_refadr"] + p * 1215 : pl_off + flds["slog3_refadr"] + (p + 1) * 1215],
+            dtype=np.int8,
+        )
+        ref_tbl = raw_ref.reshape(3, 5, 9, 9).transpose(1, 2, 3, 0).copy()
+        slots.append(
+            {
+                "name": names[p + 1],
+                "slug": _MOD_NAME_TO_SLUG.get(names[p + 1]),
+                "b8": b8,
+                "ec": ec,
+                "refadr": ref_tbl,
+                "lut_enabled": bool(lut_en[p]),
+            }
+        )
+    return {"b8_stock": b8_stock, "slog3_ec_stock": slog3_ec_stock, "slots": slots}
+
+
+def eval_movie_pp8_hw(
+    lin_rgb: np.ndarray,
+    b8_q10: np.ndarray,
+    ec96: np.ndarray,
+    refadr_5x9x9x3: np.ndarray,
+    stock_b8_q10: np.ndarray,
+    stock_ec96: np.ndarray,
+    lut_enabled: bool = True,
+    *,
+    src_gamut: str = "Rec.709",
+) -> np.ndarray:
+    """Evaluate Sony `PP8` (`Linear -> B8 -> Record-31 EC -> RefAdr`) with S-Gamut3.Cine input."""
+    from lut_core.color import slog3_decode
+    from lut_core.interp import trilinear
+    from lut_core.model import lut_indices, rgb_to_ycc
+
+    lin_709 = _to_gamut(lin_rgb, src_gamut, "Rec.709")
+    _, m_709_to_sg3c = _sg3c_matrices()
+    stock_b8 = np.asarray(stock_b8_q10, dtype=np.float64).reshape(3, 3) / 1024.0
+    cam_lin = (lin_709 @ m_709_to_sg3c.T) @ np.linalg.inv(stock_b8).T
+    m_b8 = np.asarray(b8_q10, dtype=np.float64).reshape(3, 3) / 1024.0
+    post_b8 = np.clip(cam_lin @ m_b8.T, 0.0, None)
+
+    stock_codes = np.right_shift(np.asarray(stock_ec96[:88], dtype=np.int64), 6).astype(np.float64)
+    stock_x = np.maximum(slog3_decode(stock_codes / 1023.0), 0.0)
+    ec_norm = np.right_shift(np.asarray(ec96[:88], dtype=np.int64), 6).astype(np.float64) / 1023.0
+    rgb_ec = np.clip(np.interp(post_b8, stock_x, ec_norm), 0.0, 1.0)
+    if not lut_enabled:
+        return rgb_ec
+    ycc = rgb_to_ycc(rgb_ec, a6400_profile)
+    delta = trilinear(np.asarray(refadr_5x9x9x3, dtype=np.float64), lut_indices(ycc, a6400_profile))
+    return np.clip(ycc_to_rgb(ycc + delta, a6400_profile), 0.0, 1.0)
+
+
+def evaluate_mod_pp8(
+    cubes: Sequence[Any],
+    *,
+    mod_path: Path = LIVE_MOD_DEFAULT,
+    template_json_path: Path = LIVE_TEMPLATE_JSON,
+    presets_dir: Path = PRESETS_DIR,
+) -> dict[str, Any]:
+    """Evaluate all packed `PP8` slots in `FilmSimulations.mod` vs official Fuji LUTs & Stills."""
+    from mods.film_sims import verify_official_luts as vol
+
+    parsed = parse_film_simulations_mod_pp8(mod_path, template_json_path)
+    banks = build_probe_banks()
+    cc_lin = banks["exposure_sweep"][0]["colorchecker"]
+    skin_lin = banks["exposure_sweep"][0]["skin"]
+    slug_to_tok = dict(PRESET_TO_OFFICIAL_TOKEN)
+
+    rows: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    for slot in parsed["slots"]:
+        slug = slot["slug"]
+        b8, ec, ref, lut_on = slot["b8"], slot["ec"], slot["refadr"], slot["lut_enabled"]
+        sb8, sec = parsed["b8_stock"], parsed["slog3_ec_stock"]
+        pp8_0 = eval_movie_pp8_hw(cc_lin, b8, ec, ref, sb8, sec, lut_on)
+        lab_pp8 = display_rgb_to_lab(pp8_0)
+        c_pp8 = float(np.mean(np.hypot(lab_pp8[:, 1], lab_pp8[:, 2])))
+
+        vs_stills = None
+        if slug and (presets_dir / f"{slug}.bzlook").is_file():
+            tables = load_bzlook_tables(presets_dir / f"{slug}.bzlook")
+            if tables.photo is not None:
+                st_0 = eval_photo_bzlook(tables.photo, cc_lin)
+                vs_stills = round(float(score_rgb_pair(st_0, pp8_0)["de00"]["mean"]), 3)
+
+        tok = slug_to_tok.get(slug) if slug else None
+        de_0 = de_m2 = de_p2 = skin_h_mean = skin_h_max = sat_ratio = None
+        if tok:
+            task = vol._pick_reference_cube(cubes, tok, require_bridged=False)
+            if task is not None:
+                r0 = eval_official_lut_linear(task.cube, cc_lin, space_key=task.space.key)
+                rm2 = eval_official_lut_linear(task.cube, cc_lin * 0.25, space_key=task.space.key)
+                rp2 = eval_official_lut_linear(task.cube, cc_lin * 4.0, space_key=task.space.key)
+                rsk = eval_official_lut_linear(task.cube, skin_lin, space_key=task.space.key)
+                p_m2 = eval_movie_pp8_hw(cc_lin * 0.25, b8, ec, ref, sb8, sec, lut_on)
+                p_p2 = eval_movie_pp8_hw(cc_lin * 4.0, b8, ec, ref, sb8, sec, lut_on)
+                p_sk = eval_movie_pp8_hw(skin_lin, b8, ec, ref, sb8, sec, lut_on)
+                de_0 = round(float(score_rgb_pair(r0, pp8_0)["de00"]["mean"]), 3)
+                de_m2 = round(float(score_rgb_pair(rm2, p_m2)["de00"]["mean"]), 3)
+                de_p2 = round(float(score_rgb_pair(rp2, p_p2)["de00"]["mean"]), 3)
+                sk_dh = score_rgb_pair(rsk, p_sk)["delta_h_deg"]
+                skin_h_mean = round(float(sk_dh.get("abs_mean", 0.0)), 3)
+                skin_h_max = round(float(sk_dh.get("max", 0.0)), 3)
+                lab_ref = display_rgb_to_lab(r0)
+                c_ref = float(np.mean(np.hypot(lab_ref[:, 1], lab_ref[:, 2])))
+                sat_ratio = round(c_pp8 / c_ref, 4) if c_ref > 0.5 else None
+
+        violations: list[str] = []
+        bud = MOVIE_PP8_REGRESSION_BUDGETS.get(slug or "")
+        if bud:
+            if "max_chroma" in bud and c_pp8 > bud["max_chroma"]:
+                violations.append(f"max_chroma {c_pp8:.3f} > {bud['max_chroma']:.3f}")
+            if "de00_0ev" in bud and (de_0 is None or de_0 > bud["de00_0ev"]):
+                violations.append(f"0EV dE00 {de_0} > {bud['de00_0ev']}")
+            if "de00_neg2ev" in bud and (de_m2 is None or de_m2 > bud["de00_neg2ev"]):
+                violations.append(f"-2EV dE00 {de_m2} > {bud['de00_neg2ev']}")
+            if "de00_pos2ev" in bud and (de_p2 is None or de_p2 > bud["de00_pos2ev"]):
+                violations.append(f"+2EV dE00 {de_p2} > {bud['de00_pos2ev']}")
+            if "sat_ratio_min" in bud and (sat_ratio is None or sat_ratio < bud["sat_ratio_min"]):
+                violations.append(f"sat_ratio {sat_ratio} < {bud['sat_ratio_min']}")
+            if "sat_ratio_max" in bud and (sat_ratio is None or sat_ratio > bud["sat_ratio_max"]):
+                violations.append(f"sat_ratio {sat_ratio} > {bud['sat_ratio_max']}")
+            if "skin_hue_mean_deg" in bud and (skin_h_mean is None or skin_h_mean > bud["skin_hue_mean_deg"]):
+                violations.append(f"skin_hue_mean {skin_h_mean} > {bud['skin_hue_mean_deg']}")
+            if "skin_hue_max_deg" in bud and (skin_h_max is None or skin_h_max > bud["skin_hue_max_deg"]):
+                violations.append(f"skin_hue_max {skin_h_max} > {bud['skin_hue_max_deg']}")
+            if "vs_stills" in bud and (vs_stills is None or vs_stills > bud["vs_stills"]):
+                violations.append(f"vs_stills {vs_stills} > {bud['vs_stills']}")
+        if violations:
+            failures.append({"slug": slug or slot["name"], "violations": violations})
+
+        rows.append(
+            {
+                "name": slot["name"],
+                "slug": slug,
+                "lut_enabled": lut_on,
+                "chroma": round(c_pp8, 3),
+                "de00_0ev": de_0,
+                "de00_neg2ev": de_m2,
+                "de00_pos2ev": de_p2,
+                "skin_hue_mean_deg": skin_h_mean,
+                "skin_hue_max_deg": skin_h_max,
+                "sat_ratio": sat_ratio,
+                "vs_stills": vs_stills,
+                "passed": not violations,
+                "violations": violations,
+            }
+        )
+    return {"checked": len(rows), "passed": not failures, "failures": failures, "slots": rows}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from mods.film_sims import verify_official_luts as vol
 
@@ -1099,6 +1338,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--markdown", type=Path, default=None, help="Explicit Markdown report path under artifacts/")
     parser.add_argument("--target", default="a6400", help="Target compiled table key (default: a6400)")
     parser.add_argument("--check-budgets", action="store_true", help="Exit 1 if any pinned regression budget fails")
+    parser.add_argument("--check-pp8-mod", type=Path, default=None, help="Evaluate packed PP8 tables in a live .mod")
     args = parser.parse_args(argv)
 
     try:
@@ -1121,6 +1361,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     cubes = vol.load_official_cubes(drop, bridge_tokens=("provia",))
 
     report = evaluate_all_presets(cubes, target=args.target)
+    pp8_mod = args.check_pp8_mod or (LIVE_MOD_DEFAULT if (args.check_budgets and LIVE_MOD_DEFAULT.is_file()) else None)
+    if pp8_mod is not None:
+        report["movie_pp8_mod"] = evaluate_mod_pp8(cubes, mod_path=pp8_mod)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     j_target = json_path or (out_dir / f"dynamic-{stamp}.json")
     m_target = md_path or (out_dir / f"dynamic-{stamp}.md")
@@ -1131,9 +1374,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"dynamic_json: {j_target}")
     print(f"dynamic_md: {m_target}")
     print(f"budgets: checked={report['budget_summary']['checked']} passed={report['budget_summary']['passed']}")
+    if "movie_pp8_mod" in report:
+        pp8 = report["movie_pp8_mod"]
+        print(f"pp8_mod_budgets: checked={pp8['checked']} passed={pp8['passed']}")
 
-    if args.check_budgets and not report["budget_summary"]["passed"]:
-        return 1
+    if args.check_budgets:
+        if not report["budget_summary"]["passed"]:
+            return 1
+        if "movie_pp8_mod" in report and not report["movie_pp8_mod"]["passed"]:
+            return 1
     return 0
 
 

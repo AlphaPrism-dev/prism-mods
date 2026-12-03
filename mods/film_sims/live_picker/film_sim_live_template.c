@@ -80,6 +80,9 @@
 
 #define PP_GAMMA_SLOG3       12u
 #define PP_COLOR_SGAMUT3CINE 11u
+#define CC_MODE_A0           0u
+#define CC_MODE_A1           1u
+#define CC_MODE_B2           17u
 #define CC_MODE_SGAMUT3CINE  23u
 
 #define OSD_W 640u
@@ -185,7 +188,7 @@ struct live_ext {
     uint8_t  dyn_osd_need_map;
     uint8_t  ppf_logged_mask;  /* bit0=stills ppf_hit logged, bit1=dyn ppf_hit logged */
     uint8_t  ppf_hook_seen;
-    uint8_t  _ext_pad0;
+    uint8_t  movie_lut_flip;   /* toggles 0x00 <-> 0x80 so Create3DLUT repacks RefAdr[0] on every switch */
 };
 _Static_assert(sizeof(struct live_state) + sizeof(struct live_ext) <= 320, "state + ext fits 320-byte bss");
 
@@ -744,39 +747,82 @@ static uint8_t detect_pipeline(const volatile struct live_state *s) {
     return detect_hw_pipeline(s);
 }
 
+static void write_movie_lutmode_active(int fd, volatile struct live_state *s, uint32_t pa) {
+    volatile struct live_ext *ext = live_ext_ptr(s);
+    uint8_t lm = ext->movie_lut_flip ? 0x80u : 0x00u;
+    ext->movie_lut_flip ^= 0x80u;
+    write_movie_lutmode(fd, pa, lm, lm);
+}
+
 static void write_cc_buf(int fd, uint32_t idx_pa, uint32_t copy2_pa, const volatile int16_t *mat) {
     write_table(fd, idx_pa + 0x50u, 9, 2, mat);
     write_table(fd, copy2_pa, 9, 2, mat);
 }
 
-static void write_b8_and_live_cc(int fd, const volatile struct live_movie_target_desc *mt,
-                                 const volatile int16_t *mat) {
-    write_table(fd, mt->color_b8_pa, 9, 2, mat);
-    if (!pa_in_range(mt->cc_out0_idx_pa) || !pa_in_range(mt->cc_out0_copy2_pa) ||
-        !pa_in_range(mt->cc_out1_idx_pa) || !pa_in_range(mt->cc_out1_copy2_pa)) {
-        return;
-    }
-    uint8_t idx0 = 0u, idx1 = 0u;
-    if (!read_u8_fd(fd, mt->cc_out0_idx_pa, &idx0)) idx0 = 0u;
-    if (!read_u8_fd(fd, mt->cc_out1_idx_pa, &idx1)) idx1 = 0u;
-    if (idx0 != CC_MODE_SGAMUT3CINE && idx1 != CC_MODE_SGAMUT3CINE) return;
+static void write_cc_double_buf(int fd, const volatile struct live_movie_target_desc *mt,
+                                uint8_t active_buf, const volatile int16_t *mat0,
+                                const volatile int16_t *mat1) {
+    uint32_t a_idx = active_buf ? mt->cc_out1_idx_pa : mt->cc_out0_idx_pa;
+    uint32_t a_cp2 = active_buf ? mt->cc_out1_copy2_pa : mt->cc_out0_copy2_pa;
+    uint32_t i_idx = active_buf ? mt->cc_out0_idx_pa : mt->cc_out1_idx_pa;
+    uint32_t i_cp2 = active_buf ? mt->cc_out0_copy2_pa : mt->cc_out1_copy2_pa;
+    const volatile int16_t *a_mat = active_buf ? mat1 : mat0;
+    const volatile int16_t *i_mat = active_buf ? mat0 : mat1;
+    /* Race-free double-buffer update: inactive -> active -> inactive. */
+    if (i_mat) write_cc_buf(fd, i_idx, i_cp2, i_mat);
+    if (a_mat) write_cc_buf(fd, a_idx, a_cp2, a_mat);
+    if (i_mat) write_cc_buf(fd, i_idx, i_cp2, i_mat);
+}
+
+static uint8_t read_cc_active_buf(int fd, const volatile struct live_movie_target_desc *mt) {
     uint8_t active_buf = 0u;
     if (pa_in_range(mt->cc_buf_idx_pa)) {
         uint8_t b = 0u;
         if (read_u8_fd(fd, mt->cc_buf_idx_pa, &b)) active_buf = b & 1u;
     }
-    uint32_t a_idx = active_buf ? mt->cc_out1_idx_pa : mt->cc_out0_idx_pa;
-    uint32_t a_cp2 = active_buf ? mt->cc_out1_copy2_pa : mt->cc_out0_copy2_pa;
-    uint32_t i_idx = active_buf ? mt->cc_out0_idx_pa : mt->cc_out1_idx_pa;
-    uint32_t i_cp2 = active_buf ? mt->cc_out0_copy2_pa : mt->cc_out1_copy2_pa;
-    uint8_t  a_ok  = active_buf ? (idx1 == CC_MODE_SGAMUT3CINE) : (idx0 == CC_MODE_SGAMUT3CINE);
-    uint8_t  i_ok  = active_buf ? (idx0 == CC_MODE_SGAMUT3CINE) : (idx1 == CC_MODE_SGAMUT3CINE);
-    /* Race-free double-buffer update: inactive -> active -> inactive. */
-    if (i_ok) write_cc_buf(fd, i_idx, i_cp2, mat);
-    if (a_ok) write_cc_buf(fd, a_idx, a_cp2, mat);
-    if (i_ok) write_cc_buf(fd, i_idx, i_cp2, mat);
-    log_line("cc_b8_live", ((uint32_t)(idx1 == CC_MODE_SGAMUT3CINE) << 1) |
-                           (uint32_t)(idx0 == CC_MODE_SGAMUT3CINE));
+    return active_buf;
+}
+
+static int cc_pair_valid(const volatile struct live_movie_target_desc *mt) {
+    return mt && pa_in_range(mt->cc_out0_idx_pa) && pa_in_range(mt->cc_out0_copy2_pa) &&
+           pa_in_range(mt->cc_out1_idx_pa) && pa_in_range(mt->cc_out1_copy2_pa);
+}
+
+static void write_b8_and_live_cc(int fd, const volatile struct live_movie_target_desc *mt,
+                                 const volatile int16_t *mat) {
+    write_table(fd, mt->color_b8_pa, 9, 2, mat);
+    if (!cc_pair_valid(mt)) return;
+    uint8_t idx0 = 0xffu, idx1 = 0xffu;
+    if (!read_u8_fd(fd, mt->cc_out0_idx_pa, &idx0)) idx0 = 0xffu;
+    if (!read_u8_fd(fd, mt->cc_out1_idx_pa, &idx1)) idx1 = 0xffu;
+    const volatile int16_t *m0 = (idx0 == CC_MODE_SGAMUT3CINE) ? mat : 0;
+    const volatile int16_t *m1 = (idx1 == CC_MODE_SGAMUT3CINE) ? mat : 0;
+    if (!m0 && !m1) return;
+    write_cc_double_buf(fd, mt, read_cc_active_buf(fd, mt), m0, m1);
+    log_line("cc_b8_live", ((uint32_t)(m1 != 0) << 1) | (uint32_t)(m0 != 0));
+}
+
+static const volatile int16_t *std_mat_for_cc_idx(uint8_t idx, const volatile int16_t *a0,
+                                                   const volatile int16_t *a1,
+                                                   const volatile int16_t *b2) {
+    if (idx == CC_MODE_A0) return a0;
+    if (idx == CC_MODE_A1) return a1;
+    if (idx == CC_MODE_B2) return b2;
+    return 0;
+}
+
+static void write_std_live_cc(int fd, const volatile struct live_movie_target_desc *mt,
+                              const volatile int16_t *a0, const volatile int16_t *a1,
+                              const volatile int16_t *b2) {
+    if (!cc_pair_valid(mt)) return;
+    uint8_t idx0 = 0xffu, idx1 = 0xffu;
+    if (!read_u8_fd(fd, mt->cc_out0_idx_pa, &idx0)) idx0 = 0xffu;
+    if (!read_u8_fd(fd, mt->cc_out1_idx_pa, &idx1)) idx1 = 0xffu;
+    const volatile int16_t *m0 = std_mat_for_cc_idx(idx0, a0, a1, b2);
+    const volatile int16_t *m1 = std_mat_for_cc_idx(idx1, a0, a1, b2);
+    if (!m0 && !m1) return;
+    write_cc_double_buf(fd, mt, read_cc_active_buf(fd, mt), m0, m1);
+    log_line("cc_std_live", ((uint32_t)idx1 << 8) | (uint32_t)idx0);
 }
 
 /* BM-7.2 host-side CC recompute check. The evidence (E0505:1551, dossier 06 BM-7.2) does not
@@ -872,13 +918,17 @@ static void restore_std_tables(int fd, volatile struct live_state *s) {
     uint32_t cc_pa = tgt ? tgt->cc_tuning_pa : LP->cc_tuning_pa;
     uint32_t ref_pa = tgt ? tgt->refadr0_pa : LP->refadr0_pa;
     uint16_t cc_off = s->cc_stock_valid ? s->cc_stock : 0xffffu;
+    const volatile int16_t *a0_st = eb ? eb->a0_stock : LP->a0_stock;
+    const volatile int16_t *a1_st = eb ? eb->a1_stock : LP->a1_stock;
+    const volatile int16_t *b2_st = eb ? eb->b2_stock : LP->b2_stock;
     write_table(fd, ec_pa, 96, 4, eb ? eb->ec_stock : LP->ec_stock);
     write_table(fd, fc_pa, 96, 2, eb ? eb->fc_stock : LP->fc_stock);
-    write_table(fd, a0_pa, 9, 2, eb ? eb->a0_stock : LP->a0_stock);
-    write_table(fd, a1_pa, 9, 2, eb ? eb->a1_stock : LP->a1_stock);
-    write_table(fd, b2_pa, 9, 2, eb ? eb->b2_stock : LP->b2_stock);
+    write_table(fd, a0_pa, 9, 2, a0_st);
+    write_table(fd, a1_pa, 9, 2, a1_st);
+    write_table(fd, b2_pa, 9, 2, b2_st);
     write_refadr(fd, ref_pa, cc_pa, 0, 0, cc_off);
     const volatile struct live_movie_target_desc *mt = active_movie_target(s);
+    write_std_live_cc(fd, mt, a0_st, a1_st, b2_st);
     if (mt && pa_in_range(mt->movie_cc_pa) && s->movie_cc_stock_valid) {
         write_movie_lutmode(fd, mt->movie_cc_pa, s->movie_cc_stock_b0, s->movie_cc_stock_b2);
     }
@@ -972,7 +1022,7 @@ static void apply_preset(uint32_t idx) {
             write_b8_and_live_cc(fd, mt, LP->b8[p]);
             if (LP->slog3_lut_enabled[p]) {
                 write_table(fd, ref_pa, 1215, 1, LP->slog3_refadr[p]);
-                write_movie_lutmode(fd, mt->movie_cc_pa, 0x00u, 0x00u);
+                write_movie_lutmode_active(fd, s, mt->movie_cc_pa);
             } else {
                 if (s->movie_cc_stock_valid) {
                     write_movie_lutmode(fd, mt->movie_cc_pa, s->movie_cc_stock_b0, s->movie_cc_stock_b2);
@@ -1008,30 +1058,38 @@ static void apply_preset(uint32_t idx) {
     uint32_t cc_pa = tgt ? tgt->cc_tuning_pa : LP->cc_tuning_pa;
     const volatile struct live_movie_target_desc *mt = active_movie_target(s);
     if (idx == 0u) {
+        const volatile int16_t *a0_st = eb ? eb->a0_stock : LP->a0_stock;
+        const volatile int16_t *a1_st = eb ? eb->a1_stock : LP->a1_stock;
+        const volatile int16_t *b2_st = eb ? eb->b2_stock : LP->b2_stock;
         write_table(fd, ec_pa, 96, 4, eb ? eb->ec_stock : LP->ec_stock);
         write_table(fd, fc_pa, 96, 2, eb ? eb->fc_stock : LP->fc_stock);
-        write_table(fd, a0_pa, 9, 2, eb ? eb->a0_stock : LP->a0_stock);
-        write_table(fd, a1_pa, 9, 2, eb ? eb->a1_stock : LP->a1_stock);
-        write_table(fd, b2_pa, 9, 2, eb ? eb->b2_stock : LP->b2_stock);
+        write_table(fd, a0_pa, 9, 2, a0_st);
+        write_table(fd, a1_pa, 9, 2, a1_st);
+        write_table(fd, b2_pa, 9, 2, b2_st);
         write_refadr(fd, ref_pa, cc_pa, 0, 0, cc_off);
+        write_std_live_cc(fd, mt, a0_st, a1_st, b2_st);
         if (mt && pa_in_range(mt->movie_cc_pa) && s->movie_cc_stock_valid) {
             write_movie_lutmode(fd, mt->movie_cc_pa, s->movie_cc_stock_b0, s->movie_cc_stock_b2);
         }
         s->dirty_std = 0u;
     } else {
         uint32_t p = idx - 1u;
+        const volatile int16_t *a0_sim = eb ? eb->a0[p] : LP->a0[p];
+        const volatile int16_t *a1_sim = eb ? eb->a1[p] : LP->a1[p];
+        const volatile int16_t *b2_sim = eb ? eb->b2[p] : LP->b2[p];
         write_table(fd, ec_pa, 96, 4, eb ? eb->ec[p] : LP->ec[p]);
         write_table(fd, fc_pa, 96, 2, eb ? eb->fc[p] : LP->fc[p]);
-        write_table(fd, a0_pa, 9, 2, eb ? eb->a0[p] : LP->a0[p]);
-        write_table(fd, a1_pa, 9, 2, eb ? eb->a1[p] : LP->a1[p]);
-        write_table(fd, b2_pa, 9, 2, eb ? eb->b2[p] : LP->b2[p]);
+        write_table(fd, a0_pa, 9, 2, a0_sim);
+        write_table(fd, a1_pa, 9, 2, a1_sim);
+        write_table(fd, b2_pa, 9, 2, b2_sim);
+        write_std_live_cc(fd, mt, a0_sim, a1_sim, b2_sim);
         int8_t li = LP->lut_idx[idx];
         int refadr_on = (li >= 0 && (uint32_t)li < (uint32_t)LIVE_MAX_LOOKS) ? 1 : 0;
         const volatile uint8_t *lut_ptr = refadr_on ? (eb ? eb->refadr[li] : LP->refadr[li]) : 0;
         write_refadr(fd, ref_pa, cc_pa, refadr_on, lut_ptr, cc_off);
         if (mt && pa_in_range(mt->movie_cc_pa)) {
             if (refadr_on) {
-                write_movie_lutmode(fd, mt->movie_cc_pa, 0x00u, 0x00u);
+                write_movie_lutmode_active(fd, s, mt->movie_cc_pa);
             } else if (s->movie_cc_stock_valid) {
                 write_movie_lutmode(fd, mt->movie_cc_pa, s->movie_cc_stock_b0, s->movie_cc_stock_b2);
             }
