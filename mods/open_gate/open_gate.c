@@ -12,7 +12,10 @@
  *        region and supersampling 1.563x into true 3240x2160 4K 3:2.
  *      - XAVC S 4K 30p stays on unbinned Mode 15 (0x13, 4896x2760) -> 4140x2760
  *        (11.43 MP = 4.14K x 2.76K), supersampling 1.278x into 3240x2160 4K 3:2.
- *      - XAVC S HD routes to full-width Mode 10 (0x44, 1996x1332) -> 1620x1080.
+ *      - XAVC S HD stays stock unless Movie Scope includes HD (experimental):
+ *        then HD routes to full-width Mode 10 (0x44, 1996x1332) -> 1620x1080.
+ *        The HD sites patched are each selector's catch-all fallback, so this
+ *        affects every HD frame rate through them, 50p/60p/120p included.
  *
  *   1. 6K Reg01 Full (experimental uncropped 6000x4000 24 MP 6K->4K probe):
  *      - Applies the newly decoded IMX284 col-11 reg 0x0001: 0x41 -> 0x40 full-gate
@@ -35,7 +38,7 @@
  *   cfg[1] Canvas Format : 0 = Native 3:2 4K, 1 = Native 3:2 HD,
  *                          2 = Native 4K+HD,  3 = Anamorphic
  *   cfg[2] M10 Timing    : 0 = 24p (23.98fps), 1 = 30p (29.97fps), 2 = Stock Auto
- *   cfg[3] Movie Scope   : 0 = 4K + HD,        1 = 4K Only,        2 = HD Only
+ *   cfg[3] Movie Scope   : 0 = 4K + HD (exp),  1 = 4K Only (default), 2 = HD Only (exp)
  *
  * Log: /tmp_bt/mods/open_gate_32.log (or open_gate_sensor.log)
  */
@@ -840,12 +843,12 @@ static void og_apply(int enable, int reason) {
     uint8_t gate_mode  = (s->cfg[0] <= 2u) ? s->cfg[0] : 0u;
     uint8_t canvas_fmt = 3u;
     uint8_t fps_mode   = (s->cfg[1] <= 2u) ? s->cfg[1] : 0u;
-    uint8_t scope_mode = (s->cfg[2] <= 2u) ? s->cfg[2] : 0u;
+    uint8_t scope_mode = (s->cfg[2] <= 2u) ? s->cfg[2] : 1u;
 #else
     uint8_t gate_mode  = (s->cfg[0] <= 2u) ? s->cfg[0] : 0u;
     uint8_t canvas_fmt = (s->cfg[1] <= 3u) ? s->cfg[1] : 0u;
     uint8_t fps_mode   = (s->cfg[2] <= 2u) ? s->cfg[2] : 0u;
-    uint8_t scope_mode = (s->cfg[3] <= 2u) ? s->cfg[3] : 0u;
+    uint8_t scope_mode = (s->cfg[3] <= 2u) ? s->cfg[3] : 1u;
 #endif
 
     int scope_has_4k   = (scope_mode == 0u || scope_mode == 1u);

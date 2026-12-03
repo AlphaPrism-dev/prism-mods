@@ -72,7 +72,7 @@ python3 -m tools.research.pack_mod_v2 \
   --submenu-item "Sensor Gate:0:5.1K True 4K|6K Reg01 Full|Full-FOV 2K" \
   --submenu-item "Canvas Format:0:Native 3:2 4K|Native 3:2 HD|Native 3:2 Both|Anamorphic" \
   --submenu-item "M10 Timing:0:24p (23.98fps)|30p (29.97fps)|Stock Auto" \
-  --submenu-item "Movie Scope:0:4K + HD|4K Only|HD Only" \
+  --submenu-item "Movie Scope:1:4K + HD (exp)|4K Only|HD Only (exp)" \
   --out "$OUT/OpenGate32.mod" | tee "$OUT/pack_open_gate_32.json"
 
 # 2. Sensor-only OpenGateSensor.mod (Sensor Gate + ExlHelper + Timing, stock encoder canvas)
@@ -100,5 +100,5 @@ python3 -m tools.research.pack_mod_v2 \
   --submenu-cfg og_cfg \
   --submenu-item "Sensor Gate:0:5.1K True 4K|6K Reg01 Full|Full-FOV 2K" \
   --submenu-item "M10 Timing:0:24p (23.98fps)|30p (29.97fps)|Stock Auto" \
-  --submenu-item "Movie Scope:0:4K + HD|4K Only|HD Only" \
+  --submenu-item "Movie Scope:1:4K + HD (exp)|4K Only|HD Only (exp)" \
   --out "$OUT/OpenGateSensor.mod" | tee "$OUT/pack_open_gate_sensor.json"
