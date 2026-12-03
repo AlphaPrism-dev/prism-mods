@@ -26,7 +26,7 @@ separate workstream.
 
 | Item | State |
 | --- | --- |
-| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (384 checks: 376 portable, 8 with real processes), Cortex-A5 Unicorn-tested |
+| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (386 checks: 378 portable, 8 with real processes), Cortex-A5 Unicorn-tested |
 | `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, no hook record, 9 camera profiles) | builds reproducibly; packaging and every profile checked offline against its own files; ran on one ILCE-6400 `8.2.5.7` (owner's observation, see Status) |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; the AP came up on one ILCE-6400 `8.2.5.7` (test builds: 36/80, `ap_health` 15; this package: up after ON, band and channel not collected) |
@@ -51,7 +51,7 @@ separate workstream.
 | `test_wifisync_host.py` | Protocol matrix over TCP (discovery, Smart rule, resume, ack, events, burst). |
 | `bench_transfer.py` | Transfer speed benchmark: CRC-32 cost (Thumb instructions per byte on the Cortex-A5 in Unicorn, as before and as now) and RAW-sized files over loopback through the host server with the camera's measured costs and a radio-rate client (see [Transfer timing](#transfer-timing)). |
 | `test_wifisync_unicorn.py` | Runs the core on Cortex-A5 Thumb in Unicorn + strict `.mod` packaging checks + each camera profile against its firmware files (`--firmware-dir`). |
-| `test_checks_host.c`, `wifisync_checks.c` | 376 portable assertions shared by both runners; `test_checks_host.c` adds 8 host-only checks with real processes. |
+| `test_checks_host.c`, `wifisync_checks.c` | 378 portable assertions shared by both runners; `test_checks_host.c` adds 8 host-only checks with real processes. |
 | `test_adapter_shim.c`, `test_adapter_shim_sys.c` | Host shim that executes `wifisync_mod.c` (built with `-DWS_ADAPTER_SHIM`: syscalls, clone and barriers go to an emulator): `run_ap` and its wrapper, the worker loop, `sock_send`, OFF, ON, `ap_health_bits`, the camera profile choice and the capture hook. Linux only. |
 | `fuzz_preview.c` | Fuzz harness for the `/preview` TIFF walker under AddressSanitizer; a tool, not run by the suite (build line in its header). |
 
@@ -356,22 +356,32 @@ transfer can be split into card reads and network sends:
 The RAM log (`/log`) keeps the same split per file (`serve_read_ms`,
 `serve_crc_ms`, `serve_send_ms`, `serve_ms`) for the last few files.
 
-The one file timed on a camera so far (ILCE-6400 `8.2.5.7`, a 24,824,576-byte
-RAW, 5 GHz 36/80): `serve_ms` 9,745, of which `serve_read_ms` 2,172 (11.4 MB/s
-from the card), `serve_crc_ms` 732 and `serve_send_ms` 6,213: 2.55 MB/s, and
-the worker waited for the network 64% of the time. The socket buffer (1 MiB
-granted) holds far more than the 37 ms of card, CRC and pause between two sends,
-so the radio link set that speed; card, CRC and pauses alone would allow about
-7 MB/s. `python3 mods/wifisync/bench_transfer.py` replays this over loopback
-(the real HTTP path, those costs put back, a client at the radio's rate):
+The one file timed on a camera so far (ILCE-6400 `8.2.5.7`, one RAW, 5 GHz
+36/80 asked; owner's `/log`): `serve_ms` 9,745, of which `serve_read_ms` 2,172,
+`serve_crc_ms` 732 and `serve_send_ms` 6,213, so the worker waited for the
+network 64% of the time. The log line has no size: 24,824,576 bytes is the size
+of the RAW the owner took it to be, and 95 reads of 256 KiB fit the 628 ms left
+for the pauses. With that size: 2.55 MB/s overall, 11.4 MB/s from the card.
+Between two sends the worker spends about 37 ms on the card, the CRC and its
+pause; at 2.55 MB/s the radio sends about 95 KB in that time, well under the
+socket buffer the worker asks for (512 KiB; the emulator's kernel grants 1 MiB,
+the camera's `tcp_sndbuf` was not collected), so the radio link most likely set
+that speed; card, CRC and pauses alone would allow about 7 MB/s.
+`python3 mods/wifisync/bench_transfer.py` replays this over loopback (the real
+HTTP path, those costs put back, a client at the radio's rate):
 
-| Scenario (3 RAWs of 24,824,576 bytes) | Radio | Result |
-| --- | --- | --- |
-| As measured | 2.55 MB/s | 9.75 s per RAW, as on the camera |
-| CRC with word loads (32% fewer instructions) | 2.55 MB/s | 9.75 s: no change while the radio is the limit |
-| Radio four times faster, CRC as before | 10.2 MB/s | 3.65 s per RAW (6.8 MB/s): card, CRC and pauses are the limit |
-| Same, CRC with word loads | 10.2 MB/s | 3.45 s per RAW (+5.5%) |
-| Three downloads asked at once | 2.55 MB/s | same total; the third waits 18.6 s for its first byte |
+| Scenario (3 RAWs of 24,824,576 bytes) | Radio | macOS run | Linux run (Docker) |
+| --- | --- | --- | --- |
+| As measured | 2.55 MB/s | 9.75 s per RAW, as on the camera | 9.75 s per RAW |
+| CRC with word loads (32% fewer instructions) | 2.55 MB/s | 9.75 s: no change while the radio is the limit | 9.75 s |
+| Radio four times faster, CRC as before | 10.2 MB/s | 3.65 s per RAW (6.8 MB/s): card, CRC and pauses are the limit | 3.72 s (6.7 MB/s) |
+| Same, CRC with word loads | 10.2 MB/s | 3.45 s per RAW (+5.5%) | 3.50 s (+6%) |
+| Three downloads asked at once | 2.55 MB/s | same total (29.2 s); the third waits 18.6 s for its first byte | same total (29.2 s); the third waits 19.3 s |
+
+The worker serves one connection at a time, so downloads asked together only
+queue behind it, and the phone's `/file` read gives up after 15 s without a
+byte (`STREAM_READ_TIMEOUT_MS` in the app's `CameraHttpClient.kt`): a third
+download asked at once would fail before its turn.
 
 The PC client resumes with `Range: bytes=<.part size>-`, verifies size + CRC-32,
 renames atomically and only then POSTs the ack.
@@ -390,13 +400,17 @@ file) before comparing.
 ### Channel width
 
 `width=` (or the submenu) asks for 80, 40 or 20 MHz. A `wl chanspec` before the
-AP starts is not enough: when `wpa_supplicant` starts the AP, the ILCE-6400's
-`bcmdhd` 1.141 sets the chanspec again itself (`wl_cfg80211_set_channel`, the
-cfg80211 `set_channel` op), at the widest width `wl bw_cap 5g` allows: bit
-`0x4` gives 80 MHz, `0x2` 40, else 20 (read in that build's disassembly; not
-seen on a camera). So for 40 or 20 MHz, `ap.sh up` first narrows `bw_cap 5g` to
-`0x3` or `0x1` (with `wl down`/`wl up` around it if the firmware refuses it
-while up). At 80 MHz the chip's own value is left as it is, except a `0x1` or
+AP starts is not enough: when `wpa_supplicant` starts the AP, `bcmdhd` sets the
+chanspec again itself (`wl_cfg80211_set_channel`, the cfg80211 `set_channel`
+op), at the widest width `wl bw_cap 5g` allows: bit `0x4` gives 80 MHz, `0x2`
+40, else 20 (read in the ILCE-6400 `8.2.5.7` driver's disassembly; not seen on
+a camera). The nine bodies of `camera_profiles/` all load `bcmdhd` 1.141.67
+(r489825), and their `wl_cfg80211_set_channel` makes the same calls in the same
+order (six are the same code but for literal-pool words; on the ILCE-6400A,
+ILCE-7M3 and ZV-E10 two instructions read an argument register instead of its
+copy). `ap.sh` is the same file on every body. So for 40 or 20 MHz, `ap.sh up`
+first narrows `bw_cap 5g` to `0x3` or `0x1` (with `wl down`/`wl up` around it
+if the firmware refuses it while up). At 80 MHz the chip's own value is left as it is, except a `0x1` or
 `0x3` an earlier `up` left behind. `ap.log` says what was done
 (`bw_cap 5g <was> to <now>`, `bw_cap_failed`) and, once the AP is up, what it
 really runs on: `chanspec now <chanspec>` (`36/80`, `36/40`, `36` for 20 MHz).
@@ -919,7 +933,7 @@ it never keeps the camera awake.
 ## Tests and receipts
 
 ```bash
-# 384 core checks on x86-64 (376 shared assertions + 8 host-only process checks; real files/sockets in the matrix below)
+# 386 core checks on x86-64 (378 shared assertions + 8 host-only process checks; real files/sockets in the matrix below)
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   gcc -std=c11 -Wall -Wextra -Werror -O2 -Imods/wifisync \
   -o artifacts/tests/wifisync/host/wifisync_checks \
@@ -935,7 +949,7 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/
 # test_wifisync_host.py on Linux and by `python -m unittest discover -s tests`
 python3 -m unittest tests.test_wifisync_adapter_shim
 
-# Cortex-A5 Thumb + packaging + every camera profile against its firmware files (772 checks with
+# Cortex-A5 Thumb + packaging + every camera profile against its firmware files (774 checks with
 # the 8.2.5.7, ILCE-6600 1.10 and ILCE-7C 2.00 updater trees, the /usr trees of the 8.2.6.0, ILCE-6400A 1.01,
 # ILCE-6100, ILCE-7RM3A and ZV-E10 2.02 dumps and the /usr tree of the ILCE-7M3 4.04 updater, each with its
 # root version.txt beside it; a profile
