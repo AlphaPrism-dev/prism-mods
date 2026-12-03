@@ -103,6 +103,7 @@
 #define BADGE_FULL_W    128u
 #define BADGE_COMPACT_W 68u
 #define BADGE_H         38u
+#define LIVE_INTRO_FRAMES 20u
 
 /* Every /dev/mem write goes through one 4 KiB mapping. The addresses the payload carries are the
  * LIRO/ISP RAM image the bundled `av-cam.bin` maps at PA 0x035C6000, so a write outside
@@ -176,6 +177,9 @@ struct live_ext {
     int32_t  live_view_ids[LIVE_MAX_VIEW_IDS];
     int32_t  block_view_ids[LIVE_MAX_BLOCK_IDS];
     uint32_t last_vm_sig;
+    uint16_t intro_frames;
+    uint8_t  intro_shrunk;
+    uint8_t  _ext_pad0;
 };
 _Static_assert(sizeof(struct live_state) + sizeof(struct live_ext) <= 320, "state + ext fits 320-byte bss");
 
@@ -1262,6 +1266,29 @@ static void clear_ribbon_region(volatile uint16_t *fb) {
     }
 }
 
+static void clear_badge_tail(volatile uint16_t *fb) {
+    if (!fb) return;
+    for (uint32_t y = BADGE_Y; y < BADGE_Y + BADGE_H; y++) {
+        volatile uint32_t *row32 = (volatile uint32_t *)(fb + y * OSD_W + BADGE_X + BADGE_COMPACT_W);
+        for (uint32_t i = 0; i < ((BADGE_FULL_W - BADGE_COMPACT_W) >> 1); i++) {
+            row32[i] = 0u;
+        }
+    }
+}
+
+static void clear_badge_tail_all(volatile struct live_state *s) {
+    volatile struct live_ext *ext = live_ext_ptr(s);
+    if (s->osd_a) clear_badge_tail((volatile uint16_t *)s->osd_a);
+    if (s->osd_b && s->osd_b != s->osd_a) clear_badge_tail((volatile uint16_t *)s->osd_b);
+    if (ext->dyn_osd_va[0] && ext->dyn_osd_va[0] != s->osd_a && ext->dyn_osd_va[0] != s->osd_b) {
+        clear_badge_tail((volatile uint16_t *)ext->dyn_osd_va[0]);
+    }
+    if (ext->dyn_osd_va[1] && ext->dyn_osd_va[1] != s->osd_a && ext->dyn_osd_va[1] != s->osd_b &&
+        ext->dyn_osd_va[1] != ext->dyn_osd_va[0]) {
+        clear_badge_tail((volatile uint16_t *)ext->dyn_osd_va[1]);
+    }
+}
+
 static char upper_ch(char c) {
     return (c >= 'a' && c <= 'z') ? (char)(c - ('a' - 'A')) : c;
 }
@@ -1309,7 +1336,7 @@ static void make_short_code(const volatile char *src, char out[4]) {
     }
 }
 
-static void draw_corner_pill(volatile uint16_t *fb, uint32_t idx, uint8_t pipe) {
+static void draw_corner_pill(volatile uint16_t *fb, uint32_t idx, uint8_t pipe, uint16_t intro_frames) {
     uint16_t pal[4];
     cat_palette(slot_cat(idx), pal);
     /* Force full opacity (alpha 0xF) on the bottom-left pill so it always sits cleanly
@@ -1323,9 +1350,10 @@ static void draw_corner_pill(volatile uint16_t *fb, uint32_t idx, uint8_t pipe) 
         return;
     }
 
-    if (idx == 0u) {
-        /* Prominent forefront button before selecting a profile: wide, bright high-contrast
-         * border + filled tag chip so users immediately see it in the bottom-left corner. */
+    if (idx == 0u && intro_frames < LIVE_INTRO_FRAMES) {
+        /* Prominent forefront button during initial intro window before selecting a profile:
+         * wide, bright high-contrast border + filled tag chip, auto-shrinking to compact 68x38
+         * after LIVE_INTRO_FRAMES frames. */
         uint16_t bdr = (pipe == LIVE_PIPE_PP8) ? 0x3CDFu : 0xFC4Fu;
         uint16_t acc = (pipe == LIVE_PIPE_PP8) ? 0x6EFFu : 0xFE6Fu;
         uint16_t tag_fill = (pipe == LIVE_PIPE_PP8) ? 0x3CDFu : 0xFA2Fu;
@@ -1341,23 +1369,30 @@ static void draw_corner_pill(volatile uint16_t *fb, uint32_t idx, uint8_t pipe) 
         return;
     }
 
-    /* Compact contracted pill after selecting a profile: "<idx> <3-letter abbr>" inside 68x38. */
+    /* Compact contracted pill: "<idx> <3-letter abbr>" or "0 FS"/"0 P8" inside 68x38. */
     uint16_t bdr = (pipe == LIVE_PIPE_PP8) ? 0x3CDFu : pal[1];
     uint16_t acc = (pipe == LIVE_PIPE_PP8) ? 0x6EFFu : pal[2];
     if (pipe == LIVE_PIPE_PP8) fill = 0x123Fu;
-    char code[4];
-    make_short_code(LP->names[idx], code);
     char lbl[10];
-    uint32_t pos = 0u;
-    if (idx >= 10u) {
-        lbl[pos++] = (char)('0' + (idx / 10u));
-        lbl[pos++] = (char)('0' + (idx % 10u));
+    if (idx == 0u) {
+        const char *tag = (pipe == LIVE_PIPE_PP8) ? "0 P8" : "0 FS";
+        uint32_t i = 0u;
+        for (; tag[i] && i < 8u; i++) lbl[i] = tag[i];
+        lbl[i] = '\0';
     } else {
-        lbl[pos++] = (char)('0' + idx);
+        char code[4];
+        make_short_code(LP->names[idx], code);
+        uint32_t pos = 0u;
+        if (idx >= 10u) {
+            lbl[pos++] = (char)('0' + (idx / 10u));
+            lbl[pos++] = (char)('0' + (idx % 10u));
+        } else {
+            lbl[pos++] = (char)('0' + idx);
+        }
+        lbl[pos++] = ' ';
+        for (uint32_t i = 0u; code[i] && pos < 8u; i++) lbl[pos++] = code[i];
+        lbl[pos] = '\0';
     }
-    lbl[pos++] = ' ';
-    for (uint32_t i = 0u; code[i] && pos < 8u; i++) lbl[pos++] = code[i];
-    lbl[pos] = '\0';
     draw_chamfer_box(fb, BADGE_X, BADGE_Y, BADGE_COMPACT_W, BADGE_H,
                      fill, bdr, acc, 1);
     draw_text_tall_center(fb, BADGE_X, BADGE_COMPACT_W, BADGE_Y + 13u, lbl, 0xFFFFu);
@@ -1401,15 +1436,18 @@ static void render_ribbon_to(uint32_t addr, volatile struct live_state *s, int m
     uint8_t go = s->grain_override < 6u ? s->grain_override : 0u;
     uint8_t ho = s->hal_override < 5u ? s->hal_override : 0u;
     volatile uint16_t *fb = (volatile uint16_t *)addr;
+    uint16_t intro_frames = live_ext_ptr(s)->intro_frames;
     if (mode == 3) {
-        draw_corner_pill(fb, idx, pipe);
+        draw_corner_pill(fb, idx, pipe, intro_frames);
         return;
     }
-    clear_ribbon_region(fb);
+    if (mode == 1 || mode == 2 || pipe == LIVE_PIPE_OTHER_PP) {
+        clear_ribbon_region(fb);
+    }
     if (mode == 1) return;
 
     if (mode == 2) {
-        draw_corner_pill(fb, idx, pipe);
+        draw_corner_pill(fb, idx, pipe, intro_frames);
         return;
     }
 
@@ -1574,6 +1612,13 @@ void live_render_hook(void *cmd, const void *records, int count) {
             uint32_t n_presets = LP->n_presets;
             if (allow && n_presets >= 2u && n_presets <= (uint32_t)LIVE_MAX_SLOTS && s->idx < n_presets) {
                 volatile struct live_ext *ext = live_ext_ptr(s);
+                if (armed == 0u && !s->menu_hidden && s->idx == 0u) {
+                    if (ext->intro_frames < LIVE_INTRO_FRAMES) ext->intro_frames++;
+                    if (ext->intro_frames >= LIVE_INTRO_FRAMES && !ext->intro_shrunk) {
+                        clear_badge_tail_all(s);
+                        ext->intro_shrunk = 1u;
+                    }
+                }
                 int mode = (armed == LIVE_ARMED) ? 0 : 3;
                 uint32_t pa_a = active_osd_a_pa(s);
                 uint32_t pa_b = active_osd_b_pa(s);
@@ -1704,6 +1749,14 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
                 log_line("vm_show", s->idx);
             }
         }
+        if (s->armed != LIVE_DISARMED_BY_PLAYBACK && !s->menu_hidden &&
+            (id == 0x15070300u || id == 0x15070190u)) {
+            if (!s->osd_a || !s->osd_b ||
+                (ext->dyn_osd_pa[0] && !ext->dyn_osd_va[0]) ||
+                (ext->dyn_osd_pa[1] && !ext->dyn_osd_va[1])) {
+                find_osd_maps(s);
+            }
+        }
         if (s->armed != LIVE_ARMED) {
             /* BM-7.4 Playback half (E9276): only a Playback disarm leaves the marker (bit 1 of
              * `armed`), and only Sony's dedicated KEY_PLAYBACK_RETURN event re-arms it so a
@@ -1754,11 +1807,6 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             }
             if (s->armed == 0u && !s->menu_hidden &&
                 (id == 0x15070300u || id == 0x15070190u)) {
-                if (!s->osd_a || !s->osd_b ||
-                    (ext->dyn_osd_pa[0] && !ext->dyn_osd_va[0]) ||
-                    (ext->dyn_osd_pa[1] && !ext->dyn_osd_va[1])) {
-                    find_osd_maps(s);
-                }
                 s->pipe_poll_div++;
                 if (s->pipe_poll_div >= 4u) {
                     s->pipe_poll_div = 0u;
@@ -1770,6 +1818,14 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
                 if (s->last_render_pa) {
                     log_line("osd_other_pa", s->last_render_pa);
                     s->last_render_pa = 0u;
+                }
+                if (s->idx == 0u) {
+                    if (ext->intro_frames < LIVE_INTRO_FRAMES) ext->intro_frames++;
+                    if (ext->intro_frames >= LIVE_INTRO_FRAMES && !ext->intro_shrunk) {
+                        clear_badge_tail_all(s);
+                        ext->intro_shrunk = 1u;
+                        draw_corner_badge(s);
+                    }
                 }
                 if (!s->render_hook_seen) {
                     render_ribbon_to(s->osd_a, s, 3);
@@ -1871,11 +1927,6 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             return 0u;
         }
         if (id == 0x15070300u || id == 0x15070190u) {
-            if (!s->osd_a || !s->osd_b ||
-                (ext->dyn_osd_pa[0] && !ext->dyn_osd_va[0]) ||
-                (ext->dyn_osd_pa[1] && !ext->dyn_osd_va[1])) {
-                find_osd_maps(s);
-            }
             s->pipe_poll_div++;
             if (s->pipe_poll_div >= 4u) {
                 s->pipe_poll_div = 0u;
@@ -1899,6 +1950,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
 
 __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
     volatile struct live_state *s = LIVE_STATE;
+    volatile struct live_ext *ext = live_ext_ptr(s);
     live_lock(s);
     if (!on) {
         if (s->magic == LIVE_MAGIC) {
@@ -1909,6 +1961,8 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
             s->pp8_idx = 0u;
             s->peek_stock = 0u;
             s->pipe_override = LIVE_PIPE_OVR_AUTO;
+            ext->intro_frames = 0u;
+            ext->intro_shrunk = 0u;
             clear_banner(s);
             publish_touch_cb(0);
             restore_all_stock(s);
@@ -1982,6 +2036,8 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
         s->swallow_enter_rel = 0u;
         s->peek_stock = 0u;
         s->idx = 0u;
+        ext->intro_frames = 0u;
+        ext->intro_shrunk = 0u;
         update_status(s, 0u);
         find_osd_maps(s);
         publish_touch_cb(1);
@@ -2005,6 +2061,8 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
     s->swallow_enter_rel = 0u;
     s->peek_stock = 0u;
     s->idx = init_idx;
+    ext->intro_frames = 0u;
+    ext->intro_shrunk = 0u;
     find_osd_maps(s);
     apply_preset(s->idx);
     draw_banner(s);
@@ -2031,7 +2089,8 @@ uint32_t live_touch_dispatch(uint32_t kind, int32_t px, int32_t py, int32_t rx, 
     int lv = query_live_view_state(s);
     if (lv == 0) return 0u;
 
-    int32_t badge_hit_x = (s->idx == 0u && s->active_pipe != LIVE_PIPE_OTHER_PP) ? 140 : 84;
+    volatile struct live_ext *ext = live_ext_ptr(s);
+    int32_t badge_hit_x = (s->idx == 0u && ext->intro_frames < LIVE_INTRO_FRAMES && s->active_pipe != LIVE_PIPE_OTHER_PP) ? 140 : 84;
     if (kind == 0u) {
         if (s->armed == LIVE_ARMED) {
             return (px >= 64 && px <= 572 && py >= 184 && py <= 290) ? 1u : 0u;

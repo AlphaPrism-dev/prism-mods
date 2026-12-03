@@ -1916,7 +1916,7 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         self.assertEqual(c1_2, sentinel, "cc_out1 Copy 2 must stay untouched when index != 23")
 
     def test_auto_on_silent_pill_and_video_touch_activation(self):
-        self.assertEqual(self.flags, 0x48, "FilmSimulations.mod must carry AUTO_ON | TARGETS (0x48, clean ON/OFF switch)")
+        self.assertEqual(self.flags, 0x40, "FilmSimulations.mod must carry TARGETS only (0x40, no AUTO_ON)")
         h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=1)
         before_mmaps = len(h.mmaps)
         h.live_life(1)  # clean ON/OFF switch passes on=1 to live_mod_toggle -> live_life(2) silent badge!
@@ -2107,6 +2107,50 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         h.event(0x15070300)
         self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0, "Live View return clears menu_hidden")
         self.assertNotEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (434 * 640 + 10) * 2, 2))[0], 0)
+
+    def test_intro_frames_auto_shrink_and_video_no_clear_on_armed_render(self):
+        h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
+        h.live_life(1)
+        h.event(KEY_MENU_EVENT)  # close MENU -> Stills Live View, idx=0, intro_frames=0
+
+        # Wide forefront button (128x38) is drawn initially, and badge_hit_x=140 accepts x=120.
+        wide_tail_at_a = OSD_VA_A + (434 * 640 + 88) * 2
+        wide_tail_at_b = OSD_VA_B + (434 * 640 + 88) * 2
+        pill_at_a = OSD_VA_A + (434 * 640 + 10) * 2
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at_a, 2))[0], 0)
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at_b, 2))[0], 0)
+        self.assertEqual(self.call_touch(h, 0, 120, 454, 120, 454), 1)
+
+        # Render 20 frames -> intro_frames reaches 20, tail is cleared once on A+B, compact "0 FS" (68x38) drawn.
+        for _ in range(20):
+            h.render(pa=OSD_A_PA, fmt=2)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at_a, 2))[0], 0x0000)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at_b, 2))[0], 0x0000)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(pill_at_a, 2))[0], 0xAAAF)
+        # Compact badge_hit_x=84 rejects tap release at x=120 while accepting x=40.
+        self.assertEqual(self.call_touch(h, 1, 120, 454, 120, 454), 0)
+        self.assertEqual(self.call_touch(h, 0, 40, 454, 40, 454), 1)
+
+        # Summon ribbon (armed=1) and test armed Video dynamic OSD resolution + no clear_ribbon_region in mode==0.
+        self.assertEqual(self.call_touch(h, 1, 40, 454, 40, 454), 1)
+        self.assertEqual(h.state_u32(20), 1)
+        dyn_pa = 0x23C00000
+        dyn_va = 0x35000000
+        h.m.mem_map(dyn_va, 0x96000)
+        h.m.mem_write(dyn_va, bytes(0x96000))
+        h.maps_text = f"{dyn_va:08x}-{dyn_va + 0x96000:08x} rw-s {dyn_pa:08x} 00:05 123 /dev/stream\n"
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 96, 4))[0], dyn_pa)
+        h.event(0x15070300)  # resolves dyn_osd_va[0] BEFORE `if (s->armed != LIVE_ARMED)`
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 104, 4))[0], dyn_va)
+
+        # Write sentinel pixel inside ribbon gap (x=100, y=275) -> armed render(mode==0) must NOT blank it!
+        gap_at = dyn_va + (275 * 640 + 100) * 2
+        h.m.mem_write(gap_at, struct.pack("<H", 0xCAFE))
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(gap_at, 2))[0], 0xCAFE)
+        hero_at = dyn_va + (228 * 640 + 240) * 2
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(hero_at, 2))[0], 0)
 
 
 if __name__ == "__main__":

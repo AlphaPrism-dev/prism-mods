@@ -67,7 +67,7 @@ fi
 "$OBJDUMP" -d "$OUT/mtf.elf" > "$OUT/mtf.dis"
 "$READELF" -sW "$OUT/mtf.elf" | awk '/[0-9a-f]{8}/ {print $2, $4, $8}' > "$OUT/mtf.sym"
 python3 -m tools.research.pack_mod_v2 --elf "$OUT/mtf.elf" --name "Menu Touch Full" \
-  --auto-on --on mt_life --off mt_life --bss 632 \
+  --on mt_life --off mt_life --bss 632 \
   --hook "${HOOK_REL}:2de9f04788b04ff014080122:mt_full_release" \
   --hook "${HOOK_PRS}:2de9f04788b04ff014090122:mt_full_press" \
   --reloc-layout "$LAYOUT" \

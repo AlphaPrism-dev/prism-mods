@@ -979,7 +979,7 @@ class TestConsumerModeUnicorn(unittest.TestCase):
         shipped = Path(__file__).resolve().parent / "FilmPost.mod"
         raw = shipped.read_bytes()
         info = parse_smod(raw, filename="FilmPost.mod")
-        self.assertTrue(info.flags & 8, "shipped FilmPost.mod must carry SMOD_V2_FLAG_AUTO_ON (0x08)")
+        self.assertFalse(info.flags & 8, "shipped FilmPost.mod must not carry SMOD_V2_FLAG_AUTO_ON (0x08)")
         smnu_at = raw.find(b"SMNU")
         self.assertNotEqual(smnu_at, -1)
         item_count = raw[smnu_at + 4]
