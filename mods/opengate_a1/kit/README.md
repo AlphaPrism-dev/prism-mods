@@ -97,3 +97,7 @@ so the loader picks it up. `watch --host …` in a second terminal shows every l
 - What the rear screen showed after ON (3:2 box? black? stripes?).
 - The clip's size, frame rate and codec (MediaInfo text), and whether it shows more sensor height than a stock 4K clip from the same spot.
 - What `verify` said after OFF, and after a power-off with the battery in.
+
+## Attribution
+
+The guarded kit structure (read-only `check` before any write, `camera_private/` receipt layout, `verify` / `putback` flow, and launcher summary table) follows the test-kit design introduced by ArcaneLantern (see [docs/TESTING_STANDARD.md](../../../docs/TESTING_STANDARD.md) and [docs/RELATED_REPOSITORIES.md](../../../docs/RELATED_REPOSITORIES.md)).

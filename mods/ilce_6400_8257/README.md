@@ -15,7 +15,7 @@ build as firmware 2.00, like the captured `8.2.6.0` build that `mods/open_gate/`
 | `DcvSoft.mod` | `DCV Soft 50%` | `2,344` | `481713ef0cf26278024125bd6a6a093a398564972813caed7a6595a55dca49c0` |
 | `SLog3Ext.mod` | `S-Log3 Ext` | `1,624` | `d7df39d4d9482d9d091527b3ccb6a1d788e08903222f4bf4ee0d70b073ba1f8b` |
 | `ModsTabLook.mod` | `Mods Tab Look` | `2,000` | `72c981e1b1749b9364166278f919c2a81c96cc26fe7b2d45de0b3af397894f34` |
-| [`WiFiSync.mod`](../wifisync/WiFiSync.mod) (in `mods/wifisync/`, one package for every body) | `WiFiSync` | `74,352` | `e88c78fd9883aa9ed75e06f05ad510b25c2d081fc87d11ca030088f73609ddfe` |
+| [`WiFiSync.mod`](../wifisync/WiFiSync.mod) (in `mods/wifisync/`, one package for every body) | `WiFiSync` | `85,216` | `6ddc635a1db169a011e1abba65b8a83ab1ee2edd87b19d0dddd1729323e32643` |
 
 `WiFiSync.mod` is not a port for this build: the one package carries a camera profile per body
 and build, this build's among them, and it ran on one ILCE-6400 `8.2.5.7` (owner's observation;
