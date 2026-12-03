@@ -412,6 +412,7 @@ struct ws_mod_state {
     uint32_t   relist_left;         /* folder mode: worker listings still to try (ON's was cut) */
     uint32_t   relist_at;           /* platform ms of the next one */
     uint32_t   walk_run_ms;         /* platform ms of the last card-walk pause (any thread) */
+    uint32_t   walk_end_said;       /* 1: the code that ended a FindNext walk was logged this ON */
     uint32_t   alive_mono, alive_boot, alive_real;   /* the clocks at the worker's last look
                                     * that saw no sleep (without the hook; see off_sleep_why) */
     uint32_t   disc_max_idx;
@@ -1476,28 +1477,49 @@ static int parse_dcf_media(const char *name, uint32_t *idx_out) {
 #define WS_LIST_BUDGET_MS 3000u      /* all the listing work of one ON, on the menu thread */
 #define WS_LIST_WORKER_MS 8000u      /* one listing on the worker, which serves nothing meanwhile:
                                       * under the app's 10 s read timeout */
-#define WS_WALK_DONE      0
-#define WS_WALK_FAILED    (-1)       /* FindFirst refused: no such folder, no entry point */
-#define WS_WALK_ABANDONED 1          /* stopped part way: OFF, a suspend, the deadline, the cap */
+#define WS_WALK_DONE      0          /* FindNext gave a non-zero code (the code is passed back) */
+#define WS_WALK_FAILED    (-1)       /* FindFirst refused (its code is passed back), or no entry point */
+#define WS_WALK_ABANDONED 1          /* stopped part way: OFF, a suspend, the deadline, the cap,
+                                      * each() asking to stop */
 #define WS_WALK_PAUSE_MS  5u         /* a walk sleeps this long after each WS_YIELD_MS of work */
+/* Fsys_FindFirst/FindNext's "no (more) entry" (libInfraFsys.so 8.2.5.7, read
+ * statically: FindNext at the end of a directory, FindFirst when nothing
+ * matches). Other non-zero codes are errors: 0x80000030 the drive is not
+ * mounted, 0x80010002 the drive's state bits 0x140 are set, 0x80000086 and
+ * 0x80000000 other PrFILE errors. The queue's walks take any non-zero code
+ * as the end, as they always did; the catalog takes only this one. */
+#define WS_FSYS_NO_ENTRY  2u
 
 /* A walk sleeps WS_WALK_PAUSE_MS after every WS_YIELD_MS (50 ms) of
  * FindNext work, counted across the walks of one listing, on the menu
  * thread (real-time class) as on the worker: no stretch of ours keeps
  * Sony's other threads (and the Fsys lock) waiting for longer than that,
  * whatever the folder's size. */
+/* each() gets the entry's name and the whole find buffer (the catalog reads
+ * the entry's size, FAT date and attributes there: see fsys_cat_each); a
+ * non-zero return abandons the walk. *code (may be NULL) gets the non-zero
+ * code of FindFirst (WS_WALK_FAILED) or FindNext (WS_WALK_DONE), else 0.
+ * The first FindNext code of an ON is logged once ("walk_end"), so a camera
+ * run shows which code ends a directory there. */
+typedef int (*walk_each_t)(void *arg, const char *name, const uint8_t *fb);
+
 static int fsys_walk(const char *pat, uint32_t max_steps, uint32_t deadline,
-                     void (*each)(void *arg, const char *name), void *arg) {
+                     walk_each_t each, void *arg, uint32_t *code) {
     uint8_t fb[2112] __attribute__((aligned(8)));
     fsys_findfirst_t first = WS_ONCE(WS_STATE->fsys.find_first);
     fsys_findnext_t next = WS_ONCE(WS_STATE->fsys.find_next);
-    uint32_t step;
+    uint32_t step, rc;
+    if (code) *code = 0;
     if (!first || !next) return WS_WALK_FAILED;
-    if (first(pat, 0x80u, fb) != 0) return WS_WALK_FAILED;
+    rc = (uint32_t)first(pat, 0x80u, fb);
+    if (rc != 0) {
+        if (code) *code = rc;
+        return WS_WALK_FAILED;
+    }
     for (step = 0; step < max_steps; step++) {
         const char *entry = *(const char * const *)fb;
         uint32_t now;
-        if (entry) each(arg, entry);
+        if (entry && each(arg, entry, fb)) return WS_WALK_ABANDONED;
         now = platform_now();
         if (platform_should_stop(0) || (int32_t)(now - deadline) >= 0)
             return WS_WALK_ABANDONED;
@@ -1505,7 +1527,15 @@ static int fsys_walk(const char *pat, uint32_t max_steps, uint32_t deadline,
             delay_ms(WS_WALK_PAUSE_MS);
             WS_STATE->walk_run_ms = platform_now();
         }
-        if (next(fb) != 0) return WS_WALK_DONE;
+        rc = (uint32_t)next(fb);
+        if (rc != 0) {
+            if (code) *code = rc;
+            if (!WS_STATE->walk_end_said) {
+                WS_STATE->walk_end_said = 1;
+                platform_log("walk_end", rc);
+            }
+            return WS_WALK_DONE;
+        }
     }
     return WS_WALK_ABANDONED;       /* the cap: entries may be left unseen */
 }
@@ -1519,25 +1549,29 @@ static void dir_pattern(char *pat, uint32_t cap, const char *dir) {
 }
 
 /* The highest-named DCF folder seen by a walk of A:/DCIM. */
-static void newest_each(void *arg, const char *entry) {
+static int newest_each(void *arg, const char *entry, const uint8_t *fb) {
     char *best = (char *)arg;
+    (void)fb;
     if (valid_dcim_subdir(entry) && (!best[0] || cmp_str(entry, best) > 0)) {
         uint32_t k = 0;
         while (entry[k] && k + 1u < 24u) { best[k] = entry[k]; k++; }
         best[k] = 0;
     }
+    return 0;
 }
 
 /* The highest DCF stem of a folder and the prefix of that photo. */
 typedef struct { uint32_t max_idx; char pfx[5]; } max_acc;
-static void max_each(void *arg, const char *entry) {
+static int max_each(void *arg, const char *entry, const uint8_t *fb) {
     max_acc *a = (max_acc *)arg;
     uint32_t idx = 0;
+    (void)fb;
     if (parse_dcf_media(entry, &idx) && idx >= a->max_idx) {
         a->max_idx = idx;
         for (uint32_t k = 0; k < 4u; k++) a->pfx[k] = entry[k];
         a->pfx[4] = 0;
     }
+    return 0;
 }
 
 /* Discover the newest A:/DCIM/<folder>, its 4-char filename prefix and its
@@ -1552,7 +1586,7 @@ static int discover_dcim_dir(ws_config *c, uint32_t *max_idx_out, uint32_t deadl
     acc.max_idx = 0;
     acc.pfx[0] = 0;
     if (max_idx_out) *max_idx_out = 0;
-    rc = fsys_walk("A:/DCIM/*", WS_LIST_STEPS, deadline, newest_each, best);
+    rc = fsys_walk("A:/DCIM/*", WS_LIST_STEPS, deadline, newest_each, best, 0);
     platform_log("dcim_find_rc", (uint32_t)rc);
     if (rc == WS_WALK_ABANDONED) return rc;
     ws_memcpy(dir, c->dcim_dir, sizeof(dir));
@@ -1564,7 +1598,7 @@ static int discover_dcim_dir(ws_config *c, uint32_t *max_idx_out, uint32_t deadl
         dir[i] = 0;
     }
     dir_pattern(pat, sizeof(pat), dir);
-    rc = fsys_walk(pat, WS_LIST_STEPS, deadline, max_each, &acc);
+    rc = fsys_walk(pat, WS_LIST_STEPS, deadline, max_each, &acc, 0);
     platform_log("file_find_rc", (uint32_t)rc);
     if (rc == WS_WALK_ABANDONED) return rc;
     if (best[0]) {
@@ -1584,13 +1618,102 @@ static int discover_dcim_dir(ws_config *c, uint32_t *max_idx_out, uint32_t deadl
 /* ---- folder mode: Fsys listing for ws_folder_plan() ----------------------
  * ctx: the deadline (uint32_t, absolute platform ms) of this ON's listing. */
 
+typedef struct { void (*each)(void *arg, const char *name); void *arg; } name_each;
+static int list_dir_each(void *arg, const char *entry, const uint8_t *fb) {
+    name_each *n = (name_each *)arg;
+    (void)fb;
+    n->each(n->arg, entry);
+    return 0;
+}
+
 static int fsys_list_dir(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg) {
     char pat[WS_PATH_MAX + 4];
+    name_each n;
     int rc;
+    n.each = each;
+    n.arg = arg;
     dir_pattern(pat, sizeof(pat), dir);
-    rc = fsys_walk(pat, WS_LIST_STEPS, *(const uint32_t *)ctx, each, arg);
+    rc = fsys_walk(pat, WS_LIST_STEPS, *(const uint32_t *)ctx, list_dir_each, &n, 0);
     platform_log("folder_find_rc", (uint32_t)rc);
     return rc;                  /* 0 listed, -1 not readable, 1 abandoned (nothing used) */
+}
+
+/* ---- card catalog: Fsys listings for /catalog ---------------------------
+ * Fsys_FindFirst/FindNext fill a find information block at the start of the
+ * caller's buffer (libInfraFsys.so: PrFILE_fsfirst and PrFILE_fsnext then
+ * call one helper, 0x1D930 in 8.2.5.7 and 8.2.6.0, 0x1D990 in the ILCE-6400A
+ * 8.2.7.6 build, that copies it from PrFILE's DTA at +0x30): +0x00 the
+ * name pointer, +0x08 the size (64 bits), +0x10 and +0x12 the creation date
+ * and time, +0x14 and +0x16 the FAT write date and time, +0x18 the access
+ * date, +0x26 the attribute byte (FAT: 0x01 read-only, 0x10 directory).
+ * PrFILE fills that DTA from the FAT directory entry (bytes 0x16/0x18 for
+ * the write time and date, 0x0B for the attributes), read in the three
+ * libInfraFsys.so builds the camera profiles use; not seen on a camera. */
+typedef struct {
+    int (*each)(void *arg, const ws_cat_item *it);
+    void *arg;
+} cat_each_ctx;
+
+static uint32_t fb_le16(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
+
+static int fsys_cat_each(void *arg, const char *entry, const uint8_t *fb) {
+    cat_each_ctx *k = (cat_each_ctx *)arg;
+    ws_cat_item it;
+    it.name = entry;
+    it.size_lo = fb_le16(fb + 8) | (fb_le16(fb + 10) << 16);
+    it.size_hi = fb_le16(fb + 12) | (fb_le16(fb + 14) << 16);
+    it.fat_date = (uint16_t)fb_le16(fb + 0x14);
+    it.fat_time = (uint16_t)fb_le16(fb + 0x16);
+    it.attr = fb[0x26];
+    it.has_meta = 1;
+    return k->each(k->arg, &it);
+}
+
+/* ws_cat_ops.list: one walk of A:/DCIM or A:/DCIM/<folder>, paced like
+ * every listing (5 ms of sleep each 50 ms), cut at the deadline, OFF, or
+ * when each() asks (the client left). Only WS_FSYS_NO_ENTRY ends a listing
+ * (FindNext) or says there is no such folder (FindFirst); any other Fsys
+ * code cuts it ("cat_fsys_err <code>" in the log), so a card that is not
+ * mounted or not readable is never answered as empty. */
+static int fsys_cat_list(void *ctx, const char *dir, uint32_t deadline,
+                         int (*each)(void *arg, const ws_cat_item *it), void *arg) {
+    char pat[WS_PATH_MAX + 4];
+    cat_each_ctx k;
+    uint32_t code = 0;
+    int rc;
+    (void)ctx;
+    k.each = each;
+    k.arg = arg;
+    dir_pattern(pat, sizeof(pat), dir);
+    rc = fsys_walk(pat, WS_LIST_STEPS, deadline, fsys_cat_each, &k, &code);
+    if (code == WS_FSYS_NO_ENTRY) return (rc == WS_WALK_DONE) ? 0 : -1;
+    if (code) platform_log("cat_fsys_err", code);
+    return 1;
+}
+
+/* ws_cat_ops.stat: Fsys_Stat's size, and as the change stamp an FNV-1a of
+ * the file's creation and write dates and times. Read statically in
+ * 8.2.5.7: Fsys_Stat hands the caller's 32-byte buffer to PrFILE_fstat
+ * (its PLT slot), which fills +0x00 the size (64 bits), +0x08/+0x0A the
+ * creation date and time, +0x0C/+0x0E the write date and time, +0x10 the
+ * access date, +0x14 the creation 10 ms count, +0x1E the attributes, and
+ * exFAT-only fields elsewhere (0 on FAT). The access date is left out (a
+ * read must not change the stamp). A file written again under the same
+ * name and size then does not keep the old CRC. A file of 4 GiB or more is
+ * not one of the catalog's. */
+static int fsys_cat_stat(void *ctx, const char *path, uint32_t *size, uint32_t *stamp) {
+    uint8_t st[32];
+    fsys_stat_t f = WS_ONCE(WS_STATE->fsys.stat);
+    uint32_t h = 2166136261u, i;
+    (void)ctx;
+    if (!f || f(path, st) != 0) return -1;
+    if (st[4] | st[5] | st[6] | st[7]) return -1;
+    *size = (uint32_t)st[0] | ((uint32_t)st[1] << 8) | ((uint32_t)st[2] << 16) | ((uint32_t)st[3] << 24);
+    for (i = 0x08u; i < 0x10u; i++) h = (h ^ st[i]) * 16777619u;
+    h = (h ^ st[0x14]) * 16777619u;
+    h = (h ^ st[0x15]) * 16777619u;
+    *stamp = h;
+    return 0;
 }
 
 static int fsys_newest_folder(void *ctx, char *out, uint32_t cap) {
@@ -1599,7 +1722,7 @@ static int fsys_newest_folder(void *ctx, char *out, uint32_t cap) {
     uint32_t i = 0, j = 0;
     int rc;
     best[0] = 0;
-    rc = fsys_walk("A:/DCIM/*", WS_LIST_STEPS, *(const uint32_t *)ctx, newest_each, best);
+    rc = fsys_walk("A:/DCIM/*", WS_LIST_STEPS, *(const uint32_t *)ctx, newest_each, best, 0);
     if (rc == WS_WALK_ABANDONED) return 1;   /* cut: counted and tried again like a folder walk */
     if (rc != WS_WALK_DONE || !best[0]) return -1;
     while (pre[i] && i + 1u < cap) { out[i] = pre[i]; i++; }
@@ -2253,6 +2376,8 @@ static void old_worker_callbacks(void) {
     s->fs.open = wfs_open;
     s->fs.read = wfs_read;
     s->fs.close = wfs_close;
+    s->cat.list = fsys_cat_list;
+    s->cat.stat = fsys_cat_stat;
     (void)fsys_resolve();       /* wfs_* answer -1 until the Fsys entry points are back */
 }
 
@@ -2829,6 +2954,9 @@ __attribute__((used)) void ws_on(int on) {
     plat.set_power = platform_set_power; plat.should_stop = platform_should_stop;
     plat.yield = platform_yield;
     ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
+    WS_STATE->srv.cat.ctx = 0;
+    WS_STATE->srv.cat.list = fsys_cat_list;          /* the card catalog */
+    WS_STATE->srv.cat.stat = fsys_cat_stat;
     WS_STATE->srv.standby_deep = WS_STATE->standby_deep;
     {
         /* What /status reports of the camera: the chosen profile's. ON runs
