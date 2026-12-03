@@ -6,9 +6,9 @@ Relocatable **`SMOD v2`** runtime mods with a **`Mod Loader v2` nested submenu (
    - **`XAVC S 4K 24p/25p`:** Keeps Sony's native unbinned `1:1` 11-bit 2H **`IMX284` Mode 16/17 (`0x1F` / `0x89`, `6000 × 3376`)** and keeps `FE[6]`/`FE[9]` **100% stock (`FE max = 3445 <= 3445`, completely immune to the `E0721–E0728` `Lost CAMOUT_V` ceiling)** while unlocking `ExlHelper` `3:2` (`output_aspect = 0`, invoking `0x6376E17C` / `0x63CE2232`). Extracts the centered **`5064 × 3376` (`17.09 MP` = `5.06K × 3.38K`, `1.185×` Super-35 4-perf gate)** 3:2 region and **supersamples `1.563×`** into razor-sharp **`3240 × 2160` (`3:2` 4K)** (identical oversampling density to Sony's `6K → 3.84K` 4K!).
    - **`XAVC S 4K 30p`:** Keeps unbinned **`IMX284` Mode 15 (`0x13`, `4896 × 2760`)** → extracts **`4140 × 2760` (`11.43 MP` = `4.14K × 2.76K`)** and **supersamples `1.278×`** into true **`3240 × 2160` (`3:2` 4K)**.
    - **`XAVC S HD`:** Routes HD (`24p`/`25p`/`30p`) to full-width `IMX284` Mode 10 (`0x44`, `1996 × 1332` `1.00×` FOV) → **`1620 × 1080` (`3:2` HD)**.
-2. **`6K Reg01 Full` *(experimental uncropped `6000 × 4000` `24 MP` `6K → 4K` probe with `S-Ele` crash guard)*:**
+2. **`6K Reg01 Full` *(experimental uncropped `6000 × 4000` `24 MP` `6K → 4K` probe)*:**
    - Diffing all 13 `IMX284` `reglist` columns (`0x6454C484` / `0x64550F4C`) revealed that every `16:9` / windowed video column (`col 6, 7, 9, 10, 11`) sets **`reg 0x0001 = 0x41`** (`bit 0 = 1`), whereas every full-gate `3:2` continuous column (`col 3, 4, 12`) sets **`reg 0x0001 = 0x40`** (`bit 0 = 0`) — a bit left untouched at `0x41` in all 16 `E0721–E0728` runs.
-   - Flips `col 11` `reg 0x0001` (`0x41 -> 0x40`) + `Y_START = 30, Y_SIZE = 4020` + all `66 × 2` `FE[6]`/`FE[9]` vertical offsets (`+624` → `4016` active) + `size_rows[16,17]`/`rt_t14[16,17]` `V_ACTIVE = 4000` + `6` `rcv_desc` halfwords (`+624`) + lockstep `24p` `(731, 2052)` / `25p` `(701, 2052)` timings, **and automatically NOPs the `S-Ele` deliberate null-deref crash (`0x603F -> 0xBF00` at `PA 0x03907870` / `0x03909BA8`)** so the camera cannot reboot even if physical `IMX284` silicon rejects `(0x0C, 0x40)`.
+   - Flips `col 11` `reg 0x0001` (`0x41 -> 0x40`) + `Y_START = 30, Y_SIZE = 4020` + all `66 × 2` `FE[6]`/`FE[9]` vertical offsets (`+624` → `4016` active) + `size_rows[16,17]`/`rt_t14[16,17]` `V_ACTIVE = 4000` + `6` `rcv_desc` halfwords (`+624`) + lockstep `24p` `(731, 2052)` / `25p` `(701, 2052)` timings. Sony's `S-Ele` recovery restart (the deliberate fault at `0x603F`) is **left stock**: if the `IMX284` rejects `(0x0C, 0x40)`, the camera reboots instead of running on in a bad state. Earlier builds replaced it with a NOP; that was removed because it hid the failure rather than preventing it.
 3. **`Full-FOV 2K` *(100% uncropped `23.5 × 15.6 mm` `1.00×` FOV at `24p`/`25p`/`30p`)*:**
    - Routes both 4K & HD (`Movie Scope`) to Sony's continuous full-gate 3:2 **`IMX284` Mode 10 (`drive_key = 0x44`, `1996 × 1332` @ 12-bit ADC, unity-gain `0.00 dB` `3×3` capacitive averaging / subsampled Bayer readout per [E0680](../../docs/evidence/0680-photonbin-6mp-and-mlv2-nested-submenus.md), stock single-stripe `FE[4]`)**, upscaling to `3240 × 2160` or downsampling to `1620 × 1080` with zero crop even at `30p`.
 
@@ -22,7 +22,7 @@ See **[E0741](../../docs/evidence/0741-open-gate-32-mode10-smod-v2.md)** for ful
 
 | Option | Choices | Behavior |
 | :--- | :--- | :--- |
-| **Sensor Gate** | `5.1K True 4K` *(default)* \| `6K Reg01 Full` \| `Full-FOV 2K` | Selects **`5064×3376` (`5.1K`) / `4140×2760` (`4.1K`)** unbinned oversampled 4K (`FE <= 3445`), experimental uncropped **`6000×4000` (`6K`)** (`reg 0x0001 = 0x40` + `S-Ele` crash guard), or uncropped **`1996×1332` (`1.00×` FOV)** Mode 10. |
+| **Sensor Gate** | `5.1K True 4K` *(default)* \| `6K Reg01 Full` \| `Full-FOV 2K` | Selects **`5064×3376` (`5.1K`) / `4140×2760` (`4.1K`)** unbinned oversampled 4K (`FE <= 3445`), experimental uncropped **`6000×4000` (`6K`)** (`reg 0x0001 = 0x40`; a failing 6K setting reboots the camera), or uncropped **`1996×1332` (`1.00×` FOV)** Mode 10. |
 | **Canvas Format** | `Native 3:2 4K` *(default)* \| `Native 3:2 HD` \| `Native 3:2 Both` \| `Anamorphic` | `Native 3:2 4K` encodes square-pixel `3240×2160` (`DMM` `idx 6` `3264` stride + `VPI` + `ZIMA DVENC` + `libmpr.so` `MprLibCore::EncOpen` `.text` & `.rodata`); `Native 3:2 HD` encodes `1620×1080`; `Native 3:2 Both` sets both; `Anamorphic` keeps `3840×2160` / `1920×1080` (`1.33×` horizontal squeeze). |
 | **M10 Timing** | `24p (23.98fps)` *(default)* \| `30p (29.97fps)` \| `Stock Auto` | Sets Mode 10 (`0x44`) frame timing (`660×2275` = `23.976` fps NTSC / `600×2400` = `25.000` fps PAL, `660×1820` = `29.970` fps, or stock). |
 | **Movie Scope** | `4K + HD (exp)` \| `4K Only` *(default)* \| `HD Only (exp)` | Controls whether 4K XAVC S, HD XAVC S, or both Movie paths apply sensor routing. **HD routing is experimental and off by default:** the HD instruction it rewrites is the catch-all fallback of each movie selector, so it changes every HD frame rate that reaches it, including 50p/60p/120p, not only 24p/25p/30p. On hardware, HD routed to Mode 10 gave wrong colours at 1080p 59.94 (ILCE-6100) and a torn live view, then the camera became unreachable at record start, apparently rebooting (ILCE-6400, [E0813](../../docs/evidence/0813-a6400-camera-lab-opengate-hd-m10-and-tkhd-writers.md)). |
@@ -35,12 +35,12 @@ See **[E0741](../../docs/evidence/0741-open-gate-32-mode10-smod-v2.md)** for ful
 
 | Target | File | Size (B) | SHA-256 |
 | :--- | :--- | ---: | :--- |
-| `ILCE-6400` (`2.00` captured) | `mods/open_gate/OpenGate32.mod` | `9,788` | `cf782455097396083362a4b1a6dc876bd44af4633b167ea2376ed924e6384c1d` |
-| `ILCE-6400` (`2.00` captured) | `mods/open_gate/OpenGateSensor.mod` | `6,672` | `f6cfed5215cfa69b160b9a2ca9fafecb2f97edd4f60ff9210a7ced492170839f` |
-| `ILCE-6400A` (`1.01`) | `mods/ilce_6400a/OpenGate32.mod` | `9,788` | `bfc03026fec4f1cac951017d5f909721bdf81c8f0b31f788b244fc18ee7414dd` |
-| `ILCE-6400A` (`1.01`) | `mods/ilce_6400a/OpenGateSensor.mod` | `6,672` | `4237297ff3aa32463ef2c0d042ae66551755a92e45290625b29db4bb93807dd9` |
-| `ILCE-6400` (`2.00` retail, `8.2.5.7`) | `mods/ilce_6400_8257/OpenGate32.mod` | `9,780` | `dd06fa2671da5d7b1c4693f9d18e4b12a659aeee40b514f54a26f33b46af2de4` |
-| `ILCE-6400` (`2.00` retail, `8.2.5.7`) | `mods/ilce_6400_8257/OpenGateSensor.mod` | `6,672` | `ae4d498b4f628db50e9a1478136d8a1d97393ca4a2f25f8928391509fbd57ee6` |
+| `ILCE-6400` (`2.00` captured) | `mods/open_gate/OpenGate32.mod` | `9,780` | `578d2e6325f3104e14d95de58b46b0b42ed9cf28239de8fcfee3a978f1f00464` |
+| `ILCE-6400` (`2.00` captured) | `mods/open_gate/OpenGateSensor.mod` | `6,656` | `eaab7fe5a15c8bd768d59b8fb9e799ffae5e1974bf00782a06f2216b60d31368` |
+| `ILCE-6400A` (`1.01`) | `mods/ilce_6400a/OpenGate32.mod` | `9,780` | `a240da6eae47d998c3c3dd897a1db667e50d9e6ef58656980abed8e98b5cd894` |
+| `ILCE-6400A` (`1.01`) | `mods/ilce_6400a/OpenGateSensor.mod` | `6,656` | `3b2155035b42ebe0df1b32efac9dc8ed8adf63928ae8f3b06557684215bbc4a6` |
+| `ILCE-6400` (`2.00` retail, `8.2.5.7`) | `mods/ilce_6400_8257/OpenGate32.mod` | `9,772` | `94ef719833cf21e34e38ffc9898ef33055aa234fa586cd703f1408d938f151a9` |
+| `ILCE-6400` (`2.00` retail, `8.2.5.7`) | `mods/ilce_6400_8257/OpenGateSensor.mod` | `6,656` | `faafa6d4f8808a9268a8559575048f851023dd0c2be1b1e970f15fcd96d1d068` |
 
 > **Relocation note:** `OpenGate32.mod` and `OpenGateSensor.mod` intentionally omit `SMOD_V2_FLAG_RELOC` (`RLC1`), because `LIRO` physical addresses (`PA 0x0420xxxx..0x0457xxxx`) numerically overlap user-space library ranges in `im.elf` `/proc/self/maps`. `OpenGate32.mod` resolves `libmpr.so`'s live user-space ASLR base directly from `/proc/self/maps` at runtime.
 

@@ -8,8 +8,8 @@ build as firmware 2.00, like the captured `8.2.6.0` build that `mods/open_gate/`
 
 | File | Menu name | Size (B) | SHA-256 |
 | :--- | :--- | ---: | :--- |
-| `OpenGate32.mod` | `Open Gate 3:2` | `9,780` | `dd06fa2671da5d7b1c4693f9d18e4b12a659aeee40b514f54a26f33b46af2de4` |
-| `OpenGateSensor.mod` | `Open Gate Sensor` | `6,672` | `ae4d498b4f628db50e9a1478136d8a1d97393ca4a2f25f8928391509fbd57ee6` |
+| `OpenGate32.mod` | `Open Gate 3:2` | `9,772` | `94ef719833cf21e34e38ffc9898ef33055aa234fa586cd703f1408d938f151a9` |
+| `OpenGateSensor.mod` | `Open Gate Sensor` | `6,656` | `faafa6d4f8808a9268a8559575048f851023dd0c2be1b1e970f15fcd96d1d068` |
 | `BitrateBoost.mod` | `Bitrate Boost` | `4,488` | `04813cd26ed7a47d0accc7cf33eebdc0f3aa94f84514aa7982723cbacb5573a8` |
 | `MovieNR.mod` | `Movie NR` | `4,564` | `bbb0f391a3e147fd64d645087e163b4c317429cab3f8c5ee4524d465c0936f92` |
 | `DcvSoft.mod` | `DCV Soft 50%` | `2,344` | `481713ef0cf26278024125bd6a6a093a398564972813caed7a6595a55dca49c0` |

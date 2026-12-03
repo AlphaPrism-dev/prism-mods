@@ -22,8 +22,8 @@
  *        continuous bit (clearing the 16:9 vertical window bit left set in E0721-E0728)
  *        + Y_START=30, Y_SIZE=4020 + all 66x2 FE[6]/FE[9] dy=+624 offsets (4016 active)
  *        + size_rows/rt_t14 V_ACTIVE=4000 + 6 rcv_desc (+624) + lockstep 24p (731,2052)
- *        & 25p (701,2052) timings + S-Ele deliberate-fault guard (0x603F -> 0xBF00 nop)
- *        so the camera never reboots even if IMX284 silicon rejects (0x0C, 0x40).
+ *        & 25p (701,2052) timings. Sony's S-Ele recovery restart is left stock, so if
+ *        the IMX284 rejects (0x0C, 0x40) the camera reboots instead of running on.
  *
  *   2. Full-FOV 2K (100% uncropped 23.5x15.6 mm 1.00x FOV at 24p/25p/30p):
  *      - Routes 4K & HD to IMX284 Mode 10 (0x44, 1996x1332 @ 12-bit, stock single-stripe
@@ -103,7 +103,6 @@
 #define PA_T17_PAL          0x03E2851Cu
 #define PA_RT_T14_M16       0x042065CCu
 #define PA_RT_T14_M17       0x04206644u
-#define PA_SELE_CRASH       0x03909BA8u
 
 #define PA_DMM_0            0x03DF4584u
 #define PA_DMM_1            0x03DF462Cu
@@ -148,7 +147,6 @@
 #define PA_T17_PAL          0x03E135E4u
 #define PA_RT_T14_M16       0x041E5268u
 #define PA_RT_T14_M17       0x041E52E0u
-#define PA_SELE_CRASH       0x038F8B20u
 #define PA_DMM_0            0x03DDF414u
 #define PA_DMM_1            0x03DDF4BCu
 #define PA_DMM_2            0x03DDF564u
@@ -193,7 +191,6 @@
 #define PA_T17_PAL          0x03E25BECu
 #define PA_RT_T14_M16       0x04201A14u
 #define PA_RT_T14_M17       0x04201A8Cu
-#define PA_SELE_CRASH       0x039078D4u
 
 #define PA_DMM_0            0x03DF1A1Cu
 #define PA_DMM_1            0x03DF1AC4u
@@ -240,7 +237,6 @@
 #define PA_T17_PAL          0x03E25B6Cu
 #define PA_RT_T14_M16       0x04201A0Cu
 #define PA_RT_T14_M17       0x04201A84u
-#define PA_SELE_CRASH       0x03907870u
 
 #define PA_DMM_0            0x03DF199Cu
 #define PA_DMM_1            0x03DF1A44u
@@ -621,14 +617,14 @@ typedef struct {
     uint16_t patched;
 } off16_site_t;
 
-static const u16_site_t REG01_COL11_SITES[6] = {
+static const u16_site_t REG01_COL11_SITES[] = {
     { PA_REGLIST_R1_AL,  0x4141u, 0x4041u }, /* reg 0x0001 col 11: 0x41 (16:9 win) -> 0x40 (3:2 full gate) */
     { PA_REGLIST_R10_AL, 0x568Au, 0x1E8Au }, /* Y_START_LO: 342 -> 30 */
     { PA_REGLIST_R11_AL, 0x0102u, 0x0002u }, /* Y_START_HI: 342 -> 30 */
     { PA_REGLIST_R12_AL, 0x44DCu, 0xB4DCu }, /* Y_SIZE_LO:  3396 -> 4020 */
     { PA_REGLIST_R13_AL, 0x0D0Au, 0x0F0Au }, /* Y_SIZE_HI:  3396 -> 4020 */
-    { PA_SELE_CRASH,     0x603Fu, 0xBF00u }, /* S-Ele str r7,[r7] -> nop crash guard */
 };
+#define N_REG01_COL11_SITES ((int)(sizeof(REG01_COL11_SITES) / sizeof(REG01_COL11_SITES[0])))
 
 static const off16_site_t RCV_6K_OFFS[6] = {
     { 0x014u, 3396u, 4020u },
@@ -1026,7 +1022,7 @@ static void og_apply(int enable, int reason) {
 
     int rt16_populated = 0;
     if (!pre_fail) {
-        for (int i = 0; i < 6 && !pre_fail; i++) {
+        for (int i = 0; i < N_REG01_COL11_SITES && !pre_fail; i++) {
             idx = 0x13u;
             if (phys_read_u16(mem_fd, REG01_COL11_SITES[i].pa, &cur16) != 0 ||
                 (cur16 != REG01_COL11_SITES[i].stock && cur16 != REG01_COL11_SITES[i].patched))
@@ -1238,13 +1234,9 @@ static void og_apply(int enable, int reason) {
         ACC_W(phys_write_u32(mem_fd, PA_RT_T14_M10 + 0x6Cu, want_rt_v, &w));
     }
 
-    for (int i = 0; i < 6 && !wr_err; i++) {
-#ifdef TARGET_ILCE6100
-        int patch_site = (i == 5) ? (want_6k_reg01 || want_m10_any) : want_6k_reg01;
-        uint16_t want = patch_site ? REG01_COL11_SITES[i].patched : REG01_COL11_SITES[i].stock;
-#else
+    /* Sony's S-Ele recovery restart is never patched: if a setting fails, the camera reboots. */
+    for (int i = 0; i < N_REG01_COL11_SITES && !wr_err; i++) {
         uint16_t want = want_6k_reg01 ? REG01_COL11_SITES[i].patched : REG01_COL11_SITES[i].stock;
-#endif
         ACC_W(phys_write_u16(mem_fd, REG01_COL11_SITES[i].pa, want, &w));
     }
 #ifdef TARGET_ILCE6100
