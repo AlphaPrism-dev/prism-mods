@@ -159,6 +159,13 @@
 /* ILCE-6100 V1.00 av-cam.bin (58b2118d...) & libmpr.so (2a6ed00d...) */
 #define ORIL_DATA_VA_EXP    0x644F1000u
 #define ORIL_DATA_SZ_EXP    0x000D0798u
+/* The two words above match ILCE-6400 2.00 captured (dd8f8d0c) too. These header-page
+ * words differ from it and from ILCE-6400 2.00 retail (90d515cf), found by diffing the
+ * images (6400 captured: 0xFA005A12 / 0x63FA1734 / 0x0049D625). */
+#define ORIL_ID_048_EXP     0xFA005A0Eu
+#define ORIL_ID_0C0_EXP     0x63FA17B4u
+#define ORIL_ID_0C4_EXP     0x0049D635u
+#define VERSION_PREFIX      "38115_"   /* /version.txt, ILCE-6100 (ILCE-6400: 38111_) */
 
 #define PA_SEL24_4K         0x03909EA8u
 #define PA_SEL24_HD         0x03909ED0u
@@ -436,9 +443,32 @@ static int check_oril_identity(long mem_fd) {
               w[2] == ORIL_VERSION &&
               w[0xB8u / 4u] == ORIL_DATA_VA_EXP &&
               w[0xBCu / 4u] == ORIL_DATA_SZ_EXP);
+#ifdef VERSION_PREFIX
+    ok = ok && w[0x48u / 4u] == ORIL_ID_048_EXP &&
+               w[0xC0u / 4u] == ORIL_ID_0C0_EXP &&
+               w[0xC4u / 4u] == ORIL_ID_0C4_EXP;
+#endif
     sc3(91 /* munmap */, page, 4096, 0);
     return ok ? 0 : -1;
 }
+
+#ifdef VERSION_PREFIX
+/* Fail closed unless /version.txt starts with this body's prefix. */
+static int check_version_prefix(void) {
+    const char *want = VERSION_PREFIX;
+    char got[8];
+    int n = 0;
+    while (want[n]) n++;
+    long fd = sc3(5 /* open */, (long)"/version.txt", 0 /* O_RDONLY */, 0);
+    if (fd < 0) return -1;
+    long rd = sc3(3 /* read */, fd, (long)got, n);
+    sc3(6 /* close */, fd, 0, 0);
+    if (rd != n) return -1;
+    for (int i = 0; i < n; i++)
+        if (got[i] != want[i]) return -1;
+    return 0;
+}
+#endif
 
 /* ---- Runtime /proc/self/maps lookup and user-space libmpr.so helpers ---- */
 #ifndef OG_SENSOR_ONLY
@@ -900,6 +930,16 @@ static void og_apply(int enable, int reason) {
         lb_flush(&l);
         return;
     }
+#ifdef VERSION_PREFIX
+    if (check_version_prefix() != 0) {
+        sc3(6 /* close */, mem_fd, 0, 0);
+        s->last_error_code = 2u;
+        s->last_error_idx = 1u;
+        lb_str(&l, " err=version\n");
+        lb_flush(&l);
+        return;
+    }
+#endif
 
     /* ---- Phase 1: Complete read-only preflight across all target sites ---- */
     uint32_t idx = 0u;
