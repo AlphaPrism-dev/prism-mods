@@ -442,18 +442,26 @@ static int query_live_view_state(volatile struct live_state *s) {
 }
 
 /* The OSD framebuffers are found by their mapping base (for example 0x23a80000), which the
- * target profile carries, plus any dynamic 640x480 RGBA4444 PA observed in render_hook. */
+ * target profile carries, plus any dynamic 640x480 RGBA4444 PA observed in render_hook.
+ * Scan into locals and commit at the end so concurrent live_render_hook never observes a
+ * transient zero VA mid-scan. */
 static void find_osd_maps(volatile struct live_state *s) {
     volatile struct live_ext *ext = live_ext_ptr(s);
-    s->osd_a = 0u;
-    s->osd_b = 0u;
-    ext->dyn_osd_va[0] = 0u;
-    ext->dyn_osd_va[1] = 0u;
+    uint32_t new_a = 0u;
+    uint32_t new_b = 0u;
+    uint32_t new_d0 = 0u;
+    uint32_t new_d1 = 0u;
     uint32_t osd_a_pa = active_osd_a_pa(s);
     uint32_t osd_b_pa = active_osd_b_pa(s);
     uint32_t dyn0 = ext->dyn_osd_pa[0];
     uint32_t dyn1 = ext->dyn_osd_pa[1];
-    if (osd_a_pa == 0u && osd_b_pa == 0u && dyn0 == 0u && dyn1 == 0u) return;
+    if (osd_a_pa == 0u && osd_b_pa == 0u && dyn0 == 0u && dyn1 == 0u) {
+        s->osd_a = 0u;
+        s->osd_b = 0u;
+        ext->dyn_osd_va[0] = 0u;
+        ext->dyn_osd_va[1] = 0u;
+        return;
+    }
     int fd = (int)sc3(5, (long)"/proc/self/maps", 0, 0);
     if (fd < 0) return;
     char rbuf[512];
@@ -486,13 +494,17 @@ static void find_osd_maps(volatile struct live_state *s) {
             while (line[p] == ' ') p++;
             uint32_t pgoff = parse_hex(line + p, &n3);
             if (n3 <= 0 || (line[p + n3] != ' ' && line[p + n3] != '\t' && line[p + n3] != '\0')) continue;
-            if (osd_a_pa != 0u && pgoff == osd_a_pa) s->osd_a = lo;
-            if (osd_b_pa != 0u && pgoff == osd_b_pa) s->osd_b = lo;
-            if (dyn0 != 0u && pgoff == dyn0) ext->dyn_osd_va[0] = lo;
-            if (dyn1 != 0u && pgoff == dyn1) ext->dyn_osd_va[1] = lo;
+            if (osd_a_pa != 0u && pgoff == osd_a_pa) new_a = lo;
+            if (osd_b_pa != 0u && pgoff == osd_b_pa) new_b = lo;
+            if (dyn0 != 0u && pgoff == dyn0) new_d0 = lo;
+            if (dyn1 != 0u && pgoff == dyn1) new_d1 = lo;
         }
     }
     sc3(6, fd, 0, 0);
+    s->osd_a = new_a;
+    s->osd_b = new_b;
+    ext->dyn_osd_va[0] = new_d0;
+    ext->dyn_osd_va[1] = new_d1;
 }
 
 /* ---------------- Single-page /dev/mem ISP writers ---------------- */
@@ -1276,19 +1288,6 @@ static void clear_badge_tail(volatile uint16_t *fb) {
     }
 }
 
-static void clear_badge_tail_all(volatile struct live_state *s) {
-    volatile struct live_ext *ext = live_ext_ptr(s);
-    if (s->osd_a) clear_badge_tail((volatile uint16_t *)s->osd_a);
-    if (s->osd_b && s->osd_b != s->osd_a) clear_badge_tail((volatile uint16_t *)s->osd_b);
-    if (ext->dyn_osd_va[0] && ext->dyn_osd_va[0] != s->osd_a && ext->dyn_osd_va[0] != s->osd_b) {
-        clear_badge_tail((volatile uint16_t *)ext->dyn_osd_va[0]);
-    }
-    if (ext->dyn_osd_va[1] && ext->dyn_osd_va[1] != s->osd_a && ext->dyn_osd_va[1] != s->osd_b &&
-        ext->dyn_osd_va[1] != ext->dyn_osd_va[0]) {
-        clear_badge_tail((volatile uint16_t *)ext->dyn_osd_va[1]);
-    }
-}
-
 static char upper_ch(char c) {
     return (c >= 'a' && c <= 'z') ? (char)(c - ('a' - 'A')) : c;
 }
@@ -1516,6 +1515,9 @@ static void render_ribbon_to(uint32_t addr, volatile struct live_state *s, int m
 }
 
 static void render_all_targets(volatile struct live_state *s, int mode) {
+    /* Refresh /proc/self/maps before writing from event/touch handlers so mode transitions
+     * that unmap Stills OSD A/B or Video dynamic planes can never dereference a stale VA. */
+    find_osd_maps(s);
     volatile struct live_ext *ext = live_ext_ptr(s);
     if (s->osd_a) render_ribbon_to(s->osd_a, s, mode);
     if (s->osd_b) render_ribbon_to(s->osd_b, s, mode);
@@ -1614,11 +1616,9 @@ void live_render_hook(void *cmd, const void *records, int count) {
                 volatile struct live_ext *ext = live_ext_ptr(s);
                 if (armed == 0u && !s->menu_hidden && s->idx == 0u) {
                     if (ext->intro_frames < LIVE_INTRO_FRAMES) ext->intro_frames++;
-                    if (ext->intro_frames >= LIVE_INTRO_FRAMES && !ext->intro_shrunk) {
-                        clear_badge_tail_all(s);
-                        ext->intro_shrunk = 1u;
-                    }
                 }
+                int intro_done = (armed == 0u && !s->menu_hidden && s->idx == 0u &&
+                                  ext->intro_frames >= LIVE_INTRO_FRAMES);
                 int mode = (armed == LIVE_ARMED) ? 0 : 3;
                 uint32_t pa_a = active_osd_a_pa(s);
                 uint32_t pa_b = active_osd_b_pa(s);
@@ -1626,15 +1626,41 @@ void live_render_hook(void *cmd, const void *records, int count) {
                 uint32_t va_b = s->osd_b;
                 for (int i = 0; i < n_pas; i++) {
                     uint32_t pa = pas[i];
-                    if (pa == pa_a && va_a) {
-                        render_ribbon_to(va_a, s, mode);
-                    } else if (pa == pa_b && va_b) {
-                        render_ribbon_to(va_b, s, mode);
+                    uint32_t target_va = 0u;
+                    uint8_t buf_bit = 0u;
+                    if (pa == pa_a) {
+                        if (ext->dyn_osd_va[0] || ext->dyn_osd_va[1]) {
+                            ext->dyn_osd_va[0] = 0u;
+                            ext->dyn_osd_va[1] = 0u;
+                        }
+                        target_va = va_a;
+                        buf_bit = 1u;
+                    } else if (pa == pa_b) {
+                        if (ext->dyn_osd_va[0] || ext->dyn_osd_va[1]) {
+                            ext->dyn_osd_va[0] = 0u;
+                            ext->dyn_osd_va[1] = 0u;
+                        }
+                        target_va = va_b;
+                        buf_bit = 2u;
                     } else if (pa == ext->dyn_osd_pa[0] && ext->dyn_osd_va[0]) {
-                        render_ribbon_to(ext->dyn_osd_va[0], s, mode);
+                        if (s->osd_a || s->osd_b) {
+                            s->osd_a = 0u;
+                            s->osd_b = 0u;
+                        }
+                        target_va = ext->dyn_osd_va[0];
+                        buf_bit = 4u;
                     } else if (pa == ext->dyn_osd_pa[1] && ext->dyn_osd_va[1]) {
-                        render_ribbon_to(ext->dyn_osd_va[1], s, mode);
-                    } else if (pa != pa_a && pa != pa_b) {
+                        if (s->osd_a || s->osd_b) {
+                            s->osd_a = 0u;
+                            s->osd_b = 0u;
+                        }
+                        target_va = ext->dyn_osd_va[1];
+                        buf_bit = 8u;
+                    } else {
+                        /* Dynamic Video/EVF plane observed: invalidate stale Stills VAs immediately
+                         * so no concurrent path touches unmapped /dev/stream buffers. */
+                        s->osd_a = 0u;
+                        s->osd_b = 0u;
                         if (ext->dyn_osd_pa[0] == 0u) {
                             ext->dyn_osd_pa[0] = pa;
                         } else if (ext->dyn_osd_pa[1] == 0u && ext->dyn_osd_pa[0] != pa) {
@@ -1644,6 +1670,13 @@ void live_render_hook(void *cmd, const void *records, int count) {
                             ext->dyn_osd_va[0] = 0u;
                         }
                         s->last_render_pa = pa;
+                    }
+                    if (target_va) {
+                        if (intro_done && (ext->intro_shrunk & buf_bit) == 0u) {
+                            clear_badge_tail((volatile uint16_t *)target_va);
+                            ext->intro_shrunk |= buf_bit;
+                        }
+                        render_ribbon_to(target_va, s, mode);
                     }
                 }
                 __asm__ volatile("dsb" ::: "memory");
@@ -1751,9 +1784,10 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
         }
         if (s->armed != LIVE_DISARMED_BY_PLAYBACK && !s->menu_hidden &&
             (id == 0x15070300u || id == 0x15070190u)) {
-            if (!s->osd_a || !s->osd_b ||
+            if ((!s->osd_a && !s->osd_b && !ext->dyn_osd_va[0] && !ext->dyn_osd_va[1]) ||
                 (ext->dyn_osd_pa[0] && !ext->dyn_osd_va[0]) ||
-                (ext->dyn_osd_pa[1] && !ext->dyn_osd_va[1])) {
+                (ext->dyn_osd_pa[1] && !ext->dyn_osd_va[1]) ||
+                s->last_render_pa != 0u) {
                 find_osd_maps(s);
             }
         }
@@ -1821,15 +1855,13 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
                 }
                 if (s->idx == 0u) {
                     if (ext->intro_frames < LIVE_INTRO_FRAMES) ext->intro_frames++;
-                    if (ext->intro_frames >= LIVE_INTRO_FRAMES && !ext->intro_shrunk) {
-                        clear_badge_tail_all(s);
-                        ext->intro_shrunk = 1u;
+                    if (ext->intro_frames >= LIVE_INTRO_FRAMES && ext->intro_shrunk != 0x0Fu) {
+                        ext->intro_shrunk = 0x0Fu;
                         draw_corner_badge(s);
                     }
                 }
                 if (!s->render_hook_seen) {
-                    render_ribbon_to(s->osd_a, s, 3);
-                    render_ribbon_to(s->osd_b, s, 3);
+                    render_all_targets(s, 3);
                 }
             }
             if (s->swallow_enter_rel && id == KEY_ENTER_REL) {

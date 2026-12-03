@@ -2121,12 +2121,14 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         self.assertNotEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at_b, 2))[0], 0)
         self.assertEqual(self.call_touch(h, 0, 120, 454, 120, 454), 1)
 
-        # Render 20 frames -> intro_frames reaches 20, tail is cleared once on A+B, compact "0 FS" (68x38) drawn.
+        # Render 20 frames on OSD_A_PA -> intro_frames reaches 20, tail is cleared on A, compact "0 FS" drawn.
+        # Then rendering 1 frame on OSD_B_PA clears B's wide tail on its own first post-intro draw.
         for _ in range(20):
             h.render(pa=OSD_A_PA, fmt=2)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at_a, 2))[0], 0x0000)
-        self.assertEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at_b, 2))[0], 0x0000)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(pill_at_a, 2))[0], 0xAAAF)
+        h.render(pa=OSD_B_PA, fmt=2)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at_b, 2))[0], 0x0000)
         # Compact badge_hit_x=84 rejects tap release at x=120 while accepting x=40.
         self.assertEqual(self.call_touch(h, 1, 120, 454, 120, 454), 0)
         self.assertEqual(self.call_touch(h, 0, 40, 454, 40, 454), 1)
@@ -2151,6 +2153,43 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         self.assertEqual(struct.unpack("<H", h.m.mem_read(gap_at, 2))[0], 0xCAFE)
         hero_at = dyn_va + (228 * 640 + 240) * 2
         self.assertNotEqual(struct.unpack("<H", h.m.mem_read(hero_at, 2))[0], 0)
+
+    def test_video_mode_unmapped_stills_osd_intro_shrink_no_crash(self):
+        # Regression test for 08bcec77: entering Video mode with idx==0 unmaps Stills OSD A/B.
+        # Crossing LIVE_INTRO_FRAMES=20 and hiding via MENU must never touch stale OSD_VA_A/B.
+        h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
+        h.live_life(1)
+        h.event(KEY_MENU_EVENT)  # Stills Live View, idx=0, OSD_VA_A/B mapped
+        self.assertEqual(h.state_u32(36), OSD_VA_A)
+        self.assertEqual(h.state_u32(40), OSD_VA_B)
+
+        # Simulate Sony switching to Video REC: unmap Stills OSD A/B, map single-buffered 0xFE33A000.
+        h.m.mem_unmap(OSD_VA_A, 0x96000)
+        h.m.mem_unmap(OSD_VA_B, 0x96000)
+        dyn_pa = 0xFE33A000
+        dyn_va = 0x35000000
+        h.m.mem_map(dyn_va, 0x96000)
+        h.m.mem_write(dyn_va, bytes(0x96000))
+        h.maps_text = f"{dyn_va:08x}-{dyn_va + 0x96000:08x} rw-s {dyn_pa:08x} 00:05 123 /dev/mem\n"
+
+        # First render discovers dyn_pa and invalidates stale Stills OSD VAs; tick maps dyn_va.
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        self.assertEqual((h.state_u32(36), h.state_u32(40)), (0, 0))
+        h.event(0x15070300)
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 104, 4))[0], dyn_va)
+
+        # Write sentinel in wide badge tail on dyn_va, then cross 20 frames + tick + MENU hide.
+        wide_tail_dyn = dyn_va + (434 * 640 + 88) * 2
+        pill_dyn = dyn_va + (434 * 640 + 10) * 2
+        h.m.mem_write(wide_tail_dyn, struct.pack("<H", 0xBEEF))
+        for _ in range(25):
+            h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(wide_tail_dyn, 2))[0], 0x0000)
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(pill_dyn, 2))[0], 0)
+        h.event(0x15070300)
+        self.assertEqual((h.state_u32(36), h.state_u32(40)), (0, 0))
+        h.event(KEY_MENU_EVENT)  # menu_hidden=1 -> clear_banner() refreshes maps and clears dyn_va
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(pill_dyn, 2))[0], 0x0000)
 
 
 if __name__ == "__main__":
