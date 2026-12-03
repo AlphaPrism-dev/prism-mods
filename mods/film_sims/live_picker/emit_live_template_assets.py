@@ -169,6 +169,15 @@ def main() -> None:
     id_gen_get_off = syms.get("live_id_gen_get_slot", -1)
     if id_gen_get_off < 0 or (id_gen_get_off % 4) != 0 or id_gen_get_off + 4 > code_len:
         raise SystemExit(f"live_id_gen_get_slot offset invalid (got {id_gen_get_off:#x})")
+    mod_toggle_entry = syms.get("live_mod_toggle", 0)
+    if not mod_toggle_entry & 1 or mod_toggle_entry >= code_len:
+        raise SystemExit(f"live_mod_toggle is not a Thumb entry inside the code (got {mod_toggle_entry:#x})")
+    video_gc_entry = syms.get("live_video_gc_hook", 0)
+    if not video_gc_entry & 1 or video_gc_entry >= code_len:
+        raise SystemExit(f"live_video_gc_hook is not a Thumb entry inside the code (got {video_gc_entry:#x})")
+    resume_video_gc_off = syms.get("live_resume_video_gc", -1)
+    if resume_video_gc_off < 0 or (resume_video_gc_off % 4) != 0 or resume_video_gc_off + 4 > code_len:
+        raise SystemExit(f"live_resume_video_gc offset invalid (got {resume_video_gc_off:#x})")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "film_sim_live_template.mod").write_bytes(blob)
@@ -187,6 +196,7 @@ def main() -> None:
         "bss_size": bss_size,
         "on_off": f"{on_off:#x}",
         "off_off": f"{off_off:#x}",
+        "mod_toggle_offset": f"{mod_toggle_entry:#x}",
         "code_offset": code_off,
         "code_len": code_len,
         "code_fnv1a_32": f"{checksum:#010x}",
@@ -195,6 +205,8 @@ def main() -> None:
         "resume_event_push_offset": f"{resume_off:#x}",
         "render_hook_offset": f"{render_entry:#x}",
         "resume_render_end_offset": f"{resume_render_off:#x}",
+        "video_gc_hook_offset": f"{video_gc_entry:#x}",
+        "resume_video_gc_offset": f"{resume_video_gc_off:#x}",
         "p_view_mgr_offset": f"{p_view_mgr_off:#x}",
         "id_gen_get_offset": f"{id_gen_get_off:#x}",
         "payload": {

@@ -263,9 +263,12 @@ class Harness:
         self.m.mem_write(ev, struct.pack("<II", event_id, event_id))
         self._run(self.event_push_off, (0x1234, ev, 0))
 
-    def render(self, pa=OSD_A_PA, w=640, h=480, fmt=2, cmd=STACK + 0x7000, rec=STACK + 0x7100):
+    def render(self, pa=OSD_A_PA, w=640, h=480, fmt=2, target_h=None, target_w=None,
+               cmd=STACK + 0x7000, rec=STACK + 0x7100):
         self.m.mem_write(cmd, bytes(0x60))
-        rec_bytes = struct.pack("<IIHHIIII", 0, (w << 16) | h, 0, 0, fmt, 0, pa, 0)
+        th = h if target_h is None else target_h
+        tw = w if target_w is None else target_w
+        rec_bytes = struct.pack("<IHHHHiIIQ", 0, th, tw, h, w, fmt, 0, pa, 0)
         self.m.mem_write(rec, rec_bytes)
         self._run(self.render_hook_off, (cmd, rec, 1))
 
@@ -418,9 +421,9 @@ class TestLivePicker(unittest.TestCase):
         h.live_life(1)
         self.assertEqual(h.state_u32(36), OSD_VA_A, "osd_a is the payload address's mapping base")
         self.assertEqual(h.state_u32(40), OSD_VA_B, "osd_b is the payload address's mapping base")
-        # The center ribbon pill's top-edge border pixel (y=332, x=206) proves the framebuffer was drawn.
+        # The center ribbon hero card's top-edge border pixel (y=222, x=204) proves the framebuffer was drawn.
         for base in (OSD_VA_A, OSD_VA_B):
-            at = base + (332 * 640 + 206) * 2
+            at = base + (222 * 640 + 204) * 2
             self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xAAAF)
         # A payload without OSD addresses leaves the banner off instead of guessing.
         empty = self.harness()
@@ -438,8 +441,8 @@ class TestLivePicker(unittest.TestCase):
         h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0xFF, 0, 1, 2]))
         h.live_life(1)
 
-        # Category 1 (B&W Acros) uses border 0xFFFF at (y=332, x=206).
-        at = OSD_VA_A + (332 * 640 + 206) * 2
+        # Category 1 (B&W Acros) uses border 0xFFFF at (y=222, x=204).
+        at = OSD_VA_A + (222 * 640 + 204) * 2
         self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFFFF)
 
         # Published /tmp_bt/mods/.live_touch_cb carries LVTC magic + Thumb callback address.
@@ -464,57 +467,57 @@ class TestLivePicker(unittest.TestCase):
             h.m.emu_start((BASE + (cb_off & ~1)) | 1, STOP, count=1500000)
             return h.m.reg_read(A.UC_ARM_REG_R0)
 
-        # Pre-forward hit-test: Touch AF at center (320, 200) returns 0; ribbon (320, 350) returns 1.
-        self.assertEqual(call_touch(0, 320, 200, 320, 200), 0)
-        self.assertEqual(call_touch(0, 320, 350, 320, 350), 1)
+        # Pre-forward hit-test: Touch AF at center (320, 120) returns 0; ribbon (320, 244) returns 1.
+        self.assertEqual(call_touch(0, 320, 120, 320, 120), 0)
+        self.assertEqual(call_touch(0, 320, 244, 320, 244), 1)
 
         # Swipe left steps idx 1 -> 2 (Classic Chrome, border 0xFA2F).
-        call_touch(1, 400, 350, 300, 350)
+        call_touch(1, 400, 244, 300, 244)
         self.assertEqual(h.state_u32(32), 2)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFA2F)
 
-        # Tap [Grain] chip (250, 315) cycles grain_override -> 1 and republishes FRC1.
-        call_touch(1, 250, 315, 250, 315)
+        # Tap [Grain] chip (190, 205) cycles grain_override -> 1 and republishes FRC1.
+        call_touch(1, 190, 205, 190, 205)
         self.assertIn("touch_grain 00000001", "".join(h.log))
 
-        # Tap [A/B] chip (460, 315) toggles peek_stock -> 1, then tapping again restores look.
-        call_touch(1, 460, 315, 460, 315)
+        # Tap [A/B] chip (525, 205) toggles peek_stock -> 1, then tapping again restores look.
+        call_touch(1, 525, 205, 525, 205)
         self.assertIn("touch_peek 00000001", "".join(h.log))
-        call_touch(1, 460, 315, 460, 315)
+        call_touch(1, 525, 205, 525, 205)
         self.assertIn("touch_peek 00000000", "".join(h.log))
 
-        # Half/full shutter S2 (0x15010032) auto-hides ribbon (armed=0) and draws lower-left corner pill.
+        # Half/full shutter S2 (0x15010032) auto-hides ribbon (armed=0) and draws HUD-safe pill (392, 318).
         h.event(0x15010032)
         self.assertEqual(h.state_u32(20), 0)
         self.assertIn("s2_hide", "".join(h.log))
-        badge_at = OSD_VA_A + (374 * 640 + 14) * 2
+        badge_at = OSD_VA_A + (318 * 640 + 396) * 2
         self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFA2F)
 
-        # Tap lower-left corner pill (60, 386) re-summons ribbon (armed=1).
-        self.assertEqual(call_touch(0, 60, 386, 60, 386), 1)
-        call_touch(1, 60, 386, 60, 386)
+        # Tap HUD-safe badge (460, 336) re-summons ribbon (armed=1).
+        self.assertEqual(call_touch(0, 460, 336, 460, 336), 1)
+        call_touch(1, 460, 336, 460, 336)
         self.assertEqual(h.state_u32(20), 1)
         self.assertIn("touch_summon", "".join(h.log))
 
         # Render-thread hook: simulated Sony OSD wipe on OSD_A_PA while armed -> render(OSD_A_PA)
         # repaints OSD_VA_A immediately without touching OSD_VA_B, then render(OSD_B_PA) paints B.
-        h.m.mem_write(OSD_VA_A + (332 * 640) * 2, bytes(640 * 50 * 2))
-        h.m.mem_write(OSD_VA_B + (332 * 640) * 2, bytes(640 * 50 * 2))
-        h.render(OSD_A_PA)
+        h.m.mem_write(OSD_VA_A + (222 * 640) * 2, bytes(640 * 50 * 2))
+        h.m.mem_write(OSD_VA_B + (222 * 640) * 2, bytes(640 * 50 * 2))
+        h.render(OSD_A_PA, target_h=360, target_w=640)  # Video 16:9 letterbox target_h != 480 still paints!
         self.assertEqual(h.render_orig_calls, 1)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFA2F)
-        at_b = OSD_VA_B + (332 * 640 + 206) * 2
+        at_b = OSD_VA_B + (222 * 640 + 204) * 2
         self.assertEqual(struct.unpack("<H", h.m.mem_read(at_b, 2))[0], 0x0000)
         h.render(OSD_B_PA)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(at_b, 2))[0], 0xFA2F)
 
-        # Collapse via S2, wipe only corner pill area, keep sentinel pixel at (300, 350) -> render()
+        # Collapse via S2, wipe only corner pill area, keep sentinel pixel at (180, 336) -> render()
         # refreshes ONLY the corner pill without wiping surrounding Sony HUD/OSD pixels.
         h.event(0x15010032)
-        sentinel_at = OSD_VA_A + (350 * 640 + 300) * 2
+        sentinel_at = OSD_VA_A + (336 * 640 + 180) * 2
         h.m.mem_write(sentinel_at, struct.pack("<H", 0x1234))
         h.m.mem_write(badge_at, struct.pack("<H", 0x0000))
-        h.m.mem_write(OSD_VA_A + ((374 + 2) * 640 + (12 + 12)) * 2, struct.pack("<H", 0x0000))
+        h.m.mem_write(OSD_VA_A + ((318 + 2) * 640 + (392 + 12)) * 2, struct.pack("<H", 0x0000))
         h.render(OSD_A_PA)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFA2F)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(sentinel_at, 2))[0], 0x1234)
@@ -552,9 +555,9 @@ class TestLivePicker(unittest.TestCase):
 
     def assert_banner_cleared(self, h):
         for base in (OSD_VA_A, OSD_VA_B):
-            for y in range(304, 304 + 98):
-                row = bytes(h.m.mem_read(base + (y * 640 + 12) * 2, 600 * 2))
-                self.assertEqual(row, bytes(600 * 2), f"ribbon row {y} at {base:#x} is cleared")
+            for y in range(188, 188 + 98):
+                row = bytes(h.m.mem_read(base + (y * 640 + 68) * 2, 500 * 2))
+                self.assertEqual(row, bytes(500 * 2), f"ribbon row {y} at {base:#x} is cleared")
 
     def test_stock_restores_the_live_cc_word(self):
         # BM-7.3: Stock (Off) restores the CC_TUNING word captured on the first arm, not 0xFFFF.
@@ -620,7 +623,7 @@ class TestLivePicker(unittest.TestCase):
         h.live_life(1)  # applies look 1: CC on, EC = the look's table, banner up
         self.assertEqual(self.ec_table(h), struct.pack("<96I", *range(96)))
         self.assertEqual(self.cc_word(h), 0x0000, "the applied look enables CC while it is on")
-        at = OSD_VA_A + (332 * 640 + 206) * 2
+        at = OSD_VA_A + (222 * 640 + 204) * 2
         self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xAAAF,
                          "the ribbon border is drawn while armed")
         h.event(KEY_POWER_OFF)
@@ -717,7 +720,7 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual(h.state_u32(20), ARMED, "the return marker re-arms the picker")
         self.assertEqual(h.state_u32(24), 0, "a re-armed picker disarms on the next MENU")
         self.assertEqual(self.ec_table_live(h), look_ec, "the look is re-applied on return")
-        at = OSD_VA_A + (332 * 640 + 206) * 2
+        at = OSD_VA_A + (222 * 640 + 204) * 2
         self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xAAAF,
                          "the ribbon is redrawn on return")
         self.assertIn("playback_rearm", "".join(h.log))
@@ -1803,7 +1806,7 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
 
     def test_pp8_applies_slog3_b8_all_cc_out_copies_and_gates_chips(self):
         h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=1)
-        h.live_life(1)
+        h._run(int(self.record["on_off"], 16), (1,))
 
         # Slot 1 is Acros in PP8: Record-31 EC, B8, all 4 cc_out copies, RefAdr[0], LutMode.
         sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
@@ -1822,12 +1825,12 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         self.assertNotIn(MOVIE_8257_STD_EC_PA >> 12, h.mmaps, "PP8 must not touch Photo EC_REC28")
 
         # Tapping [GRN] chip region in PP8 must be ignored (grain_override stays 0).
-        self.call_touch(h, 1, 250, 315, 250, 315)
+        self.call_touch(h, 1, 190, 205, 190, 205)
         grain_ov = h.m.mem_read(BASE + h.state + 54, 1)[0]
         self.assertEqual(grain_ov, 0, "[GRN] chip must be gated off in PP8")
 
-        # Tapping [A/B] chip (470, 315) toggles Stock Record-31 EC + Stock B8 + cc_out copies.
-        self.call_touch(h, 1, 470, 315, 470, 315)
+        # Tapping [A/B] chip (525, 205) toggles Stock Record-31 EC + Stock B8 + cc_out copies.
+        self.call_touch(h, 1, 525, 205, 525, 205)
         b8_stock = (1181, -188, 31, 51, 1024, -51, 118, -356, 1263)
         self.assertEqual(struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF), b8_stock)
         for copy in self.cc_copies(h):
@@ -1843,7 +1846,7 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
 
     def test_std_to_pp8_to_other_pp_switch_and_independent_memory(self):
         h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23)
-        h.live_life(1)  # starts in STD slot 1 (Acros)
+        h._run(int(self.record["on_off"], 16), (1,))  # starts in STD slot 1 (Acros)
         h.event(0x15010082)  # KEY_RIGHT_PRESS -> STD slot 2 (Astia)
         h.event(0x15010082)  # STD slot 3 (Classic Chrome)
         self.assertEqual(h.state_u32(32), 3)
@@ -1890,10 +1893,10 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         h.event(0x15010022)      # KEY_S1_PRESS
         self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0, "KEY_S1_PRESS must clear menu_hidden")
 
-        # Simulate stuck menu_hidden=1 again: tapping corner pill (60, 385) self-heals and arms ribbon.
+        # Simulate stuck menu_hidden=1 again: tapping HUD-safe badge (460, 336) self-heals and arms ribbon.
         h.event(KEY_MENU_EVENT)  # armed=0, menu_hidden=1
-        self.assertEqual(self.call_touch(h, 0, 60, 385, 60, 385), 1)
-        self.assertEqual(self.call_touch(h, 1, 60, 385, 60, 385), 1)
+        self.assertEqual(self.call_touch(h, 0, 460, 336, 460, 336), 1)
+        self.assertEqual(self.call_touch(h, 1, 460, 336, 460, 336), 1)
         self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0, "touch_summon must clear menu_hidden")
         self.assertEqual(h.state_u32(20), 1, "touch_summon must arm ribbon")
 
@@ -1902,7 +1905,7 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         sentinel = (1, 2, 3, 4, 5, 6, 7, 8, 9)
         struct.pack_into("<9h", h.page(CC_OUT0_IDX_PA_8257 + 0x50), (CC_OUT0_IDX_PA_8257 + 0x50) & 0xFFF, *sentinel)
         struct.pack_into("<9h", h.page(CC_OUT1_COPY2_PA_8257), CC_OUT1_COPY2_PA_8257 & 0xFFF, *sentinel)
-        h.live_life(1)
+        h._run(int(self.record["on_off"], 16), (1,))
         b8 = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
         self.assertLess(abs(b8[0] - b8[6]), 20, "COLOR_B8 still written")
         c0_1, _, _, c1_2 = self.cc_copies(h)
@@ -1910,15 +1913,15 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         self.assertEqual(c1_2, sentinel, "cc_out1 Copy 2 must stay untouched when index != 23")
 
     def test_auto_on_silent_pill_and_video_touch_activation(self):
-        self.assertEqual(self.flags, 0x58, "FilmSimulations.mod must carry AUTO_ON | ACTION | TARGETS (0x58)")
+        self.assertEqual(self.flags, 0x48, "FilmSimulations.mod must carry AUTO_ON | TARGETS (0x48, clean ON/OFF switch)")
         h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=1)
         before_mmaps = len(h.mmaps)
-        h.live_life(2)  # silent AUTO_ON during MENU core_before_set_root
+        h.live_life(1)  # clean ON/OFF switch passes on=1 to live_mod_toggle -> live_life(2) silent badge!
 
         # Armed=0 (collapsed), menu_hidden=1, idx=0 (Stock), zero ISP table writes.
-        self.assertEqual(h.state_u32(20), 0, "live_life(2) must start collapsed (armed=0)")
-        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 1, "live_life(2) sets menu_hidden=1")
-        self.assertEqual(h.state_u32(32), 0, "live_life(2) starts at Stock slot 0")
+        self.assertEqual(h.state_u32(20), 0, "live_mod_toggle(1) must start collapsed (armed=0)")
+        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 1, "live_mod_toggle(1) sets menu_hidden=1")
+        self.assertEqual(h.state_u32(32), 0, "live_mod_toggle(1) starts at Stock slot 0")
         self.assertIn("live_auto ", "".join(h.log))
         self.assertIn("/tmp_bt/mods/.live_touch_cb", h.files)
         # Only read-only preflight/detect pages mapped (ORIL, cc_tuning, movie_cc, pp_mode); no EC/B8 writes.
@@ -1926,42 +1929,45 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         self.assertEqual(
             struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
             (23130,) * 9,
-            "live_life(2) must not write COLOR_B8",
+            "live_mod_toggle(1) must not write COLOR_B8",
         )
 
-        # Closing MENU clears menu_hidden and draws the lower-left corner pill (blue P8 border 0x3CDF).
+        # Closing MENU clears menu_hidden and draws the HUD-safe badge (blue P8 border 0x3CDF at y=318, x=396).
         h.event(KEY_MENU_EVENT)
         self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0)
-        pill_at = OSD_VA_A + (374 * 640 + 16) * 2
+        pill_at = OSD_VA_A + (318 * 640 + 396) * 2
         self.assertEqual(struct.unpack("<H", h.m.mem_read(pill_at, 2))[0], 0x3CDF)
 
-        # Tapping corner pill opens ribbon, and swiping left applies Acros (slot 1) in PP8.
-        self.assertEqual(self.call_touch(h, 0, 60, 385, 60, 385), 1)
-        self.assertEqual(self.call_touch(h, 1, 60, 385, 60, 385), 1)
+        # Tapping badge opens ribbon, and swiping left applies Acros (slot 1) in PP8.
+        self.assertEqual(self.call_touch(h, 0, 460, 336, 460, 336), 1)
+        self.assertEqual(self.call_touch(h, 1, 460, 336, 460, 336), 1)
         self.assertEqual(h.state_u32(20), 1)
-        self.assertEqual(self.call_touch(h, 1, 400, 350, 300, 350), 1)
+        self.assertEqual(self.call_touch(h, 1, 400, 244, 300, 244), 1)
         self.assertEqual(h.state_u32(32), 1)
         b8 = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
         self.assertLess(abs(b8[0] - b8[6]), 20)
 
-        # Explicit live_life(1) after silent auto-on opens at slot 1.
-        h2 = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=1)
-        h2.live_life(2)
-        h2.live_life(1)
-        self.assertEqual(h2.state_u32(20), 1)
-        self.assertEqual(h2.state_u32(32), 1)
+        # Turning OFF via MENU -> Mods (live_mod_toggle(0)) clears banner, unlinks touch_cb, restores stock, clears magic.
+        h.live_life(0)
+        self.assertEqual(h.state_u32(0), 0, "OFF must clear LIVE_MAGIC")
+        self.assertNotIn("/tmp_bt/mods/.live_touch_cb", h.files)
+        self.assertEqual(
+            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
+            (1181, -188, 31, 51, 1024, -51, 118, -356, 1263),
+            "OFF must restore stock COLOR_B8",
+        )
 
     def test_pipeline_chip_toggles_std_pp8_and_exits_other_pp(self):
-        # 1. Start in hardware PP Off (STD), advance to slot 2 (Astia).
+        # 1. Start in hardware PP Off (STD), open ribbon and advance to slot 2 (Astia).
         h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
-        h.live_life(1)
+        h._run(int(self.record["on_off"], 16), (1,))
         h.event(0x15010082)  # KEY_RIGHT_PRESS -> STD slot 2
         self.assertEqual(h.state_u32(32), 2)
         self.assertEqual(h.m.mem_read(BASE + h.state + 68, 1)[0], 0)  # LIVE_PIPE_STD
 
-        # Tap pipeline chip at (166, 315) -> forces PP8 (pipe_override=2), restores STD, applies PP8.
-        self.assertEqual(self.call_touch(h, 0, 166, 315, 166, 315), 1)
-        self.assertEqual(self.call_touch(h, 1, 166, 315, 166, 315), 1)
+        # Tap pipeline chip at (110, 205) -> forces PP8 (pipe_override=2), restores STD, applies PP8.
+        self.assertEqual(self.call_touch(h, 0, 110, 205, 110, 205), 1)
+        self.assertEqual(self.call_touch(h, 1, 110, 205, 110, 205), 1)
         self.assertEqual(h.m.mem_read(BASE + h.state + 84, 1)[0], 2)  # LIVE_PIPE_OVR_PP8
         self.assertEqual(h.m.mem_read(BASE + h.state + 68, 1)[0], 1)  # LIVE_PIPE_PP8
         self.assertEqual(h.state_u32(32), 1, "PP8 starts at its independent pp8_idx=1")
@@ -1972,11 +1978,11 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
         self.assertTrue(240 <= (sl_ec[16] >> 6) <= 275, "PP8 Record-31 EC applied")
 
-        # Advance PP8 to slot 3, then tap (166, 315) again -> returns to STD (Auto=0), restores PP8, resumes STD slot 2.
+        # Advance PP8 to slot 3, then tap (110, 205) again -> returns to STD (Auto=0), restores PP8, resumes STD slot 2.
         h.event(0x15010082)
         h.event(0x15010082)
         self.assertEqual(h.state_u32(32), 3)
-        self.assertEqual(self.call_touch(h, 1, 166, 315, 166, 315), 1)
+        self.assertEqual(self.call_touch(h, 1, 110, 205, 110, 205), 1)
         self.assertEqual(h.m.mem_read(BASE + h.state + 84, 1)[0], 0)  # LIVE_PIPE_OVR_AUTO
         self.assertEqual(h.m.mem_read(BASE + h.state + 68, 1)[0], 0)  # LIVE_PIPE_STD
         self.assertEqual(h.state_u32(32), 2, "STD resumes remembered slot 2")
@@ -1986,11 +1992,11 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
             "PP8 B8 restored when returning to STD",
         )
 
-        # 2. Hardware in OTHER_PP (PP1 bypass): tapping (166, 315) exits bypass into PP8 (slot 3).
+        # 2. Hardware in OTHER_PP (PP1 bypass): tapping (110, 205) exits bypass into PP8.
         h2 = self.harness(pp_mode=1, pp_color=5, pp_gamma=6, cc_idx=23, active_buf=0)
-        h2.live_life(1)
+        h2._run(int(self.record["on_off"], 16), (1,))
         self.assertEqual(h2.m.mem_read(BASE + h2.state + 68, 1)[0], 2)  # LIVE_PIPE_OTHER_PP
-        self.assertEqual(self.call_touch(h2, 1, 166, 315, 166, 315), 1)
+        self.assertEqual(self.call_touch(h2, 1, 110, 205, 110, 205), 1)
         self.assertEqual(h2.m.mem_read(BASE + h2.state + 84, 1)[0], 2)  # LIVE_PIPE_OVR_PP8
         self.assertEqual(h2.m.mem_read(BASE + h2.state + 68, 1)[0], 1)  # LIVE_PIPE_PP8
         b8_2 = struct.unpack_from("<9h", h2.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
@@ -2002,24 +2008,24 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
 
     def test_render_hook_skips_wrong_format_and_discovers_dynamic_video_osd_pa(self):
         h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
-        h.live_life(1)
+        h._run(int(self.record["on_off"], 16), (1,))
         # Unmap OSD_VA_A to prove wrong-fmt/unknown-PA render calls do NOT blindly write to stale VAs.
         h.m.mem_unmap(OSD_VA_A, 0x96000)
         h.render(pa=OSD_A_PA, fmt=4)  # RGBA8888 (fmt != 2) must be skipped safely!
 
-        # A new 640x480 fmt=2 Video OSD PA is recorded in dyn_osd_pa[0], then mapped & painted!
+        # A new 640x480 fmt=2 Video OSD PA (even with 16:9 letterbox target_h=360!) is recorded & painted!
         dyn_pa = 0x23C00000
         dyn_va = 0x35000000
         h.m.mem_map(dyn_va, 0x96000)
         h.m.mem_write(dyn_va, bytes(0x96000))
         h.maps_text = f"{dyn_va:08x}-{dyn_va + 0x96000:08x} rw-s {dyn_pa:08x} 00:05 123 /dev/stream\n"
-        h.render(pa=dyn_pa, fmt=2)
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
         self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 96, 4))[0], dyn_pa)
         h.event(0x15070300)  # maps dyn_osd_va[0] via find_osd_maps
         self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 104, 4))[0], dyn_va)
-        h.render(pa=dyn_pa, fmt=2)
-        # Center active pill at (240, 336) should now be painted non-zero in dyn_va.
-        px = struct.unpack("<H", h.m.mem_read(dyn_va + (336 * 640 + 240) * 2, 2))[0]
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        # Center active hero card at (240, 228) should now be painted non-zero in dyn_va.
+        px = struct.unpack("<H", h.m.mem_read(dyn_va + (228 * 640 + 240) * 2, 2))[0]
         self.assertNotEqual(px, 0)
 
     def test_view_manager_gates_live_view_video_and_hides_in_gallery_menu_fn(self):
@@ -2059,24 +2065,25 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
             h.m.mem_write(slots_addr, bytes(buf))
 
         # Boot silently via AUTO_ON while in GLOBAL_MENU (unknown until init_view_ids populates view_ids).
-        h.live_life(2)
+        h.live_life(1)
         self.assertIn("view/MOVIE_REC_PATCH", view_ids)
+        self.assertIn("view/MOTIONVIDEO", view_ids)
         self.assertIn("view/SINGLEPB", view_ids)
 
         # 1. Menu active: render draws nothing, touch returns 0.
         set_views(["view/STLREC", "view/GLOBAL_MENU"])
         h.m.mem_write(OSD_VA_A, bytes(0x96000))
         h.render(pa=OSD_A_PA, fmt=2)
-        self.assertEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (374 * 640 + 16) * 2, 2))[0], 0)
-        self.assertEqual(self.call_touch(h, 0, 60, 385, 60, 385), 0)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (318 * 640 + 396) * 2, 2))[0], 0)
+        self.assertEqual(self.call_touch(h, 0, 460, 336, 460, 336), 0)
 
-        # 2. Switch to Video Live View (view/MOVIE_REC_PATCH) even with menu_hidden==1:
-        # render IMMEDIATELY draws corner pill, touch summons ribbon, Stock writes 0 ISP pages!
-        set_views(["view/MOVIE_REC_PATCH"])
-        h.render(pa=OSD_A_PA, fmt=2)
-        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (374 * 640 + 16) * 2, 2))[0], 0)
-        self.assertEqual(self.call_touch(h, 0, 60, 385, 60, 385), 1)
-        self.assertEqual(self.call_touch(h, 1, 60, 385, 60, 385), 1)
+        # 2. Switch to Mode-Dial Video Live View (view/MOTIONVIDEO) with 16:9 letterbox target_h=360:
+        # render IMMEDIATELY draws HUD-safe badge, touch summons ribbon, Stock writes 0 ISP pages!
+        set_views(["view/MOTIONVIDEO"])
+        h.render(pa=OSD_A_PA, fmt=2, target_h=360, target_w=640)
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (318 * 640 + 396) * 2, 2))[0], 0)
+        self.assertEqual(self.call_touch(h, 0, 460, 336, 460, 336), 1)
+        self.assertEqual(self.call_touch(h, 1, 460, 336, 460, 336), 1)
         self.assertEqual(h.state_u32(20), 1)
         for isp_pa in (MOVIE_8257_EC_PA, MOVIE_8257_B8_PA, MOVIE_8257_STD_EC_PA):
             self.assertNotIn(isp_pa >> 12, h.mmaps, "Stock idx==0 must perform zero ISP table writes")
@@ -2087,16 +2094,16 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
 
         # 3. Enter Gallery (view/SINGLEPB) while ribbon armed -> touch rejected, event auto-hides ribbon.
         set_views(["view/STLREC", "view/SINGLEPB"])
-        self.assertEqual(self.call_touch(h, 0, 250, 350, 250, 350), 0)
+        self.assertEqual(self.call_touch(h, 0, 250, 244, 250, 244), 0)
         h.event(0x15070300)
         self.assertEqual(h.state_u32(20), 0, "Gallery must auto-collapse armed ribbon")
         self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 1)
 
-        # 4. Return to Stills Live View (view/STLREC) -> corner pill auto-reappears!
+        # 4. Return to Stills Live View (view/STLREC) -> HUD-safe badge auto-reappears!
         set_views(["view/STLREC"])
         h.event(0x15070300)
         self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0, "Live View return clears menu_hidden")
-        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (374 * 640 + 16) * 2, 2))[0], 0)
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (318 * 640 + 396) * 2, 2))[0], 0)
 
 
 if __name__ == "__main__":

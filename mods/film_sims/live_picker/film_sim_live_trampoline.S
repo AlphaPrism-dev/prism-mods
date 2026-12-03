@@ -40,6 +40,21 @@ live_original_render_end:
 .hidden live_resume_render_end
 live_resume_render_end:
     .word 0x00000000
+.balign 4
+.global live_original_video_gc
+.hidden live_original_video_gc
+.thumb_func
+live_original_video_gc:
+    push {r4, r5, r7, lr}
+    sub sp, #0x50
+    mov r4, r0
+    add r7, sp, #8
+    ldrb.w r3, [r0, #0x38]
+    ldr.w pc, [pc, #0]
+.global live_resume_video_gc
+.hidden live_resume_video_gc
+live_resume_video_gc:
+    .word 0x00000000
 .global live_p_view_mgr_slot
 .hidden live_p_view_mgr_slot
 live_p_view_mgr_slot:
