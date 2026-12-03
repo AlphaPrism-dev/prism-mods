@@ -13,10 +13,12 @@
  *        region and supersampling 1.563x into true 3240x2160 4K 3:2.
  *      - XAVC S 4K 30p stays on unbinned Mode 15 (0x13, 4896x2760) -> 4140x2760
  *        (11.43 MP = 4.14K x 2.76K), supersampling 1.278x into 3240x2160 4K 3:2.
- *      - XAVC S HD stays stock unless Movie Scope includes HD (experimental):
- *        then HD routes to full-width Mode 10 (0x44, 1996x1332) -> 1620x1080.
- *        The HD sites patched are each selector's catch-all fallback, so this
- *        affects every HD frame rate through them, 50p/60p/120p included.
+ *      - XAVC S HD keeps its stock sensor mode unless Movie Scope includes HD
+ *        (experimental): then HD routes to full-width Mode 10 (0x44, 1996x1332)
+ *        -> 1620x1080. The HD sites patched are each selector's catch-all fallback,
+ *        so HD frame rates beyond 24p/25p/30p can reach them (not traced, E9106).
+ *      - The ExlHelper 3:2 crop patch is not scoped by Movie Scope: while ON it
+ *        applies to every movie mode, HD included.
  *
  *   1. 6K Reg01 Full (experimental uncropped 6000x4000 24 MP 6K->4K probe):
  *      - Applies the newly decoded IMX284 col-11 reg 0x0001: 0x41 -> 0x40 full-gate
@@ -457,9 +459,8 @@ static int check_oril_identity(long mem_fd) {
 /* Fail closed unless /version.txt starts with this body's prefix. */
 static int check_version_prefix(void) {
     const char *want = VERSION_PREFIX;
-    char got[8];
-    int n = 0;
-    while (want[n]) n++;
+    enum { n = sizeof VERSION_PREFIX - 1 };
+    char got[n];
     long fd = sc3(5 /* open */, (long)"/version.txt", 0 /* O_RDONLY */, 0);
     if (fd < 0) return -1;
     long rd = sc3(3 /* read */, fd, (long)got, n);
@@ -881,7 +882,7 @@ static void og_apply(int enable, int reason) {
     int scope_has_4k   = (scope_mode == 0u || scope_mode == 1u);
     int scope_has_hd   = (scope_mode == 0u || scope_mode == 2u);
 
-    /* gate_mode == 0: 5.1K True 4K keeps 4K on stock Mode 16/17/15 (5064x3376 / 4140x2760), HD on Mode 10
+    /* gate_mode == 0: 5.1K True 4K keeps 4K on stock Mode 16/17/15 (5064x3376 / 4140x2760), HD on Mode 10 only if Movie Scope includes HD
      * gate_mode == 1: 6K Reg01 Full keeps 4K on Mode 16/17/15 + applies reg 0x0001=0x40 & dy=+624 (6000x4000)
      * gate_mode == 2: Full-FOV 2K routes both 4K and HD (per scope) to Mode 10 (1996x1332 uncropped) */
     int want_sensor_4k = enable && scope_has_4k && (gate_mode == 2u);
