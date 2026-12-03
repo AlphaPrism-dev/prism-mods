@@ -1,13 +1,14 @@
 /* Open Gate 3:2 Recording Mod (SMOD v2 + SMNU Nested Submenu)
  *
  * Unlocks configurable 4K & HD 3:2 Open Gate Movie recording across Sony BIONZ X
- * (CXD90045 / IMX284) bodies (ILCE-6400 2.00 captured & ILCE-6400A 1.01) with
+ * (CXD90045 / IMX284) bodies (ILCE-6400 2.00 captured & ILCE-6400A 1.01; ILCE-6100 1.00
+ * builds too but is untested on hardware) with
  * three selectable Sensor Gate tiers:
  *
  *   0. 5.1K True 4K (default -- 100% within the E0721-E0728 FE <= 3445 envelope):
  *      - XAVC S 4K 24p/25p stays on native unbinned IMX284 Mode 16/17 (0x1F/0x89,
  *        6000x3376 @ 11-bit 2H, stock dual-stripe FE[6]/FE[9] <= 3445 so Lost
- *        CAMOUT_V can never fire) + ExlHelper output_aspect = 0 (3:2), extracting
+ *        CAMOUT_V stays within its E0721-E0728 bound) + ExlHelper output_aspect = 0 (3:2), extracting
  *        the centered 5064x3376 (17.09 MP = 5.06K x 3.38K, 1.185x Super-35) 3:2
  *        region and supersampling 1.563x into true 3240x2160 4K 3:2.
  *      - XAVC S 4K 30p stays on unbinned Mode 15 (0x13, 4896x2760) -> 4140x2760
