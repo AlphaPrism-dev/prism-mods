@@ -1332,7 +1332,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
                 (id == KEY_MENU_EVENT || id == KEY_S1_PRESS || id == KEY_S2_PRESS || id == KEY_PLAYBACK_RETURN)) {
                 s->menu_hidden = 0u;
                 find_osd_maps(s);
-                if (sync_pipeline(s, 1)) {
+                if (sync_pipeline(s, s->idx != 0u ? 1 : 0)) {
                     log_line("menu_pipe", s->active_pipe);
                 }
                 draw_corner_badge(s);
@@ -1551,14 +1551,36 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
                 s->movie_cc_stock_valid = 0u;
             }
         }
-        s->std_idx = 1u;
-        s->pp8_idx = 1u;
+        s->std_idx = (on == 2) ? 0u : 1u;
+        s->pp8_idx = (on == 2) ? 0u : 1u;
         s->dirty_std = 0u;
         s->dirty_pp8 = 0u;
     }
     uint8_t np = detect_pipeline(s);
+    if (on == 2) {
+        __atomic_store_n(&s->magic, 0u, __ATOMIC_RELEASE);
+        s->armed = 0u;
+        s->active_pipe = np;
+        s->pipe_poll_div = 0u;
+        s->last_render_pa = 0u;
+        s->menu_hidden = 1u;
+        s->pre_playback_armed = 0u;
+        s->osd_dirty = 0u;
+        s->render_hook_seen = 0u;
+        s->skip_first_menu = 0u;
+        s->swallow_enter_rel = 0u;
+        s->peek_stock = 0u;
+        s->idx = 0u;
+        update_status(s, 0u);
+        find_osd_maps(s);
+        publish_touch_cb(1);
+        __atomic_store_n(&s->magic, LIVE_MAGIC, __ATOMIC_RELEASE);
+        log_line("live_auto", ((uint32_t)np << 24));
+        live_unlock(s);
+        return;
+    }
     uint32_t init_idx = (np == LIVE_PIPE_PP8) ? s->pp8_idx : s->std_idx;
-    if (init_idx >= LP->n_presets) init_idx = 1u;
+    if (init_idx == 0u || init_idx >= LP->n_presets) init_idx = 1u;
     __atomic_store_n(&s->magic, 0u, __ATOMIC_RELEASE);
     s->armed = LIVE_ARMED;
     s->active_pipe = np;

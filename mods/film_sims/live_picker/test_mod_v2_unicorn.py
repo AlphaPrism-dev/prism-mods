@@ -1908,6 +1908,48 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         self.assertEqual(c0_1, sentinel, "cc_out0 Copy 1 must stay untouched when index != 23")
         self.assertEqual(c1_2, sentinel, "cc_out1 Copy 2 must stay untouched when index != 23")
 
+    def test_auto_on_silent_pill_and_video_touch_activation(self):
+        self.assertEqual(self.flags, 0x58, "FilmSimulations.mod must carry AUTO_ON | ACTION | TARGETS (0x58)")
+        h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=1)
+        before_mmaps = len(h.mmaps)
+        h.live_life(2)  # silent AUTO_ON during MENU core_before_set_root
+
+        # Armed=0 (collapsed), menu_hidden=1, idx=0 (Stock), zero ISP table writes.
+        self.assertEqual(h.state_u32(20), 0, "live_life(2) must start collapsed (armed=0)")
+        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 1, "live_life(2) sets menu_hidden=1")
+        self.assertEqual(h.state_u32(32), 0, "live_life(2) starts at Stock slot 0")
+        self.assertIn("live_auto ", "".join(h.log))
+        self.assertIn("/tmp_bt/mods/.live_touch_cb", h.files)
+        # Only read-only preflight/detect pages mapped (ORIL, cc_tuning, movie_cc, pp_mode); no EC/B8 writes.
+        self.assertLessEqual(len(h.mmaps) - before_mmaps, 4)
+        self.assertEqual(
+            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
+            (23130,) * 9,
+            "live_life(2) must not write COLOR_B8",
+        )
+
+        # Closing MENU clears menu_hidden and draws the lower-left corner pill (blue P8 border 0x3CDF).
+        h.event(KEY_MENU_EVENT)
+        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0)
+        pill_at = OSD_VA_A + (374 * 640 + 16) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(pill_at, 2))[0], 0x3CDF)
+
+        # Tapping corner pill opens ribbon, and swiping left applies Acros (slot 1) in PP8.
+        self.assertEqual(self.call_touch(h, 0, 60, 385, 60, 385), 1)
+        self.assertEqual(self.call_touch(h, 1, 60, 385, 60, 385), 1)
+        self.assertEqual(h.state_u32(20), 1)
+        self.assertEqual(self.call_touch(h, 1, 400, 350, 300, 350), 1)
+        self.assertEqual(h.state_u32(32), 1)
+        b8 = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertLess(abs(b8[0] - b8[6]), 20)
+
+        # Explicit live_life(1) after silent auto-on opens at slot 1.
+        h2 = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=1)
+        h2.live_life(2)
+        h2.live_life(1)
+        self.assertEqual(h2.state_u32(20), 1)
+        self.assertEqual(h2.state_u32(32), 1)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
