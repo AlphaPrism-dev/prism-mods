@@ -208,7 +208,7 @@ class Harness:
                 self.files.setdefault(self.open_paths[r[0]], bytearray()).extend(data)
             ret = len(data)
         elif nr == 192:  # mmap2
-            assert r[1] == 4096 and r[2] == 3 and r[3] == 1, f"unexpected mmap2 args {r}"
+            assert r[1] == 4096 and r[2] in (1, 3) and r[3] == 1, f"unexpected mmap2 args {r}"
             page_no = r[5]
             if page_no == 0:
                 raise AssertionError("mmap2 of physical page 0 (E0647)")
@@ -518,9 +518,8 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFA2F)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(sentinel_at, 2))[0], 0x1234)
 
-        # Menu open hides corner pill and suppresses touch/render until menu closes.
+        # Menu open hides corner pill and suppresses render until menu closes.
         h.event(KEY_MENU_EVENT)  # open menu -> menu_hidden = 1
-        self.assertEqual(call_touch(0, 60, 386, 60, 386), 0)
         h.render(OSD_A_PA)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0x0000)
         h.event(KEY_MENU_EVENT)  # close menu -> corner pill returns
@@ -1849,16 +1848,24 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         self.assertEqual(h.state_u32(32), 3)
         self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x00, "STD enables movie_cc_pa")
 
-        # Switch to PP8 and trigger 60-frame render_hook poll.
+        # Switch to PP8 and trigger 4 UI-transition events (off-render-thread PP sync).
         self.set_pp(h, 1, 11, 12)
-        for _ in range(60):
-            h.render()
+        before_mmaps = len(h.mmaps)
+        h.render()
+        self.assertEqual(len(h.mmaps), before_mmaps, "render hook must perform zero /dev/mem mmap2 calls")
+        for _ in range(4):
+            h.event(0x15070300)
         # Should have switched to PP8 slot 1 (independent pp8_idx), restored STD tables, applied PP8.
         self.assertEqual(h.state_u32(32), 1, "PP8 remembers its own slot 1")
         b8_acros = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
         self.assertLess(abs(b8_acros[0] - b8_acros[6]), 20)
         std_a0 = struct.unpack_from("<9h", h.page(MOVIE_8257_A0_PA), MOVIE_8257_A0_PA & 0xFFF)
         self.assertGreater(abs(std_a0[0] - std_a0[4]), 100, "STD A0 must be restored on PP8 switch")
+
+        # Verify live_trylock in render_hook is non-blocking when lock (offset 53) is held.
+        h.m.mem_write(BASE + h.state + 53, b"\x01")
+        h.render()
+        h.m.mem_write(BASE + h.state + 53, b"\x00")
 
         # Switch to OTHER_PP (e.g. PP6 Cine2) and return from MENU: clean bypass + restore PP8.
         h.event(KEY_MENU_EVENT)  # open menu -> menu_hidden=1
@@ -1871,11 +1878,23 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         )
         self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x02)
 
-        # Switch back to STD via 60-frame poll -> restores remembered STD slot 3 (Classic Chrome)!
+        # Switch back to STD via 4 UI-transition events -> restores remembered STD slot 3 (Classic Chrome)!
         self.set_pp(h, 0, 11, 12)
-        for _ in range(60):
-            h.render()
+        for _ in range(4):
+            h.event(0x15070300)
         self.assertEqual(h.state_u32(32), 3, "STD must resume its remembered slot 3")
+
+        # Simulate stuck menu_hidden=1 (e.g. Mode Dial / S1 exit): KEY_S1_PRESS clears it and draws pill.
+        h.event(KEY_MENU_EVENT)  # armed=0, menu_hidden=1
+        h.event(0x15010022)      # KEY_S1_PRESS
+        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0, "KEY_S1_PRESS must clear menu_hidden")
+
+        # Simulate stuck menu_hidden=1 again: tapping corner pill (60, 385) self-heals and arms ribbon.
+        h.event(KEY_MENU_EVENT)  # armed=0, menu_hidden=1
+        self.assertEqual(self.call_touch(h, 0, 60, 385, 60, 385), 1)
+        self.assertEqual(self.call_touch(h, 1, 60, 385, 60, 385), 1)
+        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0, "touch_summon must clear menu_hidden")
+        self.assertEqual(h.state_u32(20), 1, "touch_summon must arm ribbon")
 
     def test_cc_out_index_guard_skips_copies_when_not_23(self):
         h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=0)
