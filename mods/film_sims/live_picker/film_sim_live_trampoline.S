@@ -31,10 +31,10 @@ live_resume_event_push:
 .hidden live_original_render_end
 .thumb_func
 live_original_render_end:
-    push.w {r4, r5, r6, r7, r8, r9, lr}
-    add.w r5, r0, #0x14
-    sub sp, #0xdc
-    mov r8, r0
+    push.w {r4, r5, r6, r7, r8, r9, r10, lr}
+    add.w r8, r0, #8
+    add r7, sp, #0
+    mov r4, r0
     ldr.w pc, [pc, #0]
 .global live_resume_render_end
 .hidden live_resume_render_end

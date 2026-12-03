@@ -92,12 +92,17 @@
 #define RIBBON_Y 188u
 #define RIBBON_W 500u
 #define RIBBON_H 98u
-/* Polished persistent simulation badge inside the HUD-free zone (x=392..564, y=318..356):
- * clears left AF/Drive/CH1-CH2 audio meters/REC timer, bottom PP/dial/exposure bar, and right HUD. */
-#define BADGE_X 392u
-#define BADGE_Y 318u
-#define BADGE_W 172u
-#define BADGE_H 38u
+/* Bottom-left persistent button (x=6, y=434, h=38):
+ *   - Before a look is selected (idx == 0): wider high-contrast forefront button (w=128,
+ *     x=6..134) so users immediately spot "[FS] FILM SIM" / "[P8] S-LOG3".
+ *   - After a look is selected (idx > 0): contracts to a compact pill (w=68, x=6..74) showing
+ *     "<num> <3-letter code>" (e.g. "3 CCH", "6 ETE"), completely uncovering Stills shutter speed
+ *     (x=78+) and sitting well below Movie CH1/CH2 (y=292..340) and REC 0:01 (y=350..424). */
+#define BADGE_X         6u
+#define BADGE_Y         434u
+#define BADGE_FULL_W    128u
+#define BADGE_COMPACT_W 68u
+#define BADGE_H         38u
 
 /* Every /dev/mem write goes through one 4 KiB mapping. The addresses the payload carries are the
  * LIRO/ISP RAM image the bundled `av-cam.bin` maps at PA 0x035C6000, so a write outside
@@ -1251,67 +1256,111 @@ static void clear_ribbon_region(volatile uint16_t *fb) {
     }
     for (uint32_t y = BADGE_Y; y < BADGE_Y + BADGE_H; y++) {
         volatile uint32_t *row32 = (volatile uint32_t *)(fb + y * OSD_W + BADGE_X);
-        for (uint32_t i = 0; i < (BADGE_W >> 1); i++) {
+        for (uint32_t i = 0; i < (BADGE_FULL_W >> 1); i++) {
             row32[i] = 0u;
         }
+    }
+}
+
+static char upper_ch(char c) {
+    return (c >= 'a' && c <= 'z') ? (char)(c - ('a' - 'A')) : c;
+}
+
+/* Build a 3-char uppercase abbreviation from a preset name:
+ *   - 3+ words ("Eterna Bleach Bypass") -> initials ("EBB")
+ *   - 2 words  ("Classic Chrome", "Gold 200") -> w1[0] + w2[0..1] ("CCH", "G20")
+ *   - 1 word   ("Acros", "ETERNA") -> w1[0..2] ("ACR", "ETE") */
+static void make_short_code(const volatile char *src, char out[4]) {
+    char w[3][8];
+    uint32_t wlen[3] = {0u, 0u, 0u};
+    uint32_t nw = 0u;
+    int in_w = 0;
+    for (uint32_t i = 0u; i < 16u && src[i]; i++) {
+        char c = src[i];
+        if (c == ' ' || c == '-' || c == '_') {
+            in_w = 0;
+            continue;
+        }
+        if (!in_w) {
+            if (nw >= 3u) break;
+            in_w = 1;
+            nw++;
+        }
+        uint32_t wi = nw - 1u;
+        if (wlen[wi] < 7u) w[wi][wlen[wi]++] = upper_ch(c);
+    }
+    uint32_t n = 0u;
+    if (nw >= 3u) {
+        out[n++] = w[0][0];
+        out[n++] = w[1][0];
+        out[n++] = w[2][0];
+    } else if (nw == 2u) {
+        out[n++] = w[0][0];
+        if (wlen[1] >= 1u) out[n++] = w[1][0];
+        if (wlen[1] >= 2u) out[n++] = w[1][1];
+        else if (wlen[0] >= 2u) out[n++] = w[0][1];
+    } else if (nw == 1u) {
+        for (uint32_t j = 0u; j < wlen[0] && n < 3u; j++) out[n++] = w[0][j];
+    }
+    if (n == 0u) {
+        out[0] = 'F'; out[1] = 'S'; out[2] = '\0';
+    } else {
+        out[n] = '\0';
     }
 }
 
 static void draw_corner_pill(volatile uint16_t *fb, uint32_t idx, uint8_t pipe) {
     uint16_t pal[4];
     cat_palette(slot_cat(idx), pal);
-    uint16_t tag_fill = pal[1];
-    uint16_t tag_bdr = pal[2];
-    uint16_t txt_col = 0xFFFFu;
-    const char *tag = "FS";
-    char lbl[20];
+    /* Force full opacity (alpha 0xF) on the bottom-left pill so it always sits cleanly
+     * in the forefront of the GUI without underlying HUD elements bleeding through. */
+    uint16_t fill = (uint16_t)((pal[0] & 0xFFF0u) | 0x000Fu);
+
     if (pipe == LIVE_PIPE_OTHER_PP) {
-        pal[0] = 0x210Eu; pal[1] = 0xFA2Fu; pal[2] = 0xFC4Fu;
-        tag_fill = 0x530Fu; tag_bdr = 0xFC4Fu;
-        tag = "BP";
-        const char *msg = "PP BYPASS";
-        int i = 0;
-        for (; msg[i] && i < 18; i++) lbl[i] = msg[i];
-        lbl[i] = '\0';
-    } else if (pipe == LIVE_PIPE_PP8) {
-        tag = "P8";
-        tag_fill = 0x157Fu;
-        tag_bdr = 0x6EFFu;
-        if (idx == 0u) {
-            pal[0] = 0x112Eu; pal[1] = 0x3CDFu; pal[2] = 0x6EFFu;
-            txt_col = 0xDDDFu;
-            const char *msg = "S-LOG3 OFF";
-            int i = 0;
-            for (; msg[i] && i < 18; i++) lbl[i] = msg[i];
-            lbl[i] = '\0';
-        } else {
-            const volatile char *nm = LP->names[idx];
-            uint32_t i = 0u;
-            for (; i < 17u && nm[i]; i++) lbl[i] = nm[i];
-            lbl[i] = '\0';
-        }
-    } else {
-        if (idx == 0u) {
-            pal[0] = 0x112Eu; pal[1] = 0xAAAFu; pal[2] = 0xCCCFu;
-            tag_fill = 0x334Fu; tag_bdr = 0xCCCFu;
-            txt_col = 0xDDDFu;
-            const char *msg = "FILM SIM";
-            int i = 0;
-            for (; msg[i] && i < 18; i++) lbl[i] = msg[i];
-            lbl[i] = '\0';
-        } else {
-            tag_fill = (slot_cat(idx) == 1u) ? 0x445Fu : pal[0];
-            tag_bdr = pal[2];
-            const volatile char *nm = LP->names[idx];
-            uint32_t i = 0u;
-            for (; i < 17u && nm[i]; i++) lbl[i] = nm[i];
-            lbl[i] = '\0';
-        }
+        draw_chamfer_box(fb, BADGE_X, BADGE_Y, BADGE_COMPACT_W, BADGE_H,
+                         0x210Fu, 0xFA2Fu, 0xFC4Fu, 1);
+        draw_text_tall_center(fb, BADGE_X, BADGE_COMPACT_W, BADGE_Y + 13u, "PP BYP", 0xFFFFu);
+        return;
     }
-    draw_chamfer_box(fb, BADGE_X, BADGE_Y, BADGE_W, BADGE_H, pal[0], pal[1], pal[2], 1);
-    draw_chamfer_box(fb, BADGE_X + 5u, BADGE_Y + 7u, 28u, 25u, tag_fill, tag_bdr, tag_bdr, 0);
-    draw_text_tall(fb, BADGE_X + 13u, BADGE_Y + 13u, 20u, tag, 0xFFFFu);
-    draw_text_tall(fb, BADGE_X + 39u, BADGE_Y + 13u, BADGE_W - 44u, lbl, txt_col);
+
+    if (idx == 0u) {
+        /* Prominent forefront button before selecting a profile: wide, bright high-contrast
+         * border + filled tag chip so users immediately see it in the bottom-left corner. */
+        uint16_t bdr = (pipe == LIVE_PIPE_PP8) ? 0x3CDFu : 0xFC4Fu;
+        uint16_t acc = (pipe == LIVE_PIPE_PP8) ? 0x6EFFu : 0xFE6Fu;
+        uint16_t tag_fill = (pipe == LIVE_PIPE_PP8) ? 0x3CDFu : 0xFA2Fu;
+        uint16_t tag_txt = 0x000Fu;
+        const char *tag = (pipe == LIVE_PIPE_PP8) ? "P8" : "FS";
+        const char *msg = (pipe == LIVE_PIPE_PP8) ? "S-LOG3" : "FILM SIM";
+        draw_chamfer_box(fb, BADGE_X, BADGE_Y, BADGE_FULL_W, BADGE_H,
+                         0x112Fu, bdr, acc, 1);
+        draw_chamfer_box(fb, BADGE_X + 5u, BADGE_Y + 7u, 28u, 25u,
+                         tag_fill, acc, acc, 0);
+        draw_text_tall_center(fb, BADGE_X + 5u, 28u, BADGE_Y + 13u, tag, tag_txt);
+        draw_text_tall(fb, BADGE_X + 39u, BADGE_Y + 13u, BADGE_FULL_W - 44u, msg, 0xFFFFu);
+        return;
+    }
+
+    /* Compact contracted pill after selecting a profile: "<idx> <3-letter abbr>" inside 68x38. */
+    uint16_t bdr = (pipe == LIVE_PIPE_PP8) ? 0x3CDFu : pal[1];
+    uint16_t acc = (pipe == LIVE_PIPE_PP8) ? 0x6EFFu : pal[2];
+    if (pipe == LIVE_PIPE_PP8) fill = 0x123Fu;
+    char code[4];
+    make_short_code(LP->names[idx], code);
+    char lbl[10];
+    uint32_t pos = 0u;
+    if (idx >= 10u) {
+        lbl[pos++] = (char)('0' + (idx / 10u));
+        lbl[pos++] = (char)('0' + (idx % 10u));
+    } else {
+        lbl[pos++] = (char)('0' + idx);
+    }
+    lbl[pos++] = ' ';
+    for (uint32_t i = 0u; code[i] && pos < 8u; i++) lbl[pos++] = code[i];
+    lbl[pos] = '\0';
+    draw_chamfer_box(fb, BADGE_X, BADGE_Y, BADGE_COMPACT_W, BADGE_H,
+                     fill, bdr, acc, 1);
+    draw_text_tall_center(fb, BADGE_X, BADGE_COMPACT_W, BADGE_Y + 13u, lbl, 0xFFFFu);
 }
 
 static void draw_pipe_chip(volatile uint16_t *fb, const volatile struct live_state *s,
@@ -1464,20 +1513,31 @@ void live_video_gc_hook(void *eng) {
     live_original_video_gc(eng);
     volatile struct live_state *s = LIVE_STATE;
     if (__atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) != LIVE_MAGIC) return;
-    /* Only paint single-buffered dynamic Video OSD planes (e.g. 0xfe33a000 during REC) when
-     * Stills double-buffered OSD A/B are unmapped; Stills stays on InternalCmdUpdate::set_data. */
+    /* Only act as a wipe-recovery fallback for truly single-buffered Video REC OSD planes
+     * (e.g. 0xfe33a000 when OSD A/B are unmapped and no second dynamic plane exists).
+     * Double-buffered Stills and Video standby stay strictly on InternalCmdUpdate::set_data
+     * (after GPU completion) to avoid racing async eglAsyncSwapBuffersDMP PPF detiles. */
     if (s->osd_a != 0u || s->osd_b != 0u) return;
     volatile struct live_ext *ext = live_ext_ptr(s);
     uint32_t dva = ext->dyn_osd_va[0];
-    if (!dva) return;
+    if (!dva || ext->dyn_osd_va[1] != 0u) return;
     int lv = query_live_view_state(s);
     uint32_t armed = s->armed;
     int allow = (armed != LIVE_DISARMED_BY_PLAYBACK) &&
                 ((lv == 1) || (lv < 0 && !s->menu_hidden));
     uint32_t n_presets = LP->n_presets;
     if (allow && n_presets >= 2u && n_presets <= (uint32_t)LIVE_MAX_SLOTS && s->idx < n_presets) {
-        render_ribbon_to(dva, s, (armed == LIVE_ARMED) ? 0 : 3);
-        __asm__ volatile("dsb" ::: "memory");
+        /* Only repaint if Sony's GPU actually cleared our widget's opaque (alpha=0xF) border
+         * pixel; when Sony only updates CH1/CH2 audio meters or the REC timer, our bottom-left
+         * button / upper ribbon stays completely untouched and flicker-free. */
+        volatile uint16_t *fb = (volatile uint16_t *)dva;
+        uint16_t sentinel = (armed == LIVE_ARMED)
+            ? fb[222u * OSD_W + 204u]
+            : fb[BADGE_Y * OSD_W + (BADGE_X + 4u)];
+        if ((sentinel & 0x000Fu) != 0x000Fu) {
+            render_ribbon_to(dva, s, (armed == LIVE_ARMED) ? 0 : 3);
+            __asm__ volatile("dsb" ::: "memory");
+        }
     }
 }
 
@@ -1504,46 +1564,48 @@ void live_render_hook(void *cmd, const void *records, int count) {
                 }
             }
         }
-    }
-    live_original_render_end(cmd, records, count);
-    if (n_pas > 0 && __atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) == LIVE_MAGIC) {
-        int lv = query_live_view_state(s);
-        uint32_t armed = s->armed;
-        int allow = (armed != LIVE_DISARMED_BY_PLAYBACK) &&
-                    ((lv == 1) || (lv < 0 && !s->menu_hidden));
-        uint32_t n_presets = LP->n_presets;
-        if (allow && n_presets >= 2u && n_presets <= (uint32_t)LIVE_MAX_SLOTS && s->idx < n_presets) {
-            volatile struct live_ext *ext = live_ext_ptr(s);
-            int mode = (armed == LIVE_ARMED) ? 0 : 3;
-            uint32_t pa_a = active_osd_a_pa(s);
-            uint32_t pa_b = active_osd_b_pa(s);
-            uint32_t va_a = s->osd_a;
-            uint32_t va_b = s->osd_b;
-            for (int i = 0; i < n_pas; i++) {
-                uint32_t pa = pas[i];
-                if (pa == pa_a && va_a) {
-                    render_ribbon_to(va_a, s, mode);
-                } else if (pa == pa_b && va_b) {
-                    render_ribbon_to(va_b, s, mode);
-                } else if (pa == ext->dyn_osd_pa[0] && ext->dyn_osd_va[0]) {
-                    render_ribbon_to(ext->dyn_osd_va[0], s, mode);
-                } else if (pa == ext->dyn_osd_pa[1] && ext->dyn_osd_va[1]) {
-                    render_ribbon_to(ext->dyn_osd_va[1], s, mode);
-                } else {
-                    if (ext->dyn_osd_pa[0] == 0u) {
-                        ext->dyn_osd_pa[0] = pa;
-                    } else if (ext->dyn_osd_pa[1] == 0u && ext->dyn_osd_pa[0] != pa) {
-                        ext->dyn_osd_pa[1] = pa;
-                    } else if (ext->dyn_osd_pa[0] != pa && ext->dyn_osd_pa[1] != pa) {
-                        ext->dyn_osd_pa[0] = pa;
-                        ext->dyn_osd_va[0] = 0u;
+        /* Paint BEFORE live_original_render_end so our overlay + dsb are committed in RAM
+         * before Sony submits the buffer to osd_pin / VPH display scanout. */
+        if (n_pas > 0) {
+            int lv = query_live_view_state(s);
+            uint32_t armed = s->armed;
+            int allow = (armed != LIVE_DISARMED_BY_PLAYBACK) &&
+                        ((lv == 1) || (lv < 0 && !s->menu_hidden));
+            uint32_t n_presets = LP->n_presets;
+            if (allow && n_presets >= 2u && n_presets <= (uint32_t)LIVE_MAX_SLOTS && s->idx < n_presets) {
+                volatile struct live_ext *ext = live_ext_ptr(s);
+                int mode = (armed == LIVE_ARMED) ? 0 : 3;
+                uint32_t pa_a = active_osd_a_pa(s);
+                uint32_t pa_b = active_osd_b_pa(s);
+                uint32_t va_a = s->osd_a;
+                uint32_t va_b = s->osd_b;
+                for (int i = 0; i < n_pas; i++) {
+                    uint32_t pa = pas[i];
+                    if (pa == pa_a && va_a) {
+                        render_ribbon_to(va_a, s, mode);
+                    } else if (pa == pa_b && va_b) {
+                        render_ribbon_to(va_b, s, mode);
+                    } else if (pa == ext->dyn_osd_pa[0] && ext->dyn_osd_va[0]) {
+                        render_ribbon_to(ext->dyn_osd_va[0], s, mode);
+                    } else if (pa == ext->dyn_osd_pa[1] && ext->dyn_osd_va[1]) {
+                        render_ribbon_to(ext->dyn_osd_va[1], s, mode);
+                    } else if (pa != pa_a && pa != pa_b) {
+                        if (ext->dyn_osd_pa[0] == 0u) {
+                            ext->dyn_osd_pa[0] = pa;
+                        } else if (ext->dyn_osd_pa[1] == 0u && ext->dyn_osd_pa[0] != pa) {
+                            ext->dyn_osd_pa[1] = pa;
+                        } else if (ext->dyn_osd_pa[0] != pa && ext->dyn_osd_pa[1] != pa) {
+                            ext->dyn_osd_pa[0] = pa;
+                            ext->dyn_osd_va[0] = 0u;
+                        }
+                        s->last_render_pa = pa;
                     }
-                    s->last_render_pa = pa;
                 }
+                __asm__ volatile("dsb" ::: "memory");
             }
-            __asm__ volatile("dsb" ::: "memory");
         }
     }
+    live_original_render_end(cmd, records, count);
 }
 
 static void jump_to_category(volatile struct live_state *s, uint32_t cat) {
@@ -1969,11 +2031,12 @@ uint32_t live_touch_dispatch(uint32_t kind, int32_t px, int32_t py, int32_t rx, 
     int lv = query_live_view_state(s);
     if (lv == 0) return 0u;
 
+    int32_t badge_hit_x = (s->idx == 0u && s->active_pipe != LIVE_PIPE_OTHER_PP) ? 140 : 84;
     if (kind == 0u) {
         if (s->armed == LIVE_ARMED) {
             return (px >= 64 && px <= 572 && py >= 184 && py <= 290) ? 1u : 0u;
         }
-        if (px >= 384 && px <= 572 && py >= 312 && py <= 362) return 1u;
+        if (px >= 0 && px <= badge_hit_x && py >= 426 && py <= 479) return 1u;
         if (py >= 420 && py <= 479) return 1u;
         return 0u;
     }
@@ -1992,7 +2055,7 @@ uint32_t live_touch_dispatch(uint32_t kind, int32_t px, int32_t py, int32_t rx, 
     int32_t dx = rx - px;
     int32_t dy = ry - py;
     if (s->armed == 0u) {
-        if ((px >= 384 && px <= 572 && py >= 312 && py <= 362) ||
+        if ((px >= 0 && px <= badge_hit_x && py >= 426 && py <= 479) ||
             (py >= 420 && dy <= -32)) {
             s->armed = LIVE_ARMED;
             s->menu_hidden = 0u;

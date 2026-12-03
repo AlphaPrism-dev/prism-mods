@@ -129,11 +129,11 @@ class Harness:
         self.m.mem_write(resume, b"\x70\x47")
         self.orig_calls = 0
         self.m.hook_add(uc.UC_HOOK_CODE, self._on_orig, begin=resume, end=resume)
-        self.render_resume = 0x06429ED0
+        self.render_resume = 0x06422BA6
         self.m.mem_map(self.render_resume & ~0xFFF, 0x1000)
-        # Replay epilogue for live_original_render_end's `push.w {r4-r9,lr}; sub sp, #0xdc`:
-        # add sp, #0xdc (37 b0); pop.w {r4, r5, r6, r7, r8, r9, pc} (bd e8 f0 83)
-        self.m.mem_write(self.render_resume, b"\x37\xb0\xbd\xe8\xf0\x83")
+        # Replay epilogue for live_original_render_end's `push.w {r4-r10,lr}`:
+        # pop.w {r4, r5, r6, r7, r8, r9, r10, pc} (bd e8 f0 87)
+        self.m.mem_write(self.render_resume, b"\xbd\xe8\xf0\x87")
         self.render_orig_calls = 0
         self.m.hook_add(uc.UC_HOOK_CODE, self._on_render_orig, begin=self.render_resume, end=self.render_resume)
         if self.resume_render_end_off:
@@ -486,16 +486,19 @@ class TestLivePicker(unittest.TestCase):
         call_touch(1, 525, 205, 525, 205)
         self.assertIn("touch_peek 00000000", "".join(h.log))
 
-        # Half/full shutter S2 (0x15010032) auto-hides ribbon (armed=0) and draws HUD-safe pill (392, 318).
+        # Half/full shutter S2 (0x15010032) auto-hides ribbon (armed=0) and draws compact bottom-left pill (6, 434).
         h.event(0x15010032)
         self.assertEqual(h.state_u32(20), 0)
         self.assertIn("s2_hide", "".join(h.log))
-        badge_at = OSD_VA_A + (318 * 640 + 396) * 2
+        badge_at = OSD_VA_A + (434 * 640 + 10) * 2
         self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFA2F)
+        # Compact pill (w=68, x=6..74) must leave x=88 clear (unlike wide idx=0 forefront button).
+        wide_tail_at = OSD_VA_A + (434 * 640 + 88) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at, 2))[0], 0x0000)
 
-        # Tap HUD-safe badge (460, 336) re-summons ribbon (armed=1).
-        self.assertEqual(call_touch(0, 460, 336, 460, 336), 1)
-        call_touch(1, 460, 336, 460, 336)
+        # Tap bottom-left badge (40, 454) re-summons ribbon (armed=1).
+        self.assertEqual(call_touch(0, 40, 454, 40, 454), 1)
+        call_touch(1, 40, 454, 40, 454)
         self.assertEqual(h.state_u32(20), 1)
         self.assertIn("touch_summon", "".join(h.log))
 
@@ -511,13 +514,13 @@ class TestLivePicker(unittest.TestCase):
         h.render(OSD_B_PA)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(at_b, 2))[0], 0xFA2F)
 
-        # Collapse via S2, wipe only corner pill area, keep sentinel pixel at (180, 336) -> render()
-        # refreshes ONLY the corner pill without wiping surrounding Sony HUD/OSD pixels.
+        # Collapse via S2, wipe only corner pill area, keep sentinel pixel at (100, 454) -> render()
+        # refreshes ONLY the compact corner pill without wiping surrounding Sony HUD/OSD pixels.
         h.event(0x15010032)
-        sentinel_at = OSD_VA_A + (336 * 640 + 180) * 2
+        sentinel_at = OSD_VA_A + (454 * 640 + 100) * 2
         h.m.mem_write(sentinel_at, struct.pack("<H", 0x1234))
         h.m.mem_write(badge_at, struct.pack("<H", 0x0000))
-        h.m.mem_write(OSD_VA_A + ((318 + 2) * 640 + (392 + 12)) * 2, struct.pack("<H", 0x0000))
+        h.m.mem_write(OSD_VA_A + ((434 + 2) * 640 + (6 + 12)) * 2, struct.pack("<H", 0x0000))
         h.render(OSD_A_PA)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFA2F)
         self.assertEqual(struct.unpack("<H", h.m.mem_read(sentinel_at, 2))[0], 0x1234)
@@ -1895,8 +1898,8 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
 
         # Simulate stuck menu_hidden=1 again: tapping HUD-safe badge (460, 336) self-heals and arms ribbon.
         h.event(KEY_MENU_EVENT)  # armed=0, menu_hidden=1
-        self.assertEqual(self.call_touch(h, 0, 460, 336, 460, 336), 1)
-        self.assertEqual(self.call_touch(h, 1, 460, 336, 460, 336), 1)
+        self.assertEqual(self.call_touch(h, 0, 40, 454, 40, 454), 1)
+        self.assertEqual(self.call_touch(h, 1, 40, 454, 40, 454), 1)
         self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0, "touch_summon must clear menu_hidden")
         self.assertEqual(h.state_u32(20), 1, "touch_summon must arm ribbon")
 
@@ -1935,12 +1938,12 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         # Closing MENU clears menu_hidden and draws the HUD-safe badge (blue P8 border 0x3CDF at y=318, x=396).
         h.event(KEY_MENU_EVENT)
         self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0)
-        pill_at = OSD_VA_A + (318 * 640 + 396) * 2
+        pill_at = OSD_VA_A + (434 * 640 + 10) * 2
         self.assertEqual(struct.unpack("<H", h.m.mem_read(pill_at, 2))[0], 0x3CDF)
 
         # Tapping badge opens ribbon, and swiping left applies Acros (slot 1) in PP8.
-        self.assertEqual(self.call_touch(h, 0, 460, 336, 460, 336), 1)
-        self.assertEqual(self.call_touch(h, 1, 460, 336, 460, 336), 1)
+        self.assertEqual(self.call_touch(h, 0, 40, 454, 40, 454), 1)
+        self.assertEqual(self.call_touch(h, 1, 40, 454, 40, 454), 1)
         self.assertEqual(h.state_u32(20), 1)
         self.assertEqual(self.call_touch(h, 1, 400, 244, 300, 244), 1)
         self.assertEqual(h.state_u32(32), 1)
@@ -2074,16 +2077,16 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         set_views(["view/STLREC", "view/GLOBAL_MENU"])
         h.m.mem_write(OSD_VA_A, bytes(0x96000))
         h.render(pa=OSD_A_PA, fmt=2)
-        self.assertEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (318 * 640 + 396) * 2, 2))[0], 0)
-        self.assertEqual(self.call_touch(h, 0, 460, 336, 460, 336), 0)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (434 * 640 + 10) * 2, 2))[0], 0)
+        self.assertEqual(self.call_touch(h, 0, 40, 454, 40, 454), 0)
 
         # 2. Switch to Mode-Dial Video Live View (view/MOTIONVIDEO) with 16:9 letterbox target_h=360:
         # render IMMEDIATELY draws HUD-safe badge, touch summons ribbon, Stock writes 0 ISP pages!
         set_views(["view/MOTIONVIDEO"])
         h.render(pa=OSD_A_PA, fmt=2, target_h=360, target_w=640)
-        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (318 * 640 + 396) * 2, 2))[0], 0)
-        self.assertEqual(self.call_touch(h, 0, 460, 336, 460, 336), 1)
-        self.assertEqual(self.call_touch(h, 1, 460, 336, 460, 336), 1)
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (434 * 640 + 10) * 2, 2))[0], 0)
+        self.assertEqual(self.call_touch(h, 0, 40, 454, 40, 454), 1)
+        self.assertEqual(self.call_touch(h, 1, 40, 454, 40, 454), 1)
         self.assertEqual(h.state_u32(20), 1)
         for isp_pa in (MOVIE_8257_EC_PA, MOVIE_8257_B8_PA, MOVIE_8257_STD_EC_PA):
             self.assertNotIn(isp_pa >> 12, h.mmaps, "Stock idx==0 must perform zero ISP table writes")
@@ -2103,7 +2106,7 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         set_views(["view/STLREC"])
         h.event(0x15070300)
         self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0, "Live View return clears menu_hidden")
-        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (318 * 640 + 396) * 2, 2))[0], 0)
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (434 * 640 + 10) * 2, 2))[0], 0)
 
 
 if __name__ == "__main__":
