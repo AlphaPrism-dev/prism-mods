@@ -16,11 +16,13 @@ CRC change; a radio four times faster, with and without it; three downloads
 asked at once.
 
 Calibration, the one file timed on a camera (ILCE-6400, WiFiSync /log of
-30/11, owner's RAW of 24,824,576 bytes): serve_ms 9,745, serve_read_ms 2,172,
-serve_crc_ms 732, serve_send_ms 6,213. So 89.6 us per KiB in Fsys_Read, 30.2 us
-per KiB of CRC, 628 ms left for the 95 yields (6.6 ms each) and the open, and
-a radio that took the file at 2.55 MB/s (the socket buffer never ran dry: the
-worker waited in send for 64% of the time).
+30/11): serve_ms 9,745, serve_read_ms 2,172, serve_crc_ms 732, serve_send_ms
+6,213. The log line has no size: 24,824,576 bytes is the owner's RAW it was
+taken to be (95 reads of 256 KiB fit the 628 ms left for the pauses). So 89.6
+us per KiB in Fsys_Read, 30.2 us per KiB of CRC, 628 ms left for the 95 yields
+(6.6 ms each) and the open, and a radio that took the file at 2.55 MB/s (the
+worker waited in send for 64% of the time; about 95 KB go out during the 37 ms
+between two sends, far less than the socket buffer).
 
 Run from the repository root:
     python3 mods/wifisync/bench_transfer.py            # both parts, ~2 min
@@ -47,12 +49,12 @@ ROOT = Path(__file__).resolve().parents[2]
 MOD = ROOT / "mods" / "wifisync"
 OUT = ROOT / "artifacts" / "tests" / "wifisync-bench"
 
-RAW_SIZE = 24_824_576            # the owner's ILCE-6400 RAW
+RAW_SIZE = 24_824_576            # the owner's ILCE-6400 RAW (inferred, see above)
 READ_US_PER_KIB = 89.6           # 2,172 ms / 24,242.75 KiB
 CRC_US_PER_KIB = 30.2            # 732 ms / 24,242.75 KiB
 YIELD_US = 6600                  # (9,745 - 2,172 - 732 - 6,213) ms / 95 chunks
 RADIO_MBPS = RAW_SIZE / 9.745 / 1e6   # 2.55 MB/s
-SNDBUF = 1 << 20                 # what the camera's kernel granted (tcp_sndbuf)
+SNDBUF = 1 << 20                 # what the emulator's kernel grants (tcp_sndbuf); the camera's was not collected
 MIB = 1 << 20
 
 # Arm flags of build_wsl.sh (the mod), for the instruction count.
@@ -62,6 +64,7 @@ ARM_FLAGS = ["-mthumb", "-mcpu=cortex-a5", "-mno-unaligned-access", "-mfpu=vfpv3
              "-fno-asynchronous-unwind-tables"]
 
 CRC_DRIVER = r"""
+#define _POSIX_C_SOURCE 200809L /* clock_gettime under -std=c11 on glibc */
 #include "wifisync_core.h"
 #include <stdio.h>
 #include <stdlib.h>
