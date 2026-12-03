@@ -1704,6 +1704,192 @@ class TestMovieLivePicker(unittest.TestCase):
         self.assertNotIn(MOVIE_8257_B8_PA >> 12, h.mmaps)
 
 
+PHOTO_LIVE_MOD = ROOT / "mods/film_sims/FilmSimulations.mod"
+PHOTO_LIVE_JSON = DEFAULT_ASSETS / "film_sim_live_template.json"
+PP_MODE_PA_8257 = 0x04407DD8
+PP_COLOR_PA_8257 = 0x04407DDC
+PP_GAMMA_PA_8257 = 0x04407DFD
+CC_OUT0_IDX_PA_8257 = 0x043AE994
+CC_OUT0_COPY2_PA_8257 = 0x043AEF3E
+CC_OUT1_IDX_PA_8257 = 0x043AFB84
+CC_OUT1_COPY2_PA_8257 = 0x043B012E
+CC_BUF_IDX_PA_8257 = 0x044997D9
+
+
+class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
+    """Unicorn verification of unified Photo + Movie (PP Off & PP8 S-Log3) FilmSimulations.mod."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("unicorn is not installed (pip install unicorn==2.1.4)")
+        if not PHOTO_LIVE_MOD.is_file() or not PHOTO_LIVE_JSON.is_file():
+            raise unittest.SkipTest(f"{PHOTO_LIVE_MOD} or {PHOTO_LIVE_JSON} not built yet")
+        cls.record = json.loads(PHOTO_LIVE_JSON.read_text())
+        raw = PHOTO_LIVE_MOD.read_bytes()
+        magic, version, flags, _name, code_len, _fnv, bss, on_off, off_off, hooks = struct.unpack_from(
+            "<III32s6I", raw)
+        assert magic == 0x444F4D53 and version == 2
+        cls.flags = flags
+        cls.code = bytearray(raw[68:68 + code_len])
+        cls.on_off = on_off
+        cls.off_off = off_off
+        cls.bss = bss
+        cls.payload = cls.record["payload"]["offset"]
+        cls.fields = cls.record["payload"]["fields"]
+        cls.bss_rel_off = struct.unpack_from("<I", cls.code, cls.payload + cls.fields["bss_rel_off"])[0]
+
+    def harness(self, pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0):
+        h = Harness(self.code, self.record, self.payload, self.fields, self.on_off, self.bss)
+        h.state = self.payload + self.bss_rel_off
+        h.oril = (ORIL_B8, ORIL_BC)
+        struct.pack_into("<II", h.page(ORIL_PA), 0xB8, ORIL_B8, ORIL_BC)
+        # Select target_idx = 1 (a6400_8257) at __smod_bss + 48.
+        h.m.mem_write(BASE + h.state + 48, struct.pack("<I", 1))
+        for pa in (
+            MOVIE_8257_STD_EC_PA, MOVIE_8257_STD_FC_PA,
+            MOVIE_8257_A0_PA, MOVIE_8257_A1_PA, MOVIE_8257_B2_PA,
+            0x0442D8C2, MOVIE_8257_REFADR_PA,
+            MOVIE_8257_EC_PA, MOVIE_8257_B8_PA, MOVIE_8257_CC_PA,
+            PP_MODE_PA_8257, PP_COLOR_PA_8257, PP_GAMMA_PA_8257,
+            CC_OUT0_IDX_PA_8257, CC_OUT0_COPY2_PA_8257,
+            CC_OUT1_IDX_PA_8257, CC_OUT1_COPY2_PA_8257, CC_BUF_IDX_PA_8257,
+        ):
+            h.page(pa)
+        struct.pack_into("<H", h.page(0x0442D8C2), 0x0442D8C2 & 0xFFF, 0xFFFF)
+        cc_page = h.page(MOVIE_8257_CC_PA)
+        cc_off = MOVIE_8257_CC_PA & 0xFFF
+        cc_page[cc_off] = 0x02
+        cc_page[cc_off + 1] = 0xA5
+        cc_page[cc_off + 2] = 0x01
+        self.set_pp(h, pp_mode, pp_color, pp_gamma)
+        h.page(CC_OUT0_IDX_PA_8257)[CC_OUT0_IDX_PA_8257 & 0xFFF] = cc_idx
+        h.page(CC_OUT1_IDX_PA_8257)[CC_OUT1_IDX_PA_8257 & 0xFFF] = cc_idx
+        h.page(CC_BUF_IDX_PA_8257)[CC_BUF_IDX_PA_8257 & 0xFFF] = active_buf
+        return h
+
+    def set_pp(self, h, pp_mode, pp_color, pp_gamma):
+        struct.pack_into("<I", h.page(PP_MODE_PA_8257), PP_MODE_PA_8257 & 0xFFF, pp_mode)
+        struct.pack_into("<I", h.page(PP_COLOR_PA_8257), PP_COLOR_PA_8257 & 0xFFF, pp_color)
+        h.page(PP_GAMMA_PA_8257)[PP_GAMMA_PA_8257 & 0xFFF] = pp_gamma
+        pg = PP_MODE_PA_8257 >> 12
+        if pg in h.mapped:
+            h.m.mem_write(h.mapped[pg], bytes(h.pages[pg]))
+
+    def cc_copies(self, h):
+        return (
+            struct.unpack_from("<9h", h.page(CC_OUT0_IDX_PA_8257 + 0x50), (CC_OUT0_IDX_PA_8257 + 0x50) & 0xFFF),
+            struct.unpack_from("<9h", h.page(CC_OUT0_COPY2_PA_8257), CC_OUT0_COPY2_PA_8257 & 0xFFF),
+            struct.unpack_from("<9h", h.page(CC_OUT1_IDX_PA_8257 + 0x50), (CC_OUT1_IDX_PA_8257 + 0x50) & 0xFFF),
+            struct.unpack_from("<9h", h.page(CC_OUT1_COPY2_PA_8257), CC_OUT1_COPY2_PA_8257 & 0xFFF),
+        )
+
+    def call_touch(self, h, kind, px, py, rx, ry):
+        magic, fn_addr, _crc = struct.unpack("<3I", bytes(h.files["/tmp_bt/mods/.live_touch_cb"]))
+        self.assertEqual(magic, 0x4C565443)
+        cb_off = fn_addr - BASE
+        A = h.A
+        sp = 0x70000000 + 0xF000
+        h.m.mem_write(sp - 4, struct.pack("<i", ry))
+        for reg, val in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3),
+                            (kind, px, py, rx)):
+            h.m.reg_write(reg, val)
+        h.m.reg_write(A.UC_ARM_REG_SP, sp - 4)
+        h.m.reg_write(A.UC_ARM_REG_LR, STOP | 1)
+        h.m.emu_start((BASE + (cb_off & ~1)) | 1, STOP, count=1500000)
+        return h.m.reg_read(A.UC_ARM_REG_R0)
+
+    def test_pp8_applies_slog3_b8_all_cc_out_copies_and_gates_chips(self):
+        h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=1)
+        h.live_life(1)
+
+        # Slot 1 is Acros in PP8: Record-31 EC, B8, all 4 cc_out copies, RefAdr[0], LutMode.
+        sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
+        self.assertTrue(240 <= (sl_ec[16] >> 6) <= 275)
+        self.assertTrue(390 <= (sl_ec[32] >> 6) <= 425)
+        b8 = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertLess(abs(b8[0] - b8[6]), 20, "Acros B8 must be monochrome")
+        for copy in self.cc_copies(h):
+            self.assertEqual(copy, b8, "every cc_out double-buffer Copy 1/Copy 2 must match B8")
+
+        cc_page = h.page(MOVIE_8257_CC_PA)
+        cc_off = MOVIE_8257_CC_PA & 0xFFF
+        self.assertEqual(cc_page[cc_off], 0x00)
+        self.assertEqual(cc_page[cc_off + 1], 0xA5)
+        self.assertEqual(cc_page[cc_off + 2], 0x00)
+        self.assertNotIn(MOVIE_8257_STD_EC_PA >> 12, h.mmaps, "PP8 must not touch Photo EC_REC28")
+
+        # Tapping [GRN] chip region in PP8 must be ignored (grain_override stays 0).
+        self.call_touch(h, 1, 250, 315, 250, 315)
+        grain_ov = h.m.mem_read(BASE + h.state + 54, 1)[0]
+        self.assertEqual(grain_ov, 0, "[GRN] chip must be gated off in PP8")
+
+        # Tapping [A/B] chip (470, 315) toggles Stock Record-31 EC + Stock B8 + cc_out copies.
+        self.call_touch(h, 1, 470, 315, 470, 315)
+        b8_stock = (1181, -188, 31, 51, 1024, -51, 118, -356, 1263)
+        self.assertEqual(struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF), b8_stock)
+        for copy in self.cc_copies(h):
+            self.assertEqual(copy, b8_stock)
+
+        # KEY_POWER_OFF (H01) restores stock PP8 even while peek/armed.
+        h.event(KEY_POWER_OFF)
+        cc_after = h.page(MOVIE_8257_CC_PA)
+        self.assertEqual(cc_after[cc_off], 0x02)
+        self.assertEqual(cc_after[cc_off + 2], 0x01)
+        ref_off = MOVIE_8257_REFADR_PA & 0xFFF
+        self.assertEqual(bytes(h.page(MOVIE_8257_REFADR_PA)[ref_off:ref_off + 1215]), b"\x00" * 1215)
+
+    def test_std_to_pp8_to_other_pp_switch_and_independent_memory(self):
+        h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23)
+        h.live_life(1)  # starts in STD slot 1 (Acros)
+        h.event(0x15010082)  # KEY_RIGHT_PRESS -> STD slot 2 (Astia)
+        h.event(0x15010082)  # STD slot 3 (Classic Chrome)
+        self.assertEqual(h.state_u32(32), 3)
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x00, "STD enables movie_cc_pa")
+
+        # Switch to PP8 and trigger 60-frame render_hook poll.
+        self.set_pp(h, 1, 11, 12)
+        for _ in range(60):
+            h.render()
+        # Should have switched to PP8 slot 1 (independent pp8_idx), restored STD tables, applied PP8.
+        self.assertEqual(h.state_u32(32), 1, "PP8 remembers its own slot 1")
+        b8_acros = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertLess(abs(b8_acros[0] - b8_acros[6]), 20)
+        std_a0 = struct.unpack_from("<9h", h.page(MOVIE_8257_A0_PA), MOVIE_8257_A0_PA & 0xFFF)
+        self.assertGreater(abs(std_a0[0] - std_a0[4]), 100, "STD A0 must be restored on PP8 switch")
+
+        # Switch to OTHER_PP (e.g. PP6 Cine2) and return from MENU: clean bypass + restore PP8.
+        h.event(KEY_MENU_EVENT)  # open menu -> menu_hidden=1
+        self.set_pp(h, 1, 5, 6)
+        h.event(KEY_MENU_EVENT)  # close menu -> sync_pipeline restores PP8 & enters PP BYPASS
+        self.assertEqual(
+            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
+            (1181, -188, 31, 51, 1024, -51, 118, -356, 1263),
+            "OTHER_PP must restore stock B8",
+        )
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x02)
+
+        # Switch back to STD via 60-frame poll -> restores remembered STD slot 3 (Classic Chrome)!
+        self.set_pp(h, 0, 11, 12)
+        for _ in range(60):
+            h.render()
+        self.assertEqual(h.state_u32(32), 3, "STD must resume its remembered slot 3")
+
+    def test_cc_out_index_guard_skips_copies_when_not_23(self):
+        h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=0)
+        sentinel = (1, 2, 3, 4, 5, 6, 7, 8, 9)
+        struct.pack_into("<9h", h.page(CC_OUT0_IDX_PA_8257 + 0x50), (CC_OUT0_IDX_PA_8257 + 0x50) & 0xFFF, *sentinel)
+        struct.pack_into("<9h", h.page(CC_OUT1_COPY2_PA_8257), CC_OUT1_COPY2_PA_8257 & 0xFFF, *sentinel)
+        h.live_life(1)
+        b8 = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertLess(abs(b8[0] - b8[6]), 20, "COLOR_B8 still written")
+        c0_1, _, _, c1_2 = self.cc_copies(h)
+        self.assertEqual(c0_1, sentinel, "cc_out0 Copy 1 must stay untouched when index != 23")
+        self.assertEqual(c1_2, sentinel, "cc_out1 Copy 2 must stay untouched when index != 23")
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         TestLivePicker.assets = Path(sys.argv[1])

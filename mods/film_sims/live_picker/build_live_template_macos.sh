@@ -96,6 +96,14 @@ const unsigned live_payload_offsets[] = {
     offsetof(struct live_payload, bss_rel_off),
     offsetof(struct live_payload, film_post_cfg),
     offsetof(struct live_payload, categories),
+    offsetof(struct live_payload, movie_magic),
+    offsetof(struct live_payload, movie_targets),
+    offsetof(struct live_payload, slog3_ec_stock),
+    offsetof(struct live_payload, b8_stock),
+    offsetof(struct live_payload, slog3_ec),
+    offsetof(struct live_payload, b8),
+    offsetof(struct live_payload, slog3_refadr),
+    offsetof(struct live_payload, slog3_lut_enabled),
 };
 EOF
 "$CC" "${FLAGS[@]}" -c "$OUT/payload_offsets.c" -o "$OUT/payload_offsets.o"
