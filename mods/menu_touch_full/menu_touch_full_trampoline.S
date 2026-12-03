@@ -16,6 +16,8 @@ mt_original_release:
     .word 0x0659aea5
 #elif defined(TARGET_ILCE6400_8257)
     .word 0x06309dcd
+#elif defined(TARGET_ILCE7M3)
+    .word 0x068a6de5
 #else
     .word 0x06309d55
 #endif
@@ -34,6 +36,8 @@ mt_original_press:
     .word 0x0659afb1
 #elif defined(TARGET_ILCE6400_8257)
     .word 0x06309ed9
+#elif defined(TARGET_ILCE7M3)
+    .word 0x068a6ef1
 #else
     .word 0x06309e61
 #endif
