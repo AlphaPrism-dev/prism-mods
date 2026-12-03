@@ -99,6 +99,9 @@ class Harness:
         self.event_push_off = int(record.get("event_push_offset", "0x1"), 16)
         self.render_hook_off = int(record.get("render_hook_offset", "0x0"), 16)
         self.resume_render_end_off = int(record.get("resume_render_end_offset", "0x0"), 16)
+        self.ppf_hook_off = int(record.get("ppf_submit_hook_offset", "0x0"), 16)
+        self.resume_ppf_off = int(record.get("resume_ppf_submit_offset", "0x0"), 16)
+        self.pa_to_va_off = int(record.get("pa_to_va_offset", "0x0"), 16)
         self.fields_at = dict(fields)
         self.log = []
         self.files = {}
@@ -138,6 +141,22 @@ class Harness:
         self.m.hook_add(uc.UC_HOOK_CODE, self._on_render_orig, begin=self.render_resume, end=self.render_resume)
         if self.resume_render_end_off:
             self.m.mem_write(BASE + self.resume_render_end_off, struct.pack("<I", self.render_resume | 1))
+        self.ppf_resume = 0x0644343C
+        self.m.mem_map(self.ppf_resume & ~0xFFF, 0x1000)
+        # Replay epilogue for live_original_ppf_submit's `push.w {r4-r8,lr}; sub sp, #0x10`:
+        # add sp, #0x10 (04 b0); movs r0, #0 (00 20); pop.w {r4, r5, r6, r7, r8, pc} (bd e8 f0 81)
+        self.m.mem_write(self.ppf_resume, b"\x04\xb0\x00\x20\xbd\xe8\xf0\x81")
+        self.ppf_orig_calls = 0
+        self.m.hook_add(uc.UC_HOOK_CODE, self._on_ppf_orig, begin=self.ppf_resume, end=self.ppf_resume)
+        if self.resume_ppf_off:
+            self.m.mem_write(BASE + self.resume_ppf_off, struct.pack("<I", self.ppf_resume | 1))
+        self.pa_to_va_map = {}
+        self.pa_to_va_stub = 0x06448150
+        self.m.mem_map(self.pa_to_va_stub & ~0xFFF, 0x1000)
+        self.m.mem_write(self.pa_to_va_stub, b"\x70\x47")  # bx lr
+        self.m.hook_add(uc.UC_HOOK_CODE, self._on_pa_to_va, begin=self.pa_to_va_stub, end=self.pa_to_va_stub)
+        if self.pa_to_va_off:
+            self.m.mem_write(BASE + self.pa_to_va_off, struct.pack("<I", self.pa_to_va_stub | 1))
         self.m.hook_add(uc.UC_HOOK_INTR, self._intr)
 
     def _on_orig(self, _mu, _address, _size, _user):
@@ -145,6 +164,13 @@ class Harness:
 
     def _on_render_orig(self, _mu, _address, _size, _user):
         self.render_orig_calls += 1
+
+    def _on_ppf_orig(self, _mu, _address, _size, _user):
+        self.ppf_orig_calls += 1
+
+    def _on_pa_to_va(self, mu, _address, _size, _user):
+        pa = mu.reg_read(self.A.UC_ARM_REG_R0)
+        mu.reg_write(self.A.UC_ARM_REG_R0, self.pa_to_va_map.get(pa, 0))
 
     # -- payload ---------------------------------------------------------------
     def set_field(self, name, value):
@@ -271,6 +297,12 @@ class Harness:
         rec_bytes = struct.pack("<IHHHHiIIQ", 0, th, tw, h, w, fmt, 0, pa, 0)
         self.m.mem_write(rec, rec_bytes)
         self._run(self.render_hook_off, (cmd, rec, 1))
+
+    def ppf_submit(self, src_pa, dst_pa, flags=0x4401, iw=640, ih=480, ow=640, oh=480,
+                   job=STACK + 0x7200):
+        job_bytes = struct.pack("<10I", src_pa, dst_pa, 0, 0, 0, flags, iw, ih, ow, oh)
+        self.m.mem_write(job, job_bytes)
+        return self._run(self.ppf_hook_off, (job,))
 
 
 class TestLivePicker(unittest.TestCase):
@@ -456,7 +488,7 @@ class TestLivePicker(unittest.TestCase):
         def call_touch(kind, px, py, rx, ry):
             A = h.A
             h.m.reg_write(A.UC_ARM_REG_R3, ry)
-            sp = 0x70000000 + 0xF000
+            sp = STACK + 0xF000
             h.m.mem_write(sp - 4, struct.pack("<i", ry))
             # Pass 5th arg [sp] via stack
             for reg, val in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3),
@@ -1797,7 +1829,7 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         self.assertEqual(magic, 0x4C565443)
         cb_off = fn_addr - BASE
         A = h.A
-        sp = 0x70000000 + 0xF000
+        sp = STACK + 0xF000
         h.m.mem_write(sp - 4, struct.pack("<i", ry))
         for reg, val in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3),
                             (kind, px, py, rx)):
@@ -2025,7 +2057,7 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
         self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 96, 4))[0], dyn_pa)
         h.event(0x15070300)  # maps dyn_osd_va[0] via find_osd_maps
-        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 104, 4))[0], dyn_va)
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 112, 4))[0], dyn_va)
         h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
         # Center active hero card at (240, 228) should now be painted non-zero in dyn_va.
         px = struct.unpack("<H", h.m.mem_read(dyn_va + (228 * 640 + 240) * 2, 2))[0]
@@ -2144,7 +2176,7 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
         self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 96, 4))[0], dyn_pa)
         h.event(0x15070300)  # resolves dyn_osd_va[0] BEFORE `if (s->armed != LIVE_ARMED)`
-        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 104, 4))[0], dyn_va)
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 112, 4))[0], dyn_va)
 
         # Write sentinel pixel inside ribbon gap (x=100, y=275) -> armed render(mode==0) must NOT blank it!
         gap_at = dyn_va + (275 * 640 + 100) * 2
@@ -2176,7 +2208,7 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
         self.assertEqual((h.state_u32(36), h.state_u32(40)), (0, 0))
         h.event(0x15070300)
-        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 104, 4))[0], dyn_va)
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 112, 4))[0], dyn_va)
 
         # Write sentinel in wide badge tail on dyn_va, then cross 20 frames + tick + MENU hide.
         wide_tail_dyn = dyn_va + (434 * 640 + 88) * 2
@@ -2190,6 +2222,80 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         self.assertEqual((h.state_u32(36), h.state_u32(40)), (0, 0))
         h.event(KEY_MENU_EVENT)  # menu_hidden=1 -> clear_banner() refreshes maps and clears dyn_va
         self.assertEqual(struct.unpack("<H", h.m.mem_read(pill_dyn, 2))[0], 0x0000)
+
+    def test_ppf_hook_tiled_video_osd_overlay_and_stills_return(self):
+        """Composite into PICA200 8x8 Morton-tiled GPU colorbuffer before PPF detile;
+        skip redundant linear render_hook repaint; clear ribbon ghost on collapse;
+        and clear dyn_osd_pa[0..3] on Stills return so vm_show never loops."""
+        h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
+        h.live_life(1)
+        h.event(KEY_MENU_EVENT)  # Stills Live View, idx=0, armed=0
+
+        dyn_pa = 0xFE33A000
+        dyn_va = 0x35000000
+        src_pa = 0x24000000
+        src_va = 0x36000000
+        h.m.mem_map(dyn_va, 0x96000)
+        h.m.mem_map(src_va, 0x96000)
+        h.m.mem_write(dyn_va, bytes(0x96000))
+        h.m.mem_write(src_va, bytes(0x96000))
+        h.pa_to_va_map[src_pa] = src_va
+
+        # Register dyn_pa via render_hook once, then map dyn_va on tick.
+        h.m.mem_unmap(OSD_VA_A, 0x96000)
+        h.m.mem_unmap(OSD_VA_B, 0x96000)
+        h.maps_text = f"{dyn_va:08x}-{dyn_va + 0x96000:08x} rw-s {dyn_pa:08x} 00:05 123 /dev/mem\n"
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        h.event(0x15070300)
+
+        def tiled_px(buf, x, y, flip=1):
+            sy = (480 - 1 - y) if flip else y
+            lx, ly = x & 7, sy & 7
+            m = (lx & 1) | ((ly & 1) << 1) | ((lx & 2) << 1) | ((ly & 2) << 2) | ((lx & 4) << 2) | ((ly & 4) << 3)
+            idx = (((sy >> 3) * (640 >> 3) + (x >> 3)) << 6) | m
+            return struct.unpack_from("<H", buf, idx * 2)[0]
+
+        # 1. PPF submit (640x480, ifmt=4 RGBA4444, ofmt=4, flip=1) draws wide badge into tiled src_va.
+        h.m.mem_write(dyn_va, bytes(0x96000))
+        h.ppf_submit(src_pa=src_pa, dst_pa=dyn_pa, flags=0x4401)
+        self.assertEqual(h.ppf_orig_calls, 1)
+        raw_src = bytes(h.m.mem_read(src_va, 0x96000))
+        # Wide badge top border at x=10, y=434 (flip=1 -> sy=45) and tail at x=88, y=454
+        self.assertEqual(tiled_px(raw_src, 10, 434, flip=1), 0xFC4F)
+        self.assertNotEqual(tiled_px(raw_src, 88, 454, flip=1), 0x0000)
+        # Immediate render_hook for dyn_pa must see ppf_painted_pa == dyn_pa and NOT write dyn_va.
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(dyn_va + (434 * 640 + 10) * 2, 2))[0], 0x0000)
+
+        # 2. Summon ribbon (armed=1), draw via PPF, then lock (armed=0) -> ribbon ghost cleared in src_va.
+        self.assertEqual(self.call_touch(h, 0, 40, 454, 40, 454), 1)
+        self.assertEqual(self.call_touch(h, 1, 40, 454, 40, 454), 1)
+        self.assertEqual(h.state_u32(20), 1)
+        h.ppf_submit(src_pa=src_pa, dst_pa=dyn_pa, flags=0x4401)
+        raw_src = bytes(h.m.mem_read(src_va, 0x96000))
+        self.assertNotEqual(tiled_px(raw_src, 220, 222, flip=1), 0x0000)
+
+        # Lock via touch -> armed=0, next PPF submit must clear old ribbon in src_va before drawing badge.
+        self.assertEqual(self.call_touch(h, 1, 318, 244, 318, 244), 1)
+        self.assertEqual(h.state_u32(20), 0)
+        h.ppf_submit(src_pa=src_pa, dst_pa=dyn_pa, flags=0x4401)
+        raw_src = bytes(h.m.mem_read(src_va, 0x96000))
+        self.assertEqual(tiled_px(raw_src, 220, 222, flip=1), 0x0000)
+        self.assertNotEqual(tiled_px(raw_src, 10, 434, flip=1), 0x0000)
+
+        # 3. Return to Stills: map OSD_VA_A/B and render(OSD_A_PA) -> clears dyn_osd_pa[0..3] & dyn_osd_need_map.
+        h.m.mem_map(OSD_VA_A, 0x96000)
+        h.m.mem_map(OSD_VA_B, 0x96000)
+        h.maps_text = MAPS
+        h.event(0x15070300)
+        h.render(pa=OSD_A_PA, fmt=2)
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 96, 4))[0], 0)
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 112, 4))[0], 0)
+        # Subsequent tick must NOT spam vm_show!
+        log_before = len(h.log)
+        h.event(0x15070300)
+        new_logs = b"".join(h.log[log_before:]).decode(errors="replace")
+        self.assertNotIn("vm_show", new_logs)
 
 
 if __name__ == "__main__":

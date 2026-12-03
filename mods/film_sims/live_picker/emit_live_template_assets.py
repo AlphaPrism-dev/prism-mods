@@ -172,12 +172,15 @@ def main() -> None:
     mod_toggle_entry = syms.get("live_mod_toggle", 0)
     if not mod_toggle_entry & 1 or mod_toggle_entry >= code_len:
         raise SystemExit(f"live_mod_toggle is not a Thumb entry inside the code (got {mod_toggle_entry:#x})")
-    video_gc_entry = syms.get("live_video_gc_hook", 0)
-    if not video_gc_entry & 1 or video_gc_entry >= code_len:
-        raise SystemExit(f"live_video_gc_hook is not a Thumb entry inside the code (got {video_gc_entry:#x})")
-    resume_video_gc_off = syms.get("live_resume_video_gc", -1)
-    if resume_video_gc_off < 0 or (resume_video_gc_off % 4) != 0 or resume_video_gc_off + 4 > code_len:
-        raise SystemExit(f"live_resume_video_gc offset invalid (got {resume_video_gc_off:#x})")
+    ppf_submit_entry = syms.get("live_ppf_hook", 0)
+    if not ppf_submit_entry & 1 or ppf_submit_entry >= code_len:
+        raise SystemExit(f"live_ppf_hook is not a Thumb entry inside the code (got {ppf_submit_entry:#x})")
+    resume_ppf_submit_off = syms.get("live_resume_ppf_submit", -1)
+    if resume_ppf_submit_off < 0 or (resume_ppf_submit_off % 4) != 0 or resume_ppf_submit_off + 4 > code_len:
+        raise SystemExit(f"live_resume_ppf_submit offset invalid (got {resume_ppf_submit_off:#x})")
+    pa_to_va_off = syms.get("live_pa_to_va_slot", -1)
+    if pa_to_va_off < 0 or (pa_to_va_off % 4) != 0 or pa_to_va_off + 4 > code_len:
+        raise SystemExit(f"live_pa_to_va_slot offset invalid (got {pa_to_va_off:#x})")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "film_sim_live_template.mod").write_bytes(blob)
@@ -205,8 +208,9 @@ def main() -> None:
         "resume_event_push_offset": f"{resume_off:#x}",
         "render_hook_offset": f"{render_entry:#x}",
         "resume_render_end_offset": f"{resume_render_off:#x}",
-        "video_gc_hook_offset": f"{video_gc_entry:#x}",
-        "resume_video_gc_offset": f"{resume_video_gc_off:#x}",
+        "ppf_submit_hook_offset": f"{ppf_submit_entry:#x}",
+        "resume_ppf_submit_offset": f"{resume_ppf_submit_off:#x}",
+        "pa_to_va_offset": f"{pa_to_va_off:#x}",
         "p_view_mgr_offset": f"{p_view_mgr_off:#x}",
         "id_gen_get_offset": f"{id_gen_get_off:#x}",
         "payload": {

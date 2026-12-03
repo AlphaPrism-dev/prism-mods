@@ -165,26 +165,33 @@ struct live_state {
 };
 _Static_assert(sizeof(struct live_state) == 96, "live_state header stays 96 bytes");
 
-#define LIVE_MAX_VIEW_IDS 20u
+#define LIVE_MAX_VIEW_IDS 18u
 #define LIVE_MAX_BLOCK_IDS 20u
+#define LIVE_MAX_DYN_OSD 4u
 
 struct live_ext {
-    uint32_t dyn_osd_pa[2];
-    uint32_t dyn_osd_va[2];
+    uint32_t dyn_osd_pa[LIVE_MAX_DYN_OSD];
+    uint32_t dyn_osd_va[LIVE_MAX_DYN_OSD];
     uint32_t view_ids_ready;
     uint32_t n_live_views;
     uint32_t n_block_views;
     int32_t  live_view_ids[LIVE_MAX_VIEW_IDS];
     int32_t  block_view_ids[LIVE_MAX_BLOCK_IDS];
-    uint32_t last_vm_sig;
+    uint32_t ppf_painted_pa;
+    uint32_t ppf_last_src_pa;
     uint16_t intro_frames;
     uint8_t  intro_shrunk;
+    uint8_t  tiled_drawn_mask; /* bit0=badge, bit1=wide_tail, bit2=ribbon, bit3=std_chips */
+    uint8_t  dyn_osd_need_map;
+    uint8_t  ppf_logged_mask;  /* bit0=stills ppf_hit logged, bit1=dyn ppf_hit logged */
+    uint8_t  ppf_hook_seen;
     uint8_t  _ext_pad0;
 };
 _Static_assert(sizeof(struct live_state) + sizeof(struct live_ext) <= 320, "state + ext fits 320-byte bss");
 
 extern volatile uint32_t live_p_view_mgr_slot __attribute__((visibility("hidden")));
 extern volatile uint32_t live_id_gen_get_slot __attribute__((visibility("hidden")));
+extern volatile uint32_t live_pa_to_va_slot __attribute__((visibility("hidden")));
 
 static volatile struct live_ext *live_ext_ptr(volatile struct live_state *s) {
     return (volatile struct live_ext *)((volatile uint8_t *)s + sizeof(struct live_state));
@@ -449,17 +456,20 @@ static void find_osd_maps(volatile struct live_state *s) {
     volatile struct live_ext *ext = live_ext_ptr(s);
     uint32_t new_a = 0u;
     uint32_t new_b = 0u;
-    uint32_t new_d0 = 0u;
-    uint32_t new_d1 = 0u;
+    uint32_t new_d[LIVE_MAX_DYN_OSD] = { 0u, 0u, 0u, 0u };
+    uint32_t dyn[LIVE_MAX_DYN_OSD];
+    int any_dyn = 0;
+    for (uint32_t k = 0u; k < LIVE_MAX_DYN_OSD; k++) {
+        dyn[k] = ext->dyn_osd_pa[k];
+        if (dyn[k] != 0u) any_dyn = 1;
+    }
     uint32_t osd_a_pa = active_osd_a_pa(s);
     uint32_t osd_b_pa = active_osd_b_pa(s);
-    uint32_t dyn0 = ext->dyn_osd_pa[0];
-    uint32_t dyn1 = ext->dyn_osd_pa[1];
-    if (osd_a_pa == 0u && osd_b_pa == 0u && dyn0 == 0u && dyn1 == 0u) {
+    if (osd_a_pa == 0u && osd_b_pa == 0u && !any_dyn) {
         s->osd_a = 0u;
         s->osd_b = 0u;
-        ext->dyn_osd_va[0] = 0u;
-        ext->dyn_osd_va[1] = 0u;
+        for (uint32_t k = 0u; k < LIVE_MAX_DYN_OSD; k++) ext->dyn_osd_va[k] = 0u;
+        ext->dyn_osd_need_map = 0u;
         return;
     }
     int fd = (int)sc3(5, (long)"/proc/self/maps", 0, 0);
@@ -496,15 +506,18 @@ static void find_osd_maps(volatile struct live_state *s) {
             if (n3 <= 0 || (line[p + n3] != ' ' && line[p + n3] != '\t' && line[p + n3] != '\0')) continue;
             if (osd_a_pa != 0u && pgoff == osd_a_pa) new_a = lo;
             if (osd_b_pa != 0u && pgoff == osd_b_pa) new_b = lo;
-            if (dyn0 != 0u && pgoff == dyn0) new_d0 = lo;
-            if (dyn1 != 0u && pgoff == dyn1) new_d1 = lo;
+            for (uint32_t k = 0u; k < LIVE_MAX_DYN_OSD; k++) {
+                if (dyn[k] != 0u && pgoff == dyn[k]) new_d[k] = lo;
+            }
         }
     }
     sc3(6, fd, 0, 0);
     s->osd_a = new_a;
     s->osd_b = new_b;
-    ext->dyn_osd_va[0] = new_d0;
-    ext->dyn_osd_va[1] = new_d1;
+    for (uint32_t k = 0u; k < LIVE_MAX_DYN_OSD; k++) {
+        ext->dyn_osd_va[k] = new_d[k];
+    }
+    ext->dyn_osd_need_map = 0u;
 }
 
 /* ---------------- Single-page /dev/mem ISP writers ---------------- */
@@ -1124,11 +1137,100 @@ static const uint8_t *glyph5x7(char c) {
     return live_font[idx];
 }
 
+struct osd_canvas {
+    volatile uint16_t *fb16;
+    volatile uint32_t *fb32;
+    uint8_t tiled;
+    uint8_t flip;
+    uint8_t fmt32;
+};
+
+static inline void osd_put_px(const struct osd_canvas *cv, uint32_t x, uint32_t y, uint16_t col) {
+    if (!cv->tiled) {
+        cv->fb16[y * OSD_W + x] = col;
+        return;
+    }
+    uint32_t sy = cv->flip ? (OSD_H - 1u - y) : y;
+    uint32_t lx = x & 7u;
+    uint32_t ly = sy & 7u;
+    uint32_t m = (lx & 1u) | ((ly & 1u) << 1)
+               | ((lx & 2u) << 1) | ((ly & 2u) << 2)
+               | ((lx & 4u) << 2) | ((ly & 4u) << 3);
+    uint32_t idx = (((sy >> 3) * (OSD_W >> 3) + (x >> 3)) << 6) | m;
+    if (cv->fmt32) {
+        uint32_t r = ((col >> 12) & 0xfu) * 0x11u;
+        uint32_t g = ((col >>  8) & 0xfu) * 0x11u;
+        uint32_t b = ((col >>  4) & 0xfu) * 0x11u;
+        uint32_t a = ( col        & 0xfu) * 0x11u;
+        cv->fb32[idx] = (r << 24) | (g << 16) | (b << 8) | a;
+    } else {
+        cv->fb16[idx] = col;
+    }
+}
+
+static void osd_clear_rect(const struct osd_canvas *cv, uint32_t x0, uint32_t y0,
+                           uint32_t w, uint32_t h) {
+    if (w == 0u || h == 0u) return;
+    if (!cv->tiled && (x0 & 1u) == 0u && (w & 1u) == 0u) {
+        for (uint32_t y = y0; y < y0 + h; y++) {
+            volatile uint32_t *row32 = (volatile uint32_t *)(cv->fb16 + y * OSD_W + x0);
+            for (uint32_t i = 0u; i < (w >> 1); i++) {
+                row32[i] = 0u;
+            }
+        }
+        return;
+    }
+    if (!cv->tiled) {
+        for (uint32_t y = y0; y < y0 + h; y++) {
+            for (uint32_t x = x0; x < x0 + w; x++) {
+                cv->fb16[y * OSD_W + x] = 0u;
+            }
+        }
+        return;
+    }
+    uint32_t x1 = x0 + w;
+    uint32_t y1 = y0 + h;
+    uint32_t sy0 = cv->flip ? (OSD_H - y1) : y0;
+    uint32_t sy1 = cv->flip ? (OSD_H - y0) : y1;
+    uint32_t ty0 = sy0 >> 3;
+    uint32_t ty1 = (sy1 - 1u) >> 3;
+    uint32_t tx0 = x0 >> 3;
+    uint32_t tx1 = (x1 - 1u) >> 3;
+    for (uint32_t ty = ty0; ty <= ty1; ty++) {
+        uint32_t by0 = ty << 3;
+        for (uint32_t tx = tx0; tx <= tx1; tx++) {
+            uint32_t bx0 = tx << 3;
+            uint32_t tile_base = (ty * (OSD_W >> 3) + tx) << 6;
+            if (bx0 >= x0 && bx0 + 8u <= x1 && by0 >= sy0 && by0 + 8u <= sy1) {
+                uint32_t words = cv->fmt32 ? 64u : 32u;
+                volatile uint32_t *dst = cv->fmt32
+                    ? (cv->fb32 + tile_base)
+                    : (volatile uint32_t *)(cv->fb16 + tile_base);
+                for (uint32_t i = 0u; i < words; i++) dst[i] = 0u;
+            } else {
+                uint32_t lx0 = (x0 > bx0) ? (x0 - bx0) : 0u;
+                uint32_t lx1 = (x1 < bx0 + 8u) ? (x1 - bx0) : 8u;
+                uint32_t ly0 = (sy0 > by0) ? (sy0 - by0) : 0u;
+                uint32_t ly1 = (sy1 < by0 + 8u) ? (sy1 - by0) : 8u;
+                for (uint32_t ly = ly0; ly < ly1; ly++) {
+                    uint32_t my = ((ly & 1u) << 1) | ((ly & 2u) << 2) | ((ly & 4u) << 3);
+                    for (uint32_t lx = lx0; lx < lx1; lx++) {
+                        uint32_t mx = (lx & 1u) | ((lx & 2u) << 1) | ((lx & 4u) << 2);
+                        uint32_t idx = tile_base | mx | my;
+                        if (cv->fmt32) cv->fb32[idx] = 0u;
+                        else cv->fb16[idx] = 0u;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /* 16:9-compensated typography: the 640x480 (4:3) OSD plane stretches 1.333x horizontally on the
  * widescreen rear LCD. `draw_char_tall` renders 5x14 (7px advance) with a 1px dark drop-shadow;
  * `draw_char_hero` renders 8x21 (column widths [2,1,2,1,2] x 3px rows, 10px advance) so vertical
  * and horizontal strokes match in physical thickness on the 16:9 panel. */
-static void draw_char_tall(volatile uint16_t *fb, uint32_t x, uint32_t y, char c, uint16_t col) {
+static void draw_char_tall(const struct osd_canvas *cv, uint32_t x, uint32_t y, char c, uint16_t col) {
     const uint8_t *g = glyph5x7(c);
     for (uint32_t cx = 0; cx < 5u; cx++) {
         uint8_t bits = g[cx];
@@ -1136,8 +1238,8 @@ static void draw_char_tall(volatile uint16_t *fb, uint32_t x, uint32_t y, char c
             if (!((bits >> ry) & 1u)) continue;
             uint32_t px = x + cx;
             uint32_t py = y + ry * 2u;
-            fb[(py + 1u) * OSD_W + px + 1u] = 0x000Du;
-            fb[(py + 2u) * OSD_W + px + 1u] = 0x000Du;
+            osd_put_px(cv, px + 1u, py + 1u, 0x000Du);
+            osd_put_px(cv, px + 1u, py + 2u, 0x000Du);
         }
     }
     for (uint32_t cx = 0; cx < 5u; cx++) {
@@ -1146,13 +1248,13 @@ static void draw_char_tall(volatile uint16_t *fb, uint32_t x, uint32_t y, char c
             if (!((bits >> ry) & 1u)) continue;
             uint32_t px = x + cx;
             uint32_t py = y + ry * 2u;
-            fb[py * OSD_W + px] = col;
-            fb[(py + 1u) * OSD_W + px] = col;
+            osd_put_px(cv, px, py, col);
+            osd_put_px(cv, px, py + 1u, col);
         }
     }
 }
 
-static void draw_char_hero(volatile uint16_t *fb, uint32_t x, uint32_t y, char c, uint16_t col) {
+static void draw_char_hero(const struct osd_canvas *cv, uint32_t x, uint32_t y, char c, uint16_t col) {
     const uint8_t *g = glyph5x7(c);
     for (uint32_t cx = 0; cx < 5u; cx++) {
         uint8_t bits = g[cx];
@@ -1163,7 +1265,7 @@ static void draw_char_hero(volatile uint16_t *fb, uint32_t x, uint32_t y, char c
             uint32_t py = y + ry * 3u;
             for (uint32_t dy = 0; dy < 3u; dy++) {
                 for (uint32_t dx = 0; dx < cw; dx++) {
-                    fb[(py + dy + 1u) * OSD_W + (x + ox + dx + 1u)] = 0x000Eu;
+                    osd_put_px(cv, x + ox + dx + 1u, py + dy + 1u, 0x000Eu);
                 }
             }
         }
@@ -1177,24 +1279,24 @@ static void draw_char_hero(volatile uint16_t *fb, uint32_t x, uint32_t y, char c
             uint32_t py = y + ry * 3u;
             for (uint32_t dy = 0; dy < 3u; dy++) {
                 for (uint32_t dx = 0; dx < cw; dx++) {
-                    fb[(py + dy) * OSD_W + (x + ox + dx)] = col;
+                    osd_put_px(cv, x + ox + dx, py + dy, col);
                 }
             }
         }
     }
 }
 
-static void draw_text_tall(volatile uint16_t *fb, uint32_t x, uint32_t y, uint32_t max_w,
+static void draw_text_tall(const struct osd_canvas *cv, uint32_t x, uint32_t y, uint32_t max_w,
                            const char *text, uint16_t col) {
     for (uint32_t i = 0; text[i] && i * 7u + 6u <= max_w; i++) {
-        draw_char_tall(fb, x + i * 7u, y, text[i], col);
+        draw_char_tall(cv, x + i * 7u, y, text[i], col);
     }
 }
 
-static void draw_text_hero_clip(volatile uint16_t *fb, uint32_t x, uint32_t y, uint32_t max_w,
+static void draw_text_hero_clip(const struct osd_canvas *cv, uint32_t x, uint32_t y, uint32_t max_w,
                                 const char *text, uint16_t col) {
     for (uint32_t i = 0; text[i] && i * 10u + 9u <= max_w; i++) {
-        draw_char_hero(fb, x + i * 10u, y, text[i], col);
+        draw_char_hero(cv, x + i * 10u, y, text[i], col);
     }
 }
 
@@ -1204,13 +1306,13 @@ static uint32_t str_len_max(const char *s, uint32_t cap) {
     return n;
 }
 
-static void draw_text_tall_center(volatile uint16_t *fb, uint32_t x0, uint32_t w, uint32_t y,
+static void draw_text_tall_center(const struct osd_canvas *cv, uint32_t x0, uint32_t w, uint32_t y,
                                   const char *text, uint16_t col) {
     uint32_t max_chars = (w > 8u) ? ((w - 8u) / 7u) : 1u;
     uint32_t len = str_len_max(text, max_chars);
     uint32_t tw = len ? (len * 7u - 1u) : 0u;
     uint32_t tx = x0 + (w > tw ? (w - tw) / 2u : 4u);
-    draw_text_tall(fb, tx, y, w - 6u, text, col);
+    draw_text_tall(cv, tx, y, w - 6u, text, col);
 }
 
 /* 5 category RGBA4444 themes (0xRGBA): [0]=fill, [1]=border, [2]=top_accent, [3]=text. */
@@ -1234,24 +1336,24 @@ static uint32_t slot_cat(uint32_t idx) {
     return c <= 4u ? (uint32_t)c : 2u;
 }
 
-static void draw_chamfer_box(volatile uint16_t *fb, uint32_t x0, uint32_t y0,
+static void draw_chamfer_box(const struct osd_canvas *cv, uint32_t x0, uint32_t y0,
                              uint32_t w, uint32_t h, uint16_t fill,
                              uint16_t border, uint16_t accent, int top_bar) {
     if (w < 6u || h < 4u) return;
     for (uint32_t dy = 0; dy < h; dy++) {
-        volatile uint16_t *row = fb + (y0 + dy) * OSD_W + x0;
+        uint32_t y = y0 + dy;
         if (dy == 0u || dy + 1u == h) {
-            for (uint32_t dx = 2u; dx + 2u < w; dx++) row[dx] = border;
+            for (uint32_t dx = 2u; dx + 2u < w; dx++) osd_put_px(cv, x0 + dx, y, border);
         } else if (dy == 1u || dy + 2u == h) {
             uint16_t ic = (top_bar && dy == 1u) ? accent : fill;
-            row[1u] = border;
-            for (uint32_t dx = 2u; dx + 2u < w; dx++) row[dx] = ic;
-            row[w - 2u] = border;
+            osd_put_px(cv, x0 + 1u, y, border);
+            for (uint32_t dx = 2u; dx + 2u < w; dx++) osd_put_px(cv, x0 + dx, y, ic);
+            osd_put_px(cv, x0 + w - 2u, y, border);
         } else {
             uint16_t ic = (top_bar && dy <= 3u) ? accent : fill;
-            row[0u] = border;
-            for (uint32_t dx = 1u; dx + 1u < w; dx++) row[dx] = ic;
-            row[w - 1u] = border;
+            osd_put_px(cv, x0, y, border);
+            for (uint32_t dx = 1u; dx + 1u < w; dx++) osd_put_px(cv, x0 + dx, y, ic);
+            osd_put_px(cv, x0 + w - 1u, y, border);
         }
     }
 }
@@ -1263,29 +1365,16 @@ static void copy_slot_name(uint32_t idx, char *buf, uint32_t cap) {
     buf[i] = '\0';
 }
 
-static void clear_ribbon_region(volatile uint16_t *fb) {
-    for (uint32_t y = RIBBON_Y; y < RIBBON_Y + RIBBON_H; y++) {
-        volatile uint32_t *row32 = (volatile uint32_t *)(fb + y * OSD_W + RIBBON_X);
-        for (uint32_t i = 0; i < (RIBBON_W >> 1); i++) {
-            row32[i] = 0u;
-        }
-    }
-    for (uint32_t y = BADGE_Y; y < BADGE_Y + BADGE_H; y++) {
-        volatile uint32_t *row32 = (volatile uint32_t *)(fb + y * OSD_W + BADGE_X);
-        for (uint32_t i = 0; i < (BADGE_FULL_W >> 1); i++) {
-            row32[i] = 0u;
-        }
-    }
+static void clear_ribbon_region(const struct osd_canvas *cv) {
+    osd_clear_rect(cv, RIBBON_X, RIBBON_Y, RIBBON_W, RIBBON_H);
+    osd_clear_rect(cv, BADGE_X, BADGE_Y, BADGE_FULL_W, BADGE_H);
 }
 
 static void clear_badge_tail(volatile uint16_t *fb) {
     if (!fb) return;
-    for (uint32_t y = BADGE_Y; y < BADGE_Y + BADGE_H; y++) {
-        volatile uint32_t *row32 = (volatile uint32_t *)(fb + y * OSD_W + BADGE_X + BADGE_COMPACT_W);
-        for (uint32_t i = 0; i < ((BADGE_FULL_W - BADGE_COMPACT_W) >> 1); i++) {
-            row32[i] = 0u;
-        }
-    }
+    struct osd_canvas cv = { fb, (volatile uint32_t *)fb, 0u, 0u, 0u };
+    osd_clear_rect(&cv, BADGE_X + BADGE_COMPACT_W, BADGE_Y,
+                   BADGE_FULL_W - BADGE_COMPACT_W, BADGE_H);
 }
 
 static char upper_ch(char c) {
@@ -1335,7 +1424,7 @@ static void make_short_code(const volatile char *src, char out[4]) {
     }
 }
 
-static void draw_corner_pill(volatile uint16_t *fb, uint32_t idx, uint8_t pipe, uint16_t intro_frames) {
+static void draw_corner_pill(const struct osd_canvas *cv, uint32_t idx, uint8_t pipe, uint16_t intro_frames) {
     uint16_t pal[4];
     cat_palette(slot_cat(idx), pal);
     /* Force full opacity (alpha 0xF) on the bottom-left pill so it always sits cleanly
@@ -1343,9 +1432,9 @@ static void draw_corner_pill(volatile uint16_t *fb, uint32_t idx, uint8_t pipe, 
     uint16_t fill = (uint16_t)((pal[0] & 0xFFF0u) | 0x000Fu);
 
     if (pipe == LIVE_PIPE_OTHER_PP) {
-        draw_chamfer_box(fb, BADGE_X, BADGE_Y, BADGE_COMPACT_W, BADGE_H,
+        draw_chamfer_box(cv, BADGE_X, BADGE_Y, BADGE_COMPACT_W, BADGE_H,
                          0x210Fu, 0xFA2Fu, 0xFC4Fu, 1);
-        draw_text_tall_center(fb, BADGE_X, BADGE_COMPACT_W, BADGE_Y + 13u, "PP BYP", 0xFFFFu);
+        draw_text_tall_center(cv, BADGE_X, BADGE_COMPACT_W, BADGE_Y + 13u, "PP BYP", 0xFFFFu);
         return;
     }
 
@@ -1359,12 +1448,12 @@ static void draw_corner_pill(volatile uint16_t *fb, uint32_t idx, uint8_t pipe, 
         uint16_t tag_txt = 0x000Fu;
         const char *tag = (pipe == LIVE_PIPE_PP8) ? "P8" : "FS";
         const char *msg = (pipe == LIVE_PIPE_PP8) ? "S-LOG3" : "FILM SIM";
-        draw_chamfer_box(fb, BADGE_X, BADGE_Y, BADGE_FULL_W, BADGE_H,
+        draw_chamfer_box(cv, BADGE_X, BADGE_Y, BADGE_FULL_W, BADGE_H,
                          0x112Fu, bdr, acc, 1);
-        draw_chamfer_box(fb, BADGE_X + 5u, BADGE_Y + 7u, 28u, 25u,
+        draw_chamfer_box(cv, BADGE_X + 5u, BADGE_Y + 7u, 28u, 25u,
                          tag_fill, acc, acc, 0);
-        draw_text_tall_center(fb, BADGE_X + 5u, 28u, BADGE_Y + 13u, tag, tag_txt);
-        draw_text_tall(fb, BADGE_X + 39u, BADGE_Y + 13u, BADGE_FULL_W - 44u, msg, 0xFFFFu);
+        draw_text_tall_center(cv, BADGE_X + 5u, 28u, BADGE_Y + 13u, tag, tag_txt);
+        draw_text_tall(cv, BADGE_X + 39u, BADGE_Y + 13u, BADGE_FULL_W - 44u, msg, 0xFFFFu);
         return;
     }
 
@@ -1392,12 +1481,12 @@ static void draw_corner_pill(volatile uint16_t *fb, uint32_t idx, uint8_t pipe, 
         for (uint32_t i = 0u; code[i] && pos < 8u; i++) lbl[pos++] = code[i];
         lbl[pos] = '\0';
     }
-    draw_chamfer_box(fb, BADGE_X, BADGE_Y, BADGE_COMPACT_W, BADGE_H,
+    draw_chamfer_box(cv, BADGE_X, BADGE_Y, BADGE_COMPACT_W, BADGE_H,
                      fill, bdr, acc, 1);
-    draw_text_tall_center(fb, BADGE_X, BADGE_COMPACT_W, BADGE_Y + 13u, lbl, 0xFFFFu);
+    draw_text_tall_center(cv, BADGE_X, BADGE_COMPACT_W, BADGE_Y + 13u, lbl, 0xFFFFu);
 }
 
-static void draw_pipe_chip(volatile uint16_t *fb, const volatile struct live_state *s,
+static void draw_pipe_chip(const struct osd_canvas *cv, const volatile struct live_state *s,
                            uint8_t pipe, uint8_t ovr) {
     if (!has_pp8_target(s)) return;
     uint16_t fill, border, accent;
@@ -1418,13 +1507,13 @@ static void draw_pipe_chip(volatile uint16_t *fb, const volatile struct live_sta
         accent = 0xCCCFu;
         lbl = (ovr == LIVE_PIPE_OVR_STD) ? "M:STD" : "A:STD";
     }
-    draw_chamfer_box(fb, 76u, 193u, 68u, 24u, fill, border, accent, 0);
-    draw_text_tall_center(fb, 76u, 68u, 198u, lbl, 0xFFFFu);
+    draw_chamfer_box(cv, 76u, 193u, 68u, 24u, fill, border, accent, 0);
+    draw_text_tall_center(cv, 76u, 68u, 198u, lbl, 0xFFFFu);
 }
 
-static void render_ribbon_to(uint32_t addr, volatile struct live_state *s, int mode) {
+static void render_ribbon_to_canvas(const struct osd_canvas *cv, volatile struct live_state *s, int mode) {
     /* mode: 0 = full ribbon, 1 = clear all, 2 = clear ribbon + draw corner pill, 3 = corner pill only */
-    if (!addr) return;
+    if (!cv->fb16) return;
     uint32_t n = LP->n_presets;
     if (n < 2u || n > (uint32_t)LIVE_MAX_SLOTS) return;
     uint32_t idx = s->idx;
@@ -1434,27 +1523,26 @@ static void render_ribbon_to(uint32_t addr, volatile struct live_state *s, int m
     uint8_t peek = s->peek_stock;
     uint8_t go = s->grain_override < 6u ? s->grain_override : 0u;
     uint8_t ho = s->hal_override < 5u ? s->hal_override : 0u;
-    volatile uint16_t *fb = (volatile uint16_t *)addr;
     uint16_t intro_frames = live_ext_ptr(s)->intro_frames;
     if (mode == 3) {
-        draw_corner_pill(fb, idx, pipe, intro_frames);
+        draw_corner_pill(cv, idx, pipe, intro_frames);
         return;
     }
     if (mode == 1 || mode == 2 || pipe == LIVE_PIPE_OTHER_PP) {
-        clear_ribbon_region(fb);
+        clear_ribbon_region(cv);
     }
     if (mode == 1) return;
 
     if (mode == 2) {
-        draw_corner_pill(fb, idx, pipe, intro_frames);
+        draw_corner_pill(cv, idx, pipe, intro_frames);
         return;
     }
 
     if (pipe == LIVE_PIPE_OTHER_PP) {
-        draw_pipe_chip(fb, s, pipe, ovr);
-        draw_chamfer_box(fb, 200u, 222u, 236u, 44u, 0x210Eu, 0xFA2Fu, 0xFC4Fu, 1);
-        draw_text_tall_center(fb, 200u, 236u, 229u, "PP BYPASS (OTHER PP)", 0xFFFFu);
-        draw_text_tall_center(fb, 200u, 236u, 247u, "TAP A:BYP FOR S-LOG3", 0xFD8Fu);
+        draw_pipe_chip(cv, s, pipe, ovr);
+        draw_chamfer_box(cv, 200u, 222u, 236u, 44u, 0x210Eu, 0xFA2Fu, 0xFC4Fu, 1);
+        draw_text_tall_center(cv, 200u, 236u, 229u, "PP BYPASS (OTHER PP)", 0xFFFFu);
+        draw_text_tall_center(cv, 200u, 236u, 247u, "TAP A:BYP FOR S-LOG3", 0xFD8Fu);
         return;
     }
 
@@ -1473,34 +1561,34 @@ static void render_ribbon_to(uint32_t addr, volatile struct live_state *s, int m
     copy_slot_name(cur, name_c, sizeof(name_c));
     copy_slot_name(next, name_r, sizeof(name_r));
 
-    draw_chamfer_box(fb, 76u, 226u, 118u, 36u, 0x112Du, pal_l[1], pal_l[2], 1);
-    draw_text_tall_center(fb, 76u, 118u, 238u, name_l, 0xDDDFu);
+    draw_chamfer_box(cv, 76u, 226u, 118u, 36u, 0x112Du, pal_l[1], pal_l[2], 1);
+    draw_text_tall_center(cv, 76u, 118u, 238u, name_l, 0xDDDFu);
 
-    draw_chamfer_box(fb, 200u, 222u, 236u, 44u, pal_c[0], pal_c[1], pal_c[2], 1);
+    draw_chamfer_box(cv, 200u, 222u, 236u, 44u, pal_c[0], pal_c[1], pal_c[2], 1);
     uint32_t clen = str_len_max(name_c, 16u);
     uint32_t tw = clen ? (clen * 10u - 2u) : 0u;
     uint32_t cx = 200u + (236u > tw ? (236u - tw) / 2u : 6u);
-    draw_text_hero_clip(fb, cx, 235u, 224u, name_c, pal_c[3]);
+    draw_text_hero_clip(cv, cx, 235u, 224u, name_c, pal_c[3]);
 
-    draw_chamfer_box(fb, 442u, 226u, 118u, 36u, 0x112Du, pal_r[1], pal_r[2], 1);
-    draw_text_tall_center(fb, 442u, 118u, 238u, name_r, 0xDDDFu);
+    draw_chamfer_box(cv, 442u, 226u, 118u, 36u, 0x112Du, pal_r[1], pal_r[2], 1);
+    draw_text_tall_center(cv, 442u, 118u, 238u, name_r, 0xDDDFu);
 
     /* Row 1: Top Quick-Chip Bar (y=193..217) */
-    draw_pipe_chip(fb, s, pipe, ovr);
+    draw_pipe_chip(cv, s, pipe, ovr);
     if (pipe == LIVE_PIPE_PP8) {
-        draw_chamfer_box(fb, 152u, 193u, 112u, 24u, 0x123Eu, 0x3CDFu, 0x6EFFu, 0);
-        draw_text_tall_center(fb, 152u, 112u, 198u, "PP8 S-LOG3", 0xFFFFu);
+        draw_chamfer_box(cv, 152u, 193u, 112u, 24u, 0x123Eu, 0x3CDFu, 0x6EFFu, 0);
+        draw_text_tall_center(cv, 152u, 112u, 198u, "PP8 S-LOG3", 0xFFFFu);
     } else {
         static const char g_lbl[6][8] = { "GRN:REC", "GRN:OFF", "GRN:W-S", "GRN:W-L", "GRN:S-S", "GRN:S-L" };
         static const char h_lbl[5][8] = { "HAL:REC", "HAL:OFF", "HAL:35M", "HAL:REM", "HAL:16M" };
-        draw_chamfer_box(fb, 152u, 193u, 84u, 24u, go ? 0x234Eu : 0x112Du, pal_c[1], pal_c[2], 0);
-        draw_text_tall_center(fb, 152u, 84u, 198u, g_lbl[go], 0xFFFFu);
-        draw_chamfer_box(fb, 244u, 193u, 84u, 24u, ho ? 0x234Eu : 0x112Du, pal_c[1], pal_c[2], 0);
-        draw_text_tall_center(fb, 244u, 84u, 198u, h_lbl[ho], 0xFFFFu);
+        draw_chamfer_box(cv, 152u, 193u, 84u, 24u, go ? 0x234Eu : 0x112Du, pal_c[1], pal_c[2], 0);
+        draw_text_tall_center(cv, 152u, 84u, 198u, g_lbl[go], 0xFFFFu);
+        draw_chamfer_box(cv, 244u, 193u, 84u, 24u, ho ? 0x234Eu : 0x112Du, pal_c[1], pal_c[2], 0);
+        draw_text_tall_center(cv, 244u, 84u, 198u, h_lbl[ho], 0xFFFFu);
     }
-    draw_chamfer_box(fb, 496u, 193u, 64u, 24u, peek ? 0xFA2Fu : 0x112Du,
+    draw_chamfer_box(cv, 496u, 193u, 64u, 24u, peek ? 0xFA2Fu : 0x112Du,
                      peek ? 0xFFFFu : 0xEEEFu, 0xFFFFu, 0);
-    draw_text_tall_center(fb, 496u, 64u, 198u, peek ? "STK" : "A/B", peek ? 0x000Fu : 0xFFFFu);
+    draw_text_tall_center(cv, 496u, 64u, 198u, peek ? "STK" : "A/B", peek ? 0x000Fu : 0xFFFFu);
 
     /* Row 3: 5-Category Segmented Jump Bar at y=271..281 (x=242, 274, 306, 338, 370; w=24) */
     uint32_t active_cat = slot_cat(cur);
@@ -1510,8 +1598,18 @@ static void render_ribbon_to(uint32_t addr, volatile struct live_state *s, int m
         uint32_t dx0 = 242u + c * 32u;
         uint16_t dfill = (c == active_cat) ? dpal[2] : 0x223Cu;
         uint16_t dbdr = (c == active_cat) ? 0xFFFFu : dpal[1];
-        draw_chamfer_box(fb, dx0, 271u, 24u, 10u, dfill, dbdr, dpal[2], 0);
+        draw_chamfer_box(cv, dx0, 271u, 24u, 10u, dfill, dbdr, dpal[2], 0);
     }
+}
+
+static void render_ribbon_to(uint32_t addr, volatile struct live_state *s, int mode) {
+    if (!addr) return;
+    struct osd_canvas cv = {
+        (volatile uint16_t *)(uintptr_t)addr,
+        (volatile uint32_t *)(uintptr_t)addr,
+        0u, 0u, 0u,
+    };
+    render_ribbon_to_canvas(&cv, s, mode);
 }
 
 static void render_all_targets(volatile struct live_state *s, int mode) {
@@ -1521,12 +1619,17 @@ static void render_all_targets(volatile struct live_state *s, int mode) {
     volatile struct live_ext *ext = live_ext_ptr(s);
     if (s->osd_a) render_ribbon_to(s->osd_a, s, mode);
     if (s->osd_b) render_ribbon_to(s->osd_b, s, mode);
-    if (ext->dyn_osd_va[0] && ext->dyn_osd_va[0] != s->osd_a && ext->dyn_osd_va[0] != s->osd_b) {
-        render_ribbon_to(ext->dyn_osd_va[0], s, mode);
-    }
-    if (ext->dyn_osd_va[1] && ext->dyn_osd_va[1] != s->osd_a && ext->dyn_osd_va[1] != s->osd_b &&
-        ext->dyn_osd_va[1] != ext->dyn_osd_va[0]) {
-        render_ribbon_to(ext->dyn_osd_va[1], s, mode);
+    for (uint32_t k = 0u; k < LIVE_MAX_DYN_OSD; k++) {
+        uint32_t va = ext->dyn_osd_va[k];
+        if (!va || va == s->osd_a || va == s->osd_b) continue;
+        int dup = 0;
+        for (uint32_t j = 0u; j < k; j++) {
+            if (ext->dyn_osd_va[j] == va) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) render_ribbon_to(va, s, mode);
     }
     s->osd_dirty = 0u;
 }
@@ -1545,40 +1648,113 @@ static void clear_banner(volatile struct live_state *s) {
 
 extern void live_original_render_end(void *cmd, const void *records, int count)
     __attribute__((visibility("hidden")));
-extern void live_original_video_gc(void *eng)
+extern uint32_t live_original_ppf_submit(void *job)
     __attribute__((visibility("hidden")));
 
 __attribute__((section(".text.arri_life"), used))
-void live_video_gc_hook(void *eng) {
-    live_original_video_gc(eng);
+uint32_t live_ppf_hook(void *job) {
     volatile struct live_state *s = LIVE_STATE;
-    if (__atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) != LIVE_MAGIC) return;
-    /* Only act as a wipe-recovery fallback for truly single-buffered Video REC OSD planes
-     * (e.g. 0xfe33a000 when OSD A/B are unmapped and no second dynamic plane exists).
-     * Double-buffered Stills and Video standby stay strictly on InternalCmdUpdate::set_data
-     * (after GPU completion) to avoid racing async eglAsyncSwapBuffersDMP PPF detiles. */
-    if (s->osd_a != 0u || s->osd_b != 0u) return;
+    if (__atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) != LIVE_MAGIC ||
+        (uintptr_t)job < 0x00100000u || (((uintptr_t)job & 3u) != 0u)) {
+        return live_original_ppf_submit(job);
+    }
+    uint32_t pa_to_va_fn = live_pa_to_va_slot;
+    if (pa_to_va_fn < 0x00100000u || (pa_to_va_fn & 1u) == 0u) {
+        return live_original_ppf_submit(job);
+    }
+    const volatile uint32_t *j = (const volatile uint32_t *)job;
+    uint32_t src_pa = j[0];
+    uint32_t dst_pa = j[1];
+    uint32_t flags  = j[5];
+    uint32_t in_w   = j[6];
+    uint32_t in_h   = j[7];
+    uint32_t out_w  = j[8];
+    uint32_t out_h  = j[9];
+    uint32_t ifmt   = (flags >> 8) & 7u;
+    uint32_t ofmt   = (flags >> 12) & 7u;
+    if ((flags & 0x0Au) != 0u || in_w != OSD_W || in_h != OSD_H ||
+        out_w != OSD_W || out_h != OSD_H || src_pa == 0u || dst_pa == 0u ||
+        ofmt != 4u || (ifmt != 4u && ifmt != 0u)) {
+        return live_original_ppf_submit(job);
+    }
     volatile struct live_ext *ext = live_ext_ptr(s);
-    uint32_t dva = ext->dyn_osd_va[0];
-    if (!dva || ext->dyn_osd_va[1] != 0u) return;
+    uint32_t pa_a = active_osd_a_pa(s);
+    uint32_t pa_b = active_osd_b_pa(s);
+    int is_stills = (dst_pa == pa_a || dst_pa == pa_b);
+    int is_dyn = 0;
+    if (!is_stills) {
+        for (uint32_t k = 0u; k < LIVE_MAX_DYN_OSD; k++) {
+            if (ext->dyn_osd_pa[k] == dst_pa) {
+                is_dyn = 1;
+                break;
+            }
+        }
+    }
+    if (!is_stills && !is_dyn) {
+        return live_original_ppf_submit(job);
+    }
     int lv = query_live_view_state(s);
     uint32_t armed = s->armed;
     int allow = (armed != LIVE_DISARMED_BY_PLAYBACK) &&
                 ((lv == 1) || (lv < 0 && !s->menu_hidden));
     uint32_t n_presets = LP->n_presets;
-    if (allow && n_presets >= 2u && n_presets <= (uint32_t)LIVE_MAX_SLOTS && s->idx < n_presets) {
-        /* Only repaint if Sony's GPU actually cleared our widget's opaque (alpha=0xF) border
-         * pixel; when Sony only updates CH1/CH2 audio meters or the REC timer, our bottom-left
-         * button / upper ribbon stays completely untouched and flicker-free. */
-        volatile uint16_t *fb = (volatile uint16_t *)dva;
-        uint16_t sentinel = (armed == LIVE_ARMED)
-            ? fb[222u * OSD_W + 204u]
-            : fb[BADGE_Y * OSD_W + (BADGE_X + 4u)];
-        if ((sentinel & 0x000Fu) != 0x000Fu) {
-            render_ribbon_to(dva, s, (armed == LIVE_ARMED) ? 0 : 3);
-            __asm__ volatile("dsb" ::: "memory");
-        }
+    if (!allow || n_presets < 2u || n_presets > (uint32_t)LIVE_MAX_SLOTS || s->idx >= n_presets) {
+        ext->tiled_drawn_mask = 0u;
+        return live_original_ppf_submit(job);
     }
+    uint32_t src_va = ((uint32_t (*)(uint32_t))(uintptr_t)pa_to_va_fn)(src_pa);
+    if (src_va < 0x00100000u || (src_va & 3u) != 0u) {
+        return live_original_ppf_submit(job);
+    }
+    struct osd_canvas cv = {
+        (volatile uint16_t *)(uintptr_t)src_va,
+        (volatile uint32_t *)(uintptr_t)src_va,
+        1u,
+        (uint8_t)(flags & 1u),
+        (uint8_t)(ifmt == 0u),
+    };
+    if (src_pa != ext->ppf_last_src_pa) {
+        ext->ppf_last_src_pa = src_pa;
+        ext->tiled_drawn_mask = 0u;
+    }
+    if (armed == 0u && !s->menu_hidden && s->idx == 0u && ext->intro_frames < LIVE_INTRO_FRAMES) {
+        ext->intro_frames++;
+    }
+    int mode = (armed == LIVE_ARMED) ? 0 : 3;
+    int wide_badge = (mode == 3 && s->idx == 0u && ext->intro_frames < LIVE_INTRO_FRAMES &&
+                      s->active_pipe != LIVE_PIPE_OTHER_PP);
+    if ((ext->tiled_drawn_mask & 4u) && mode != 0) {
+        osd_clear_rect(&cv, RIBBON_X, RIBBON_Y, RIBBON_W, RIBBON_H);
+        ext->tiled_drawn_mask &= (uint8_t)~0x0Cu;
+    }
+    if (mode == 0 && s->active_pipe == LIVE_PIPE_PP8 && (ext->tiled_drawn_mask & 8u)) {
+        osd_clear_rect(&cv, 264u, 193u, 64u, 24u);
+        ext->tiled_drawn_mask &= (uint8_t)~0x08u;
+    }
+    if ((ext->tiled_drawn_mask & 2u) && !wide_badge) {
+        osd_clear_rect(&cv, BADGE_X + BADGE_COMPACT_W, BADGE_Y,
+                       BADGE_FULL_W - BADGE_COMPACT_W, BADGE_H);
+        ext->tiled_drawn_mask &= (uint8_t)~0x02u;
+    }
+    if (mode == 0 && (ext->tiled_drawn_mask & 1u)) {
+        osd_clear_rect(&cv, BADGE_X, BADGE_Y, BADGE_FULL_W, BADGE_H);
+        ext->tiled_drawn_mask &= (uint8_t)~0x03u;
+    }
+    render_ribbon_to_canvas(&cv, s, mode);
+    if (mode == 0) {
+        ext->tiled_drawn_mask = (uint8_t)(4u | (s->active_pipe == LIVE_PIPE_STD ? 8u : 0u));
+    } else {
+        ext->tiled_drawn_mask = (uint8_t)(1u | (wide_badge ? 2u : 0u));
+    }
+    __asm__ volatile("dsb" ::: "memory");
+    ext->ppf_painted_pa = dst_pa;
+    ext->ppf_hook_seen = 1u;
+    uint8_t lbit = is_stills ? 1u : 2u;
+    if ((ext->ppf_logged_mask & lbit) == 0u) {
+        ext->ppf_logged_mask |= lbit;
+        log_line("ppf_hit", dst_pa);
+    }
+    return live_original_ppf_submit(job);
 }
 
 __attribute__((section(".text.arri_life"), used))
@@ -1614,72 +1790,81 @@ void live_render_hook(void *cmd, const void *records, int count) {
             uint32_t n_presets = LP->n_presets;
             if (allow && n_presets >= 2u && n_presets <= (uint32_t)LIVE_MAX_SLOTS && s->idx < n_presets) {
                 volatile struct live_ext *ext = live_ext_ptr(s);
-                if (armed == 0u && !s->menu_hidden && s->idx == 0u) {
-                    if (ext->intro_frames < LIVE_INTRO_FRAMES) ext->intro_frames++;
-                }
-                int intro_done = (armed == 0u && !s->menu_hidden && s->idx == 0u &&
-                                  ext->intro_frames >= LIVE_INTRO_FRAMES);
-                int mode = (armed == LIVE_ARMED) ? 0 : 3;
                 uint32_t pa_a = active_osd_a_pa(s);
                 uint32_t pa_b = active_osd_b_pa(s);
                 uint32_t va_a = s->osd_a;
                 uint32_t va_b = s->osd_b;
+                int mode = (armed == LIVE_ARMED) ? 0 : 3;
+                int did_linear = 0;
+                int intro_counted = 0;
                 for (int i = 0; i < n_pas; i++) {
                     uint32_t pa = pas[i];
                     uint32_t target_va = 0u;
                     uint8_t buf_bit = 0u;
-                    if (pa == pa_a) {
-                        if (ext->dyn_osd_va[0] || ext->dyn_osd_va[1]) {
-                            ext->dyn_osd_va[0] = 0u;
-                            ext->dyn_osd_va[1] = 0u;
+                    if (pa == pa_a || pa == pa_b) {
+                        for (uint32_t k = 0u; k < LIVE_MAX_DYN_OSD; k++) {
+                            ext->dyn_osd_pa[k] = 0u;
+                            ext->dyn_osd_va[k] = 0u;
                         }
-                        target_va = va_a;
-                        buf_bit = 1u;
-                    } else if (pa == pa_b) {
-                        if (ext->dyn_osd_va[0] || ext->dyn_osd_va[1]) {
-                            ext->dyn_osd_va[0] = 0u;
-                            ext->dyn_osd_va[1] = 0u;
-                        }
-                        target_va = va_b;
-                        buf_bit = 2u;
-                    } else if (pa == ext->dyn_osd_pa[0] && ext->dyn_osd_va[0]) {
-                        if (s->osd_a || s->osd_b) {
-                            s->osd_a = 0u;
-                            s->osd_b = 0u;
-                        }
-                        target_va = ext->dyn_osd_va[0];
-                        buf_bit = 4u;
-                    } else if (pa == ext->dyn_osd_pa[1] && ext->dyn_osd_va[1]) {
-                        if (s->osd_a || s->osd_b) {
-                            s->osd_a = 0u;
-                            s->osd_b = 0u;
-                        }
-                        target_va = ext->dyn_osd_va[1];
-                        buf_bit = 8u;
+                        ext->dyn_osd_need_map = 0u;
+                        target_va = (pa == pa_a) ? va_a : va_b;
+                        buf_bit = (pa == pa_a) ? 1u : 2u;
                     } else {
-                        /* Dynamic Video/EVF plane observed: invalidate stale Stills VAs immediately
-                         * so no concurrent path touches unmapped /dev/stream buffers. */
-                        s->osd_a = 0u;
-                        s->osd_b = 0u;
-                        if (ext->dyn_osd_pa[0] == 0u) {
-                            ext->dyn_osd_pa[0] = pa;
-                        } else if (ext->dyn_osd_pa[1] == 0u && ext->dyn_osd_pa[0] != pa) {
-                            ext->dyn_osd_pa[1] = pa;
-                        } else if (ext->dyn_osd_pa[0] != pa && ext->dyn_osd_pa[1] != pa) {
-                            ext->dyn_osd_pa[0] = pa;
-                            ext->dyn_osd_va[0] = 0u;
+                        int found = -1;
+                        for (uint32_t k = 0u; k < LIVE_MAX_DYN_OSD; k++) {
+                            if (ext->dyn_osd_pa[k] == pa) {
+                                found = (int)k;
+                                break;
+                            }
                         }
-                        s->last_render_pa = pa;
+                        if (found >= 0 && ext->dyn_osd_va[found]) {
+                            if (s->osd_a || s->osd_b) {
+                                s->osd_a = 0u;
+                                s->osd_b = 0u;
+                            }
+                            target_va = ext->dyn_osd_va[found];
+                            buf_bit = (uint8_t)(4u << (uint32_t)found);
+                        } else {
+                            /* Dynamic Video/EVF plane observed: invalidate stale Stills VAs immediately
+                             * so no concurrent path touches unmapped /dev/stream buffers. */
+                            s->osd_a = 0u;
+                            s->osd_b = 0u;
+                            if (found < 0) {
+                                uint32_t slot = 0u;
+                                while (slot < LIVE_MAX_DYN_OSD && ext->dyn_osd_pa[slot] != 0u) slot++;
+                                if (slot >= LIVE_MAX_DYN_OSD) slot = 0u;
+                                ext->dyn_osd_pa[slot] = pa;
+                                ext->dyn_osd_va[slot] = 0u;
+                            }
+                            ext->dyn_osd_need_map = 1u;
+                            s->last_render_pa = pa;
+                        }
+                    }
+                    if (ext->ppf_painted_pa == pa) {
+                        ext->ppf_painted_pa = 0u;
+                        continue;
                     }
                     if (target_va) {
+                        if (!intro_counted) {
+                            if (armed == 0u && !s->menu_hidden && s->idx == 0u &&
+                                ext->intro_frames < LIVE_INTRO_FRAMES) {
+                                ext->intro_frames++;
+                            }
+                            intro_counted = 1;
+                        }
+                        int intro_done = (armed == 0u && !s->menu_hidden && s->idx == 0u &&
+                                          ext->intro_frames >= LIVE_INTRO_FRAMES);
                         if (intro_done && (ext->intro_shrunk & buf_bit) == 0u) {
                             clear_badge_tail((volatile uint16_t *)target_va);
                             ext->intro_shrunk |= buf_bit;
                         }
                         render_ribbon_to(target_va, s, mode);
+                        did_linear = 1;
                     }
                 }
-                __asm__ volatile("dsb" ::: "memory");
+                if (did_linear) {
+                    __asm__ volatile("dsb" ::: "memory");
+                }
             }
         }
     }
@@ -1770,8 +1955,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             return live_original_event_push(mgr, ev, notify);
         }
         if (lv == 1) {
-            if (s->menu_hidden || (ext->dyn_osd_pa[0] && !ext->dyn_osd_va[0]) ||
-                (ext->dyn_osd_pa[1] && !ext->dyn_osd_va[1])) {
+            if (s->menu_hidden) {
                 s->menu_hidden = 0u;
                 find_osd_maps(s);
                 if (s->armed == LIVE_ARMED) {
@@ -1780,14 +1964,17 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
                     draw_corner_badge(s);
                 }
                 log_line("vm_show", s->idx);
+            } else if (ext->dyn_osd_need_map) {
+                find_osd_maps(s);
             }
         }
         if (s->armed != LIVE_DISARMED_BY_PLAYBACK && !s->menu_hidden &&
             (id == 0x15070300u || id == 0x15070190u)) {
-            if ((!s->osd_a && !s->osd_b && !ext->dyn_osd_va[0] && !ext->dyn_osd_va[1]) ||
-                (ext->dyn_osd_pa[0] && !ext->dyn_osd_va[0]) ||
-                (ext->dyn_osd_pa[1] && !ext->dyn_osd_va[1]) ||
-                s->last_render_pa != 0u) {
+            int any_va = (s->osd_a || s->osd_b);
+            for (uint32_t k = 0u; k < LIVE_MAX_DYN_OSD && !any_va; k++) {
+                if (ext->dyn_osd_va[k]) any_va = 1;
+            }
+            if (!any_va || ext->dyn_osd_need_map || s->last_render_pa != 0u) {
                 find_osd_maps(s);
             }
         }
@@ -1853,11 +2040,17 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
                     log_line("osd_other_pa", s->last_render_pa);
                     s->last_render_pa = 0u;
                 }
-                if (s->idx == 0u) {
+                if (s->idx == 0u && !ext->ppf_hook_seen) {
                     if (ext->intro_frames < LIVE_INTRO_FRAMES) ext->intro_frames++;
                     if (ext->intro_frames >= LIVE_INTRO_FRAMES && ext->intro_shrunk != 0x0Fu) {
                         ext->intro_shrunk = 0x0Fu;
-                        draw_corner_badge(s);
+                        find_osd_maps(s);
+                        if (s->osd_a) clear_badge_tail((volatile uint16_t *)s->osd_a);
+                        if (s->osd_b) clear_badge_tail((volatile uint16_t *)s->osd_b);
+                        for (uint32_t k = 0u; k < LIVE_MAX_DYN_OSD; k++) {
+                            if (ext->dyn_osd_va[k]) clear_badge_tail((volatile uint16_t *)ext->dyn_osd_va[k]);
+                        }
+                        render_all_targets(s, 3);
                     }
                 }
                 if (!s->render_hook_seen) {
@@ -1995,6 +2188,16 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
             s->pipe_override = LIVE_PIPE_OVR_AUTO;
             ext->intro_frames = 0u;
             ext->intro_shrunk = 0u;
+            ext->ppf_painted_pa = 0u;
+            ext->ppf_last_src_pa = 0u;
+            ext->tiled_drawn_mask = 0u;
+            ext->dyn_osd_need_map = 0u;
+            ext->ppf_logged_mask = 0u;
+            ext->ppf_hook_seen = 0u;
+            for (uint32_t k = 0u; k < LIVE_MAX_DYN_OSD; k++) {
+                ext->dyn_osd_pa[k] = 0u;
+                ext->dyn_osd_va[k] = 0u;
+            }
             clear_banner(s);
             publish_touch_cb(0);
             restore_all_stock(s);
@@ -2070,6 +2273,16 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
         s->idx = 0u;
         ext->intro_frames = 0u;
         ext->intro_shrunk = 0u;
+        ext->ppf_painted_pa = 0u;
+        ext->ppf_last_src_pa = 0u;
+        ext->tiled_drawn_mask = 0u;
+        ext->dyn_osd_need_map = 0u;
+        ext->ppf_logged_mask = 0u;
+        ext->ppf_hook_seen = 0u;
+        for (uint32_t k = 0u; k < LIVE_MAX_DYN_OSD; k++) {
+            ext->dyn_osd_pa[k] = 0u;
+            ext->dyn_osd_va[k] = 0u;
+        }
         update_status(s, 0u);
         find_osd_maps(s);
         publish_touch_cb(1);
@@ -2095,6 +2308,16 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
     s->idx = init_idx;
     ext->intro_frames = 0u;
     ext->intro_shrunk = 0u;
+    ext->ppf_painted_pa = 0u;
+    ext->ppf_last_src_pa = 0u;
+    ext->tiled_drawn_mask = 0u;
+    ext->dyn_osd_need_map = 0u;
+    ext->ppf_logged_mask = 0u;
+    ext->ppf_hook_seen = 0u;
+    for (uint32_t k = 0u; k < LIVE_MAX_DYN_OSD; k++) {
+        ext->dyn_osd_pa[k] = 0u;
+        ext->dyn_osd_va[k] = 0u;
+    }
     find_osd_maps(s);
     apply_preset(s->idx);
     draw_banner(s);
