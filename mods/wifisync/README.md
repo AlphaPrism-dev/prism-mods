@@ -111,10 +111,10 @@ What backs each body, and whether Mod Loader v2 can load WiFiSync there:
 | ILCE-6400A 1.01 (`ilce6400a-fw101-8276`) | **emulator** (QEMU `sony-a6400a`); offline checks | `ilce_6400a` target; never run on a physical ILCE-6400A, which needs a debugger session or a service-shell bootstrap that is not qualified yet ([E0679](../../docs/evidence/0679-ilce-6400a-mod-loader-v2-and-mods-port.md)) |
 | ILCE-6100 (`ilce6100-fwunk-8260`) | **offline only**: never emulated (the `sony-a6100` QEMU machine has never booted ILCE-6100 firmware) | `a6100` target; its SD start ran on a physical ILCE-6100 1.00 ([E9104](../../docs/evidence/9104-a6100-photonbin-6mp-port.md)); whether that build fits this dump's firmware (menu version unknown) was not checked |
 | ILCE-6600 1.10 (`ilce6600-fw110-8260`) | **offline only** (tool, Unicorn on the updater's files): never emulated (the `sony-a6600` QEMU machine has never booted ILCE-6600 firmware) | **none**: no ILCE-6600 target, so WiFiSync cannot be loaded on this body today |
-| ILCE-7RM3A (`ilce7rm3a-fwunk-8260`) | **offline only**; there is no emulator machine | **none**: no ILCE-7RM3A target, so WiFiSync cannot be loaded on this body today |
+| ILCE-7RM3A (`ilce7rm3a-fwunk-8260`) | **offline only**; there is no emulator machine | `ilce_7rm3a` target, checked offline only ([E2768](../../docs/evidence/2768-ilce-7rm3a-mod-loader-v2-port.md)): never run on a camera or in an emulator, and no install route is qualified for this body |
 | ILCE-7M3 4.04 (`ilce7m3-fw404-8276`) | **offline only** (tool, Unicorn on the updater's files); not run in the `sony-a7m3` QEMU machine | `ilce_7m3` target, run in QEMU only ([E0807](../../docs/evidence/0807-ilce-7m3-mod-loader-v2-port-loads-smod-from-sd-in-qemu.md), [E0808](../../docs/evidence/0808-ilce-7m3-volatile-ram-launcher-libjiritsu-404-and-hooked-smod-in-qemu.md)); on a physical 4.04 camera only a RAM-only worker and read-only partition reads have run, nothing of Mod Loader v2 ([E0811](../../docs/evidence/0811-ilce-7m3-jiritsu-ram-route-and-read-only-partition-capture-on-the-camera.md)), so no route that loads WiFiSync on this body has been tested on a camera |
 | ILCE-7C 2.00 (`ilce7c-fw200-8260`) | **offline only** (tool, Unicorn and the Fsys contract test on the dump's files); never emulated with this package. Its WL_REG_ON 7/5 comes from Sony's factory presets and code, not a real 7C: read units `0x00F905ED`/`0x00F905EE` on that camera, read-only, before its first ON ([porting guide](../../docs/WIFISYNC_PORTING.md#fsys-family-b-offline-proof-only)) | `a7c` target, another contributor's work, shown only in the `sony-a7c` QEMU machine ([E9203](../../docs/evidence/9203-ilce-7c-qemu-and-mlv2-port.md)); not checked here, so no route that loads WiFiSync on a 7C has been tested on a camera |
-| ZV-E10 2.02 (`zve10-fw202-8276`) | **offline only** (tool, Unicorn and the Fsys contract test on the dump's files) | **none** in this repository; and ON is refused there until its WL_REG_ON pin is known (`on_refused_wl_reg_on`) |
+| ZV-E10 2.02 (`zve10-fw202-8276`) | **offline only** (tool, Unicorn and the Fsys contract test on the dump's files) | `zv_e10` target, checked offline only ([E2770](../../docs/evidence/2770-zve10-202-mod-loader-v2-target-and-two-hand-resolved-sites.md)): never run on a camera or in an emulator, and no install route is qualified for this body; and ON is refused there until its WL_REG_ON pin is known (`on_refused_wl_reg_on`) |
 
 So on an ILCE-6100 the package can start, and its first ON drives WL_REG_ON (group 9, bit
 18, the values read in the dump's settings), loads `bcmdhd` and writes the capture jump
@@ -283,11 +283,12 @@ Where to get it:
   from the computer for now: no Mod Loader v2 build is published for it.
 * **By hand**: the steps below, with this file. This is the only way on an ILCE-6100 (Mod
   Loader v2's `a6100` target; neither the Mod Manager nor the phone has that body yet; make
-  the first ON a supervised session). The ILCE-6600 and ILCE-7RM3A have no Mod Loader v2
-  target, so the package cannot be loaded there today. The ILCE-7M3's `ilce_7m3` target has run
-  only in QEMU, so on that body too the package is for offline checks until the loader runs on a
-  camera; so has the ILCE-7C's `a7c` target. The ZV-E10 has no target, and ON is refused there
-  until its WL_REG_ON pin is known.
+  the first ON a supervised session). The ILCE-6600 has no Mod Loader v2 target, so the
+  package cannot be loaded there today. The ILCE-7M3's `ilce_7m3` target has run only in QEMU,
+  so on that body too the package is for offline checks until the loader runs on a camera; so
+  has the ILCE-7C's `a7c` target. The ILCE-7RM3A's `ilce_7rm3a` and the ZV-E10's `zv_e10`
+  targets have been checked offline only, never on a camera or in an emulator; on the ZV-E10,
+  ON is also refused until its WL_REG_ON pin is known.
 
 The Mod Manager and the phone copy only `WiFiSync.mod` into camera memory. `wifisync.cfg`
 goes on the card by hand (step 1). Without it the access point uses a published password
