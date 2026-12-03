@@ -74,6 +74,10 @@
 #define LIVE_PIPE_PP8      1u
 #define LIVE_PIPE_OTHER_PP 2u
 
+#define LIVE_PIPE_OVR_AUTO 0u
+#define LIVE_PIPE_OVR_STD  1u
+#define LIVE_PIPE_OVR_PP8  2u
+
 #define PP_GAMMA_SLOG3       12u
 #define PP_COLOR_SGAMUT3CINE 11u
 #define CC_MODE_SGAMUT3CINE  23u
@@ -145,7 +149,9 @@ struct live_state {
     uint8_t pp8_idx;            /* remembered look slot for PP8 S-Log3 */
     uint32_t pipe_poll_div;     /* frame divider for ~1 Hz pipeline poll */
     uint32_t last_render_pa;    /* non-matching record PA observed in live_render_hook */
-    uint32_t _ext_pad[3];
+    uint8_t pipe_override;      /* 0 = Auto (live PP read), 1 = Force STD, 2 = Force PP8 */
+    uint8_t _pad4[3];
+    uint32_t _ext_pad[2];
 };
 _Static_assert(sizeof(struct live_state) == 96, "the loader reserves 96 bytes of bss");
 
@@ -538,7 +544,13 @@ static void write_movie_lutmode(int fd, uint32_t pa, uint8_t b0, uint8_t b2) {
     sc3(91, m, 4096, 0);
 }
 
-static uint8_t detect_pipeline(const volatile struct live_state *s) {
+static int has_pp8_target(const volatile struct live_state *s) {
+    const volatile struct live_movie_target_desc *mt = active_movie_target(s);
+    return mt && pa_in_range(mt->record31_ec_pa) && pa_in_range(mt->color_b8_pa) &&
+           pa_in_range(mt->movie_cc_pa);
+}
+
+static uint8_t detect_hw_pipeline(const volatile struct live_state *s) {
     const volatile struct live_movie_target_desc *mt = active_movie_target(s);
     if (!mt || !pa_in_range(mt->pp_mode_pa) || !pa_in_range(mt->pp_color_mode_pa) ||
         !pa_in_range(mt->pp_gamma_type_pa) || !pa_in_range(mt->record31_ec_pa) ||
@@ -571,6 +583,12 @@ static uint8_t detect_pipeline(const volatile struct live_state *s) {
     if (pp_mode == 0u) return LIVE_PIPE_STD;
     if (pp_gamma == PP_GAMMA_SLOG3 && pp_color == PP_COLOR_SGAMUT3CINE) return LIVE_PIPE_PP8;
     return LIVE_PIPE_OTHER_PP;
+}
+
+static uint8_t detect_pipeline(const volatile struct live_state *s) {
+    if (s->pipe_override == LIVE_PIPE_OVR_STD) return LIVE_PIPE_STD;
+    if (s->pipe_override == LIVE_PIPE_OVR_PP8) return has_pp8_target(s) ? LIVE_PIPE_PP8 : LIVE_PIPE_STD;
+    return detect_hw_pipeline(s);
 }
 
 static void write_cc_buf(int fd, uint32_t idx_pa, uint32_t copy2_pa, const volatile int16_t *mat) {
@@ -1098,6 +1116,30 @@ static void draw_corner_pill(volatile uint16_t *fb, const volatile struct live_s
     draw_text_1x(fb, BADGE_X + 8u, BADGE_Y + 10u, BADGE_W - 16u, lbl, pal[3]);
 }
 
+static void draw_pipe_chip(volatile uint16_t *fb, const volatile struct live_state *s) {
+    if (!has_pp8_target(s)) return;
+    uint16_t fill, border, accent;
+    const char *lbl;
+    if (s->active_pipe == LIVE_PIPE_PP8) {
+        fill = 0x124Eu;
+        border = s->pipe_override ? 0xFFFFu : 0x3CDFu;
+        accent = 0x6EFFu;
+        lbl = (s->pipe_override == LIVE_PIPE_OVR_PP8) ? "M:PP8" : "A:PP8";
+    } else if (s->active_pipe == LIVE_PIPE_OTHER_PP) {
+        fill = 0x210Eu;
+        border = 0xFA2Fu;
+        accent = 0xFC4Fu;
+        lbl = "A:BYP";
+    } else {
+        fill = s->pipe_override ? 0x234Eu : 0x112Du;
+        border = s->pipe_override ? 0xFFFFu : 0xAAAFu;
+        accent = 0xCCCFu;
+        lbl = (s->pipe_override == LIVE_PIPE_OVR_STD) ? "M:STD" : "A:STD";
+    }
+    draw_chamfer_box(fb, 136u, 306u, 60u, 20u, fill, border, accent, 0);
+    draw_text_1x(fb, 151u, 313u, 48u, lbl, 0xFFFFu);
+}
+
 static void render_ribbon_to(uint32_t addr, volatile struct live_state *s, int mode) {
     /* mode: 0 = full ribbon, 1 = clear all, 2 = clear ribbon + draw corner pill, 3 = corner pill only */
     if (!addr) return;
@@ -1117,9 +1159,10 @@ static void render_ribbon_to(uint32_t addr, volatile struct live_state *s, int m
     }
 
     if (s->active_pipe == LIVE_PIPE_OTHER_PP) {
+        draw_pipe_chip(fb, s);
         draw_chamfer_box(fb, 204u, 332u, 232u, 48u, 0x210Eu, 0xFA2Fu, 0xFC4Fu, 1);
         draw_text_2x_clip(fb, 266u, 340u, 220u, "PP BYPASS", 0xFFFFu);
-        draw_text_1x(fb, 269u, 364u, 220u, "USE PP8 OR PP OFF", 0xFD8Fu);
+        draw_text_1x(fb, 272u, 364u, 220u, "TAP A:BYP OR PP8", 0xFD8Fu);
         return;
     }
 
@@ -1151,6 +1194,7 @@ static void render_ribbon_to(uint32_t addr, volatile struct live_state *s, int m
     draw_chamfer_box(fb, 444u, 338u, 160u, 36u, 0x112Cu, pal_r[1], pal_r[2], 1);
     draw_text_1x(fb, 454u, 353u, 140u, name_r, 0xDDDFu);
 
+    draw_pipe_chip(fb, s);
     if (s->active_pipe == LIVE_PIPE_PP8) {
         draw_chamfer_box(fb, 204u, 306u, 136u, 20u, 0x123Eu, 0x3CDFu, 0x6EFFu, 0);
         draw_text_1x(fb, 242u, 313u, 120u, "PP8 S-LOG3", 0xFFFFu);
@@ -1300,6 +1344,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
                 s->pre_playback_armed = 0u;
                 s->idx = 0u;
                 s->peek_stock = 0u;
+                s->pipe_override = LIVE_PIPE_OVR_AUTO;
                 clear_banner(s);
                 publish_touch_cb(0);
                 restore_all_stock(s);
@@ -1500,6 +1545,7 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
             s->armed = 0u;
             s->idx = 0u;
             s->peek_stock = 0u;
+            s->pipe_override = LIVE_PIPE_OVR_AUTO;
             clear_banner(s);
             publish_touch_cb(0);
             restore_all_stock(s);
@@ -1555,6 +1601,7 @@ __attribute__((section(".text.arri_life"), used)) void live_life(int on) {
         s->pp8_idx = (on == 2) ? 0u : 1u;
         s->dirty_std = 0u;
         s->dirty_pp8 = 0u;
+        s->pipe_override = LIVE_PIPE_OVR_AUTO;
     }
     uint8_t np = detect_pipeline(s);
     if (on == 2) {
@@ -1671,6 +1718,19 @@ uint32_t live_touch_dispatch(uint32_t kind, int32_t px, int32_t py, int32_t rx, 
         }
         draw_corner_badge(s);
         log_line("touch_hide", s->idx);
+        live_unlock(s);
+        return 1u;
+    }
+    if (has_pp8_target(s) && adx < 24 && ry >= 304 && ry <= 328 && rx >= 136 && rx <= 198) {
+        uint8_t hw = detect_hw_pipeline(s);
+        if (s->active_pipe == LIVE_PIPE_PP8) {
+            s->pipe_override = (hw == LIVE_PIPE_STD) ? LIVE_PIPE_OVR_AUTO : LIVE_PIPE_OVR_STD;
+        } else {
+            s->pipe_override = (hw == LIVE_PIPE_PP8) ? LIVE_PIPE_OVR_AUTO : LIVE_PIPE_OVR_PP8;
+        }
+        sync_pipeline(s, 1);
+        draw_banner(s);
+        log_line("touch_pipe", ((uint32_t)s->pipe_override << 8) | s->active_pipe);
         live_unlock(s);
         return 1u;
     }

@@ -1950,6 +1950,55 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         self.assertEqual(h2.state_u32(20), 1)
         self.assertEqual(h2.state_u32(32), 1)
 
+    def test_pipeline_chip_toggles_std_pp8_and_exits_other_pp(self):
+        # 1. Start in hardware PP Off (STD), advance to slot 2 (Astia).
+        h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
+        h.live_life(1)
+        h.event(0x15010082)  # KEY_RIGHT_PRESS -> STD slot 2
+        self.assertEqual(h.state_u32(32), 2)
+        self.assertEqual(h.m.mem_read(BASE + h.state + 68, 1)[0], 0)  # LIVE_PIPE_STD
+
+        # Tap pipeline chip at (166, 315) -> forces PP8 (pipe_override=2), restores STD, applies PP8.
+        self.assertEqual(self.call_touch(h, 0, 166, 315, 166, 315), 1)
+        self.assertEqual(self.call_touch(h, 1, 166, 315, 166, 315), 1)
+        self.assertEqual(h.m.mem_read(BASE + h.state + 84, 1)[0], 2)  # LIVE_PIPE_OVR_PP8
+        self.assertEqual(h.m.mem_read(BASE + h.state + 68, 1)[0], 1)  # LIVE_PIPE_PP8
+        self.assertEqual(h.state_u32(32), 1, "PP8 starts at its independent pp8_idx=1")
+        std_a0 = struct.unpack_from("<9h", h.page(MOVIE_8257_A0_PA), MOVIE_8257_A0_PA & 0xFFF)
+        self.assertGreater(abs(std_a0[0] - std_a0[4]), 100, "STD A0 restored when switching to PP8")
+        b8 = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertLess(abs(b8[0] - b8[6]), 20, "Acros PP8 COLOR_B8 applied")
+        sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
+        self.assertTrue(240 <= (sl_ec[16] >> 6) <= 275, "PP8 Record-31 EC applied")
+
+        # Advance PP8 to slot 3, then tap (166, 315) again -> returns to STD (Auto=0), restores PP8, resumes STD slot 2.
+        h.event(0x15010082)
+        h.event(0x15010082)
+        self.assertEqual(h.state_u32(32), 3)
+        self.assertEqual(self.call_touch(h, 1, 166, 315, 166, 315), 1)
+        self.assertEqual(h.m.mem_read(BASE + h.state + 84, 1)[0], 0)  # LIVE_PIPE_OVR_AUTO
+        self.assertEqual(h.m.mem_read(BASE + h.state + 68, 1)[0], 0)  # LIVE_PIPE_STD
+        self.assertEqual(h.state_u32(32), 2, "STD resumes remembered slot 2")
+        self.assertEqual(
+            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
+            (1181, -188, 31, 51, 1024, -51, 118, -356, 1263),
+            "PP8 B8 restored when returning to STD",
+        )
+
+        # 2. Hardware in OTHER_PP (PP1 bypass): tapping (166, 315) exits bypass into PP8 (slot 3).
+        h2 = self.harness(pp_mode=1, pp_color=5, pp_gamma=6, cc_idx=23, active_buf=0)
+        h2.live_life(1)
+        self.assertEqual(h2.m.mem_read(BASE + h2.state + 68, 1)[0], 2)  # LIVE_PIPE_OTHER_PP
+        self.assertEqual(self.call_touch(h2, 1, 166, 315, 166, 315), 1)
+        self.assertEqual(h2.m.mem_read(BASE + h2.state + 84, 1)[0], 2)  # LIVE_PIPE_OVR_PP8
+        self.assertEqual(h2.m.mem_read(BASE + h2.state + 68, 1)[0], 1)  # LIVE_PIPE_PP8
+        b8_2 = struct.unpack_from("<9h", h2.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertLess(abs(b8_2[0] - b8_2[6]), 20)
+
+        # KEY_POWER_OFF clears pipe_override back to Auto (0) and restores stock.
+        h2.event(KEY_POWER_OFF)
+        self.assertEqual(h2.m.mem_read(BASE + h2.state + 84, 1)[0], 0)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
