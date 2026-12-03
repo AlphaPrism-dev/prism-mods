@@ -263,9 +263,10 @@ class Harness:
         self.m.mem_write(ev, struct.pack("<II", event_id, event_id))
         self._run(self.event_push_off, (0x1234, ev, 0))
 
-    def render(self, pa=OSD_A_PA, cmd=STACK + 0x7000, rec=STACK + 0x7100):
+    def render(self, pa=OSD_A_PA, w=640, h=480, fmt=2, cmd=STACK + 0x7000, rec=STACK + 0x7100):
         self.m.mem_write(cmd, bytes(0x60))
-        self.m.mem_write(rec, bytes(20) + struct.pack("<I", pa) + bytes(8))
+        rec_bytes = struct.pack("<IIHHIIII", 0, (w << 16) | h, 0, 0, fmt, 0, pa, 0)
+        self.m.mem_write(rec, rec_bytes)
         self._run(self.render_hook_off, (cmd, rec, 1))
 
 
@@ -700,7 +701,7 @@ class TestLivePicker(unittest.TestCase):
         log = "".join(h.log)
         self.assertIn("playback_disarm", log)
         self.assertNotIn("power_off_disarm", log, "Playback is not the lever path")
-        self.assertEqual(h.bss, 96, "the state stays inside the loader's 96-byte bss")
+        self.assertEqual(h.bss, 320, "the state stays inside the loader's 320-byte bss")
 
     def test_playback_return_rearms(self):
         # E9276: the shooting return (0x150702A2) re-arms and re-applies the current look.
@@ -1998,6 +1999,104 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         # KEY_POWER_OFF clears pipe_override back to Auto (0) and restores stock.
         h2.event(KEY_POWER_OFF)
         self.assertEqual(h2.m.mem_read(BASE + h2.state + 84, 1)[0], 0)
+
+    def test_render_hook_skips_wrong_format_and_discovers_dynamic_video_osd_pa(self):
+        h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
+        h.live_life(1)
+        # Unmap OSD_VA_A to prove wrong-fmt/unknown-PA render calls do NOT blindly write to stale VAs.
+        h.m.mem_unmap(OSD_VA_A, 0x96000)
+        h.render(pa=OSD_A_PA, fmt=4)  # RGBA8888 (fmt != 2) must be skipped safely!
+
+        # A new 640x480 fmt=2 Video OSD PA is recorded in dyn_osd_pa[0], then mapped & painted!
+        dyn_pa = 0x23C00000
+        dyn_va = 0x35000000
+        h.m.mem_map(dyn_va, 0x96000)
+        h.m.mem_write(dyn_va, bytes(0x96000))
+        h.maps_text = f"{dyn_va:08x}-{dyn_va + 0x96000:08x} rw-s {dyn_pa:08x} 00:05 123 /dev/stream\n"
+        h.render(pa=dyn_pa, fmt=2)
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 96, 4))[0], dyn_pa)
+        h.event(0x15070300)  # maps dyn_osd_va[0] via find_osd_maps
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 104, 4))[0], dyn_va)
+        h.render(pa=dyn_pa, fmt=2)
+        # Center active pill at (240, 336) should now be painted non-zero in dyn_va.
+        px = struct.unpack("<H", h.m.mem_read(dyn_va + (336 * 640 + 240) * 2, 2))[0]
+        self.assertNotEqual(px, 0)
+
+    def test_view_manager_gates_live_view_video_and_hides_in_gallery_menu_fn(self):
+        h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
+        pvm_off = int(self.record["p_view_mgr_offset"], 16)
+        idg_off = int(self.record["id_gen_get_offset"], 16)
+        VM_PAGE = 0x41000000
+        h.m.mem_map(VM_PAGE, 0x4000)
+        # Stub IdGenerator::Get at VM_PAGE + 0x100: bx lr (0x4770), intercepted by UC_HOOK_CODE.
+        idg_addr = VM_PAGE + 0x100
+        h.m.mem_write(idg_addr, b"\x70\x47")
+        view_ids = {}
+
+        def on_idgen(uc, address, size, user_data):
+            if address != idg_addr:
+                return
+            ptr = uc.reg_read(h.A.UC_ARM_REG_R0)
+            raw_s = bytes(uc.mem_read(ptr, 40)).split(b"\x00", 1)[0].decode("ascii", "ignore")
+            if raw_s not in view_ids:
+                view_ids[raw_s] = 0x100 + len(view_ids) + 1
+            uc.reg_write(h.A.UC_ARM_REG_R0, view_ids[raw_s])
+
+        from unicorn import UC_HOOK_CODE
+        h.m.hook_add(UC_HOOK_CODE, on_idgen, begin=idg_addr, end=idg_addr + 2)
+        pvm_addr = VM_PAGE + 0x200
+        vm_obj = VM_PAGE + 0x300
+        slots_addr = VM_PAGE + 0x400
+        h.m.mem_write(pvm_addr, struct.pack("<I", vm_obj))
+        h.m.mem_write(BASE + pvm_off, struct.pack("<I", pvm_addr))
+        h.m.mem_write(BASE + idg_off, struct.pack("<I", idg_addr | 1))
+
+        def set_views(active_names):
+            h.m.mem_write(vm_obj, struct.pack("<I", len(active_names)) + bytes(0x1c) + struct.pack("<I", slots_addr))
+            buf = bytearray()
+            for nm in active_names:
+                buf.extend(struct.pack("<IIII", 0, 0x42000000, view_ids[nm], 0))
+            h.m.mem_write(slots_addr, bytes(buf))
+
+        # Boot silently via AUTO_ON while in GLOBAL_MENU (unknown until init_view_ids populates view_ids).
+        h.live_life(2)
+        self.assertIn("view/MOVIE_REC_PATCH", view_ids)
+        self.assertIn("view/SINGLEPB", view_ids)
+
+        # 1. Menu active: render draws nothing, touch returns 0.
+        set_views(["view/STLREC", "view/GLOBAL_MENU"])
+        h.m.mem_write(OSD_VA_A, bytes(0x96000))
+        h.render(pa=OSD_A_PA, fmt=2)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (374 * 640 + 16) * 2, 2))[0], 0)
+        self.assertEqual(self.call_touch(h, 0, 60, 385, 60, 385), 0)
+
+        # 2. Switch to Video Live View (view/MOVIE_REC_PATCH) even with menu_hidden==1:
+        # render IMMEDIATELY draws corner pill, touch summons ribbon, Stock writes 0 ISP pages!
+        set_views(["view/MOVIE_REC_PATCH"])
+        h.render(pa=OSD_A_PA, fmt=2)
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (374 * 640 + 16) * 2, 2))[0], 0)
+        self.assertEqual(self.call_touch(h, 0, 60, 385, 60, 385), 1)
+        self.assertEqual(self.call_touch(h, 1, 60, 385, 60, 385), 1)
+        self.assertEqual(h.state_u32(20), 1)
+        for isp_pa in (MOVIE_8257_EC_PA, MOVIE_8257_B8_PA, MOVIE_8257_STD_EC_PA):
+            self.assertNotIn(isp_pa >> 12, h.mmaps, "Stock idx==0 must perform zero ISP table writes")
+        self.assertEqual(
+            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
+            (23130,) * 9,
+        )
+
+        # 3. Enter Gallery (view/SINGLEPB) while ribbon armed -> touch rejected, event auto-hides ribbon.
+        set_views(["view/STLREC", "view/SINGLEPB"])
+        self.assertEqual(self.call_touch(h, 0, 250, 350, 250, 350), 0)
+        h.event(0x15070300)
+        self.assertEqual(h.state_u32(20), 0, "Gallery must auto-collapse armed ribbon")
+        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 1)
+
+        # 4. Return to Stills Live View (view/STLREC) -> corner pill auto-reappears!
+        set_views(["view/STLREC"])
+        h.event(0x15070300)
+        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0, "Live View return clears menu_hidden")
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (374 * 640 + 16) * 2, 2))[0], 0)
 
 
 if __name__ == "__main__":

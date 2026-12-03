@@ -80,6 +80,8 @@ if [[ "$FOLLOW_FILMSIM" -eq 1 ]]; then
     TARGET_CFLAGS+=(-DFP_FOLLOW_FILMSIM=1 -DFP_FOLLOW_ACK_STOCK_PRODUCER=1)
     MOD_NAME="${MOD_NAME}_follow"
     MODE_DEFAULT=0
+elif [[ "$TARGET" == "universal" ]]; then
+    MODE_DEFAULT=0
 else
     MODE_DEFAULT=1
 fi

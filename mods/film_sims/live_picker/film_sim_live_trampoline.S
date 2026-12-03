@@ -40,6 +40,14 @@ live_original_render_end:
 .hidden live_resume_render_end
 live_resume_render_end:
     .word 0x00000000
+.global live_p_view_mgr_slot
+.hidden live_p_view_mgr_slot
+live_p_view_mgr_slot:
+    .word 0x00000000
+.global live_id_gen_get_slot
+.hidden live_id_gen_get_slot
+live_id_gen_get_slot:
+    .word 0x00000000
 
 .balign 4
 .global live_trampoline_end

@@ -85,8 +85,8 @@ def main() -> None:
         raise SystemExit(f"{args.mod}: the live skeleton needs FLAG_ACTION and FLAG_RELOC, flags={flags:#x}")
     if hooks != 1:
         raise SystemExit(f"{args.mod}: expected exactly one hook, got {hooks}")
-    if bss_size != 96:
-        raise SystemExit(f"{args.mod}: expected 96 bytes of bss, got {bss_size}")
+    if bss_size != 320:
+        raise SystemExit(f"{args.mod}: expected 320 bytes of bss, got {bss_size}")
     if not on_off & 1:
         raise SystemExit(f"{args.mod}: lifecycle entry {on_off:#x} is not Thumb")
     code_off = SMOD_HEADER_SIZE + hooks * SMOD_HOOK_SIZE
@@ -163,6 +163,12 @@ def main() -> None:
     resume_render_off = syms.get("live_resume_render_end", -1)
     if resume_render_off < 0 or (resume_render_off % 4) != 0 or resume_render_off + 4 > code_len:
         raise SystemExit(f"live_resume_render_end offset invalid (got {resume_render_off:#x})")
+    p_view_mgr_off = syms.get("live_p_view_mgr_slot", -1)
+    if p_view_mgr_off < 0 or (p_view_mgr_off % 4) != 0 or p_view_mgr_off + 4 > code_len:
+        raise SystemExit(f"live_p_view_mgr_slot offset invalid (got {p_view_mgr_off:#x})")
+    id_gen_get_off = syms.get("live_id_gen_get_slot", -1)
+    if id_gen_get_off < 0 or (id_gen_get_off % 4) != 0 or id_gen_get_off + 4 > code_len:
+        raise SystemExit(f"live_id_gen_get_slot offset invalid (got {id_gen_get_off:#x})")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "film_sim_live_template.mod").write_bytes(blob)
@@ -189,6 +195,8 @@ def main() -> None:
         "resume_event_push_offset": f"{resume_off:#x}",
         "render_hook_offset": f"{render_entry:#x}",
         "resume_render_end_offset": f"{resume_render_off:#x}",
+        "p_view_mgr_offset": f"{p_view_mgr_off:#x}",
+        "id_gen_get_offset": f"{id_gen_get_off:#x}",
         "payload": {
             "magic": f"{PAYLOAD_MAGIC:#010x}",
             "offset": payload_off,

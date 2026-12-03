@@ -1080,8 +1080,10 @@ static void process_still_info_locked(uint8_t *still_info, struct fp_bss_state *
     uint8_t rmode = s->cfg[4];
     if (rmode == 2u) return;
     struct frs_state frs;
-    int follow = (rmode == 0u) && (frs_load(FRS_DEFAULT_PATH, &frs) == 0);
-    if (follow) {
+    int follow = 0;
+    if (rmode == 0u) {
+        if (frs_load(FRS_DEFAULT_PATH, &frs) != 0) return;
+        follow = 1;
         for (int i = 0; i < 4; i++) cfg[i] = frs.film_post_cfg[i];
     } else {
         for (int i = 0; i < 4; i++) cfg[i] = s->cfg[i];

@@ -45,7 +45,7 @@ done
 grep -q "live_life$" "$OUT/live.sym" || { echo "live_life is not in .text" >&2; exit 1; }
 
 python3 -m tools.research.pack_mod_v2 --elf "$OUT/live.elf" --name "Film Simulations" \
-  --on live_life --bss 96 --action \
+  --on live_life --bss 320 --action \
   --hook "${HOOK_ADDR}:${HOOK_ORIG}:live_event_push" \
   --reloc-layout tools/native_camera/mlv2/reference_layout_ilce6400.txt \
   --data-symbol live_payload --data-symbol live_font \
