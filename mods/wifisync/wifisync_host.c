@@ -31,6 +31,12 @@ static char        g_root[512];
 static char        g_state_dir[512];
 static uint8_t     g_io[256u * 1024u];
 static int         g_no_crc_step;       /* --no-crc-step: like the mod, no background CRC */
+/* Benchmark knobs (bench_transfer.py), all off by default: the camera's
+ * card and CPU cost per KiB read (a sleep in host_read), its pause per
+ * ws_platform.yield, and the SO_SNDBUF the mod's worker asks for. */
+static unsigned    g_emu_read_us_per_kib;
+static unsigned    g_emu_yield_us;
+static int         g_sndbuf;
 static volatile sig_atomic_t g_stop;
 
 typedef struct host_file {
@@ -73,6 +79,13 @@ static int host_open(void *ctx, const char *path, void **handle) {
     return 0;
 }
 
+static void sleep_us(uint64_t us) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(us / 1000000u);
+    ts.tv_nsec = (long)(us % 1000000u) * 1000L;
+    nanosleep(&ts, 0);
+}
+
 static int host_read(void *ctx, void *handle, void *buf, uint32_t len) {
     host_file *hf = (host_file *)handle;
     ssize_t n;
@@ -80,7 +93,13 @@ static int host_read(void *ctx, void *handle, void *buf, uint32_t len) {
     if (!hf) return -1;
     n = read(hf->fd, buf, len);
     if (n < 0) return -1;
+    if (g_emu_read_us_per_kib && n > 0) sleep_us((uint64_t)g_emu_read_us_per_kib * (uint64_t)n / 1024u);
     return (int)n;
+}
+
+static void host_yield(void *ctx) {
+    (void)ctx;
+    sleep_us(g_emu_yield_us);
 }
 
 static int host_close(void *ctx, void *handle) {
@@ -392,6 +411,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--list-max") && i + 1 < argc) g_list_max = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--list-shuffle") && i + 1 < argc) g_list_shuffle = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-crc-step")) g_no_crc_step = 1;
+        else if (!strcmp(argv[i], "--emu-read-us-per-kib") && i + 1 < argc) g_emu_read_us_per_kib = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--emu-yield-us") && i + 1 < argc) g_emu_yield_us = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--sndbuf") && i + 1 < argc) g_sndbuf = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--state-dir") && i + 1 < argc) snprintf(g_state_dir, sizeof(g_state_dir), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--cfg") && i + 1 < argc) {
             if (load_cfg_file(argv[++i]) != 0) { fprintf(stderr, "cannot read %s\n", argv[i]); return 2; }
@@ -403,7 +425,8 @@ int main(int argc, char **argv) {
         else {
             fprintf(stderr, "usage: %s --root DIR [--port N] [--duration S] [--idle S] [--first N]"
                             " [--forward N] [--camera-cfg] [--no-crc-step] [--state-dir DIR]"
-                            " [--cfg FILE [--print-cfg]]\n", argv[0]);
+                            " [--cfg FILE [--print-cfg]] [--emu-read-us-per-kib N] [--emu-yield-us N]"
+                            " [--sndbuf BYTES]\n", argv[0]);
             return 2;
         }
     }
@@ -413,6 +436,7 @@ int main(int argc, char **argv) {
     memset(&plat, 0, sizeof(plat));
     plat.ctx = 0; plat.now_ms = host_now; plat.log = host_log; plat.set_power = host_power;
     plat.should_stop = host_should_stop;
+    if (g_emu_yield_us) plat.yield = host_yield;
     ws_init(&g_srv, &g_cfg, &fs, &plat, g_io, sizeof(g_io));
     snprintf(g_srv.fw, sizeof(g_srv.fw), "host-ref");
     if (g_folder_mode) {
@@ -464,6 +488,7 @@ int main(int argc, char **argv) {
                 tv.tv_usec = 0;
                 setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
                 setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                if (g_sndbuf > 0) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &g_sndbuf, sizeof(g_sndbuf));
                 {
                     int got = 0;
                     socklen_t glen = sizeof(got);

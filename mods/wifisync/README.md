@@ -2,7 +2,7 @@
 
 | | |
 | :--- | :--- |
-| **Status** | **Proof of concept.** Test builds of this code ran on one ILCE-6400 (`8.2.5.7`) in supervised sessions: AP up on 36/80, `ap_health` 15; a camera suspend with the driver loaded rebooted the camera, which the suspend handling below addresses; build `b211c054`, with the same suspend handling, synced about 400 photos and resumed by itself after a real power-save sleep (owner's observation; its `/log` lines were not collected). This tree adds camera profiles: one package for the ILCE-6400 `8.2.5.7` and `8.2.6.0`, the ILCE-6400A 1.01, the ILCE-6100, the ILCE-6600 1.10 and the ILCE-7RM3A (`8.2.6.0`), and the ILCE-7M3 4.04 (`8.2.7.6`), and, on offline proof only, the ILCE-7C 2.00 and ZV-E10 2.02 (a newer Fsys library; on the ZV-E10 ON is refused until its Wi-Fi power pin is known). The package `3d9e46b3` (commit `0c0248f5`: the five profiles before the ILCE-6600's, with the WL_REG_ON pin fixed at group 9, bit 18) ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (owner's observation: Wi-Fi up after ON; a RAW+JPG burst taken during a sync arrived in full; the sync resumed by itself after a power-save sleep; no restart; no `/status` or log lines were collected). This revision's package (`e88c78fd`) adds the ILCE-6600, ILCE-7M3, ILCE-7C and ZV-E10 profiles and their trampolines, and takes the WL_REG_ON pin from the profile (on the seven bodies before the ILCE-7C, the same ioctl bytes as `3d9e46b3`); it has not run on a camera or in an emulator. Not seen on hardware: OFF and the restore of the 12 bytes, OFF then ON, ON or OFF during a burst. No ILCE-6400 `8.2.6.0`, ILCE-6400A, ILCE-6100, ILCE-6600, ILCE-7RM3A, ILCE-7M3, ILCE-7C or ZV-E10 has run it (what backs each body: [Camera profiles](#camera-profiles)). It is verified offline (384 host checks (376 portable, 8 with real processes), 772 Unicorn checks with the files of the nine profiles, 355 Fsys contract checks on both library families, 168 end-to-end TCP checks, 161 adapter-shim checks, 62 profile-tool tests), and the package `3d9e46b3` ran in the ILCE-6400 `8.2.5.7` and ILCE-6400A 1.01 emulators (see [Camera profiles](#camera-profiles)); [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md) for the first version, [E2760](../../docs/evidence/2760-wifisync-power-save-suspend-dead-wifi-chip-and-pre-suspend-teardown.md) for the suspend crash |
+| **Status** | **Proof of concept.** Test builds of this code ran on one ILCE-6400 (`8.2.5.7`) in supervised sessions: AP up on 36/80, `ap_health` 15; a camera suspend with the driver loaded rebooted the camera, which the suspend handling below addresses; build `b211c054`, with the same suspend handling, synced about 400 photos and resumed by itself after a real power-save sleep (owner's observation; its `/log` lines were not collected). This tree adds camera profiles: one package for the ILCE-6400 `8.2.5.7` and `8.2.6.0`, the ILCE-6400A 1.01, the ILCE-6100, the ILCE-6600 1.10 and the ILCE-7RM3A (`8.2.6.0`), and the ILCE-7M3 4.04 (`8.2.7.6`), and, on offline proof only, the ILCE-7C 2.00 and ZV-E10 2.02 (a newer Fsys library; on the ZV-E10 ON is refused until its Wi-Fi power pin is known). The package `3d9e46b3` (commit `0c0248f5`: the five profiles before the ILCE-6600's, with the WL_REG_ON pin fixed at group 9, bit 18) ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (owner's observation: Wi-Fi up after ON; a RAW+JPG burst taken during a sync arrived in full; the sync resumed by itself after a power-save sleep; no restart; no `/status` or log lines were collected). The package `e88c78fd` added the ILCE-6600, ILCE-7M3, ILCE-7C and ZV-E10 profiles and their trampolines, and took the WL_REG_ON pin from the profile (on the seven bodies before the ILCE-7C, the same ioctl bytes as `3d9e46b3`). This revision's package (`cad8be29`) adds the [channel width](#channel-width) and CRC-32 changes; `wifisync_mod.c` and the profiles are as in `e88c78fd`. Neither has run on a camera or in an emulator. Not seen on hardware: OFF and the restore of the 12 bytes, OFF then ON, ON or OFF during a burst. No ILCE-6400 `8.2.6.0`, ILCE-6400A, ILCE-6100, ILCE-6600, ILCE-7RM3A, ILCE-7M3, ILCE-7C or ZV-E10 has run it (what backs each body: [Camera profiles](#camera-profiles)). It is verified offline (386 host checks (378 portable, 8 with real processes), 774 Unicorn checks with the files of the nine profiles, 355 Fsys contract checks on both library families, 168 end-to-end TCP checks, 161 adapter-shim checks, 62 profile-tool tests), and the package `3d9e46b3` ran in the ILCE-6400 `8.2.5.7` and ILCE-6400A 1.01 emulators (see [Camera profiles](#camera-profiles)); [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md) for the first version, [E2760](../../docs/evidence/2760-wifisync-power-save-suspend-dead-wifi-chip-and-pre-suspend-teardown.md) for the suspend crash |
 | **Tested on** | One ILCE-6400 `8.2.5.7`: the package `3d9e46b3` and earlier test builds (see Status); no other body or build |
 | **Known issues** | None reported. The physical 5 GHz gate stays open: the AP came up on that camera, but no throughput was measured and no clean OFF was seen |
 | **Not tested yet** | On a camera: OFF and the restore of the capture hook's 12 bytes, OFF then ON, ON or OFF during a burst, transfer speed, battery drain; any body or build but the ILCE-6400 `8.2.5.7` |
@@ -26,7 +26,7 @@ separate workstream.
 
 | Item | State |
 | --- | --- |
-| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (384 checks: 376 portable, 8 with real processes), Cortex-A5 Unicorn-tested |
+| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (386 checks: 378 portable, 8 with real processes), Cortex-A5 Unicorn-tested |
 | `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, no hook record, 9 camera profiles) | builds reproducibly; packaging and every profile checked offline against its own files; ran on one ILCE-6400 `8.2.5.7` (owner's observation, see Status) |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; the AP came up on one ILCE-6400 `8.2.5.7` (test builds: 36/80, `ap_health` 15; this package: up after ON, band and channel not collected) |
@@ -38,7 +38,7 @@ separate workstream.
 | File | Role |
 | --- | --- |
 | `WiFiSync.mod` | The package, as `build_wsl.sh` builds it from this tree (see [Install](#install-ram-only)); the Mod Manager and the phone app install this file. |
-| `wifisync_core.[ch]` | Portable, freestanding core: ring queue, discovery, Smart Single-Best, CRC-32 slice-by-4, HTTP/1.1 subset (`/status`, `/events`, `/manifest`, `/file`, `/ack`), Range, power state machine. No libc, no heap. |
+| `wifisync_core.[ch]` | Portable, freestanding core: ring queue, discovery, Smart Single-Best, CRC-32 slice-by-4 (one load per aligned word), HTTP/1.1 subset (`/status`, `/events`, `/manifest`, `/file`, `/ack`), Range, power state machine. No libc, no heap. |
 | `wifisync_mod.c` | in-`im.elf` adapter: raw syscalls, camera profile choice, Sony Fsys backend with identity checks, `ConPutWriteStill` interposition (written by the mod), WL_REG_ON GPIO ioctl, `/tmp_bt/wifisync/ap.sh` control, SMOD lifecycle. |
 | `wifisync_hook.S` | One 12-byte `ConPutWriteStill` interposition trampoline per camera profile (calls the counter, replays the prologue, resumes at `+0x0C`), and their offset table. |
 | `camera_profiles/*.json` | One camera profile per body and firmware build: library fingerprints, capture site, Fsys entry points, the `im.elf` suspend-hook section when there is one, what `/status` reports; offsets, sizes and hashes, no firmware code bytes. Written by `tools/wifisync_hook_profile.py analyze` ([porting guide](../../docs/WIFISYNC_PORTING.md)). |
@@ -47,10 +47,11 @@ separate workstream.
 | `wifisync.cfg` | Example `E:\mods\wifisync.cfg`. |
 | `build_wsl.sh` | Cross-build + pack (`SMOD v2`, exact `--bss`, RLC1 for `libmpr.so`): one package with every camera profile; `--target ilce_6400`, `ilce_6400_8257` and `ilce_6400a` are names of it. |
 | `build_checks_arm_wsl.sh` | Builds the Cortex-A5 check binary used by Unicorn. |
-| `wifisync_host.c` | x86-64 reference server (same core, real sockets/files); `--state-dir` stands in for OFF/ON, `--camera-cfg` applies the camera's folder-mode values. `--cfg` parses a `wifisync.cfg` like the mod, `--print-cfg` prints the result and exits. |
+| `wifisync_host.c` | x86-64 reference server (same core, real sockets/files); `--state-dir` stands in for OFF/ON, `--camera-cfg` applies the camera's folder-mode values. `--cfg` parses a `wifisync.cfg` like the mod, `--print-cfg` prints the result and exits. `--emu-read-us-per-kib`, `--emu-yield-us` and `--sndbuf` put the camera's measured card, CPU and socket costs back, for the benchmark. |
 | `test_wifisync_host.py` | Protocol matrix over TCP (discovery, Smart rule, resume, ack, events, burst). |
+| `bench_transfer.py` | Transfer speed benchmark: CRC-32 cost (Thumb instructions per byte on the Cortex-A5 in Unicorn, as before and as now) and RAW-sized files over loopback through the host server with the camera's measured costs and a radio-rate client (see [Transfer timing](#transfer-timing)). |
 | `test_wifisync_unicorn.py` | Runs the core on Cortex-A5 Thumb in Unicorn + strict `.mod` packaging checks + each camera profile against its firmware files (`--firmware-dir`). |
-| `test_checks_host.c`, `wifisync_checks.c` | 376 portable assertions shared by both runners; `test_checks_host.c` adds 8 host-only checks with real processes. |
+| `test_checks_host.c`, `wifisync_checks.c` | 378 portable assertions shared by both runners; `test_checks_host.c` adds 8 host-only checks with real processes. |
 | `test_adapter_shim.c`, `test_adapter_shim_sys.c` | Host shim that executes `wifisync_mod.c` (built with `-DWS_ADAPTER_SHIM`: syscalls, clone and barriers go to an emulator): `run_ap` and its wrapper, the worker loop, `sock_send`, OFF, ON, `ap_health_bits`, the camera profile choice and the capture hook. Linux only. |
 | `fuzz_preview.c` | Fuzz harness for the `/preview` TIFF walker under AddressSanitizer; a tool, not run by the suite (build line in its header). |
 
@@ -65,8 +66,8 @@ One package for every camera profile in `camera_profiles/` (see
 `ilce_6400a` (and `MOD_TARGET`) are still accepted and build the same file, so
 older commands keep working.
 
-The output is `artifacts/tests/wifisync-build/WiFiSync.mod` (74,352 bytes at
-this revision, SHA-256 `e88c78fd9883aa9ed75e06f05ad510b25c2d081fc87d11ca030088f73609ddfe`,
+The output is `artifacts/tests/wifisync-build/WiFiSync.mod` (75,072 bytes at
+this revision, SHA-256 `cad8be2933737d4027626e8675d624f434c4f19cc48fb3f786edb61a0042194b`,
 reproduced by three builds in the Docker image of the checks) plus
 `pack.json`, the disassembly and the symbol map. The build enforces: no
 absolute/GOT relocations, no libc/`__aeabi_*` helpers, no TBB/TBH jump table,
@@ -263,11 +264,12 @@ One file for every body the package covers:
 
 | Bodies | File | Size (B) | SHA-256 |
 | :--- | :--- | ---: | :--- |
-| ILCE-6400 2.00 (`8.2.5.7`, `8.2.6.0`), ILCE-6400A 1.01, ILCE-6100, ILCE-6600 1.10, ILCE-7RM3A, ILCE-7M3 4.04; ILCE-7C 2.00 and ZV-E10 2.02 on offline proof only | [`mods/wifisync/WiFiSync.mod`](WiFiSync.mod) | `74,352` | `e88c78fd9883aa9ed75e06f05ad510b25c2d081fc87d11ca030088f73609ddfe` |
+| ILCE-6400 2.00 (`8.2.5.7`, `8.2.6.0`), ILCE-6400A 1.01, ILCE-6100, ILCE-6600 1.10, ILCE-7RM3A, ILCE-7M3 4.04; ILCE-7C 2.00 and ZV-E10 2.02 on offline proof only | [`mods/wifisync/WiFiSync.mod`](WiFiSync.mod) | `75,072` | `cad8be2933737d4027626e8675d624f434c4f19cc48fb3f786edb61a0042194b` |
 
 This file is the one that ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (`3d9e46b3`, see
-Status) plus the ILCE-6600, ILCE-7M3, ILCE-7C and ZV-E10 profiles and the WL_REG_ON pin per
-profile; it has not run on a camera itself. What backs each other
+Status) plus the ILCE-6600, ILCE-7M3, ILCE-7C and ZV-E10 profiles, the WL_REG_ON pin per
+profile and the [channel width](#channel-width) and CRC-32 changes; it has not run on a
+camera itself. What backs each other
 body is in [Camera profiles](#camera-profiles). On any other body ON is refused
 and nothing is written.
 
@@ -356,6 +358,33 @@ transfer can be split into card reads and network sends:
 The RAM log (`/log`) keeps the same split per file (`serve_read_ms`,
 `serve_crc_ms`, `serve_send_ms`, `serve_ms`) for the last few files.
 
+The one file timed on a camera so far (ILCE-6400 `8.2.5.7`, one RAW, 5 GHz
+36/80 asked; owner's `/log`): `serve_ms` 9,745, of which `serve_read_ms` 2,172,
+`serve_crc_ms` 732 and `serve_send_ms` 6,213, so the worker waited for the
+network 64% of the time. The log line has no size: 24,824,576 bytes is the size
+of the RAW the owner took it to be, and 95 reads of 256 KiB fit the 628 ms left
+for the pauses. With that size: 2.55 MB/s overall, 11.4 MB/s from the card.
+Between two sends the worker spends about 37 ms on the card, the CRC and its
+pause; at 2.55 MB/s the radio sends about 95 KB in that time, well under the
+socket buffer the worker asks for (512 KiB; the emulator's kernel grants 1 MiB,
+the camera's `tcp_sndbuf` was not collected), so the radio link most likely set
+that speed; card, CRC and pauses alone would allow about 7 MB/s.
+`python3 mods/wifisync/bench_transfer.py` replays this over loopback (the real
+HTTP path, those costs put back, a client at the radio's rate):
+
+| Scenario (3 RAWs of 24,824,576 bytes) | Radio | macOS run | Linux run (Docker) |
+| --- | --- | --- | --- |
+| As measured | 2.55 MB/s | 9.75 s per RAW, as on the camera | 9.75 s per RAW |
+| CRC with word loads (32% fewer instructions) | 2.55 MB/s | 9.75 s: no change while the radio is the limit | 9.75 s |
+| Radio four times faster, CRC as before | 10.2 MB/s | 3.65 s per RAW (6.8 MB/s): card, CRC and pauses are the limit | 3.72 s (6.7 MB/s) |
+| Same, CRC with word loads | 10.2 MB/s | 3.45 s per RAW (+5.5%) | 3.50 s (+6%) |
+| Three downloads asked at once | 2.55 MB/s | same total (29.2 s); the third waits 18.6 s for its first byte | same total (29.2 s); the third waits 19.3 s |
+
+The worker serves one connection at a time, so downloads asked together only
+queue behind it, and the phone's `/file` read gives up after 15 s without a
+byte (`STREAM_READ_TIMEOUT_MS` in the app's `CameraHttpClient.kt`): a third
+download asked at once would fail before its turn.
+
 The PC client resumes with `Range: bytes=<.part size>-`, verifies size + CRC-32,
 renames atomically and only then POSTs the ack.
 
@@ -369,6 +398,25 @@ compare the header with `pending`; the reference client then reads the CRC from
 the CRC it sends. A bounded range that stops before the end of the file leaves
 the CRC pending; an `/ack` carrying a CRC then computes it (one read of the
 file) before comparing.
+
+### Channel width
+
+`width=` (or the submenu) asks for 80, 40 or 20 MHz. A `wl chanspec` before the
+AP starts is not enough: when `wpa_supplicant` starts the AP, `bcmdhd` sets the
+chanspec again itself (`wl_cfg80211_set_channel`, the cfg80211 `set_channel`
+op), at the widest width `wl bw_cap 5g` allows: bit `0x4` gives 80 MHz, `0x2`
+40, else 20 (read in the ILCE-6400 `8.2.5.7` driver's disassembly; not seen on
+a camera). The nine bodies of `camera_profiles/` all load `bcmdhd` 1.141.67
+(r489825), and their `wl_cfg80211_set_channel` makes the same calls in the same
+order (six are the same code but for literal-pool words; on the ILCE-6400A,
+ILCE-7M3 and ZV-E10 two instructions read an argument register instead of its
+copy). `ap.sh` is the same file on every body. So for 40 or 20 MHz, `ap.sh up`
+first narrows `bw_cap 5g` to `0x3` or `0x1` (with `wl down`/`wl up` around it
+if the firmware refuses it while up). At 80 MHz the chip's own value is left as it is, except a `0x1` or
+`0x3` an earlier `up` left behind. `ap.log` says what was done
+(`bw_cap 5g <was> to <now>`, `bw_cap_failed`) and, once the AP is up, what it
+really runs on: `chanspec now <chanspec>` (`36/80`, `36/40`, `36` for 20 MHz).
+`ap_chanspec`/`ap_width` in `/status` stay the requested values.
 
 ## Embedded preview (`/preview/<seq>`)
 
@@ -887,7 +935,7 @@ it never keeps the camera awake.
 ## Tests and receipts
 
 ```bash
-# 384 core checks on x86-64 (376 shared assertions + 8 host-only process checks; real files/sockets in the matrix below)
+# 386 core checks on x86-64 (378 shared assertions + 8 host-only process checks; real files/sockets in the matrix below)
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   gcc -std=c11 -Wall -Wextra -Werror -O2 -Imods/wifisync \
   -o artifacts/tests/wifisync/host/wifisync_checks \
@@ -903,7 +951,7 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/
 # test_wifisync_host.py on Linux and by `python -m unittest discover -s tests`
 python3 -m unittest tests.test_wifisync_adapter_shim
 
-# Cortex-A5 Thumb + packaging + every camera profile against its firmware files (772 checks with
+# Cortex-A5 Thumb + packaging + every camera profile against its firmware files (774 checks with
 # the 8.2.5.7, ILCE-6600 1.10 and ILCE-7C 2.00 updater trees, the /usr trees of the 8.2.6.0, ILCE-6400A 1.01,
 # ILCE-6100, ILCE-7RM3A and ZV-E10 2.02 dumps and the /usr tree of the ILCE-7M3 4.04 updater, each with its
 # root version.txt beside it; a profile
@@ -925,6 +973,10 @@ python mods/wifisync/test_fsys_family_unicorn.py --firmware-dir PATH/fw-ilce6400
 WIFISYNC_FIRMWARE_DIRS=PATH/fw-ilce6400-2.00-8.2.5.7:PATH/fw-8260/usr:PATH/fw-ilce6400a-1.01/usr:PATH/fw-ilce6100/usr:PATH/fw-ilce7rm3a/usr:PATH/fw-ilce6600-1.10/usr:PATH/fw-ilce7m3-4.04/usr:PATH/fw-ilce7c-2.00:PATH/fw-zve10-2.02/usr \
     python -m unittest tests.test_wifisync_hook_profile
 python -m tools.research.wifisync_camera_header --check
+
+# transfer speed benchmark (~2 min; the Cortex-A5 part needs arm-linux-gnueabi-gcc and unicorn)
+# -> artifacts/tests/wifisync-bench/receipt.json
+python3 mods/wifisync/bench_transfer.py
 
 # Phase 0 firmware contracts (22 checks) -> artifacts/analysis/wifisync-contracts/manifest.json
 .\venv\Scripts\python.exe -m tools.research.wifisync_contracts

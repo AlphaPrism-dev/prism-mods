@@ -2597,6 +2597,27 @@ int ws_run_checks(void) {
         for (i = 0; i < sizeof(buf); i++) buf[i] = (uint8_t)(i * 7u + 3u);
         chk("crc32_matches_bitwise", ws_crc32(&g_srv, buf, sizeof(buf)) == ref_crc32(buf, sizeof(buf)));
     }
+    {
+        /* Word loads on aligned data, bytes around them: every start
+         * alignment and every length up to 41, and one stream fed in pieces
+         * that start and stop anywhere. */
+        static uint32_t words[80];            /* 4-aligned */
+        uint8_t *buf = (uint8_t *)words;
+        uint32_t i, off, len, bad = 0, crc = 0xFFFFFFFFu, at = 0, piece = 1;
+        for (i = 0; i < sizeof(words); i++) buf[i] = (uint8_t)(i * 131u + 17u);
+        for (off = 0; off < 8u; off++)
+            for (len = 0; len <= 41u; len++)
+                if (ws_crc32(&g_srv, buf + off, len) != ref_crc32(buf + off, len)) bad++;
+        chk("crc32_every_alignment_and_length", bad == 0u);
+        while (at < sizeof(words)) {
+            uint32_t n = piece;
+            if (n > (uint32_t)sizeof(words) - at) n = (uint32_t)sizeof(words) - at;
+            crc = ws_crc32_update(&g_srv, crc, buf + at, n);
+            at += n;
+            piece = piece % 13u + 3u;         /* 1, 4, 7, 10, 13, 3, 6, ... */
+        }
+        chk("crc32_in_pieces", (crc ^ 0xFFFFFFFFu) == ref_crc32(buf, sizeof(words)));
+    }
 
     /* ---- names/paths ---- */
     {
