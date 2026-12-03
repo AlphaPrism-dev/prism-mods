@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build OpenGate32.mod (SMOD v2 + SMNU nested submenu) and OpenGateSensor.mod.
-# Usage: build_wsl.sh OUTPUT_DIR [--target ilce_6400|ilce_6400_8257|ilce_6400a]
+# Usage: build_wsl.sh OUTPUT_DIR [--target ilce_6400|ilce_6400_8257|ilce_6400a|ilce_6100]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -29,8 +29,10 @@ if [[ "$TARGET" == "ilce_6400a" ]]; then
   target_defs=(-DTARGET_ILCE6400A=1)
 elif [[ "$TARGET" == "ilce_6400_8257" ]]; then
   target_defs=(-DTARGET_ILCE6400_8257=1)
+elif [[ "$TARGET" == "ilce_6100" ]]; then
+  target_defs=(-DTARGET_ILCE6100=1)
 elif [[ "$TARGET" != "ilce_6400" ]]; then
-  echo "Unsupported target: $TARGET (expected ilce_6400, ilce_6400_8257 or ilce_6400a)" >&2
+  echo "Unsupported target: $TARGET (expected ilce_6400, ilce_6400_8257, ilce_6400a or ilce_6100)" >&2
   exit 2
 fi
 
