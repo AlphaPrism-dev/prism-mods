@@ -242,6 +242,7 @@ typedef struct ws_resolver_status {
 } ws_resolver_status;
 #define WS_RSV_FSYS     0x01u        /* the six Fsys entries */
 #define WS_RSV_CAPTURE  0x02u        /* ConPutWriteStill */
+#define WS_RSV_SUSPEND  0x04u        /* the /sys/power/state writer and its GOT words */
 
 #define WS_PEND_MAX 4u               /* process groups of ours tracked until they are gone */
 

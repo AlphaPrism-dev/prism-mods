@@ -56,9 +56,11 @@ struct ws_found;
 static void shim_found_images(struct ws_found *f);
 static void shim_found_fsys(struct ws_found *f);
 static void shim_found_conput(struct ws_found *f, const uint8_t *jump);
+static void shim_found_suspend(struct ws_found *f);
 #define WS_FOUND_IMAGES(f)     shim_found_images(f)
 #define WS_FOUND_FSYS(f)       shim_found_fsys(f)
 #define WS_FOUND_CONPUT(f, j)  shim_found_conput(f, j)
+#define WS_FOUND_SUSPEND(f)    shim_found_suspend(f)
 
 #include "wifisync_mod.c"
 
@@ -69,6 +71,7 @@ __typeof__(__smod_bss[0]) __smod_bss[(sizeof(struct ws_mod_state) + 64u) / sizeo
 /* ---- the stand-in resolver --------------------------------------------- */
 #define RS_STAGE_FSYS    1
 #define RS_STAGE_CONPUT  2
+#define RS_STAGE_SUSPEND 3
 static void (*g_rs_tweak)(struct ws_found *f, int stage);
 
 static int ff_open(const char *path, uint32_t *handle, int flags);
@@ -82,7 +85,7 @@ static void shim_found_images(struct ws_found *f) {
     uint32_t k;
     for (k = 0; k < WS_IMG_COUNT; k++) {
         rs_image_init(&f->img[k]);
-        f->img[k].dyn_form = RS_DYN_RELOCATED;
+        f->img[k].dyn_form = k == WS_IMG_IM ? RS_DYN_SAME : RS_DYN_RELOCATED;
         f->open_rc[k] = camera_profile() ? RS_OK : RS_E_NO_BASE;
     }
 }
@@ -119,6 +122,28 @@ static void shim_found_conput(struct ws_found *f, const uint8_t *jump) {
     if (g_rs_tweak) g_rs_tweak(f, RS_STAGE_CONPUT);
 }
 
+static void shim_found_suspend(struct ws_found *f) {
+    const ws_hook_profile *hp = camera_profile() ? hook_profile_in_use() : 0;
+    ws_memset(&f->susp, 0, sizeof(f->susp));
+    f->susp_ours = f->susp_mixed = 0;
+    f->susp_rc = f->open_rc[WS_IMG_IM];
+    if (!f->susp_rc && !hp) {
+        f->susp_rc = RS_E_STR_NONE;              /* as the profile: no section for this im.elf */
+        f->susp.step = 3;
+    }
+    if (!f->susp_rc) {
+        volatile uint32_t *go = (volatile uint32_t *)hp->open_got, *gc = (volatile uint32_t *)hp->close_got;
+        int oo = *go == (uint32_t)im_open_hook, oc = *gc == (uint32_t)im_close_hook;
+        f->susp.path = hp->range[WS_HOOK_PATH].addr;
+        f->susp.open_slot = hp->open_got;
+        f->susp.close_slot = hp->close_got;
+        f->susp.ldr = hp->range[WS_HOOK_FN].addr + 0x14u;
+        f->susp.literal = hp->range[WS_HOOK_FN].addr + 0x50u;
+        if (oo && oc) f->susp_ours = 1;
+        else if (oo || oc) { f->susp_mixed = 1; f->susp_rc = RS_E_GOT_WORD; f->susp.step = 2; }
+    }
+    if (g_rs_tweak) g_rs_tweak(f, RS_STAGE_SUSPEND);
+}
 
 static const char k_im_fn[0x5C] =
     "\xb0\xb5\x41\xf2\x01\x01\x00\xaf\x05\x46\x11\x48\xff\xf7\x42\xed"
@@ -2386,6 +2411,14 @@ static void tw_site(struct ws_found *f, int st) { if (st == RS_STAGE_CONPUT) f->
 static void tw_no_site(struct ws_found *f, int st) {
     if (st == RS_STAGE_CONPUT) { f->conput_rc = RS_E_SIG; f->site = 0; }
 }
+static void tw_got(struct ws_found *f, int st) { if (st == RS_STAGE_SUSPEND) f->susp.open_slot += 4u; }
+static void tw_ldr(struct ws_found *f, int st) { if (st == RS_STAGE_SUSPEND) f->susp.ldr += 0x1000u; }
+/* Another mod's hook in im.elf's GOT word of open (as on the owner's camera on
+ * 2026-12-04, where another mod held open and close): the resolver does not
+ * take it (RS_E_GOT_WORD at the words' step). */
+static void tw_foreign(struct ws_found *f, int st) {
+    if (st == RS_STAGE_SUSPEND) { f->susp_rc = RS_E_GOT_WORD; f->susp.step = 2u; }
+}
 static void t_universal(void) {
 
     /* resolver=shadow (default), everything equal: as before, plus the logs. */
@@ -2396,7 +2429,7 @@ static void t_universal(void) {
         g_sh.gpio_mode != 0u);
     chk("uni_shadow_status",
         !strcmp(WS_STATE->srv.rsv.mode, "shadow") && !strcmp(WS_STATE->srv.rsv.shadow, "same") &&
-        WS_STATE->srv.rsv.found == (WS_RSV_FSYS | WS_RSV_CAPTURE) &&
+        WS_STATE->srv.rsv.found == (WS_RSV_FSYS | WS_RSV_CAPTURE | WS_RSV_SUSPEND) &&
         WS_STATE->srv.rsv.differs == 0u);
     watcher_off();
     chk("uni_shadow_off_restores", shim_log_has("capture_hook_removed") && site_is_orig() &&
@@ -2412,6 +2445,15 @@ static void t_universal(void) {
     chk("uni_shadow_site_differs_refused", log_is("on_refused_shadow", WS_RSV_CAPTURE) && nothing_written());
     profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_no_site; watcher_on(0);
     chk("uni_shadow_site_not_found_refused", log_is("on_refused_shadow", WS_RSV_CAPTURE) && nothing_written());
+    /* A GOT word of im.elf's writer that is not the profile's (or that another
+     * mod holds, which the resolver does not take): refused, nothing written. */
+    profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_got; watcher_on(0);
+    chk("uni_shadow_got_differs_refused", log_is("on_refused_shadow", WS_RSV_SUSPEND) && nothing_written());
+    profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_foreign; watcher_on(0);
+    chk("uni_shadow_foreign_got_word_refused", log_is("on_refused_shadow", WS_RSV_SUSPEND) &&
+                                               log_is("rs_suspend", RS_E_GOT_WORD) && nothing_written());
+    profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_ldr; watcher_on(0);
+    chk("uni_shadow_load_outside_writer_refused", log_is("on_refused_shadow", WS_RSV_SUSPEND) && nothing_written());
 }
 
 /* ---- review hardening (N4 to N8): the capture hook written last, OFF reads

@@ -30,7 +30,7 @@
  * The universal mod (the universal-mod study, stages 3 to 7), on top:
  *   - at ON the resolver (wifisync_resolver.c) also finds every address
  *     itself in the running camera, by name in the mapped libraries and
- *     libraries, each checked against a masked signature;
+ *     im.elf, each checked against a masked signature or its own structure;
  *   - resolver=shadow: the camera profile decides as before, and any
  *     difference between it and the resolver refuses ON;
  */
@@ -394,7 +394,8 @@ extern uint32_t __smod_bss[] __attribute__((visibility("hidden")));
 /* The images the resolver reads at ON (struct ws_found). */
 #define WS_IMG_MPR     0u
 #define WS_IMG_FSYS    1u
-#define WS_IMG_COUNT   2u
+#define WS_IMG_IM      2u
+#define WS_IMG_COUNT   3u
 
 struct ws_mod_state {
     uint32_t   magic;
@@ -451,14 +452,20 @@ struct ws_mod_state {
     /* The universal mod: what ON found and decided (zeroed with the rest). */
     ws_resolver_status rsv;         /* copied into srv.rsv after ws_init */
     struct ws_found {               /* the resolver at ON (kept here, off the menu thread's stack) */
-        rs_image   img[WS_IMG_COUNT];   /* WS_IMG_*: libmpr.so, libInfraFsys.so */
+        rs_image   img[WS_IMG_COUNT];   /* WS_IMG_*: libmpr.so, libInfraFsys.so, im.elf */
         uint32_t   open_rc[WS_IMG_COUNT];   /* RS_OK, or why that image could not be read */
+        uint32_t   libc_lo, libc_hi;   /* libc's executable mapping (bound GOT words point there) */
+        uint32_t   pthread_lo, pthread_hi;   /* libpthread's: its cancellable open and close too */
         rs_fsys    fsys;
         uint32_t   fsys_rc;
         uint32_t   fsys_fn[6];      /* camera addresses of the six entries, as called */
         rs_conput  conput;
         uint32_t   conput_rc;
         uint32_t   site;            /* camera address of ConPutWriteStill */
+        rs_suspend susp;
+        uint32_t   susp_rc;
+        uint32_t   susp_ours;       /* both GOT words already hold our hooks (an ON whose OFF did not run) */
+        uint32_t   susp_mixed;      /* only one of them does: not ours to repair */
     } found;
     /* Set by ON once it may start. Mod Loader v2 zeroes this whole state at
      * every ON (load_code), also under a worker that outlived the last OFF:
@@ -2790,6 +2797,25 @@ static void on_abort(void) {
  * Everything here reads; nothing of the camera is written before on_prepare()
  * has decided (the capture hook, at the very end of ON, is the first write). */
 
+#define WS_IM_PATH_MAX 64u
+
+static const char ws_sys_power_state[] = "/sys/power/state";   /* NUL included, as the resolver */
+
+static int bytes_end_with(const char *p, uint32_t n, const char *suffix) {
+    uint32_t k = ws_strlen(suffix), i;
+    if (n < k) return 0;
+    for (i = 0; i < k; i++)
+        if (p[n - k + i] != suffix[i]) return 0;
+    return 1;
+}
+
+static int bytes_start_with(const char *p, uint32_t n, const char *prefix) {
+    uint32_t i;
+    for (i = 0; prefix[i]; i++)
+        if (i >= n || p[i] != prefix[i]) return 0;
+    return 1;
+}
+
 /* The path of a /proc/self/maps line (after its five fields), 0 when none. */
 static const char *maps_line_path(const char *line, uint32_t n, uint32_t *plen) {
     uint32_t i = 0, f;
@@ -2803,21 +2829,47 @@ static const char *maps_line_path(const char *line, uint32_t n, uint32_t *plen) 
 }
 
 #ifndef WS_FOUND_STUB
-/* One maps line into the images. */
-static void maps_feed(struct ws_found *f, const char *line, uint32_t n) {
-    uint32_t pl = 0, rc;
-    if (!maps_line_path(line, n, &pl)) return;
+/* One maps line into the images; the first path ending in /im.elf names
+ * im.elf; libc's executable mapping (/lib/libc-*.so) bounds a bound GOT word. */
+static void maps_feed(struct ws_found *f, const char *line, uint32_t n, char *im, uint32_t *im_len) {
+    const char *path;
+    uint32_t pl = 0, rc, k, adv = 0;
+    path = maps_line_path(line, n, &pl);
+    if (!path) return;
+    if (!*im_len && pl < WS_IM_PATH_MAX && bytes_end_with(path, pl, "/im.elf")) {
+        for (k = 0; k < pl; k++) im[k] = path[k];
+        im[pl] = 0;
+        *im_len = pl;
+    }
     rc = rs_maps_line(&f->img[WS_IMG_MPR], line, n, LIBMPR_PATH);
     if (rc && !f->open_rc[WS_IMG_MPR]) f->open_rc[WS_IMG_MPR] = rc;
     rc = rs_maps_line(&f->img[WS_IMG_FSYS], line, n, LIBFSYS_PATH);
     if (rc && !f->open_rc[WS_IMG_FSYS]) f->open_rc[WS_IMG_FSYS] = rc;
+    if (*im_len) {
+        rc = rs_maps_line(&f->img[WS_IMG_IM], line, n, im);
+        if (rc && !f->open_rc[WS_IMG_IM]) f->open_rc[WS_IMG_IM] = rc;
+    }
+    if (bytes_end_with(path, pl, ".so") &&
+        (bytes_start_with(path, pl, "/lib/libc-") || bytes_start_with(path, pl, "/lib/libpthread-"))) {
+        uint32_t lo = parse_hex_u32(line, &adv), hi;
+        const char *q = line + adv;
+        int libc = path[8] == 'c';               /* "/lib/libc-" or "/lib/libpthread-" */
+        if (adv && q < line + n && *q == '-') {
+            hi = parse_hex_u32(q + 1, &adv);
+            q += 1u + adv;
+            if (adv && q + 4 < line + n && q[1] == 'r' && q[3] == 'x' && hi > lo) {
+                if (libc && !f->libc_lo) { f->libc_lo = lo; f->libc_hi = hi; }
+                if (!libc && !f->pthread_lo) { f->pthread_lo = lo; f->pthread_hi = hi; }
+            }
+        }
+    }
 }
 
 /* /proc/self/maps, read once: the images, then their ELF headers. */
 static __attribute__((noinline)) void found_images(struct ws_found *f) {
     int fd = ml_open("/proc/self/maps", O_RDONLY);
-    char buf[512], line[256];
-    uint32_t lp = 0, k;
+    char buf[512], line[256], im[WS_IM_PATH_MAX];
+    uint32_t lp = 0, im_len = 0, k;
     int n, i;
     for (k = 0; k < WS_IMG_COUNT; k++) rs_image_init(&f->img[k]);
     if (fd < 0) {
@@ -2828,7 +2880,7 @@ static __attribute__((noinline)) void found_images(struct ws_found *f) {
         for (i = 0; i < n; i++) {
             if (buf[i] == '\n') {
                 line[lp] = 0;
-                maps_feed(f, line, lp);
+                maps_feed(f, line, lp, im, &im_len);
                 lp = 0;
             } else if (lp + 1u < sizeof(line)) {
                 line[lp++] = buf[i];
@@ -2837,7 +2889,7 @@ static __attribute__((noinline)) void found_images(struct ws_found *f) {
     }
     ml_close(fd);
     for (k = 0; k < WS_IMG_COUNT; k++)
-        if (!f->open_rc[k]) f->open_rc[k] = rs_elf_open(&f->img[k], RS_ET_DYN);
+        if (!f->open_rc[k]) f->open_rc[k] = rs_elf_open(&f->img[k], k == WS_IMG_IM ? RS_ET_EXEC : RS_ET_DYN);
 }
 
 static __attribute__((noinline)) void found_fsys(struct ws_found *f) {
@@ -2857,12 +2909,60 @@ static __attribute__((noinline)) void found_conput(struct ws_found *f, const uin
     f->site = f->conput_rc == RS_OK ? img->bias + f->conput.site : 0u;
 }
 
+/* A GOT word bound into libc's or libpthread's executable mapping. */
+static int got_word_bound(const rs_image *img, uint32_t slot, const struct ws_found *f) {
+    uint32_t w, st;
+    return rs_got_word(img, slot, f->libc_lo, f->libc_hi, &w, &st) == RS_OK ||
+           (f->pthread_lo && rs_got_word(img, slot, f->pthread_lo, f->pthread_hi, &w, &st) == RS_OK);
+}
+
+/* The /sys/power/state writer of im.elf. The resolver takes a GOT word that
+ * is the lazy stub or an address in libc; two more forms are taken here, and
+ * then the string and its load are looked up the same way:
+ *   - both words already hold our two hooks (an ON whose OFF did not run):
+ *     susp_ours; only one of them: susp_mixed, not ours to repair;
+ *   - libpthread's cancellable open and close: glibc 2.11's libpthread
+ *     exports them, and im.elf's GOT binds them there when libpthread is
+ *     loaded before libc (as in the reference layout).
+ * Any other word (another mod's hook, for one) stays a refusal (RS_E_GOT_WORD). */
+static __attribute__((noinline)) void found_suspend(struct ws_found *f) {
+    const rs_image *img = &f->img[WS_IMG_IM];
+    rs_suspend *u = &f->susp;
+    uint32_t rc;
+    f->susp_ours = f->susp_mixed = 0;
+    if (f->open_rc[WS_IMG_IM]) {
+        f->susp_rc = f->open_rc[WS_IMG_IM];
+        return;
+    }
+    rc = rs_suspend_resolve(img, f->libc_lo, f->libc_hi, u);
+    if (rc == RS_E_GOT_WORD && u->step == 2u) {
+        uint32_t wo = *(volatile uint32_t *)(img->bias + u->open_slot);
+        uint32_t wc = *(volatile uint32_t *)(img->bias + u->close_slot);
+        int oo = wo == (uint32_t)im_open_hook, oc = wc == (uint32_t)im_close_hook;
+        if (oo != oc) {
+            f->susp_mixed = 1;
+        } else if (oo || (got_word_bound(img, u->open_slot, f) && got_word_bound(img, u->close_slot, f))) {
+            f->susp_ours = (uint32_t)oo;
+            u->step = 3;
+            rc = rs_find_string(img, (const uint8_t *)ws_sys_power_state,
+                                (uint32_t)sizeof(ws_sys_power_state), &u->path);
+            if (!rc) {
+                u->step = 4;
+                rc = rs_find_code_ref(img, img->bias + u->path, &u->literal, &u->ldr);
+            }
+            if (!rc) u->step = 0;
+        }
+    }
+    f->susp_rc = rc;
+}
+
 #endif /* WS_FOUND_STUB */
 
 #ifndef WS_FOUND_IMAGES                 /* the host shim stands in for the running camera */
 #define WS_FOUND_IMAGES(f)     found_images(f)
 #define WS_FOUND_FSYS(f)       found_fsys(f)
 #define WS_FOUND_CONPUT(f, j)  found_conput(f, j)
+#define WS_FOUND_SUSPEND(f)    found_suspend(f)
 #endif
 
 static void str_set(char *dst, uint32_t cap, const char *src) {
@@ -2885,8 +2985,12 @@ static uint32_t fsys_entry(uint32_t k) {
 static __attribute__((noinline)) void found_log(const struct ws_found *f) {
     platform_log("rs_lib_mpr", f->open_rc[WS_IMG_MPR]);
     platform_log("rs_lib_fsys", f->open_rc[WS_IMG_FSYS]);
+    platform_log("rs_im_elf", f->open_rc[WS_IMG_IM]);
     platform_log("dyn_form_mpr", f->img[WS_IMG_MPR].dyn_form);
     platform_log("dyn_form_fsys", f->img[WS_IMG_FSYS].dyn_form);
+    platform_log("dyn_form_im", f->img[WS_IMG_IM].dyn_form);
+    platform_log("rs_libc", f->libc_lo ? 1u : 0u);
+    platform_log("rs_libpthread", f->pthread_lo ? 1u : 0u);
     platform_log("rs_fsys", f->fsys_rc);
     if (f->fsys_rc != RS_OK && !f->open_rc[WS_IMG_FSYS]) {
         platform_log("rs_fsys_fn", f->fsys.fn);
@@ -2902,7 +3006,7 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg) {
     const ws_camera_profile *p;
     uint8_t jump[WS_CAPTURE_LEN];
     uint32_t differs = 0, found = 0, k;
-    int prc, p_site;
+    int prc, p_site, p_susp, r_susp;
 
     /* The camera profile of this body and build, its Fsys entry points and
      * capture site checked. No profile: this package does not know this
@@ -2929,28 +3033,8 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg) {
         }
         platform_log("wl_reg_on", group << 8 | bit);
     }
-    {
-        /* The suspend hook needs an im.elf one of its hook profiles matches
-         * (camera_profiles/, docs/WIFISYNC_PORTING.md; every profile
-         * has one). With another im.elf this ON runs without it:
-         * a camera sleep is then seen at wake (the sleep clock
-         * ran ahead, or the kernel log shows SDIO failures) and handled as
-         * a dead chip: our daemons get SIGKILL by pidfile, no ioctl, no
-         * unload, restart_needed, Wi-Fi off until the camera restarts.
-         * Build ac57a84f, without hook, came through real sleeps; the crash
-         * came from wl and ifconfig on the dead chip, which that gate
-         * forbids. Read after fsys_resolve(): im.elf's text is read only on
-         * a build this package was made for. Refused: one GOT word ours and
-         * not the other, a state not ours to repair. */
-        uint32_t why = suspend_hook_check();
-        if (why > 1u) {
-            platform_log("on_refused_hook", why);
-            return -1;
-        }
-        WS_STATE->hook_unavail = why;
-    }
 
-    /* The resolver: libmpr.so, libInfraFsys.so and the six Fsys entries. */
+    /* The resolver: the three images and the six Fsys entries. */
     WS_FOUND_IMAGES(f);
     WS_FOUND_FSYS(f);
     found_log(f);
@@ -2986,6 +3070,31 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg) {
         if ((f->conput_rc == RS_OK) != (p_site != 0) || (p_site && f->site != ps)) differs |= WS_RSV_CAPTURE;
     }
 
+    /* The /sys/power/state writer and its GOT words. A word that is neither
+     * the lazy stub, nor in libc or libpthread, nor our own hook (another
+     * mod's hook, for one) is not found: with a profile, a difference. */
+    p_susp = (int)suspend_hook_check();
+    WS_FOUND_SUSPEND(f);
+    r_susp = f->susp_rc == RS_OK;
+    platform_log("rs_suspend", f->susp_rc);
+    if (!r_susp) platform_log("rs_suspend_step", f->susp.step);
+    if (p_susp == 2 || f->susp_mixed) {
+        platform_log("on_refused_hook", 2);      /* one GOT word ours, not the other */
+        return -1;
+    }
+    if (r_susp) found |= WS_RSV_SUSPEND;
+    {
+        const ws_hook_profile *hp = p_susp == 0 ? hook_profile_in_use() : 0;
+        if ((hp != 0) != (r_susp != 0)) {
+            differs |= WS_RSV_SUSPEND;
+        } else if (hp) {
+            const ws_hook_range *fn = &hp->range[WS_HOOK_FN];
+            uint32_t b = f->img[WS_IMG_IM].bias, ldr = b + f->susp.ldr;
+            if (b + f->susp.path != hp->range[WS_HOOK_PATH].addr || b + f->susp.open_slot != hp->open_got ||
+                b + f->susp.close_slot != hp->close_got || ldr < fn->addr || ldr - fn->addr >= fn->len)
+                differs |= WS_RSV_SUSPEND;
+        }
+    }
 
     if (differs) {
         platform_log("shadow_differs", differs);
@@ -3001,6 +3110,9 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg) {
     WS_STATE->rsv.differs = differs;
     WS_STATE->rsv.found = found;
 
+    /* The suspend hook, when this im.elf has the profile's section; else this
+     * ON runs without it (see suspend_hook_check). */
+    WS_STATE->hook_unavail = (uint32_t)p_susp;
 
     return 0;
 }
