@@ -219,6 +219,23 @@ resume address are the only words the loader relocates (RLC1, `libmpr.so`
 found by name), so the same file loads on the ILCE-6400 and the ILCE-6400A
 builds of Mod Loader v2.
 
+**When and how ON and OFF write the 12 bytes.** The capture hook is the last
+write of ON but the suspend hook: it comes after the access point is up and the
+worker runs, so an ON refused on the way (`ap.sh up` failing, no listener, no
+worker) never leaves it written; a hook refused at that point (`mprotect`
+refused, other bytes at the site) undoes ON the way OFF does
+(`on_refused_capture_hook`, then `mod_off`). Each word step flushes the cache on
+every CPU and returns the CPUs it reached: one it could not run on is logged
+(`site_flush_missed_cpus <mask>`), and the thread's affinity is put back, or set
+to all four CPUs when it could not be read, so the menu thread is never left
+pinned. The 30 ms pause is a clock loop (an early wake from `nanosleep` is
+completed). A jump that does not read back marks the site as written by this ON:
+the OFF that follows writes the original bytes back (`capture_hook_removed 3`).
+At OFF the saved site is read only while `/proc/self/maps` still maps it
+(`capture_site_unmapped` otherwise). Not possible on this kernel: waiting until
+no other thread's PC is inside the 12 bytes (Linux 3.0 reports another task's PC
+in `/proc/<pid>/task/<tid>/stat` only while it dumps core).
+
 The replayed `ldr r1, [pc, #0x100]` reads its word (at `+0x10C`) from the
 running `libmpr.so`, through that word's address. In the nine `libmpr.so`
 files the word carries `R_ARM_RELATIVE`: the dynamic linker added the library
@@ -1170,9 +1187,9 @@ python -m tools.research.wifisync_camera_header --check
   `A:/DCIM`. The catalog routes reach `A:/DCIM/<DCF folder>/<DCF name>` only; a
   request's name is checked before any Fsys call ([Names](#names)).
 * The capture hook is written by the mod at ON, at the chosen profile's
-  `ConPutWriteStill`, only over its original 12 bytes, and the original bytes
-  go back at OFF, only over the mod's own jump; both in three word steps
-  behind a return stub. ON and OFF only with the card lamp off.
+  `ConPutWriteStill`, only over its original 12 bytes, last of ON, and the
+  original bytes go back at OFF, only over the mod's own jump; both in three word
+  steps behind a return stub. ON and OFF only with the card lamp off.
 * Identity checks fail closed: a body (`/version.txt`) and libraries (size,
   first 4 KiB FNV) no camera profile has refuse ON; a changed Fsys entry or
   capture site refuses ON.
