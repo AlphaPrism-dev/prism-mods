@@ -433,6 +433,8 @@ struct ws_mod_state {
     uint32_t   cam_profile;         /* 1 + index of the camera profile chosen at ON, 0 none */
     uint32_t   mpr_base;            /* libmpr.so load base, set with the Fsys entry points */
     uint32_t   capture_hook;        /* 1: our jump is at ConPutWriteStill (this ON wrote or found it) */
+    uint32_t   capture_written;     /* this ON wrote at the site but did not read its jump back:
+                                     * OFF writes the original bytes back */
     /* Set by ON once it may start. Mod Loader v2 zeroes this whole state at
      * every ON (load_code), also under a worker that outlived the last OFF:
      * that worker sees session 0 and ends at its next stop check. */
@@ -769,16 +771,23 @@ static int fsys_resolve(void) {
  * its hooks byte by byte): see site_change(). */
 
 /* cacheflush maintains only the calling CPU on this kernel (4x Cortex-A5,
- * 3.0.27): flush on each, as tools/native_camera/mlv2/mlv2_sys.h does. */
-static void flush_all_cpus(uint32_t beg, uint32_t end) {
-    uint32_t old = 0, mask, cpu;
-    (void)sc3(SYS_sched_getaffinity, 0, 4, (int)&old);
+ * 3.0.27): flush on each, as tools/native_camera/mlv2/mlv2_sys.h does.
+ * Returns the CPUs it flushed on (bit k = CPU k). The thread's affinity is
+ * put back as it was, or on all four CPUs when it could not be read: the
+ * menu thread is never left pinned to the last one. */
+#define WS_ALL_CPUS 0xFu
+static uint32_t flush_all_cpus(uint32_t beg, uint32_t end) {
+    uint32_t old = 0, mask, cpu, done = 0;
+    int got = sc3(SYS_sched_getaffinity, 0, 4, (int)&old) > 0 && old;
     for (cpu = 0; cpu < 4u; cpu++) {
         mask = 1u << cpu;
-        if (sc3(SYS_sched_setaffinity, 0, 4, (int)&mask) == 0)
-            (void)sc3(ARM_cacheflush, (int)beg, (int)end, 0);
+        if (sc3(SYS_sched_setaffinity, 0, 4, (int)&mask) == 0 &&
+            sc3(ARM_cacheflush, (int)beg, (int)end, 0) == 0)
+            done |= mask;
     }
-    if (old) (void)sc3(SYS_sched_setaffinity, 0, 4, (int)&old);
+    mask = got ? old : WS_ALL_CPUS;
+    (void)sc3(SYS_sched_setaffinity, 0, 4, (int)&mask);
+    return done;
 }
 
 static void delay_ms(uint32_t ms);
@@ -801,11 +810,25 @@ static uint32_t le32(const uint8_t *b) {
 /* One step: the words of `w` that `mask` names (bit k = bytes 4k..4k+3), each
  * as one aligned 32-bit store, a barrier, then every CPU's caches. */
 static void site_step(uint32_t site, const uint32_t *w, uint32_t mask) {
-    uint32_t k;
+    uint32_t k, done;
     for (k = 0; k < 3u; k++)
         if (mask & (1u << k)) ((volatile uint32_t *)site)[k] = w[k];
     WS_DMB();
-    flush_all_cpus(site, site + WS_CAPTURE_LEN);
+    done = flush_all_cpus(site, site + WS_CAPTURE_LEN);
+    /* A CPU it could not run on (offline, or refused): said, the write goes
+     * on (an offline CPU runs nothing; the next step flushes again). */
+    if (done != WS_ALL_CPUS) platform_log("site_flush_missed_cpus", WS_ALL_CPUS & ~done);
+}
+
+/* At least `ms` by the monotonic clock: a nanosleep may return early. Ten
+ * tries at most, so a clock that does not move cannot hold the thread. */
+static void pause_at_least_ms(uint32_t ms) {
+    uint32_t t0 = platform_now(), spent, k;
+    for (k = 0; k < 10u; k++) {
+        spent = platform_now() - t0;
+        if (spent >= ms) return;
+        delay_ms(ms - spent);
+    }
 }
 
 /* The 12 bytes at `site` (4-aligned) become `to`, in three steps, so that a
@@ -830,7 +853,10 @@ static int site_change(uint32_t site, const uint8_t *to) {
     w[0] = le32(to); w[1] = le32(to + 4); w[2] = le32(to + 8);
     stub[0] = WS_STUB_WORD; stub[1] = stub[2] = 0;
     site_step(site, stub, 1u);
-    delay_ms(WS_PATCH_GRACE_MS);
+    /* Not done: waiting until no thread's PC is inside the 12 bytes. Linux
+     * 3.0 (fs/proc/array.c) reports another task's PC in /proc/<pid>/task/
+     * <tid>/stat only while it dumps core, so the mod cannot see them. */
+    pause_at_least_ms(WS_PATCH_GRACE_MS);
     site_step(site, w, 6u);
     site_step(site, w, 1u);
     return 0;
@@ -869,6 +895,7 @@ static int capture_hook_install(void) {
         return -1;
     }
     if (capture_site_state(site, tramp) != 1) {
+        WS_STATE->capture_written = 1;          /* OFF writes the original bytes back */
         platform_log("capture_hook_refused", 3);
         return -1;
     }
@@ -882,17 +909,23 @@ static void capture_hook_remove(void) {
     uint32_t tramp = 0, site = capture_site(&tramp);
     int st;
     if (!site) return;
+    if (!maps_covers(site, WS_CAPTURE_LEN, 0)) {        /* libmpr.so no longer there */
+        platform_log("capture_site_unmapped", 0);
+        WS_STATE->capture_hook = WS_STATE->capture_written = 0;
+        return;
+    }
     st = capture_site_state(site, tramp);
-    if (st == 1) {
+    if (st == 1 || (st == 2 && WS_STATE->capture_written)) {
+        /* Our jump, or this ON's own write that did not read back (3). */
         if (site_change(site, ws_con_put_orig) != 0 || capture_site_state(site, tramp) != 0) {
             platform_log("capture_hook_restore_failed", 0);
             return;
         }
-        platform_log("capture_hook_removed", 0);
+        platform_log("capture_hook_removed", st == 1 ? 0u : 3u);
     } else if (st == 2 && WS_STATE->capture_hook) {
         platform_log("capture_hook_lost", 0);   /* not ours any more: left as it is */
     }
-    WS_STATE->capture_hook = 0;
+    WS_STATE->capture_hook = WS_STATE->capture_written = 0;
 }
 
 /* Each Fsys entry point is read once: Mod Loader v2 zeroes this state at
@@ -2898,10 +2931,6 @@ __attribute__((used)) void ws_on(int on) {
         }
         WS_STATE->hook_unavail = why;
     }
-    if (capture_hook_install() != 0) {
-        platform_log("on_refused_capture_hook", 0);
-        return;
-    }
     WS_STATE->custom_folder = (uint32_t)load_config(&cfg);
     WS_STATE->relist_left = 0;
     standby_cfg = cfg.standby_mode;           /* standby= from wifisync.cfg */
@@ -3048,6 +3077,14 @@ __attribute__((used)) void ws_on(int on) {
         platform_log("clone_failed", 0);
         WS_STATE->worker_running = 0;
         on_abort();
+        return;
+    }
+    /* The capture hook, last but the suspend hook: everything else of ON
+     * went through. Refused: undo this ON the way OFF does, which also puts
+     * back the original bytes of a write that did not read back. */
+    if (capture_hook_install() != 0) {
+        platform_log("on_refused_capture_hook", 0);
+        ws_on(0);
         return;
     }
     if (!WS_STATE->hook_unavail && !suspend_hook_install()) {

@@ -1973,7 +1973,8 @@ static void t_camera_profiles(void) {
             step_is(2, le32(ws_jump_head), le32(ws_jump_head + 4), tr));
         chk("capture_hook_pause_after_the_stub", g_step_slept[1] >= WS_PATCH_GRACE_MS && g_step_slept[2] == 0u);
     }
-    chk("capture_hook_before_the_ap", call_index(125, 0) < call_index(2, 0));
+    /* Written last of ON (review N4): after the access point's ap.sh up. */
+    chk("capture_hook_after_the_ap", call_index(2, 0) >= 0 && call_index(125, 0) > call_index(2, 0));
     chk("status_profile_after_selection", !strcmp(WS_STATE->srv.profile, SHIM_8257_ID) &&
                                           !strcmp(WS_STATE->srv.target, "ilce_6400_8257"));
     g_sh.next_child.polls_to_exit = 1;
@@ -2014,7 +2015,8 @@ static void t_camera_profiles(void) {
     memcpy(shim_mpr_lib + SHIM_CAPTURE_OFF, ws_jump_head, 8);
     chk("capture_site_other_jump_refused", fsys_resolve() == -1 && shim_log_has("mpr_hook_refused"));
 
-    /* mprotect refused: nothing written, ON refused. */
+    /* mprotect refused: nothing written, ON refused and undone (the hook is
+     * the last write of ON: the access point came up and goes down again). */
     profile_fresh();
     chosen_then_fake_fsys();
     g_sh.mprotect_rc = -13;
@@ -2023,7 +2025,8 @@ static void t_camera_profiles(void) {
     ws_on(1);
     chk("capture_hook_mprotect_refused", shim_log_has("capture_hook_refused") &&
                                          shim_log_has("on_refused_capture_hook") && site_is_orig() &&
-                                         !shim_log_has("mod_active") && shim_called(281) == 0);
+                                         !shim_log_has("mod_active") && shim_log_has("mod_off") &&
+                                         WS_STATE->ready == 0u);
 
     /* Changed under us between ON and OFF: OFF leaves it alone. */
     profile_fresh();
@@ -2270,6 +2273,127 @@ static void t_catalog_fsys_codes(void) {
                                                strstr(g_mc_out, "\"crc32\":null}"));
 }
 
+/* ---- ON and OFF as the menu does them, for the checks below ---------- */
+static void watcher_on(const char *cfg_text) {
+    g_ff_file = cfg_text != 0;
+    g_ff_text = cfg_text;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+}
+static void watcher_off(void) {
+    g_sh.next_child.polls_to_exit = 1;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+    ws_on(0);
+}
+static int log_is(const char *msg, uint32_t value) {
+    char needle[64];
+    shim_file *f = shim_file_get("/tmp_bt/mods/wifisync.log");
+    if (!f) return 0;
+    f->data[f->len < sizeof(f->data) ? f->len : sizeof(f->data) - 1u] = 0;
+    snprintf(needle, sizeof(needle), "\n%s %u\n", msg, (unsigned)value);
+    if (strstr(f->data, needle)) return 1;
+    return !strncmp(f->data, needle + 1, strlen(needle + 1));
+}
+static int got_is_ours(void) {
+    return shim_got[0] == (uint32_t)(uintptr_t)im_open_hook && shim_got[1] == (uint32_t)(uintptr_t)im_close_hook;
+}
+static void uni_on(const char *cfg_text) {
+    profile_fresh();
+    chosen_then_fake_fsys();
+    watcher_on(cfg_text);
+}
+/* ---- review hardening (N4 to N8): the capture hook written last, OFF reads
+ * only a mapped site, the per-CPU flush, the pause, a write not read back -- */
+static int g_corrupt_at, g_flushes;
+static void corrupt_after_flush(int nr, int a) {
+    (void)a;
+    if (nr == 0x0F0002 && ++g_flushes == g_corrupt_at) shim_mpr_lib[SHIM_CAPTURE_OFF + 9u] ^= 0x01u;
+}
+static int g_cut_armed;
+static void arm_cut_at_first_flush(int nr, int a) {
+    record_site_step(nr, a);
+    if (nr == 0x0F0002 && (uint32_t)a == (uint32_t)(uintptr_t)(shim_mpr_lib + SHIM_CAPTURE_OFF) && !g_cut_armed) {
+        g_cut_armed = 1;
+        g_sh.sleep_cut_ms = 5u;
+    }
+}
+static void t_hardening(void) {
+    /* N4: ON refused on the way (ap.sh up fails): the hook was never written. */
+    profile_fresh();
+    chosen_then_fake_fsys();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    g_sh.next_child.rc = 1;
+    ws_on(1);
+    chk("n4_refused_on_leaves_no_hook", shim_log_has("on_refused_ap") && site_is_orig() &&
+                                        shim_called(125) == 0 && WS_STATE->capture_hook == 0u);
+    /* The hook comes after the worker and the access point, before the suspend hook. */
+    uni_on(0);
+    {
+        int up = call_index(2, 0), prot = call_index(125, 0);
+        chk("n4_hook_written_last_but_suspend", shim_log_has("mod_active") && up >= 0 && prot > up &&
+                                                g_sh.clones == 1u && got_is_ours() &&
+                                                site_is_jump_to(WS_CAPTURE_HOOK_ADDR(1u)));
+    }
+    watcher_off();
+    /* The write fails at the end (mprotect refused): ON undone the way OFF does it. */
+    profile_fresh();
+    chosen_then_fake_fsys();
+    g_sh.mprotect_rc = -13;
+    watcher_on(0);
+    chk("n4_hook_refused_last_undoes_on", shim_log_has("on_refused_capture_hook") && shim_log_has("mod_off") &&
+                                          WS_STATE->ready == 0u && site_is_orig() && shim_got[0] == GOT_PLT0 &&
+                                          shim_log_has("ap_call_down"));
+
+    /* N8: the jump does not read back: refused, and the original bytes are
+     * written back at once (the OFF that undoes ON). */
+    profile_fresh();
+    chosen_then_fake_fsys();
+    g_flushes = 0;
+    g_corrupt_at = 12;                       /* the last flush of the third step */
+    g_sh.on_call = corrupt_after_flush;
+    watcher_on(0);
+    g_sh.on_call = 0;
+    chk("n8_readback_failure_restored", log_is("capture_hook_refused", 3) && log_is("capture_hook_removed", 3) &&
+                                        site_is_orig() && WS_STATE->capture_written == 0u &&
+                                        !shim_log_has("mod_active"));
+
+    /* N5: at OFF the saved site is read only while libmpr.so is still mapped. */
+    uni_on(0);
+    shim_file_put("/proc/self/maps", "00001000-00002000 r-xp 00000000 00:00 0\n");   /* libmpr.so gone */
+    {
+        int prots = shim_called(125);
+        watcher_off();
+        chk("n5_off_unmapped_site_not_read", shim_log_has("capture_site_unmapped") && shim_called(125) == prots &&
+                                             site_is_jump_to(WS_CAPTURE_HOOK_ADDR(1u)) && WS_STATE->capture_hook == 0u);
+    }
+
+    /* N6: a CPU the flush cannot run on is said; the thread is never left
+     * pinned, also when its affinity cannot be read. */
+    profile_fresh();
+    chosen_then_fake_fsys();
+    g_sh.setaff_fail_mask = 4u;
+    g_sh.getaff_fail = 1;
+    watcher_on(0);
+    chk("n6_missed_cpu_logged_and_unpinned", shim_log_has("mod_active") && log_is("site_flush_missed_cpus", 4) &&
+                                             g_sh.last_aff == WS_ALL_CPUS && site_is_jump_to(WS_CAPTURE_HOOK_ADDR(1u)));
+    watcher_off();
+
+    /* N7: the grace pause cut short (an early wake, armed at the hook's first
+     * flush so that it hits that pause) is completed by the clock. */
+    profile_fresh();
+    chosen_then_fake_fsys();
+    steps_reset();
+    g_cut_armed = 0;
+    g_sh.on_call = arm_cut_at_first_flush;
+    watcher_on(0);
+    g_sh.on_call = 0;
+    chk("n7_pause_completed_after_early_wake", g_cut_armed == 1 && g_nsteps == 3u &&
+                                               g_step_slept[1] >= WS_PATCH_GRACE_MS && shim_log_has("mod_active"));
+    watcher_off();
+}
+
 int shim_run_all(void) {
     t_run_ap();
     t_sock_send();
@@ -2314,6 +2438,7 @@ int shim_run_all(void) {
     t_wl_reg_on();
     t_catalog();
     t_catalog_fsys_codes();
+    t_hardening();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }

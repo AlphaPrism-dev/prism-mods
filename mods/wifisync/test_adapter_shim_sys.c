@@ -284,6 +284,10 @@ int ws_shim_svc(int n, int a, int b, int c, int d, int e, int f) {
     case 162: { /* nanosleep */
         const int32_t *ts = (const int32_t *)P(a);
         uint32_t ms = (uint32_t)ts[0] * 1000u + (uint32_t)ts[1] / 1000000u;
+        if (g_sh.sleep_cut_ms && ms > g_sh.sleep_cut_ms) {   /* interrupted: woke early */
+            ms = g_sh.sleep_cut_ms;
+            g_sh.sleep_cut_ms = 0;
+        }
         if (g_sh.now_ms - g_sh.busy_from > g_sh.max_busy_ms) g_sh.max_busy_ms = g_sh.now_ms - g_sh.busy_from;
         g_sh.now_ms += ms ? ms : 1u;
         g_sh.busy_from = g_sh.now_ms;
@@ -312,9 +316,14 @@ int ws_shim_svc(int n, int a, int b, int c, int d, int e, int f) {
     }
     case 125:   /* mprotect: the capture hook makes libmpr's page RWX */
         return g_sh.mprotect_rc;
-    case 241:   /* sched_setaffinity (the flush on each CPU) */
+    case 241: { /* sched_setaffinity (the flush on each CPU) */
+        uint32_t m = *(const uint32_t *)P(c);
+        g_sh.last_aff = m;
+        if ((m & (m - 1u)) == 0 && (m & g_sh.setaff_fail_mask)) return -22;   /* EINVAL */
         return 0;
+    }
     case 242:   /* sched_getaffinity */
+        if (g_sh.getaff_fail) return -22;
         *(uint32_t *)P(c) = 0xFu;
         return 4;
     case 0x0F0002:  /* ARM cacheflush */

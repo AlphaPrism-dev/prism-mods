@@ -73,6 +73,10 @@ typedef struct shim_state {
     uint32_t   recv_len, recv_pos, recvs;
     int        recv_flags;
     int        mprotect_rc;      /* what mprotect returns (0, or -errno) */
+    int        getaff_fail;      /* 1: sched_getaffinity fails */
+    uint32_t   setaff_fail_mask; /* sched_setaffinity fails for a single CPU of this mask */
+    uint32_t   last_aff;         /* the last mask sched_setaffinity was given */
+    uint32_t   sleep_cut_ms;     /* the next nanosleep sleeps only this long (once), 0 off */
     int        mmap_prot;
     void      *mmap_area;
     uint32_t   clones, dmbs;
