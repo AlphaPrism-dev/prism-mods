@@ -4,6 +4,8 @@
 # 8.2.6.0, ILCE-6400A 1.01, ILCE-6100, ILCE-6600 1.10 and ILCE-7RM3A 8.2.6.0,
 # ILCE-7M3 4.04, and on offline proof only ILCE-7C 2.00 and ZV-E10 2.02); the mod
 # picks the profile at ON from the body (/version.txt) and the running libraries.
+# At ON it also finds its addresses itself in the running camera (wifisync.cfg
+# resolver=shadow, mods/wifisync/README.md).
 # Usage: build_wsl.sh OUTPUT_DIR [--target multi]
 # The former per-body targets (ilce_6400, ilce_6400_8257) and ilce_6400a are
 # accepted as names of the same package, so older commands keep working.
@@ -43,8 +45,16 @@ python3 -m tools.research.wifisync_camera_header --check
 arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_core.c" -o "$OUT/wifisync_core.o"
 arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_mod.c"  -o "$OUT/wifisync_mod.o"
 arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -c "$MD/wifisync_hook.S" -o "$OUT/wifisync_hook.o"
+# The universal mod's units, with the mod's flags: the resolver (addresses found in the
+# running camera).
+UNITS=(wifisync_resolver)
+for u in "${UNITS[@]}"; do
+  arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -c "$MD/$u.c" -o "$OUT/$u.o"
+done
+UNIT_OBJS=()
+for u in "${UNITS[@]}"; do UNIT_OBJS+=("$OUT/$u.o"); done
 
-for o in "$OUT/wifisync_core.o" "$OUT/wifisync_mod.o" "$OUT/wifisync_hook.o"; do
+for o in "$OUT/wifisync_core.o" "$OUT/wifisync_mod.o" "$OUT/wifisync_hook.o" "${UNIT_OBJS[@]}"; do
   if arm-linux-gnueabi-readelf -rW "$o" | grep -E "R_ARM_(ABS32|GOT|TARGET1|PLT32|JUMP_SLOT|GLOB_DAT|MOV32|PREL31)"; then
     echo "$o has non-position-independent relocations" >&2
     exit 1
@@ -52,7 +62,7 @@ for o in "$OUT/wifisync_core.o" "$OUT/wifisync_mod.o" "$OUT/wifisync_hook.o"; do
 done
 
 arm-linux-gnueabi-ld --build-id=none -T tools/native_camera/mlv2/mod_v2.ld \
-  "$OUT/wifisync_core.o" "$OUT/wifisync_mod.o" "$OUT/wifisync_hook.o" \
+  "$OUT/wifisync_core.o" "$OUT/wifisync_mod.o" "$OUT/wifisync_hook.o" "${UNIT_OBJS[@]}" \
   -o "$OUT/wifisync.elf"
 
 if arm-linux-gnueabi-objdump -d "$OUT/wifisync.elf" | grep -qE "<(__aeabi_[a-z0-9]+|memcpy|memset|memcmp|strlen|strcmp)>"; then

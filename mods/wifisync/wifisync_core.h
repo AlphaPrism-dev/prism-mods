@@ -27,7 +27,7 @@
 #define WS_LOG_LINES        32u          /* RAM log ring served at /log */
 #define WS_LOG_MSG          24u          /* message bytes kept per line, NUL included */
 #define WS_REQ_DEADLINE_MS  10000u       /* a request's head and /ack body, in all */
-#define WS_STATUS_MAX       2048u        /* /status body buffer (on the worker's stack) */
+#define WS_STATUS_MAX       2560u        /* /status body buffer (on the worker's stack, 64 KiB) */
 #define WS_STATUS_MARGIN    256u         /* room the widest /status must leave for new fields */
 #define WS_CFG_MAX          2048u        /* wifisync.cfg bytes read, NUL included */
 #define WS_CFG_MAX_LINES    2048u        /* lines ws_parse_cfg() looks at, at most */
@@ -232,6 +232,16 @@ int ws_cat_name_ok(const char *s);
 /* FAT date and time as "YYYY-MM-DDTHH:MM:SS" (camera local time, no zone)
  * into out (20 bytes). 0, or -1 for a value that is not a valid date. */
 int ws_fat_datetime(uint16_t fat_date, uint16_t fat_time, char out[20]);
+/* What the mod found by itself at ON (the resolver), as /status reports it;
+ * set by the adapter after ws_init(), empty and 0 on the host. */
+typedef struct ws_resolver_status {
+    char     mode[8];                /* "shadow" */
+    char     shadow[12];             /* "same", "differs" (ON refused, never seen in /status) */
+    uint32_t differs;                /* WS_RSV_* bits where the resolver and the profile differ */
+    uint32_t found;                  /* WS_RSV_* bits the resolver found and verified */
+} ws_resolver_status;
+#define WS_RSV_FSYS     0x01u        /* the six Fsys entries */
+#define WS_RSV_CAPTURE  0x02u        /* ConPutWriteStill */
 
 #define WS_PEND_MAX 4u               /* process groups of ours tracked until they are gone */
 
@@ -382,6 +392,7 @@ typedef struct ws_server {
         uint32_t crc;
     } ccrc[WS_CRC_CACHE];
     uint32_t    ccrc_next;
+    ws_resolver_status rsv;          /* set by the adapter: what the resolver found and how it was used */
 } ws_server;
 
 /* ---- initialisation ---------------------------------------------------- */

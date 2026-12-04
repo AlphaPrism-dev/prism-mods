@@ -45,11 +45,80 @@ static ws_camera_profile shim_profiles[2];
 #define SHIM_LIB_LEN        5000u
 #define SHIM_8257_ID        "ilce6400-fw200-8257"   /* camera_profiles/ilce6400-fw200-8257.json */
 
+/* The resolver at ON (wifisync_mod.c, on_prepare): the shim stands in for the
+ * running camera, whose ELF images it does not have. By default it finds what
+ * the camera profile in use says, so resolver=shadow goes on exactly as
+ * before; a test changes one finding (g_rs_tweak). The resolver itself is
+ * tested on the real libraries by tests/test_wifisync_resolver.py and
+ * mods/wifisync/test_resolver_unicorn.py. */
+#define WS_FOUND_STUB 1
+struct ws_found;
+static void shim_found_images(struct ws_found *f);
+static void shim_found_fsys(struct ws_found *f);
+static void shim_found_conput(struct ws_found *f, const uint8_t *jump);
+#define WS_FOUND_IMAGES(f)     shim_found_images(f)
+#define WS_FOUND_FSYS(f)       shim_found_fsys(f)
+#define WS_FOUND_CONPUT(f, j)  shim_found_conput(f, j)
+
 #include "wifisync_mod.c"
 
 /* The SMOD v2 bss the loader maps after the code. */
 __typeof__(__smod_bss[0]) __smod_bss[(sizeof(struct ws_mod_state) + 64u) / sizeof(__smod_bss[0])]
     __attribute__((aligned(16)));
+
+/* ---- the stand-in resolver --------------------------------------------- */
+#define RS_STAGE_FSYS    1
+#define RS_STAGE_CONPUT  2
+static void (*g_rs_tweak)(struct ws_found *f, int stage);
+
+static int ff_open(const char *path, uint32_t *handle, int flags);
+static int ff_read(int h, void *buf, int32_t len);
+static int ff_close(int h);
+static int ff_stat(const char *path, void *st);
+static int ff_first(const char *pat, uint32_t attr, void *fi);
+static int ff_next(void *fi);
+
+static void shim_found_images(struct ws_found *f) {
+    uint32_t k;
+    for (k = 0; k < WS_IMG_COUNT; k++) {
+        rs_image_init(&f->img[k]);
+        f->img[k].dyn_form = RS_DYN_RELOCATED;
+        f->open_rc[k] = camera_profile() ? RS_OK : RS_E_NO_BASE;
+    }
+}
+
+static void shim_found_fsys(struct ws_found *f) {
+    uint32_t k;
+    const uint32_t own[WS_FSYS_FNS] = {
+        (uint32_t)(uintptr_t)ff_open, (uint32_t)(uintptr_t)ff_read, (uint32_t)(uintptr_t)ff_close,
+        (uint32_t)(uintptr_t)ff_stat, (uint32_t)(uintptr_t)ff_first, (uint32_t)(uintptr_t)ff_next };
+    ws_memset(&f->fsys, 0, sizeof(f->fsys));
+    f->fsys_rc = f->open_rc[WS_IMG_FSYS];
+    for (k = 0; k < WS_FSYS_FNS; k++)
+        f->fsys_fn[k] = f->fsys_rc ? 0u : (camera_profile() && WS_STATE->fsys.ready) ? fsys_entry(k) : own[k];
+    if (!f->fsys_rc) f->fsys.family = RS_FAMILY_A;
+    if (g_rs_tweak) g_rs_tweak(f, RS_STAGE_FSYS);
+}
+
+static void shim_found_conput(struct ws_found *f, const uint8_t *jump) {
+    const uint8_t *at = shim_mpr_lib + SHIM_CAPTURE_OFF;
+    ws_memset(&f->conput, 0, sizeof(f->conput));
+    f->site = 0;
+    f->conput_rc = f->open_rc[WS_IMG_MPR];
+    if (!f->conput_rc) {
+        if (!memcmp(at, ws_con_put_orig, WS_CAPTURE_LEN)) f->conput.site_state = RS_SITE_ORIGINAL;
+        else if (jump && !memcmp(at, jump, WS_CAPTURE_LEN)) f->conput.site_state = RS_SITE_OURS;
+        else f->conput_rc = RS_E_SITE;
+    }
+    if (!f->conput_rc) {
+        f->site = (uint32_t)(uintptr_t)at;
+        f->conput.site = SHIM_CAPTURE_OFF;
+        f->conput.size = 304u;
+        f->conput.literal_form = RS_DYN_RELOCATED;
+    }
+    if (g_rs_tweak) g_rs_tweak(f, RS_STAGE_CONPUT);
+}
+
 
 static const char k_im_fn[0x5C] =
     "\xb0\xb5\x41\xf2\x01\x01\x00\xaf\x05\x46\x11\x48\xff\xf7\x42\xed"
@@ -334,6 +403,8 @@ static void fresh(void) {
     /* ON's profile is chosen (fsys_resolve() ran): the 8.2.5.7 one, libmpr here. */
     WS_STATE->cam_profile = 2u;
     WS_STATE->mpr_base = (uint32_t)(uintptr_t)shim_mpr_lib;
+    /* The universal mod: the stand-in resolver as the profile. */
+    g_rs_tweak = 0;
 }
 
 /* ws_server set up as ON does, for the paths that need it (worker loop). */
@@ -2303,6 +2374,46 @@ static void uni_on(const char *cfg_text) {
     chosen_then_fake_fsys();
     watcher_on(cfg_text);
 }
+/* ---- the universal mod: resolver=shadow -------------------------------- */
+/* Nothing of the camera written and nothing started: the capture site and
+ * im.elf's GOT words as they were, no socket, no ap.sh, no GPIO. */
+static int nothing_written(void) {
+    return site_is_orig() && shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0 && shim_called(125) == 0 &&
+           shim_called(281) == 0 && g_sh.nchildren == 0u && g_sh.gpio_mode == 0u && !shim_log_has("mod_active");
+}
+static void tw_fsys(struct ws_found *f, int st) { if (st == RS_STAGE_FSYS) f->fsys_fn[WS_FSYS_CLOSE] += 2u; }
+static void tw_site(struct ws_found *f, int st) { if (st == RS_STAGE_CONPUT) f->site += 4u; }
+static void tw_no_site(struct ws_found *f, int st) {
+    if (st == RS_STAGE_CONPUT) { f->conput_rc = RS_E_SIG; f->site = 0; }
+}
+static void t_universal(void) {
+
+    /* resolver=shadow (default), everything equal: as before, plus the logs. */
+    uni_on(0);
+    chk("uni_shadow_same_on_as_before",
+        shim_log_has("mod_active") && log_is("shadow_same", 0) &&
+        WS_STATE->capture_hook == 1u && site_is_jump_to(WS_CAPTURE_HOOK_ADDR(1u)) && got_is_ours() &&
+        g_sh.gpio_mode != 0u);
+    chk("uni_shadow_status",
+        !strcmp(WS_STATE->srv.rsv.mode, "shadow") && !strcmp(WS_STATE->srv.rsv.shadow, "same") &&
+        WS_STATE->srv.rsv.found == (WS_RSV_FSYS | WS_RSV_CAPTURE) &&
+        WS_STATE->srv.rsv.differs == 0u);
+    watcher_off();
+    chk("uni_shadow_off_restores", shim_log_has("capture_hook_removed") && site_is_orig() &&
+                                   shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0);
+
+    /* resolver=shadow, one finding differs: ON refused, nothing written; the
+     * pin is not asked for when the addresses already differ. */
+    g_rs_tweak = 0;
+    profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_fsys; watcher_on(0);
+    chk("uni_shadow_fsys_differs_refused", log_is("on_refused_shadow", WS_RSV_FSYS) && nothing_written() &&
+                                           shim_log_has("config_default"));
+    profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_site; watcher_on(0);
+    chk("uni_shadow_site_differs_refused", log_is("on_refused_shadow", WS_RSV_CAPTURE) && nothing_written());
+    profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_no_site; watcher_on(0);
+    chk("uni_shadow_site_not_found_refused", log_is("on_refused_shadow", WS_RSV_CAPTURE) && nothing_written());
+}
+
 /* ---- review hardening (N4 to N8): the capture hook written last, OFF reads
  * only a mapped site, the per-CPU flush, the pause, a write not read back -- */
 static int g_corrupt_at, g_flushes;
@@ -2438,6 +2549,7 @@ int shim_run_all(void) {
     t_wl_reg_on();
     t_catalog();
     t_catalog_fsys_codes();
+    t_universal();
     t_hardening();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;

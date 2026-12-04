@@ -1231,7 +1231,17 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_puts(w, s->firmware);
     buf_puts(w, "\",\"camera_profile\":\"");   /* additive: camera_profiles/<id>.json in use */
     buf_puts(w, s->profile);
-    buf_puts(w, "\",\"queue_len\":");
+    /* Additive: the resolver (wifisync_resolver.c) at ON; the adapter keeps
+     * the strings to [a-z_]. */
+    buf_puts(w, "\",\"resolver_mode\":\"");
+    buf_puts(w, s->rsv.mode);
+    buf_puts(w, "\",\"resolver_shadow\":\"");
+    buf_puts(w, s->rsv.shadow);
+    buf_puts(w, "\",\"resolver_differs\":");
+    buf_putu(w, s->rsv.differs);
+    buf_puts(w, ",\"resolver_found\":");
+    buf_putu(w, s->rsv.found);
+    buf_puts(w, ",\"queue_len\":");
     buf_putu(w, ws_queue_pending(s));
     buf_puts(w, ",\"queue_head\":");
     buf_putu(w, s->q.head);

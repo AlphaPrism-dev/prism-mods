@@ -2371,6 +2371,9 @@ static void run_status_widest_checks(void) {
     for (i = 0; i + 1u < sizeof(g_srv.model); i++) g_srv.model[i] = 'M';
     for (i = 0; i + 1u < sizeof(g_srv.firmware); i++) g_srv.firmware[i] = 'V';
     for (i = 0; i + 1u < sizeof(g_srv.profile); i++) g_srv.profile[i] = 'P';
+    for (i = 0; i + 1u < sizeof(g_srv.rsv.mode); i++) g_srv.rsv.mode[i] = 'K';
+    for (i = 0; i + 1u < sizeof(g_srv.rsv.shadow); i++) g_srv.rsv.shadow[i] = 'H';
+    g_srv.rsv.differs = g_srv.rsv.found = 0xFFFFFFFFu;
     g_srv.suspend_hook = 0;                              /* the longest suspend_protection */
     g_srv.suspend_unavail = 1;
     g_srv.listing_abandoned = 0xFFFFFFFFu;
@@ -2387,6 +2390,8 @@ static void run_status_widest_checks(void) {
                                       contains(g_conn.resp, "\"firmware\":\"VVVVVVV\",") &&
                                       contains(g_conn.resp, "\"camera_profile\":\"PPPPPPPPPPPPPPPPPPPPPPP\",") &&
                                       contains(g_conn.resp, "\"suspend_protection\":\"unavailable for this firmware build\""));
+    chk("status_widest_has_resolver", contains(g_conn.resp, "\"resolver_mode\":\"KKKKKKK\",\"resolver_shadow\":\"HHHHHHHHHHH\",") &&
+                                      contains(g_conn.resp, "\"resolver_differs\":4294967295,\"resolver_found\":4294967295,\"queue_len\":"));
     WS_DBG("status_widest_body=%u\n", (unsigned)body);
 }
 

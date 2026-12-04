@@ -26,11 +26,19 @@
  *   - the WL_REG_ON GPIO pin is the profile's; a profile without one gets
  *     no ON (on_refused_wl_reg_on);
  *   - any failed check leaves the mod OFF (fail-closed).
+ *
+ * The universal mod (the universal-mod study, stages 3 to 7), on top:
+ *   - at ON the resolver (wifisync_resolver.c) also finds every address
+ *     itself in the running camera, by name in the mapped libraries and
+ *     libraries, each checked against a masked signature;
+ *   - resolver=shadow: the camera profile decides as before, and any
+ *     difference between it and the resolver refuses ON;
  */
 #include <stdint.h>
 
 #include "wifisync_core.h"
 #include "wifisync_camera_profiles.h"
+#include "wifisync_resolver.h"      /* before the trampoline: its adapter to the resolver */
 
 /* ------------------------------------------------------------ camera profiles */
 
@@ -383,6 +391,11 @@ typedef int  (*fsys_findnext_t)(void *find_info);
  * could be seen half written. */
 extern uint32_t __smod_bss[] __attribute__((visibility("hidden")));
 
+/* The images the resolver reads at ON (struct ws_found). */
+#define WS_IMG_MPR     0u
+#define WS_IMG_FSYS    1u
+#define WS_IMG_COUNT   2u
+
 struct ws_mod_state {
     uint32_t   magic;
     uint8_t    cfg[8];              /* SMNU values: [0] standby, [1] width, [2] channel */
@@ -435,6 +448,18 @@ struct ws_mod_state {
     uint32_t   capture_hook;        /* 1: our jump is at ConPutWriteStill (this ON wrote or found it) */
     uint32_t   capture_written;     /* this ON wrote at the site but did not read its jump back:
                                      * OFF writes the original bytes back */
+    /* The universal mod: what ON found and decided (zeroed with the rest). */
+    ws_resolver_status rsv;         /* copied into srv.rsv after ws_init */
+    struct ws_found {               /* the resolver at ON (kept here, off the menu thread's stack) */
+        rs_image   img[WS_IMG_COUNT];   /* WS_IMG_*: libmpr.so, libInfraFsys.so */
+        uint32_t   open_rc[WS_IMG_COUNT];   /* RS_OK, or why that image could not be read */
+        rs_fsys    fsys;
+        uint32_t   fsys_rc;
+        uint32_t   fsys_fn[6];      /* camera addresses of the six entries, as called */
+        rs_conput  conput;
+        uint32_t   conput_rc;
+        uint32_t   site;            /* camera address of ConPutWriteStill */
+    } found;
     /* Set by ON once it may start. Mod Loader v2 zeroes this whole state at
      * every ON (load_code), also under a worker that outlived the last OFF:
      * that worker sees session 0 and ends at its next stop check. */
@@ -2761,6 +2786,225 @@ static void on_abort(void) {
     WS_STATE->listen_fd = -1;
 }
 
+/* ---- the universal mod at ON: resolve, compare, decide ------------------
+ * Everything here reads; nothing of the camera is written before on_prepare()
+ * has decided (the capture hook, at the very end of ON, is the first write). */
+
+/* The path of a /proc/self/maps line (after its five fields), 0 when none. */
+static const char *maps_line_path(const char *line, uint32_t n, uint32_t *plen) {
+    uint32_t i = 0, f;
+    for (f = 0; f < 5u; f++) {
+        while (i < n && line[i] != ' ') i++;
+        while (i < n && line[i] == ' ') i++;
+    }
+    if (i >= n || line[i] != '/') return 0;
+    *plen = n - i;
+    return line + i;
+}
+
+#ifndef WS_FOUND_STUB
+/* One maps line into the images. */
+static void maps_feed(struct ws_found *f, const char *line, uint32_t n) {
+    uint32_t pl = 0, rc;
+    if (!maps_line_path(line, n, &pl)) return;
+    rc = rs_maps_line(&f->img[WS_IMG_MPR], line, n, LIBMPR_PATH);
+    if (rc && !f->open_rc[WS_IMG_MPR]) f->open_rc[WS_IMG_MPR] = rc;
+    rc = rs_maps_line(&f->img[WS_IMG_FSYS], line, n, LIBFSYS_PATH);
+    if (rc && !f->open_rc[WS_IMG_FSYS]) f->open_rc[WS_IMG_FSYS] = rc;
+}
+
+/* /proc/self/maps, read once: the images, then their ELF headers. */
+static __attribute__((noinline)) void found_images(struct ws_found *f) {
+    int fd = ml_open("/proc/self/maps", O_RDONLY);
+    char buf[512], line[256];
+    uint32_t lp = 0, k;
+    int n, i;
+    for (k = 0; k < WS_IMG_COUNT; k++) rs_image_init(&f->img[k]);
+    if (fd < 0) {
+        for (k = 0; k < WS_IMG_COUNT; k++) f->open_rc[k] = RS_E_NO_BASE;
+        return;
+    }
+    while ((n = ml_read(fd, buf, sizeof(buf))) > 0) {
+        for (i = 0; i < n; i++) {
+            if (buf[i] == '\n') {
+                line[lp] = 0;
+                maps_feed(f, line, lp);
+                lp = 0;
+            } else if (lp + 1u < sizeof(line)) {
+                line[lp++] = buf[i];
+            }
+        }
+    }
+    ml_close(fd);
+    for (k = 0; k < WS_IMG_COUNT; k++)
+        if (!f->open_rc[k]) f->open_rc[k] = rs_elf_open(&f->img[k], RS_ET_DYN);
+}
+
+static __attribute__((noinline)) void found_fsys(struct ws_found *f) {
+    uint32_t k;
+    const rs_image *img = &f->img[WS_IMG_FSYS];
+    f->fsys_rc = f->open_rc[WS_IMG_FSYS] ? f->open_rc[WS_IMG_FSYS] : rs_fsys_resolve(img, &f->fsys);
+    for (k = 0; k < WS_FSYS_FNS; k++)
+        f->fsys_fn[k] = f->fsys_rc == RS_OK ? (img->bias + f->fsys.addr[k]) | 1u : 0u;
+}
+
+/* ConPutWriteStill, with `jump` (the trampoline this ON would use) accepted
+ * as ours at the site. */
+static __attribute__((noinline)) void found_conput(struct ws_found *f, const uint8_t *jump) {
+    const rs_image *img = &f->img[WS_IMG_MPR];
+    f->conput_rc = f->open_rc[WS_IMG_MPR] ? f->open_rc[WS_IMG_MPR]
+                                          : rs_conput_resolve(img, ws_con_put_orig, jump, &f->conput);
+    f->site = f->conput_rc == RS_OK ? img->bias + f->conput.site : 0u;
+}
+
+#endif /* WS_FOUND_STUB */
+
+#ifndef WS_FOUND_IMAGES                 /* the host shim stands in for the running camera */
+#define WS_FOUND_IMAGES(f)     found_images(f)
+#define WS_FOUND_FSYS(f)       found_fsys(f)
+#define WS_FOUND_CONPUT(f, j)  found_conput(f, j)
+#endif
+
+static void str_set(char *dst, uint32_t cap, const char *src) {
+    uint32_t i = 0;
+    while (src[i] && i + 1u < cap) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
+}
+
+/* The Fsys entries in use (profile or resolver) as called: a Thumb address.
+ * The six pointers of WS_STATE->fsys are in WS_FSYS_* order (a switch here
+ * became a TBB jump table, which the packaging forbids). */
+_Static_assert(WS_FSYS_OPEN == 0u && WS_FSYS_READ == 1u && WS_FSYS_CLOSE == 2u && WS_FSYS_STAT == 3u &&
+               WS_FSYS_FINDFIRST == 4u && WS_FSYS_FINDNEXT == 5u, "fsys_entry reads the pointers in this order");
+static uint32_t fsys_entry(uint32_t k) {
+    return (uint32_t)((const volatile uintptr_t *)(const void *)&WS_STATE->fsys)[k];
+}
+
+/* What the resolver found (logged once per ON, the .dynamic form included:
+ * study 2.3, the form Sony's loader leaves in memory). */
+static __attribute__((noinline)) void found_log(const struct ws_found *f) {
+    platform_log("rs_lib_mpr", f->open_rc[WS_IMG_MPR]);
+    platform_log("rs_lib_fsys", f->open_rc[WS_IMG_FSYS]);
+    platform_log("dyn_form_mpr", f->img[WS_IMG_MPR].dyn_form);
+    platform_log("dyn_form_fsys", f->img[WS_IMG_FSYS].dyn_form);
+    platform_log("rs_fsys", f->fsys_rc);
+    if (f->fsys_rc != RS_OK && !f->open_rc[WS_IMG_FSYS]) {
+        platform_log("rs_fsys_fn", f->fsys.fn);
+        platform_log("rs_fsys_why", f->fsys.why);
+    }
+}
+
+/* Decide this ON. Returns 0: go on, *cfg read, the profile's addresses
+ * checked against the resolver's; -1: refused and logged, nothing of the
+ * camera written. */
+static __attribute__((noinline)) int on_prepare(ws_config *cfg) {
+    struct ws_found *f = &WS_STATE->found;
+    const ws_camera_profile *p;
+    uint8_t jump[WS_CAPTURE_LEN];
+    uint32_t differs = 0, found = 0, k;
+    int prc, p_site;
+
+    /* The camera profile of this body and build, its Fsys entry points and
+     * capture site checked. No profile: this package does not know this
+     * firmware, nothing of it is used. */
+    prc = fsys_resolve();
+    if (prc == -2) {
+        platform_log("on_refused_profile", 0);
+        return -1;
+    }
+    if (prc != 0) {
+        platform_log("on_refused_fsys", 0);
+        return -1;
+    }
+    p = camera_profile();
+    {
+        /* The Wi-Fi chip's power pin is the body's own (camera_profiles/,
+         * wl_reg_on); a profile that does not know it gets no ON, before
+         * any GPIO, module or hook write: another body's pin may drive
+         * something else. Its Fsys entries are not used either (ws_on). */
+        uint32_t group, bit;
+        if (!wl_reg_pin(p, &group, &bit)) {
+            platform_log("on_refused_wl_reg_on", 0);
+            return -1;
+        }
+        platform_log("wl_reg_on", group << 8 | bit);
+    }
+    {
+        /* The suspend hook needs an im.elf one of its hook profiles matches
+         * (camera_profiles/, docs/WIFISYNC_PORTING.md; every profile
+         * has one). With another im.elf this ON runs without it:
+         * a camera sleep is then seen at wake (the sleep clock
+         * ran ahead, or the kernel log shows SDIO failures) and handled as
+         * a dead chip: our daemons get SIGKILL by pidfile, no ioctl, no
+         * unload, restart_needed, Wi-Fi off until the camera restarts.
+         * Build ac57a84f, without hook, came through real sleeps; the crash
+         * came from wl and ifconfig on the dead chip, which that gate
+         * forbids. Read after fsys_resolve(): im.elf's text is read only on
+         * a build this package was made for. Refused: one GOT word ours and
+         * not the other, a state not ours to repair. */
+        uint32_t why = suspend_hook_check();
+        if (why > 1u) {
+            platform_log("on_refused_hook", why);
+            return -1;
+        }
+        WS_STATE->hook_unavail = why;
+    }
+
+    /* The resolver: libmpr.so, libInfraFsys.so and the six Fsys entries. */
+    WS_FOUND_IMAGES(f);
+    WS_FOUND_FSYS(f);
+    found_log(f);
+    if (f->fsys_rc == RS_OK) found |= WS_RSV_FSYS;
+
+    /* Fsys reads wifisync.cfg: only entries both sources agree on. */
+    for (k = 0; k < WS_FSYS_FNS && f->fsys_rc == RS_OK; k++)
+        if (f->fsys_fn[k] != fsys_entry(k)) break;
+    if (f->fsys_rc != RS_OK || k < WS_FSYS_FNS) {
+        differs |= WS_RSV_FSYS;
+        WS_STATE->fsys.ready = 0;                /* not called: the config stays the default */
+    }
+    WS_STATE->custom_folder = (uint32_t)load_config(cfg);
+
+    /* ConPutWriteStill, with our own jump of this profile accepted there (an
+     * ON whose OFF did not run). */
+    {
+        uint32_t tramp = 0;
+        (void)capture_site(&tramp);
+        for (k = 0; k < 8u; k++) jump[k] = ws_jump_head[k];
+        for (k = 0; k < 4u; k++) jump[8u + k] = (uint8_t)(tramp >> (k * 8u));
+    }
+    WS_FOUND_CONPUT(f, jump);
+    platform_log("rs_capture", f->conput_rc);
+    if (f->conput_rc == RS_OK) {
+        found |= WS_RSV_CAPTURE;
+        platform_log("rs_capture_off", f->conput.site);
+        platform_log("rs_literal_form", f->conput.literal_form);
+    }
+    p_site = WS_STATE->mpr_base != 0u;
+    {
+        uint32_t tramp = 0, ps = p_site ? capture_site(&tramp) : 0u;
+        if ((f->conput_rc == RS_OK) != (p_site != 0) || (p_site && f->site != ps)) differs |= WS_RSV_CAPTURE;
+    }
+
+
+    if (differs) {
+        platform_log("shadow_differs", differs);
+        platform_log("on_refused_shadow", differs);
+        return -1;
+    }
+
+    platform_log("shadow_same", differs);
+
+    /* What /status reports of the resolver (copied into srv after ws_init). */
+    str_set(WS_STATE->rsv.mode, sizeof(WS_STATE->rsv.mode), "shadow");
+    str_set(WS_STATE->rsv.shadow, sizeof(WS_STATE->rsv.shadow), "same");
+    WS_STATE->rsv.differs = differs;
+    WS_STATE->rsv.found = found;
+
+
+    return 0;
+}
+
 __attribute__((used)) void ws_on(int on) {
     ws_config cfg;
     uint32_t standby_cfg, listing_cut = 0;
@@ -2882,56 +3126,16 @@ __attribute__((used)) void ws_on(int on) {
      * never 0: a worker of an earlier ON that the checks above could not see
      * (its file unwritten or unreadable) must not take this state for its own. */
     WS_STATE->session = platform_now() | 1u;
-    {
-        /* The camera profile of this body and build, its Fsys entry points and
-         * capture site checked. No profile: this package does not know this
-         * firmware, nothing of it is used. */
-        int rc = fsys_resolve();
-        if (rc == -2) {
-            platform_log("on_refused_profile", 0);
-            return;
-        }
-        if (rc != 0) {
-            platform_log("on_refused_fsys", 0);
-            return;
-        }
-    }
-    {
-        /* The Wi-Fi chip's power pin is the body's own (camera_profiles/,
-         * wl_reg_on); a profile that does not know it gets no ON, before
-         * any GPIO, module or hook write: another body's pin may drive
-         * something else. Its Fsys entries are not used either: fsys.ready
-         * back to 0, so a later submenu change (ws_cfg) does not read
+    /* Everything ON needs, read and checked before anything is written: the
+     * camera profile, the resolver's findings, wifisync.cfg (on_prepare,
+     * above). The hooks are written last, below. */
+    if (on_prepare(&cfg) != 0) {
+        /* Refused, nothing of the camera written. The Fsys entries it chose
+         * are not used either: a later submenu change (ws_cfg) reads no
          * wifisync.cfg through them. */
-        uint32_t group, bit;
-        if (!wl_reg_pin(camera_profile(), &group, &bit)) {
-            WS_STATE->fsys.ready = 0;
-            platform_log("on_refused_wl_reg_on", 0);
-            return;
-        }
-        platform_log("wl_reg_on", group << 8 | bit);
+        WS_STATE->fsys.ready = 0;
+        return;
     }
-    {
-        /* The suspend hook needs an im.elf one of its hook profiles matches
-         * (camera_profiles/, docs/WIFISYNC_PORTING.md; every profile
-         * has one). With another im.elf this ON runs without it:
-         * a camera sleep is then seen at wake (the sleep clock
-         * ran ahead, or the kernel log shows SDIO failures) and handled as
-         * a dead chip: our daemons get SIGKILL by pidfile, no ioctl, no
-         * unload, restart_needed, Wi-Fi off until the camera restarts.
-         * Build ac57a84f, without hook, came through real sleeps; the crash
-         * came from wl and ifconfig on the dead chip, which that gate
-         * forbids. Read after fsys_resolve(): im.elf's text is read only on
-         * a build this package was made for. Refused: one GOT word ours and
-         * not the other, a state not ours to repair. */
-        uint32_t why = suspend_hook_check();
-        if (why > 1u) {
-            platform_log("on_refused_hook", why);
-            return;
-        }
-        WS_STATE->hook_unavail = why;
-    }
-    WS_STATE->custom_folder = (uint32_t)load_config(&cfg);
     WS_STATE->relist_left = 0;
     standby_cfg = cfg.standby_mode;           /* standby= from wifisync.cfg */
     apply_submenu(&cfg);                      /* the submenu value overrides it */
@@ -2998,6 +3202,7 @@ __attribute__((used)) void ws_on(int on) {
         copy_val(WS_STATE->srv.model, sizeof(WS_STATE->srv.model), cp->model, sizeof(cp->model));
         copy_val(WS_STATE->srv.firmware, sizeof(WS_STATE->srv.firmware), cp->firmware, sizeof(cp->firmware));
         copy_val(WS_STATE->srv.profile, sizeof(WS_STATE->srv.profile), cp->id, sizeof(cp->id));
+        ws_memcpy(&WS_STATE->srv.rsv, &WS_STATE->rsv, sizeof(WS_STATE->rsv));
     }
     WS_STATE->srv.suspend_unavail = WS_STATE->hook_unavail;
     WS_STATE->srv.listing_abandoned = listing_cut;
