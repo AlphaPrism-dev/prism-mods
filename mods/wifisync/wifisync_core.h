@@ -43,6 +43,19 @@
                                           * new-capture window always gets (the first sweep, the
                                           * backfill, the listing check): see scan_walk_part() */
 
+/* Card watcher: new photos found without the capture hook (ws_watch_start).
+ * A stem is offered once the sizes of its .ARW and .JPG have not changed for
+ * WS_SETTLE_MS, two scans on the camera (WS_SETTLE_JPG_MS for a .JPG without
+ * an .ARW, whose .ARW may still come). */
+#define WS_SETTLE_SLOTS     32u          /* stems waiting for their sizes to settle */
+#define WS_SETTLE_MS        800u
+#define WS_SETTLE_JPG_MS    2000u
+#define WS_SETTLE_GIVEUP_MS 30000u       /* a name under its minimum size this long is given up */
+#define WS_WATCH_BEHIND_MS  30000u       /* look-behind: the probe_back stems behind the mark */
+#define WS_WATCH_FOLDER_MS  30000u       /* folder check: the newest DCF folder of A:/DCIM */
+#define WS_WATCH_RELIST_MS  5000u        /* a new folder with no photo yet: first wait before listing it again */
+#define WS_WATCH_RELIST_MAX_MS 60000u    /* ... doubled after each listing that does not switch, up to this */
+
 /* GET /preview/<seq>: the embedded JPEG of a queued .ARW. Every bound below is
  * a hard limit; a file outside them gets a 4xx and is not parsed further. */
 #define WS_PREVIEW_HEAD     65536u       /* bytes read from the file start to find the IFDs */
@@ -169,7 +182,7 @@ typedef struct ws_config {
     uint8_t  channel;                /* non-DFS 5 GHz channel (36/40/44/48) */
     uint8_t  width;                  /* 80 / 40 / 20 */
     uint8_t  standby_mode;           /* 0 = low-power Wi-Fi, 1 = deep sleep */
-    uint8_t  reserved;
+    uint8_t  capture_hook_off;       /* 1: capture_hook=off, the card watcher finds new photos */
     uint32_t camera_id;              /* stable identity reported by /status */
     /* For ap.sh only (the mod passes them on in its effective cfg): the radio
      * (NVRAM) file under /usr/share/network/nvram, the `wl country` string
@@ -245,6 +258,15 @@ typedef struct ws_resolver_status {
 #define WS_RSV_SUSPEND  0x04u        /* the /sys/power/state writer and its GOT words */
 
 #define WS_PEND_MAX 4u               /* process groups of ours tracked until they are gone */
+
+/* A stem the card watcher saw and waits on (see watch_pick in the core). */
+typedef struct ws_settle {
+    uint32_t index;                  /* DCF stem, 0 = free slot */
+    uint32_t names;                  /* 1: the .ARW name exists, 2: the .JPG name exists */
+    uint32_t arw, jpg;               /* their sizes at the last reading */
+    uint32_t since;                  /* clock when these names and sizes were first read */
+    uint32_t seen;                   /* watch_scan of the last reading */
+} ws_settle;
 
 #define WS_LIVE 0x4556494Cu   /* "LIVE": set by ws_init(); 0 once the loader zeroed the state */
 typedef struct ws_server {
@@ -393,6 +415,28 @@ typedef struct ws_server {
         uint32_t crc;
     } ccrc[WS_CRC_CACHE];
     uint32_t    ccrc_next;
+    /* Card watcher (ws_watch_start): no capture hook, the scan alone finds
+     * new photos. */
+    uint32_t    watcher;             /* 1: this ON runs the card watcher */
+    uint32_t    watcher_why;         /* WS_WATCH_*: why the hook is not used */
+    uint32_t    watch_scan;          /* ws_scan calls since ON: one reading per stem per scan */
+    uint32_t    behind_ms;           /* clock of the last look-behind */
+    uint32_t    behind_every;        /* WS_WATCH_BEHIND_MS (the host tests shorten it) */
+    uint32_t    folder_every;        /* WS_WATCH_FOLDER_MS (likewise) */
+    uint32_t    folder_ms;           /* clock of the last folder check */
+    uint32_t    folder_tries;        /* folder checks begun (0: the first is due now) */
+    uint32_t    folder_base;         /* 1 once a check completed: folder_seen is the baseline */
+    uint32_t    folder_list_ms;      /* clock of the last listing of folder_new */
+    uint32_t    folder_fresh;        /* folder_new appeared after the first check: all its photos are new */
+    uint32_t    folder_switches;     /* folders followed this ON */
+    uint32_t    folder_relist_ms;    /* wait before the next listing of folder_new: doubles after
+                                      * each one that does not switch, WS_WATCH_RELIST_MAX_MS at most */
+    uint32_t    watch_grew;          /* watch_scan when a settling stem appeared or grew (0 never) */
+    uint32_t    watch_backoffs;      /* scans that did only the settle pass while the camera wrote */
+    uint32_t    settled;             /* stems offered by the watcher */
+    char        folder_seen[WS_PATH_MAX];   /* newest DCF folder at the last check ("" before the first) */
+    char        folder_new[WS_PATH_MAX];    /* a folder to move to ("" none) */
+    ws_settle   settle[WS_SETTLE_SLOTS];
     ws_resolver_status rsv;          /* set by the adapter: what the resolver found and how it was used */
 } ws_server;
 
@@ -531,6 +575,34 @@ int ws_preview_find(const uint8_t *head, uint32_t head_len, uint32_t file_size,
  * when no EXIF APP1 segment comes before the image data within the head.
  * ws_preview_find() on that TIFF gives the EXIF thumbnail (IFD1). */
 int ws_jpeg_exif_tiff(const uint8_t *head, uint32_t head_len, uint32_t *tiff_off, uint32_t *tiff_len);
+
+/* ---- card watcher ------------------------------------------------------
+ * Without the capture hook (MprMonCtrl::ConPutWriteStill), ws_scan alone
+ * finds new photos: a stem above the listing of ON is offered only once its
+ * sizes have settled (WS_SETTLE_MS, WS_SETTLE_JPG_MS), the stems behind the
+ * mark are looked at again every WS_WATCH_BEHIND_MS, and without folder=
+ * the adapter calls ws_watch_folder to follow the camera into a new folder. */
+#define WS_WATCH_CFG        1u       /* capture_hook=off in wifisync.cfg */
+#define WS_WATCH_NO_SITE    2u       /* the camera profile has no capture site the hook can use */
+/* Turn the card watcher on for this ON (after ws_init, before the first scan). */
+void ws_watch_start(ws_server *s, uint32_t why);
+/* Stems waiting for their sizes to settle. */
+uint32_t ws_watch_settling(const ws_server *s);
+#define WS_FOLDER_SAME      0        /* nothing to do (or not yet time to look) */
+#define WS_FOLDER_SWITCHED  1        /* now in a new folder: the delivered record was cleared,
+                                      * the adapter loads the new folder's record if it has one */
+#define WS_FOLDER_WAITING   2        /* a new folder waits: photos of the folder in use are still
+                                      * to fetch, or it holds no photo yet */
+#define WS_FOLDER_CUT       3        /* a walk was cut: nothing changed, tried again later */
+/* Without folder=, at most every WS_WATCH_FOLDER_MS: look for a DCF folder
+ * newer than the one seen at the first call (ops->newest_folder, one walk of
+ * A:/DCIM) and move to it, once no photo of the folder in use is left to
+ * fetch (a queued record is served from the folder in use) and once it holds
+ * a photo (listed with ops->list). A folder that appeared after the first
+ * call holds new photos only: all of them are offered. One that was already
+ * the newest at the first call (ON's own listing was cut): only the photos
+ * above its highest number then. *files gets the photos its listing found. */
+int ws_watch_folder(ws_server *s, const ws_dir_ops *ops, uint32_t *files);
 
 /* ---- capture hook and scanning ---------------------------------------- */
 /* Called from the ConPutWriteStill interposition: O(1), no I/O, no locks. */

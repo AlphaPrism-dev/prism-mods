@@ -449,6 +449,11 @@ struct ws_mod_state {
     uint32_t   capture_hook;        /* 1: our jump is at ConPutWriteStill (this ON wrote or found it) */
     uint32_t   capture_written;     /* this ON wrote at the site but did not read its jump back:
                                      * OFF writes the original bytes back */
+    uint32_t   no_capture_site;     /* 1: the profile has no capture site the hook can use: the
+                                     * card watcher, the site is never read again nor written */
+    uint32_t   capture_plan;        /* the capture hook ON decided: 0 none (card watcher),
+                                     * 1 the profile's trampoline; written last, once
+                                     * everything else of ON went through */
     /* The universal mod: what ON found and decided (zeroed with the rest). */
     ws_resolver_status rsv;         /* copied into srv.rsv after ws_init */
     struct ws_found {               /* the resolver at ON (kept here, off the menu thread's stack) */
@@ -774,8 +779,14 @@ static int fsys_resolve(void) {
         platform_log("fsys_prologue_refused", 0);
         return -1;
     }
-    if (why > 2u) {
-        platform_log("mpr_hook_refused", why);
+    if (why == 4u) {
+        /* The profile names no capture site the trampolines can replay (the
+         * Fsys entries passed, they are checked first): ON goes on with the
+         * card watcher, and the site is left alone. */
+        platform_log("capture_site_unusable", why);
+        WS_STATE->no_capture_site = 1;
+    } else if (why > 2u) {
+        platform_log("mpr_hook_refused", why);  /* other bytes at the site: fail closed */
         return -1;
     }
     if (why == 1u) platform_log("mpr_hook_installed", 0);
@@ -898,7 +909,7 @@ static int site_change(uint32_t site, const uint8_t *to) {
  * of its trampoline; 0 before fsys_resolve() has checked them. */
 static uint32_t capture_site(uint32_t *tramp) {
     const ws_camera_profile *p = camera_profile();
-    if (!p || !WS_STATE->mpr_base) return 0;
+    if (!p || !WS_STATE->mpr_base || WS_STATE->no_capture_site) return 0;
     *tramp = WS_CAPTURE_HOOK_ADDR(WS_STATE->cam_profile - 1u);
     return WS_STATE->mpr_base + p->capture.off;
 }
@@ -1884,6 +1895,30 @@ static void relist_folder(void) {
     platform_log("folder_files", files);
 }
 
+/* Card watcher without folder=: follow the camera into a new DCF folder, as
+ * the hook's capture-driven rediscovery does (ws_watch_folder: one walk of
+ * A:/DCIM every 30 s, then a listing of the new folder). On the worker,
+ * bounded like relist_folder by the worker's listing budget. folder= keeps
+ * its one folder (its delivered record is keyed by it). */
+static void watch_folder(void) {
+    ws_dir_ops dops;
+    uint32_t files = 0, n = 0, deadline = platform_now() + WS_LIST_WORKER_MS;
+    char msg[48];
+    int rc;
+    dops.ctx = &deadline;
+    dops.list = fsys_list_dir;
+    dops.newest_folder = fsys_newest_folder;
+    rc = ws_watch_folder(&WS_STATE->srv, &dops, &files);
+    if (rc == WS_FOLDER_CUT) platform_log("dcim_listing_abandoned", 3);   /* tried again later */
+    if (rc != WS_FOLDER_SWITCHED) return;
+    /* The delivered record of the folder now in use, if one was saved for it
+     * (between two requests: the streaming buffer is free). */
+    if (read_file("/tmp_bt/wifisync/delivered.bin", (char *)WS_STATE->io, WS_DELIVERED_REC + 2u, &n) == 0)
+        (void)ws_delivered_load(&WS_STATE->srv, WS_STATE->io, n);
+    folder_msg(msg, sizeof(msg), "watch_folder", WS_STATE->srv.cfg.dcim_dir);
+    platform_log(msg, files);
+}
+
 /* Without the suspend hook nothing tears the AP down before a sleep, and the
  * chip may lose power under our driver. The worker stamps the clocks at each
  * look that saw no sleep; a sleep is seen when the clocks that keep counting
@@ -1936,7 +1971,9 @@ static void maintenance(void) {
         WS_STATE->rediscover_pending = 1;
     }
     if ((uint32_t)(now - WS_STATE->srv.last_scan_ms) >= 1000u) {
-        int added = ws_scan(&WS_STATE->srv);
+        int added;
+        if (WS_STATE->srv.watcher && !WS_STATE->custom_folder) watch_folder();
+        added = ws_scan(&WS_STATE->srv);
         if (added > 0) {
             WS_STATE->rediscover_pending = 0;
         } else if (WS_STATE->rediscover_pending && !WS_STATE->custom_folder &&
@@ -2649,7 +2686,7 @@ static void copy_val(char *dst, uint32_t cap, const char *v, uint32_t n) {
 static int load_config(ws_config *c) {
     char path[WS_PATH_MAX];
     void *h = 0;
-    char buf[WS_CFG_MAX];         /* the whole file: the shipped one is 1,342 bytes */
+    char buf[WS_CFG_MAX];         /* the whole file (WS_CFG_MAX - 1 bytes read) */
     const char *pre = "A:/mods/wifisync.cfg";
     uint32_t i = 0;
     int folder = 0;
@@ -2998,10 +3035,11 @@ static __attribute__((noinline)) void found_log(const struct ws_found *f) {
     }
 }
 
-/* Decide this ON. Returns 0: go on, *cfg read, the profile's addresses
- * checked against the resolver's; -1: refused and logged, nothing of the
- * camera written. */
-static __attribute__((noinline)) int on_prepare(ws_config *cfg) {
+/* Decide this ON. Returns 0: go on, *cfg read, the capture hook planned when
+ * one is used (*watch_why: why the card watcher runs instead, 0 when it does
+ * not), the suspend writer and the Wi-Fi pin chosen; -1: refused and logged,
+ * nothing of the camera written. */
+static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_why) {
     struct ws_found *f = &WS_STATE->found;
     const ws_camera_profile *p;
     uint8_t jump[WS_CAPTURE_LEN];
@@ -3064,7 +3102,7 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg) {
         platform_log("rs_capture_off", f->conput.site);
         platform_log("rs_literal_form", f->conput.literal_form);
     }
-    p_site = WS_STATE->mpr_base != 0u;
+    p_site = p && !WS_STATE->no_capture_site && WS_STATE->mpr_base;
     {
         uint32_t tramp = 0, ps = p_site ? capture_site(&tramp) : 0u;
         if ((f->conput_rc == RS_OK) != (p_site != 0) || (p_site && f->site != ps)) differs |= WS_RSV_CAPTURE;
@@ -3114,12 +3152,22 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg) {
      * ON runs without it (see suspend_hook_check). */
     WS_STATE->hook_unavail = (uint32_t)p_susp;
 
+    /* The capture path. The hook itself is written last of ON (ws_on), so
+     * that an ON refused on the way never leaves it written. */
+    WS_STATE->capture_plan = 0;
+    if (cfg->capture_hook_off) {
+        *watch_why = WS_WATCH_CFG;
+    } else if (WS_STATE->no_capture_site) {
+        *watch_why = WS_WATCH_NO_SITE;
+    } else {
+        WS_STATE->capture_plan = 1u;
+    }
     return 0;
 }
 
 __attribute__((used)) void ws_on(int on) {
     ws_config cfg;
-    uint32_t standby_cfg, listing_cut = 0;
+    uint32_t standby_cfg, listing_cut = 0, watch_why = 0;
     ws_fs_ops fs;
     ws_platform plat;
     int saved_ack;
@@ -3241,7 +3289,7 @@ __attribute__((used)) void ws_on(int on) {
     /* Everything ON needs, read and checked before anything is written: the
      * camera profile, the resolver's findings, wifisync.cfg (on_prepare,
      * above). The hooks are written last, below. */
-    if (on_prepare(&cfg) != 0) {
+    if (on_prepare(&cfg, &watch_why) != 0) {
         /* Refused, nothing of the camera written. The Fsys entries it chose
          * are not used either: a later submenu change (ws_cfg) reads no
          * wifisync.cfg through them. */
@@ -3302,6 +3350,7 @@ __attribute__((used)) void ws_on(int on) {
     WS_STATE->srv.cat.ctx = 0;
     WS_STATE->srv.cat.list = fsys_cat_list;          /* the card catalog */
     WS_STATE->srv.cat.stat = fsys_cat_stat;
+    if (watch_why) ws_watch_start(&WS_STATE->srv, watch_why);   /* logs card_watcher <why> */
     WS_STATE->srv.standby_deep = WS_STATE->standby_deep;
     {
         /* What /status reports of the camera: the chosen profile's. ON runs
@@ -3399,7 +3448,7 @@ __attribute__((used)) void ws_on(int on) {
     /* The capture hook, last but the suspend hook: everything else of ON
      * went through. Refused: undo this ON the way OFF does, which also puts
      * back the original bytes of a write that did not read back. */
-    if (capture_hook_install() != 0) {
+    if (WS_STATE->capture_plan && capture_hook_install() != 0) {
         platform_log("on_refused_capture_hook", 0);
         ws_on(0);
         return;

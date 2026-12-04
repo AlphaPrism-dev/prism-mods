@@ -108,6 +108,8 @@ static void shim_found_conput(struct ws_found *f, const uint8_t *jump) {
     ws_memset(&f->conput, 0, sizeof(f->conput));
     f->site = 0;
     f->conput_rc = f->open_rc[WS_IMG_MPR];
+    if (!f->conput_rc && camera_profile() && WS_STATE->no_capture_site)
+        f->conput_rc = RS_E_SIG;                 /* as the profile: no site the hook can use */
     if (!f->conput_rc) {
         if (!memcmp(at, ws_con_put_orig, WS_CAPTURE_LEN)) f->conput.site_state = RS_SITE_ORIGINAL;
         else if (jump && !memcmp(at, jump, WS_CAPTURE_LEN)) f->conput.site_state = RS_SITE_OURS;
@@ -234,6 +236,7 @@ static int ff_stat(const char *path, void *st) {
  * each FindNext costing g_ff_next_ms of clock; g_ff_on_next runs once at the
  * g_ff_next_hook-th FindNext. The find buffer used is recorded. */
 static uint32_t g_ff_entries, g_ff_pos, g_ff_nexts, g_ff_next_ms, g_ff_next_hook;
+static uint32_t g_ff_dcim_walks;              /* FindFirst calls that walk A:/DCIM */
 static void (*g_ff_on_next)(void);
 static void *g_ff_buf;
 static char g_ff_name[16];
@@ -277,6 +280,7 @@ static void ff_set(void *fi) {
 }
 static int ff_first(const char *pat, uint32_t attr, void *fi) {
     (void)attr;
+    if (!strcmp(pat, "A:/DCIM/*")) g_ff_dcim_walks++;
     if (g_ff_first_err && g_ff_err_pat && strstr(pat, g_ff_err_pat)) return (int)g_ff_first_err;
     if (!g_ff_entries) return FF_NO_ENTRY;
     g_ff_in_empty = g_ff_empty && strstr(pat, g_ff_empty);
@@ -398,6 +402,7 @@ static void fresh(void) {
     g_ff_err_pat = 0;
     g_ff_stat_wtime = g_ff_stat_adate = 0;
     g_ff_stat_hi = 0;
+    g_ff_dcim_walks = 0;
     g_ff_on_next = 0;
     g_ff_buf = 0;
     memset(__smod_bss, 0, sizeof(struct ws_mod_state));
@@ -2399,6 +2404,78 @@ static void uni_on(const char *cfg_text) {
     chosen_then_fake_fsys();
     watcher_on(cfg_text);
 }
+/* ---- the card watcher: capture_hook=off, or a profile whose capture site
+ * the hook cannot use. ON goes on, ConPutWriteStill is never written. ------ */
+static void t_card_watcher(void) {
+    uint32_t walks;
+    profile_fresh();
+    chosen_then_fake_fsys();
+    watcher_on("capture_hook=off\n");
+    chk("watcher_cfg_off_on_goes_on", shim_log_has("mod_active") && shim_log_has("card_watcher") &&
+                                      WS_STATE->srv.watcher == 1u && WS_STATE->srv.watcher_why == WS_WATCH_CFG &&
+                                      WS_STATE->capture_hook == 0u && site_is_orig() && shim_called(125) == 0);
+    watcher_off();
+    chk("watcher_cfg_off_site_untouched_at_off", shim_log_has("mod_off") && site_is_orig() &&
+                                                 shim_called(125) == 0 && !shim_log_has("capture_hook_removed") &&
+                                                 !shim_log_has("capture_hook_lost"));
+
+    /* The profile's capture site is not the 12 bytes the trampolines replay. */
+    profile_fresh();
+    shim_profiles[1].capture.len = 0u;
+    chosen_then_fake_fsys();
+    watcher_on(0);
+    chk("watcher_no_site_on_goes_on", shim_log_has("capture_site_unusable") && shim_log_has("mod_active") &&
+                                      WS_STATE->no_capture_site == 1u &&
+                                      WS_STATE->srv.watcher_why == WS_WATCH_NO_SITE && site_is_orig() &&
+                                      shim_called(125) == 0 && !shim_log_has("on_refused_fsys"));
+    watcher_off();
+    chk("watcher_no_site_untouched_at_off", shim_log_has("mod_off") && site_is_orig() && shim_called(125) == 0);
+
+    /* Other bytes at the capture site still refuse ON, with or without the switch. */
+    profile_fresh();
+    shim_mpr_lib[SHIM_CAPTURE_OFF + 3u] ^= 0x01u;
+    watcher_on("capture_hook=off\n");
+    chk("watcher_site_differs_still_refused", shim_log_has("mpr_hook_refused") && shim_log_has("on_refused_fsys") &&
+                                              !shim_log_has("mod_active") && shim_called(125) == 0);
+
+    /* Without folder= the worker looks for a new DCF folder: one walk of
+     * A:/DCIM at its first scan, then none for 30 s. With folder=, none. */
+    profile_fresh();
+    chosen_then_fake_fsys();
+    g_ff_entries = 5;
+    g_ff_dcim = 2;
+    watcher_on("capture_hook=off\n");
+    walks = g_ff_dcim_walks;
+    g_sh.now_ms += 2000u;
+    maintenance();
+    {
+        uint32_t first = g_ff_dcim_walks - walks;
+        g_sh.now_ms += 2000u;
+        maintenance();
+        {
+            uint32_t paced = g_ff_dcim_walks - walks;
+            g_sh.now_ms += WS_WATCH_FOLDER_MS;
+            maintenance();
+            chk("watcher_folder_check_paced", first == 1u && paced == 1u && g_ff_dcim_walks - walks == 2u &&
+                                              WS_STATE->srv.folder_base == 1u &&
+                                              !strcmp(WS_STATE->srv.folder_seen, "A:/DCIM/102MSDCF") &&
+                                              WS_STATE->srv.folder_switches == 0u);
+        }
+    }
+    watcher_off();
+    profile_fresh();
+    chosen_then_fake_fsys();
+    g_ff_entries = 5;
+    g_ff_dcim = 2;
+    watcher_on("capture_hook=off\nfolder=100MSDCF\n");
+    walks = g_ff_dcim_walks;
+    g_sh.now_ms += 2000u;
+    maintenance();
+    chk("watcher_folder_mode_no_folder_check", shim_log_has("mod_active") && WS_STATE->custom_folder == 1u &&
+                                               g_ff_dcim_walks == walks);
+    watcher_off();
+}
+
 /* ---- the universal mod: resolver=shadow -------------------------------- */
 /* Nothing of the camera written and nothing started: the capture site and
  * im.elf's GOT words as they were, no socket, no ap.sh, no GPIO. */
@@ -2443,7 +2520,7 @@ static void t_universal(void) {
                                            shim_log_has("config_default"));
     profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_site; watcher_on(0);
     chk("uni_shadow_site_differs_refused", log_is("on_refused_shadow", WS_RSV_CAPTURE) && nothing_written());
-    profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_no_site; watcher_on(0);
+    profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_no_site; watcher_on("capture_hook=off\n");
     chk("uni_shadow_site_not_found_refused", log_is("on_refused_shadow", WS_RSV_CAPTURE) && nothing_written());
     /* A GOT word of im.elf's writer that is not the profile's (or that another
      * mod holds, which the resolver does not take): refused, nothing written. */
@@ -2454,6 +2531,16 @@ static void t_universal(void) {
                                                log_is("rs_suspend", RS_E_GOT_WORD) && nothing_written());
     profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_ldr; watcher_on(0);
     chk("uni_shadow_load_outside_writer_refused", log_is("on_refused_shadow", WS_RSV_SUSPEND) && nothing_written());
+
+    /* A profile with no usable capture site, and the resolver finds none:
+     * the same, so the card watcher (as before the resolver). */
+    profile_fresh();
+    shim_profiles[1].capture.len = 0u;
+    chosen_then_fake_fsys();
+    watcher_on(0);
+    chk("uni_shadow_no_site_both_watcher", shim_log_has("mod_active") && log_is("shadow_same", 0) &&
+                                           WS_STATE->srv.watcher_why == WS_WATCH_NO_SITE && site_is_orig());
+    watcher_off();
 }
 
 /* ---- review hardening (N4 to N8): the capture hook written last, OFF reads
@@ -2591,6 +2678,7 @@ int shim_run_all(void) {
     t_wl_reg_on();
     t_catalog();
     t_catalog_fsys_codes();
+    t_card_watcher();
     t_universal();
     t_hardening();
     printf("checks=%d failures=%d\n", g_checks, g_fail);

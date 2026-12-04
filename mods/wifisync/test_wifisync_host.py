@@ -34,6 +34,7 @@ import hashlib
 import http.client
 import json
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -345,6 +346,7 @@ def main() -> int:
         run_cfg_values(server_exe)
         run_catalog(server_exe)
         run_catalog_guards(server_exe)
+        run_watcher(server_exe)
         run_adapter_shim()
         _write_receipt(tmp, port, proc, state)
         failures = [c for c in CHECKS if not c["pass"]]
@@ -458,6 +460,16 @@ def _sync_until(srv: HostServer, client: WifiSyncClient, want: int, timeout: flo
             break
         time.sleep(0.2)
     return n
+
+
+def run_watcher(server_exe: Path) -> None:
+    """The card watcher scenarios (capture_hook=off), defined further down."""
+    run_watcher_burst(server_exe)
+    run_watcher_growing(server_exe)
+    run_watcher_new_folder(server_exe)
+    run_watcher_off_on(server_exe)
+    run_watcher_suspend(server_exe)
+    run_watcher_big_folder(server_exe)
 
 
 def run_big_folder(server_exe: Path, list_args: tuple[str, ...], tag: str) -> None:
@@ -755,6 +767,8 @@ CFG_CASES = {
     "last_line_unterminated": (b"# c\nchannel=48", 0, ["channel=48"]),
     "only_comments": (b"# a\n# b\n", 0, ["ssid=A6400-5G-SYNC", "channel=36"]),
     "empty": (b"", 0, ["ssid=A6400-5G-SYNC"]),
+    "capture_hook_off": (b"# watcher\r\ncapture_hook=off\r\n", 0, ["capture_hook=off"]),
+    "capture_hook_bad": (b"capture_hook=maybe\n", 0, ["capture_hook=on"]),
 }
 
 
@@ -779,9 +793,14 @@ def run_cfg_values(server_exe: Path) -> None:
         out = _print_cfg(server_exe, f)
         check(f"cfg_case_{name}", out.startswith(f"folder={folder} ") and
               all(piece in out + " " for piece in pieces), repr(out))
+    # The mod reads WS_CFG_MAX - 1 bytes of the card's file: the shipped one must fit whole,
+    # with room for an owner's own lines.
+    shipped = (MOD / "wifisync.cfg").stat().st_size
+    check("cfg_shipped_fits_what_the_mod_reads", shipped <= 2047 - 256, f"{shipped} bytes")
     out = _print_cfg(server_exe, MOD / "wifisync.cfg")
     for piece in ("folder=1 ", "dcim_dir=A:/DCIM/100MSDCF ", "ssid=A6400-5G-SYNC ", "psk=change-this-passphrase ",
-                  "channel=36 ", "width=80 ", "idle_sec=45 ", "standby=0 ", "min_jpg=1024 ", "min_arw=100000 "):
+                  "channel=36 ", "width=80 ", "idle_sec=45 ", "standby=0 ", "min_jpg=1024 ", "min_arw=100000 ",
+                  "capture_hook=on "):
         check(f"cfg_shipped_{piece.strip().split('=')[0]}", piece in out + " ", repr(out))
 
 
@@ -854,6 +873,317 @@ def run_growing(server_exe: Path) -> None:
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+# --- card watcher (capture_hook=off) ------------------------------------------
+#
+# Without the capture hook the scan alone finds new photos, and a file is
+# offered only once its size has settled. The host server runs the camera's
+# cadence here (--scan-ms 1000: one scan a second). The writer below writes
+# each file in chunks with pauses, as the camera does, and the poller lists
+# /manifest every 0.1 s: a size it ever saw that is not the file's final size
+# is a file offered while it was still being written.
+
+def _photo_bytes(index: int, ext: str, size: int, salt: int = 0) -> bytes:
+    return bytes(((index * 131 + i * 31 + 7 + salt) & 0xFF) for i in range(size))
+
+
+def _write_slowly(path: Path, data: bytes, chunks: int, pause: float) -> None:
+    """Write `data` in `chunks` pieces with `pause` s between them (a file being written)."""
+    step = (len(data) + chunks - 1) // chunks
+    with open(path, "wb") as fh:
+        for k in range(chunks):
+            fh.write(data[k * step:(k + 1) * step])
+            fh.flush()
+            if k + 1 < chunks:
+                time.sleep(pause)
+
+
+class _Poller(threading.Thread):
+    """Lists /manifest every 0.1 s and keeps every (name, size) it saw."""
+
+    def __init__(self, port: int) -> None:
+        super().__init__(daemon=True)
+        self.port, self.seen, self.stop_flag = port, {}, threading.Event()
+
+    def run(self) -> None:
+        while not self.stop_flag.is_set():
+            try:
+                for f in json.loads(_get(self.port, "/manifest?since=0")[2]).get("files", []):
+                    self.seen.setdefault(f["name"], set()).add(f["size"])
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.1)
+
+    def stop(self) -> dict[str, set]:
+        self.stop_flag.set()
+        self.join(timeout=5)
+        return self.seen
+
+
+def _phone(srv: HostServer, client: WifiSyncClient, acked: dict[str, int], offered_again: list[str]) -> None:
+    """One pass of a phone: fetch and acknowledge every file listed, in order.
+    A name listed again after its own ack (and its photo unchanged) is a photo
+    sent twice."""
+    client.port = srv.port
+    for f in client.manifest_all(0)["files"]:
+        if f["name"] in acked:
+            offered_again.append(f["name"])
+            continue
+        info = client.download(f["seq_id"], client.out_dir / f["name"])
+        client.ack(f["seq_id"], info["size"], info["crc32"])
+        acked[f["name"]] = info["size"]
+
+
+def _watch_cfg(tmp: Path) -> Path:
+    cfg = tmp / "watcher.cfg"
+    cfg.write_bytes(b"# the card watcher\ncapture_hook=off\n")
+    return cfg
+
+
+def run_watcher_burst(server_exe: Path) -> None:
+    """20 shots while the phone is connected: JPG only, ARW only, and RAW+JPG
+    with the .JPG first and the .ARW written after it (at once, or 1.2 s
+    later). Each file is written in four chunks over about 0.3 s. No file is
+    ever listed at a size other than its final one, no .JPG of a RAW+JPG
+    shot is ever listed, and the phone ends with each shot once, bit-identical."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-watch-burst-"))
+    card, out = tmp / "card", tmp / "out"
+    card.mkdir()
+    for i in (1, 2):
+        make_photo(card, i, "JPG", 4000 + i)
+    srv = HostServer(server_exe, card, OUT / "server-watch-burst.log", "--camera-cfg", "--scan-ms", "1000",
+                     "--cfg", str(_watch_cfg(tmp)))
+    try:
+        srv.start()
+        st = srv.json("/status")
+        check("watch_status_mode", st.get("capture_mode") == "watcher" and
+              st.get("capture_reason") == "capture_hook=off", repr({k: st.get(k) for k in
+                                                                    ("capture_mode", "capture_reason")}))
+        log = _get(srv.port, "/log")[2].decode()
+        check("watch_log_line_at_on", " card_watcher 1\n" in log, log[-400:])
+        srv.settled_manifest()
+        poller = _Poller(srv.port)
+        poller.start()
+        final: dict[str, bytes] = {}
+        raw_stems = set()
+        for k in range(20):
+            idx = 3 + k
+            mode = k % 4                                      # 0 JPG, 1 ARW, 2 RAW+JPG, 3 RAW+JPG late ARW
+            if mode in (0, 2, 3):
+                data = _photo_bytes(idx, "JPG", 6000 + k)
+                _write_slowly(card / f"DSC0{idx:04d}.JPG", data, 4, 0.1)
+                if mode == 0:
+                    final[f"DSC0{idx:04d}.JPG"] = data
+            if mode == 3:
+                time.sleep(1.2)                               # more than a scan between the two files
+            if mode in (1, 2, 3):
+                data = _photo_bytes(idx, "ARW", 150000 + k * 1000)
+                _write_slowly(card / f"DSC0{idx:04d}.ARW", data, 4, 0.1)
+                final[f"DSC0{idx:04d}.ARW"] = data
+                if mode != 1:
+                    raw_stems.add(idx)
+        got = wait_until(lambda: set(final) <= set(srv.names()) or None, timeout=20)
+        time.sleep(0.5)
+        seen = poller.stop()
+        check("watch_burst_all_offered", bool(got), repr(sorted(set(final) - set(srv.names()))))
+        partial = {n: sorted(s) for n, s in seen.items() if n in final and s != {len(final[n])}}
+        check("watch_burst_never_listed_partial", not partial, repr(partial))
+        jpgs = sorted(n for n in seen if n.endswith(".JPG") and int(n[4:8]) in raw_stems)
+        check("watch_burst_no_jpg_of_raw_jpg", not jpgs, repr(jpgs))
+        client = WifiSyncClient("127.0.0.1", srv.port, out, tmp / "client.json", timeout=10.0)
+        acked: dict[str, int] = {}
+        again: list[str] = []
+        _phone(srv, client, acked, again)
+        same = all((out / n).read_bytes() == d for n, d in final.items())
+        check("watch_burst_each_once_identical", same and not again and set(final) <= set(acked),
+              repr((again, sorted(set(final) - set(acked)))))
+    finally:
+        srv.close()
+
+
+def run_watcher_growing(server_exe: Path) -> None:
+    """A .JPG written over 3 s (ten chunks): not listed until whole, then
+    listed once with its final size, about 2 to 3.5 s after its last byte."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-watch-grow-"))
+    card = tmp / "card"
+    card.mkdir()
+    make_photo(card, 1, "JPG", 5000)
+    srv = HostServer(server_exe, card, OUT / "server-watch-grow.log", "--camera-cfg", "--scan-ms", "1000",
+                     "--cfg", str(_watch_cfg(tmp)))
+    try:
+        srv.start()
+        srv.settled_manifest()
+        poller = _Poller(srv.port)
+        poller.start()
+        data = _photo_bytes(2, "JPG", 50000)
+        _write_slowly(card / "DSC00002.JPG", data, 10, 0.33)
+        done = time.time()
+        listed = wait_until(lambda: "DSC00002.JPG" in srv.names() or None, timeout=10)
+        took = time.time() - done
+        time.sleep(0.5)                                        # the poller lists it too
+        seen = poller.stop()
+        check("watch_growing_listed_whole", bool(listed) and seen.get("DSC00002.JPG") == {len(data)},
+              repr(seen.get("DSC00002.JPG")))
+        check("watch_growing_latency", 1.5 <= took <= 4.0, f"{took:.2f} s")
+    finally:
+        srv.close()
+
+
+def run_watcher_new_folder(server_exe: Path) -> None:
+    """No folder= (the default mode), a DCIM tree: 100MSDCF holds 5 photos at
+    ON (not sent: only newer photos are). Two shots there are sent; the phone
+    fetches them. The camera then opens 101MSDCF and goes on numbering there:
+    the card watcher follows it at its next folder check and sends those."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-watch-folder-"))
+    dcim, out, state = tmp / "DCIM", tmp / "out", tmp / "state"
+    (dcim / "100MSDCF").mkdir(parents=True)
+    state.mkdir()
+    for i in range(1, 6):
+        make_photo(dcim / "100MSDCF", i, "JPG", 3000 + i)
+    srv = HostServer(server_exe, dcim, OUT / "server-watch-folder.log", "--dcim", str(dcim), "--scan-ms", "1000",
+                     "--watch-every", "3000", "--state-dir", str(state), "--cfg", str(_watch_cfg(tmp)))
+    try:
+        srv.start()
+        client = WifiSyncClient("127.0.0.1", srv.port, out, tmp / "client.json", timeout=10.0)
+        acked: dict[str, int] = {}
+        again: list[str] = []
+        old = {i: _photo_bytes(i, "JPG", 7000 + i) for i in (6, 7)}
+        for i, d in old.items():
+            _write_slowly(dcim / "100MSDCF" / f"DSC0{i:04d}.JPG", d, 3, 0.1)
+        check("watch_folder_old_folder_sent",
+              bool(wait_until(lambda: {"DSC00006.JPG", "DSC00007.JPG"} <= set(srv.names()) or None, timeout=15)),
+              repr(srv.names()))
+        _phone(srv, client, acked, again)
+        (dcim / "101MSDCF").mkdir()
+        new = {i: _photo_bytes(i, "JPG", 8000 + i, salt=1) for i in (8, 9)}
+        for i, d in new.items():
+            _write_slowly(dcim / "101MSDCF" / f"DSC0{i:04d}.JPG", d, 3, 0.1)
+        check("watch_folder_new_folder_followed",
+              bool(wait_until(lambda: {"DSC00008.JPG", "DSC00009.JPG"} <= set(srv.names()) or None, timeout=20)),
+              repr(srv.names()))
+        st = srv.json("/status")
+        check("watch_folder_status", st.get("dcim_dir") == "A:/DCIM/101MSDCF" and st.get("folder_switches") == 1,
+              repr({k: st.get(k) for k in ("dcim_dir", "folder_switches")}))
+        _phone(srv, client, acked, again)
+        check("watch_folder_files_from_their_folder",
+              all((out / f"DSC0{i:04d}.JPG").read_bytes() == d for i, d in {**old, **new}.items()) and not again
+              and not {f"DSC0{i:04d}.JPG" for i in range(1, 6)} & set(acked), repr((again, sorted(acked))))
+    finally:
+        srv.close()
+
+
+def run_watcher_off_on(server_exe: Path) -> None:
+    """folder= mode: a 10-shot burst (each file written over 0.3 s) with OFF
+    and ON in the middle of it. Every shot reaches the phone once; none is
+    listed again after its own ack."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-watch-offon-"))
+    card, out, state = tmp / "card", tmp / "out", tmp / "state"
+    card.mkdir()
+    state.mkdir()
+    for i in (1, 2, 3):
+        make_photo(card, i, "JPG", 3000 + i)
+    srv = HostServer(server_exe, card, OUT / "server-watch-offon.log", "--camera-cfg", "--scan-ms", "1000",
+                     "--state-dir", str(state), "--cfg", str(_watch_cfg(tmp)))
+    client = WifiSyncClient("127.0.0.1", 0, out, tmp / "client.json", timeout=10.0)
+    acked: dict[str, int] = {}
+    again: list[str] = []
+    final = {f"DSC0{i:04d}.JPG": (card / f"DSC0{i:04d}.JPG").read_bytes() for i in (1, 2, 3)}
+
+    def shoot() -> None:
+        for i in range(4, 14):
+            data = _photo_bytes(i, "JPG", 6000 + i)
+            _write_slowly(card / f"DSC0{i:04d}.JPG", data, 3, 0.1)
+            final[f"DSC0{i:04d}.JPG"] = data
+            time.sleep(0.3)
+
+    try:
+        srv.start()
+        srv.settled_manifest()
+        _phone(srv, client, acked, again)
+        writer = threading.Thread(target=shoot)
+        writer.start()
+        time.sleep(2.0)
+        _phone(srv, client, acked, again)
+        srv.stop()                                             # OFF, shots still being written
+        time.sleep(1.0)
+        srv.start()                                            # ON
+        writer.join(timeout=30)
+        end = time.time() + 30
+        while time.time() < end and set(final) - set(acked):
+            try:
+                _phone(srv, client, acked, again)
+            except (OSError, WifiSyncError):
+                pass
+            time.sleep(0.5)
+        time.sleep(3.0)
+        _phone(srv, client, acked, again)                      # nothing more may come
+        check("watch_off_on_every_shot_once",
+              set(final) == set(acked) and not again and all((out / n).read_bytes() == d for n, d in final.items()),
+              repr((sorted(set(final) - set(acked)), again)))
+    finally:
+        srv.close()
+
+
+def run_watcher_suspend(server_exe: Path) -> None:
+    """A camera suspend (SIGUSR1 .. SIGUSR2 to the host server, whose
+    maintenance then does nothing and whose requests stop, as the mod's do
+    while should_stop) right after a shot was first seen: not queued while
+    the camera sleeps, queued once after the wake."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-watch-susp-"))
+    card = tmp / "card"
+    card.mkdir()
+    make_photo(card, 1, "JPG", 5000)
+    log_path = OUT / "server-watch-susp.log"
+    log_path.unlink(missing_ok=True)
+    srv = HostServer(server_exe, card, log_path, "--camera-cfg", "--scan-ms", "1000",
+                     "--cfg", str(_watch_cfg(tmp)))
+    try:
+        srv.start()
+        srv.settled_manifest()
+        make_photo(card, 2, "ARW", 200000)
+        seen = wait_until(lambda: srv.json("/status").get("settling") == 1, timeout=3, interval=0.05)
+        srv.proc.send_signal(signal.SIGUSR1)                   # within the second before the next scan
+        time.sleep(4.0)
+        srv.proc.send_signal(signal.SIGUSR2)
+        woke = wait_until(lambda: "DSC00002.ARW" in srv.names() or None, timeout=10)
+        srv.stop()
+        lines = [ln.strip() for ln in log_path.read_text().splitlines()]
+        asleep, after = lines.index("wifisync: host_suspend 1"), lines.index("wifisync: host_suspend 0")
+        queued = [i for i, ln in enumerate(lines) if ln == "wifisync: queued 2"]
+        check("watch_suspend_seen_before_sleep", bool(seen))
+        check("watch_suspend_not_queued_asleep", queued and all(i > after for i in queued) and asleep < after,
+              repr((asleep, after, queued)))
+        check("watch_suspend_queued_once_after_wake", bool(woke) and len(queued) == 1, repr(queued))
+    finally:
+        srv.close()
+
+
+def run_watcher_big_folder(server_exe: Path) -> None:
+    """The big-folder case with the card watcher: 3,000 photos listed through a
+    1,024-entry listing, a phone fetching in order, five new shots during the
+    session, OFF/ON in the middle: every photo offered, the new shots too."""
+    tmp = Path(tempfile.mkdtemp(prefix="wifisync-watch-big-"))
+    card, state, out = tmp / "card", tmp / "state", tmp / "out"
+    card.mkdir()
+    state.mkdir()
+    for i in range(1, 3001):
+        (card / f"DSC0{i:04d}.JPG").write_bytes(bytes([i & 0xFF]) * 1200 + i.to_bytes(4, "little"))
+    srv = HostServer(server_exe, card, OUT / "server-watch-big.log", "--camera-cfg", "--state-dir", str(state),
+                     "--list-max", "1024", "--cfg", str(_watch_cfg(tmp)))
+    try:
+        srv.start()
+        client = WifiSyncClient("127.0.0.1", srv.port, out, tmp / "client.json", timeout=10.0)
+        for i in range(3001, 3006):
+            _write_slowly(card / f"DSC0{i:04d}.JPG", _photo_bytes(i, "JPG", 3000), 3, 0.1)
+        got = _sync_until(srv, client, 1500, 120.0)
+        check("watch_big_first_half", got >= 1500, str(got))
+        srv.stop()                                             # OFF
+        srv.start()                                            # ON
+        got = _sync_until(srv, client, 3005, 180.0)
+        check("watch_big_every_photo_and_new_shots", got == 3005, f"{got} of 3005")
+    finally:
+        srv.close()
 
 
 def run_adapter_shim() -> None:
