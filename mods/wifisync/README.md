@@ -2,10 +2,10 @@
 
 | | |
 | :--- | :--- |
-| **Status** | **Proof of concept.** Test builds of this code ran on one ILCE-6400 (`8.2.5.7`) in supervised sessions: AP up on 36/80, `ap_health` 15; a camera suspend with the driver loaded rebooted the camera, which the suspend handling below addresses; build `b211c054`, with the same suspend handling, synced about 400 photos and resumed by itself after a real power-save sleep (owner's observation; its `/log` lines were not collected). This tree adds camera profiles: one package for the ILCE-6400 `8.2.5.7` and `8.2.6.0`, the ILCE-6400A 1.01, the ILCE-6100, the ILCE-6600 1.10 and the ILCE-7RM3A (`8.2.6.0`), and the ILCE-7M3 4.04 (`8.2.7.6`), and, on offline proof only, the ILCE-7C 2.00 and ZV-E10 2.02 (a newer Fsys library; on the ZV-E10 ON is refused until its Wi-Fi power pin is known). The package `3d9e46b3` (commit `0c0248f5`: the five profiles before the ILCE-6600's, with the WL_REG_ON pin fixed at group 9, bit 18) ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (owner's observation: Wi-Fi up after ON; a RAW+JPG burst taken during a sync arrived in full; the sync resumed by itself after a power-save sleep; no restart; no `/status` or log lines were collected). This revision's package (`e88c78fd`) adds the ILCE-6600, ILCE-7M3, ILCE-7C and ZV-E10 profiles and their trampolines, and takes the WL_REG_ON pin from the profile (on the seven bodies before the ILCE-7C, the same ioctl bytes as `3d9e46b3`); it has not run on a camera or in an emulator. Not seen on hardware: OFF and the restore of the 12 bytes, OFF then ON, ON or OFF during a burst. No ILCE-6400 `8.2.6.0`, ILCE-6400A, ILCE-6100, ILCE-6600, ILCE-7RM3A, ILCE-7M3, ILCE-7C or ZV-E10 has run it (what backs each body: [Camera profiles](#camera-profiles)). It is verified offline (384 host checks (376 portable, 8 with real processes), 772 Unicorn checks with the files of the nine profiles, 355 Fsys contract checks on both library families, 168 end-to-end TCP checks, 161 adapter-shim checks, 62 profile-tool tests), and the package `3d9e46b3` ran in the ILCE-6400 `8.2.5.7` and ILCE-6400A 1.01 emulators (see [Camera profiles](#camera-profiles)); [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md) for the first version, [E2760](../../docs/evidence/2760-wifisync-power-save-suspend-dead-wifi-chip-and-pre-suspend-teardown.md) for the suspend crash |
-| **Tested on** | One ILCE-6400 `8.2.5.7`: the package `3d9e46b3` and earlier test builds (see Status); no other body or build |
+| **Status** | **Proof of concept.** Test builds of this code ran on one ILCE-6400 (`8.2.5.7`) in supervised sessions: AP up on 36/80, `ap_health` 15; a camera suspend with the driver loaded rebooted the camera, which the suspend handling below addresses; build `b211c054`, with the same suspend handling, synced about 400 photos and resumed by itself after a real power-save sleep (owner's observation; its `/log` lines were not collected). This tree adds camera profiles: one package for the ILCE-6400 `8.2.5.7` and `8.2.6.0`, the ILCE-6400A 1.01, the ILCE-6100, the ILCE-6600 1.10 and the ILCE-7RM3A (`8.2.6.0`), and the ILCE-7M3 4.04 (`8.2.7.6`), and, on offline proof only, the ILCE-7C 2.00 and ZV-E10 2.02 (a newer Fsys library; on the ZV-E10 ON is refused until its Wi-Fi power pin is known). The package `3d9e46b3` (commit `0c0248f5`: the five profiles before the ILCE-6600's, with the WL_REG_ON pin fixed at group 9, bit 18) ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (owner's observation: Wi-Fi up after ON; a RAW+JPG burst taken during a sync arrived in full; the sync resumed by itself after a power-save sleep; no restart; no `/status` or log lines were collected). The package `e88c78fd` (the tree before the card catalog) adds the ILCE-6600, ILCE-7M3, ILCE-7C and ZV-E10 profiles and their trampolines, and takes the WL_REG_ON pin from the profile (on the seven bodies before the ILCE-7C, the same ioctl bytes as `3d9e46b3`); it has not run on a camera or in an emulator. Not seen on hardware: OFF and the restore of the 12 bytes, OFF then ON, ON or OFF during a burst. No ILCE-6400 `8.2.6.0`, ILCE-6400A, ILCE-6100, ILCE-6600, ILCE-7RM3A, ILCE-7M3, ILCE-7C or ZV-E10 has run it (what backs each body: [Camera profiles](#camera-profiles)). This tree also adds the [card catalog](#card-catalog) (`/catalog`, `/cpreview`, `/cfile`, `/cinfo`) and the DCF folder of each `/manifest` entry. They ran on one ILCE-6400 `8.2.5.7` as the package `09e59195` (this code on the five-profile tree) on 2026-12-01, with a test build of the phone app (owner's observation: the app showed the card's photos as previews; the full files of that test came through the queue; no camera log was collected). This revision's package (`6ddc635a`: the nine profiles and the card catalog) has not run on a camera or in an emulator. It is verified offline (474 host checks (466 portable, 8 with real processes), 862 Unicorn checks with the files of the nine profiles, 355 Fsys contract checks on both library families, 205 end-to-end TCP checks, 187 adapter-shim checks, 62 profile-tool tests); the catalog package `2ac88fb0` (this code plus a passphrase lock removed since) ran in the ILCE-6400 `8.2.5.7` emulator with a 3,004-photo card, the card also removed and put back (see [Card catalog](#card-catalog)), and the package `3d9e46b3` in the ILCE-6400 `8.2.5.7` and ILCE-6400A 1.01 emulators (see [Camera profiles](#camera-profiles)); [E0698](../../docs/evidence/0698-wifisync-camera-side-mod.md) for the first version, [E2760](../../docs/evidence/2760-wifisync-power-save-suspend-dead-wifi-chip-and-pre-suspend-teardown.md) for the suspend crash |
+| **Tested on** | One ILCE-6400 `8.2.5.7`: the package `3d9e46b3`, the card catalog package `09e59195` (with a test build of the phone app) and earlier test builds (see Status); no other body or build |
 | **Known issues** | None reported. The physical 5 GHz gate stays open: the AP came up on that camera, but no throughput was measured and no clean OFF was seen |
-| **Not tested yet** | On a camera: OFF and the restore of the capture hook's 12 bytes, OFF then ON, ON or OFF during a burst, transfer speed, battery drain; any body or build but the ILCE-6400 `8.2.5.7` |
+| **Not tested yet** | On a camera: this revision's package, the card catalog's timing on a full card, OFF and the restore of the capture hook's 12 bytes, OFF then ON, ON or OFF during a burst, transfer speed, battery drain; any body or build but the ILCE-6400 `8.2.5.7` |
 | **How to revert** | Turn it OFF in `MENU → Mods`, or power off (RAM-only) |
 | **What to send back** | The `/status` JSON, the AP channel, files transferred and time taken, via a [physical test report](../../.github/ISSUE_TEMPLATE/physical-test-report.yml) |
 
@@ -26,11 +26,11 @@ separate workstream.
 
 | Item | State |
 | --- | --- |
-| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (384 checks: 376 portable, 8 with real processes), Cortex-A5 Unicorn-tested |
-| `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, no hook record, 9 camera profiles) | builds reproducibly; packaging and every profile checked offline against its own files; ran on one ILCE-6400 `8.2.5.7` (owner's observation, see Status) |
+| Camera-side core (queue, Smart Single-Best, HTTP/Range/CRC-32, power machine) | written, host-tested (474 checks: 466 portable, 8 with real processes), Cortex-A5 Unicorn-tested |
+| `WiFiSync.mod` build (SMOD v2 + RLC1 + SMNU, no hook record, 9 camera profiles) | builds reproducibly; packaging and every profile checked offline against its own files; ran on one ILCE-6400 `8.2.5.7` (owner's observation, see Status), the card catalog as `09e59195` |
 | Read-only Sony Fsys contract (`Open/Read/Close/Stat`) | disassembly-verified; prologue identity checks in the mod |
 | 5 GHz AP script (`bcmdhd` + `wpa_supplicant` AP mode + `dhcpd`) | written, POSIX-checked; the AP came up on one ILCE-6400 `8.2.5.7` (test builds: 36/80, `ap_health` 15; this package: up after ON, band and channel not collected) |
-| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (168 checks, including OFF/ON, `/preview`, progress fields, cfg parsing, a 3,000-photo folder) |
+| Reference PC client (`tools/research/wifisync_client.py`) | end-to-end tested against the host server (205 checks, including OFF/ON, `/preview`, the card catalog, progress fields, cfg parsing, a 3,000-photo folder) |
 | Physical camera validation (Phase 1/2 gates) | **open**: owner's observations on one ILCE-6400 `8.2.5.7` only (see Status); the measured gates of [the design notes](../../docs/WIFISYNC_MOD.md) (throughput, one hook call per still, Range resume) need a supervised session |
 
 ## Files
@@ -38,7 +38,7 @@ separate workstream.
 | File | Role |
 | --- | --- |
 | `WiFiSync.mod` | The package, as `build_wsl.sh` builds it from this tree (see [Install](#install-ram-only)); the Mod Manager and the phone app install this file. |
-| `wifisync_core.[ch]` | Portable, freestanding core: ring queue, discovery, Smart Single-Best, CRC-32 slice-by-4, HTTP/1.1 subset (`/status`, `/events`, `/manifest`, `/file`, `/ack`), Range, power state machine. No libc, no heap. |
+| `wifisync_core.[ch]` | Portable, freestanding core: ring queue, discovery, Smart Single-Best, CRC-32 slice-by-4, HTTP/1.1 subset (`/status`, `/events`, `/manifest`, `/file`, `/ack`, `/preview`, and the card catalog `/catalog`, `/cpreview`, `/cfile`, `/cinfo`), Range, power state machine. No libc, no heap. |
 | `wifisync_mod.c` | in-`im.elf` adapter: raw syscalls, camera profile choice, Sony Fsys backend with identity checks, `ConPutWriteStill` interposition (written by the mod), WL_REG_ON GPIO ioctl, `/tmp_bt/wifisync/ap.sh` control, SMOD lifecycle. |
 | `wifisync_hook.S` | One 12-byte `ConPutWriteStill` interposition trampoline per camera profile (calls the counter, replays the prologue, resumes at `+0x0C`), and their offset table. |
 | `camera_profiles/*.json` | One camera profile per body and firmware build: library fingerprints, capture site, Fsys entry points, the `im.elf` suspend-hook section when there is one, what `/status` reports; offsets, sizes and hashes, no firmware code bytes. Written by `tools/wifisync_hook_profile.py analyze` ([porting guide](../../docs/WIFISYNC_PORTING.md)). |
@@ -50,7 +50,7 @@ separate workstream.
 | `wifisync_host.c` | x86-64 reference server (same core, real sockets/files); `--state-dir` stands in for OFF/ON, `--camera-cfg` applies the camera's folder-mode values. `--cfg` parses a `wifisync.cfg` like the mod, `--print-cfg` prints the result and exits. |
 | `test_wifisync_host.py` | Protocol matrix over TCP (discovery, Smart rule, resume, ack, events, burst). |
 | `test_wifisync_unicorn.py` | Runs the core on Cortex-A5 Thumb in Unicorn + strict `.mod` packaging checks + each camera profile against its firmware files (`--firmware-dir`). |
-| `test_checks_host.c`, `wifisync_checks.c` | 376 portable assertions shared by both runners; `test_checks_host.c` adds 8 host-only checks with real processes. |
+| `test_checks_host.c`, `wifisync_checks.c` | 466 portable assertions shared by both runners; `test_checks_host.c` adds 8 host-only checks with real processes. |
 | `test_adapter_shim.c`, `test_adapter_shim_sys.c` | Host shim that executes `wifisync_mod.c` (built with `-DWS_ADAPTER_SHIM`: syscalls, clone and barriers go to an emulator): `run_ap` and its wrapper, the worker loop, `sock_send`, OFF, ON, `ap_health_bits`, the camera profile choice and the capture hook. Linux only. |
 | `fuzz_preview.c` | Fuzz harness for the `/preview` TIFF walker under AddressSanitizer; a tool, not run by the suite (build line in its header). |
 
@@ -65,15 +65,15 @@ One package for every camera profile in `camera_profiles/` (see
 `ilce_6400a` (and `MOD_TARGET`) are still accepted and build the same file, so
 older commands keep working.
 
-The output is `artifacts/tests/wifisync-build/WiFiSync.mod` (74,352 bytes at
-this revision, SHA-256 `e88c78fd9883aa9ed75e06f05ad510b25c2d081fc87d11ca030088f73609ddfe`,
-reproduced by three builds in the Docker image of the checks) plus
+The output is `artifacts/tests/wifisync-build/WiFiSync.mod` (85,216 bytes at
+this revision, SHA-256 `6ddc635a1db169a011e1abba65b8a83ab1ee2edd87b19d0dddd1729323e32643`,
+reproduced by two builds in the Docker image of the checks) plus
 `pack.json`, the disassembly and the symbol map. The build enforces: no
 absolute/GOT relocations, no libc/`__aeabi_*` helpers, no TBB/TBH jump table,
 no hook record and exactly two RLC1 words per profile (each trampoline's literal
 address and resume address, in `libmpr.so`), the profile table up to date with the JSON files, and
-an exact `--bss` derived from `sizeof(struct ws_mod_state)` (312,912 bytes,
-315,392 page-aligned). Mod Loader v2 bounds an SMOD v2 file by code + bss <= 1 MiB
+an exact `--bss` derived from `sizeof(struct ws_mod_state)` (321,720 bytes,
+323,584 page-aligned). Mod Loader v2 bounds an SMOD v2 file by code + bss <= 1 MiB
 (`tools/native_camera/mlv2/core.c`); the Unicorn packaging check keeps the
 file under 128 KiB and file + bss within that 1 MiB, as a tripwire for code
 growth. The embedded `ap.sh` leaves out comments and indentation.
@@ -263,11 +263,12 @@ One file for every body the package covers:
 
 | Bodies | File | Size (B) | SHA-256 |
 | :--- | :--- | ---: | :--- |
-| ILCE-6400 2.00 (`8.2.5.7`, `8.2.6.0`), ILCE-6400A 1.01, ILCE-6100, ILCE-6600 1.10, ILCE-7RM3A, ILCE-7M3 4.04; ILCE-7C 2.00 and ZV-E10 2.02 on offline proof only | [`mods/wifisync/WiFiSync.mod`](WiFiSync.mod) | `74,352` | `e88c78fd9883aa9ed75e06f05ad510b25c2d081fc87d11ca030088f73609ddfe` |
+| ILCE-6400 2.00 (`8.2.5.7`, `8.2.6.0`), ILCE-6400A 1.01, ILCE-6100, ILCE-6600 1.10, ILCE-7RM3A, ILCE-7M3 4.04; ILCE-7C 2.00 and ZV-E10 2.02 on offline proof only | [`mods/wifisync/WiFiSync.mod`](WiFiSync.mod) | `85,216` | `6ddc635a1db169a011e1abba65b8a83ab1ee2edd87b19d0dddd1729323e32643` |
 
 This file is the one that ran on one ILCE-6400 `8.2.5.7` on 2026-11-30 (`3d9e46b3`, see
 Status) plus the ILCE-6600, ILCE-7M3, ILCE-7C and ZV-E10 profiles and the WL_REG_ON pin per
-profile; it has not run on a camera itself. What backs each other
+profile, and the card catalog; it has not run on a camera itself (the card catalog ran there as
+`09e59195`, see Status). What backs each other
 body is in [Camera profiles](#camera-profiles). On any other body ON is refused
 and nothing is written.
 
@@ -321,13 +322,17 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/status` | GET | JSON: `camera_id`, `fw`, `target`, `build`, `model` and `firmware` (the camera the package is for, see [Without the suspend hook](#without-the-suspend-hook)), `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering`, and for a progress bar `queue_ready` (files still to fetch; unlike `queue_len` it skips a `.JPG` superseded by its `.ARW`) and `bytes_pending` (their total size, may exceed 2^32), `ap_up` (the mod's view of the AP), `ap_rc` (last `ap.sh` exit code; 124 = timed out and killed), `standby_deep` (effective standby mode; the submenu overrides `standby=`), `weak_passphrase` (1: the AP passphrase is a published one, the built-in default, which a `psk` under 8 characters also becomes, or the sample of `wifisync.cfg`; anyone nearby who knows it can join, fetch and acknowledge photos; ON is not refused, `weak_passphrase 1` is logged), `ap_health` (checked every 5 s without forking: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded, 8 wpa_supplicant alive, 16 operstate down), `last_ap_action`, `last_ap_ms` and `worker_beat_ms` (uptime ms), and `ack_mode` (`"per_file"`: a client may download and ack out of order), `acked_ahead` (records acked above the watermark) and `ring_free` (records the queue can still take, `1024 - queue_len`), the transfer timing since ON (see [Transfer timing](#transfer-timing)), `ap_recoveries` (AP recoveries since ON) and `last_recover_rc` (0 = AP back; otherwise `ap.sh up`'s code, 126 = stopped by OFF, 254 = WLAN chip not powered; 122 = refused, the chip may be dead, 123 = an older `ap.sh` call of ours still alive), `chip_dead` (0, or why the chip may be dead: 1 the kernel logged SDIO failures, 2 the driver stayed loaded across a camera suspend, 3 found dead before an OFF, 4 without the hook, OFF found no look by the worker for more than 10 s), `restart_needed` (1: the chip is dead with our modules loaded, Wi-Fi stays off until the camera restarts), `wakes` (camera wakes seen since ON), `suspend_hook` (1: the pre-suspend teardown is armed), `suspend_protection` (`"hook"`, `"unavailable for this firmware build"` or `"none"` while OFF), `listing_abandoned` (card listings cut this ON, see [Card listings](#card-listings)), `presuspends` and `last_presuspend_rc` (`ap.sh suspend`'s code, 0 = nothing of ours loaded, 122 = chip already dead, 123 = an older call still alive) |
+| `/status` | GET | JSON: `camera_id`, `fw`, `target`, `build`, `model` and `firmware` (the camera the package is for, see [Without the suspend hook](#without-the-suspend-hook)), `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering`, and for a progress bar `queue_ready` (files still to fetch; unlike `queue_len` it skips a `.JPG` superseded by its `.ARW`) and `bytes_pending` (their total size, may exceed 2^32), `ap_up` (the mod's view of the AP), `ap_rc` (last `ap.sh` exit code; 124 = timed out and killed), `standby_deep` (effective standby mode; the submenu overrides `standby=`), `weak_passphrase` (1: the AP passphrase is a published one, the built-in default, which a `psk` under 8 characters also becomes, or the sample of `wifisync.cfg`; anyone nearby who knows it can join, fetch and acknowledge photos; ON is not refused, `weak_passphrase 1` is logged), `ap_health` (checked every 5 s without forking: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded, 8 wpa_supplicant alive, 16 operstate down), `last_ap_action`, `last_ap_ms` and `worker_beat_ms` (uptime ms), and `ack_mode` (`"per_file"`: a client may download and ack out of order), `acked_ahead` (records acked above the watermark) and `ring_free` (records the queue can still take, `1024 - queue_len`), the transfer timing since ON (see [Transfer timing](#transfer-timing)), `ap_recoveries` (AP recoveries since ON) and `last_recover_rc` (0 = AP back; otherwise `ap.sh up`'s code, 126 = stopped by OFF, 254 = WLAN chip not powered; 122 = refused, the chip may be dead, 123 = an older `ap.sh` call of ours still alive), `chip_dead` (0, or why the chip may be dead: 1 the kernel logged SDIO failures, 2 the driver stayed loaded across a camera suspend, 3 found dead before an OFF, 4 without the hook, OFF found no look by the worker for more than 10 s), `restart_needed` (1: the chip is dead with our modules loaded, Wi-Fi stays off until the camera restarts), `wakes` (camera wakes seen since ON), `suspend_hook` (1: the pre-suspend teardown is armed), `suspend_protection` (`"hook"`, `"unavailable for this firmware build"` or `"none"` while OFF), `listing_abandoned` (card listings cut this ON, see [Card listings](#card-listings)), `presuspends` and `last_presuspend_rc` (`ap.sh suspend`'s code, 0 = nothing of ours loaded, 122 = chip already dead, 123 = an older call still alive), `catalog` (1: the [card catalog](#card-catalog) routes below exist; absent in older packages), `catalog_pages`, `catalog_cut` (catalog requests whose listing was cut: its time bound or a card that could not be read), `cfiles_served`, `cpreviews_served` |
 | `/log` | GET | The last 32 log lines kept in RAM, oldest first, as `ms message value`, where `ms` is the monotonic clock since the camera booted (not since ON, unlike `uptime_ms`, `last_ap_ms` and `worker_beat_ms` in `/status`) (`ap_call_up` is logged before each `ap.sh` call, `ap_timeout` and `ap_rc` after it); each request adds `req <route> <seq> <range start>` before it is served and `req_end <rc> <ms>` after it. The same lines go to `/tmp_bt/mods/wifisync.log`, which stops just under 64 KiB with one `log_full` line |
 | `/events?since=N` | GET | Long poll (20 s): returns immediately when a scan enqueues a photo or the capture hook fires (`"woke":true`; after a bare capture notice `head` may not have advanced yet) |
-| `/manifest?since=N` | GET | Bounded page of unacknowledged files (`seq_id`, `name`, `ext`, `size`, `mtime`, `crc32` or `null`) |
+| `/manifest?since=N` | GET | Bounded page of unacknowledged files (`seq_id`, `name`, `ext`, `size`, `mtime`, `crc32` or `null`, and last `folder`: the DCF folder the card scan found the file in, e.g. `"100MSDCF"`, kept if the watched folder changes later, `null` when the watched folder is not a DCF folder; absent in older packages). `folder` and `name` are the photo's key in the [card catalog](#card-catalog) (`/cfile/<folder>/<name>`) |
 | `/file/<seq>` | GET | Stream with `X-File-Size`, whole-file `X-CRC32`, `Accept-Ranges: bytes`; `Range: bytes=<start>[-<end>]` returns `206` (an end past the file means the rest of it, an end below the start makes the Range ignored, a start at or past the end gives `416`) |
 | `/ack/<seq>` | POST | Body `{"size":N,"crc32":"hex"}`; reads the file's size on the card again first (a file that changed since it was served, still being written, answers `409` `file_changed` and the next `/file` sends the whole photo), then verifies and acknowledges that one file; the watermark `ack` in the answer moves over the run of acknowledged files from the bottom; idempotent |
 | `/preview/<seq>` | GET | Embedded JPEG of a queued `.ARW` (`image/jpeg`, exact `Content-Length`, `X-Preview-Offset`); `404` for a `.JPG`, an unknown seq or no preview; `422` with an error code for a malformed file; read-only, the queue is not touched |
+| `/catalog?after=<key>&limit=<n>` | GET | A page of every photo of the card, by folder then name, independent of the queue; see [Card catalog](#card-catalog) |
+| `/cpreview/<folder>/<name>` | GET | By name: the embedded JPEG of an `.ARW` (as `/preview`), or the EXIF thumbnail of a `.JPG` |
+| `/cfile/<folder>/<name>` | GET | By name: the whole file or a `Range`, with the headers of `/file/<seq>` |
+| `/cinfo/<folder>/<name>` | GET | By name: the size now and the CRC-32 (`?crc=1` computes a missing one) |
 
 Seq numbers keep increasing across OFF/ON: OFF saves the highest seq ever
 assigned (`ack=` in `/tmp_bt/wifisync/state.txt`) and the next ON numbers
@@ -394,6 +399,233 @@ Bounds: no heap; the 64 KiB header is read into the existing streaming
 buffer; at most 8 IFDs visited and 256 entries per IFD; every offset and
 length is checked against the header buffer and the file size before use; a
 JPEG must be 4 bytes to 2 MiB. IFDs past the first 64 KiB are skipped.
+
+## Card catalog
+
+The queue sends new photos. The catalog lets the phone see every photo of the card and fetch a
+preview or a file by name when the user asks, without the queue: nothing is queued, acknowledged
+or recorded by these routes, and `/manifest`, `/file/<seq>`, `/ack` and `/preview/<seq>` answer as
+before. A phone checks `"catalog":1` in `/status` before using them.
+
+No passphrase lock on these routes (the owner's choice). With a published passphrase
+(`"weak_passphrase":1` in `/status`: the built-in default, which a `psk` under 8 characters also
+becomes, or the sample of `wifisync.cfg`) anyone who joins the camera's access point can list the
+card and fetch any photo of it, as they can already fetch and acknowledge the queued ones. To keep
+others off the access point, set a `psk` of your own (8 to 63 characters) in `wifisync.cfg`, then
+turn WiFiSync OFF and ON; `/status` then says `"weak_passphrase":0`.
+
+What the app gets besides a `200` (all `Content-Type: application/json`, `Connection: close`):
+
+| Answer | Routes | When | What the app does |
+| --- | --- | --- | --- |
+| `400 {"error":"bad_after"}`, `400 {"error":"bad_limit"}` | `/catalog` | `after` or `limit` not as below | fix the request |
+| `400 {"error":"bad_path"}` | `/cpreview`, `/cfile`, `/cinfo` | not `<DCF folder>/<DCF name>` | fix the request |
+| `404 {"error":"not_found"}` | `/cpreview`, `/cfile`, `/cinfo` | no such file now | drop it from its view |
+| `409 {"error":"file_changed"}` | `/cinfo?crc=1` | the file changed while it was read | ask again later |
+| `503 {"error":"busy"}` | `/catalog` | no folder could be walked whole: the 6 s bound, or the card could not be read (not mounted, removed, a read error) | keep what it has, retry after a pause; never an empty card |
+| `503 {"error":"open_failed"}`, `503 {"error":"read_failed"}` | `/cpreview`, `/cfile`, `/cinfo` | the file could not be opened or read | retry later |
+| connection closed, no answer | all four | OFF came during the request | as for any route |
+
+### Names
+
+Only `A:/DCIM/<folder>/<name>` is reachable:
+
+* `<folder>`: a DCF folder, 3 digits 100 to 999 then 5 of `A`-`Z`, `0`-`9`, `_` (`100MSDCF`);
+* `<name>`: a DCF photo, 4 of `A`-`Z`, `0`-`9`, `_`, a number 0001 to 9999, then `.JPG` or `.ARW`
+  (`DSC00001.JPG`, `_DSC0001.ARW`).
+
+A request names exactly `<folder>/<name>` (21 characters, folded to upper case); anything else
+(another root, `..`, `%`-escapes, a longer or shorter name, a query after it) answers
+`400 {"error":"bad_path"}` before any Fsys call. Both parts are 8.3 names, so the camera's Fsys
+opens them as they are (it does not open a name longer than 8.3 on FAT32; see `wifisync_ap.sh`).
+
+### `GET /catalog?after=<key>&limit=<n>`
+
+One page of the card's photos in folder order, then name order (byte order of the upper-case
+names), the entries after `after`:
+
+* `after`: empty or absent (from the start), `<folder>` (after everything of that folder) or
+  `<folder>/<name>` (after that photo; it need not exist); `%2F` is read as `/`. Anything else:
+  `400 {"error":"bad_after"}`.
+* `limit`: 1 to 500 entries, 100 when absent or 0, a larger value is taken as 500; not a number:
+  `400 {"error":"bad_limit"}`.
+
+An exchange with the emulated camera of [Verified](#verified) (line breaks added):
+
+```http
+GET /catalog?limit=3 HTTP/1.1
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"after":"","limit":3,"files":[
+ {"folder":"100MSDCF","name":"DSC00001.JPG","ext":"JPG","size":3746,"date":"2026-11-02T12:01:02","protected":false},
+ {"folder":"100MSDCF","name":"DSC00002.ARW","ext":"ARW","size":120002,"date":"2026-11-03T12:02:04","protected":false},
+ {"folder":"100MSDCF","name":"DSC00002.JPG","ext":"JPG","size":3746,"date":"2026-11-03T12:02:04","protected":false}],
+ "count":3,"next":"100MSDCF/DSC00002.JPG","done":false,"seen":3006,"ms":45}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `files[].folder`, `name`, `ext` | the photo, as the routes below take it (`ext` is `JPG` or `ARW`) |
+| `files[].size` | bytes, from the directory entry |
+| `files[].date` | the FAT directory entry's write date and time as the camera stored them (camera local time, no zone, 2 s steps), `null` when not a valid date |
+| `files[].protected` | the FAT read-only attribute; `null` if a listing gave no attribute (not on the camera) |
+| `count` | entries in this page |
+| `next` | the `after` of the next page: the last entry's key, or the request's `after` when the page is empty |
+| `done` | `true`: no photo after `next` when the page was made |
+| `seen`, `ms` | directory entries the listings went through, and the time the page took |
+
+Not listed: other extensions, names that are not DCF names, folders, files of 4 GiB or more, and
+files under 1,024 bytes (`.JPG`) or 100,000 bytes (`.ARW`), as the queue's completeness floor
+(still being written). New photos land after `next` as long as their names sort after it (the
+camera numbers upwards, and a new folder gets a higher number): calling again with the last
+`next` lists them. A photo written before the cursor (a numbering reset) is seen only by a sweep
+from the start.
+
+How a page is made: Fsys gives a folder's entries in directory order and nothing is kept between
+requests, so each page lists `A:/DCIM`, then walks the folders it needs, whole, in name order from
+the one of `after`, keeping the `limit` smallest names above `after` (a heap in the streaming
+buffer, which no request uses meanwhile). A page of a 3,000-photo folder is one walk of its
+3,000 entries; a sweep of that folder in pages of 500 is six walks. Bounds:
+
+* every walk sleeps 5 ms after each 50 ms of FindNext work, like the folder listings, and stops
+  at OFF, a suspend or 12,000 entries;
+* a card that cannot be read is never an empty one: only Fsys's "no (more) entry" (code 2, read
+  statically in `libInfraFsys.so` `8.2.5.7`) ends a folder, or says there is no `A:/DCIM` (then
+  `200` with no file, `done` true). Any other code (`0x80000030` the drive is not mounted,
+  `0x80010002` its state bits `0x140` are set, other PrFILE errors) cuts the walk like the time
+  bound below, and the log gets `cat_fsys_err <code>`. Once per ON the log also gets
+  `walk_end <code>`, the code that ended the first folder walk (2 expected), so a first camera
+  run shows it. The queue's own listings keep taking any code as the end of the folder, as before;
+* a walk asks every 128 entries, and between folders, whether the client left (or OFF came); then
+  it stops and nothing is answered (`client_gone` in `/status` counts it);
+* all the walks of one request stop at 6 s (`WS_CAT_BUDGET_MS`). A walk cut part way is not used:
+  when no folder could be walked whole the answer is `503 {"error":"busy"}` (retry later);
+  otherwise the page ends after the last folder walked whole, `done` false. `catalog_cut` in
+  `/status` counts them. A folder whose one walk needs more than 6 s cannot be listed: at 1 ms a
+  FindNext (the adapter shim's figure) that is past about 5,400 entries;
+* the page body is built in the streaming buffer too (up to 500 entries fit in its 256 KiB);
+* the worker serves nothing during a page; its maintenance (the new-capture scan) runs after each
+  request, as after any other, so a phone paging through the card does not hold the queue back
+  by more than one page.
+
+Where `date` and `protected` come from: Sony's `Fsys_FindFirst`/`Fsys_FindNext` fill a find
+information block at the start of the caller's 2,112-byte buffer. In `libInfraFsys.so`
+`PrFILE_fsfirst` and `PrFILE_fsnext` call one helper (`0x1D930` in the `8.2.5.7` and `8.2.6.0`
+builds, `0x1D990` in the ILCE-6400A `8.2.7.6` build) that copies it from PrFILE's DTA at `+0x30`:
+`+0x00` the name pointer (the mod's existing use), `+0x08` the size (64 bits), `+0x10`/`+0x12` the
+creation date and time, `+0x14`/`+0x16` the write date and time, `+0x18` the access date, `+0x26`
+the attribute byte. PrFILE fills that DTA from the directory entry (its bytes `0x18`/`0x16` for
+the write date and time, `0x0B` for the attributes), in the same way in the three library builds
+the camera profiles use; the ILCE-6100 and ILCE-7RM3A have the `8.2.6.0` file. The emulator run
+below read every entry's date and read-only bit back through the camera's own code. Not checked:
+a real camera; an exFAT card (SDXC, 64 GB and up), whose entries PrFILE loads by another path
+into the same DTA fields; whether the camera's Protect function sets the read-only attribute.
+
+### `GET /cpreview/<folder>/<name>`
+
+The answers of `/preview/<seq>` (`200` `image/jpeg` with `X-Preview-Offset`, `404`, `422`, `503`)
+for any photo of the card, plus `400 bad_path` and `404 not_found` (no such file):
+
+* `.ARW`: the same JPEG as `/preview/<seq>` (IFD0's, else the largest pair under 2 MiB);
+* `.JPG`: the thumbnail of its EXIF segment (APP1, IFD1's JPEG pair; DCF asks for a 160x120 one),
+  found in the first 64 KiB and inside that segment; `404 no_preview` without one, `422 not_jpeg`
+  for a file that does not start with SOI. A large preview kept at the end of the file (MPF) is
+  not served: reaching it means reading the whole file. Not checked on a real A6400 `.JPG`.
+
+### `GET /cfile/<folder>/<name>`
+
+The whole file, or a `Range` of it, with the headers and the rules of `/file/<seq>` (`200`/`206`,
+`416`, `X-File-Size`, `X-File-Name`, `Accept-Ranges`, `X-CRC32`), plus `400 bad_path` and
+`404 not_found`. `X-CRC32` is the CRC-32 of the whole file when an earlier read of it to its end
+(a `/cfile` stream or `/cinfo?crc=1`) found the file as it is now, else `pending`: this stream
+computes it when it reaches the end (a whole file, or a resume `Range: bytes=<start>-`, whose
+skipped prefix is read once for both), and `/cinfo` gives it afterwards. The last 16 CRCs are kept
+in RAM, until OFF, each with the file's size and change stamp before that read; it is kept only
+if both are the same after the read (the file was not being written). The change stamp is the
+file's creation and write dates and times as `Fsys_Stat` gives them (the access date left out;
+offsets read statically in `libInfraFsys.so` `8.2.5.7`, where `Fsys_Stat` hands its buffer to
+`PrFILE_fstat`), so a photo deleted and taken again under the same name, even with the same size
+(an uncompressed `.ARW` always has it), does not get the old CRC.
+
+### `GET /cinfo/<folder>/<name>[?crc=1]`
+
+```json
+{"folder":"101MSDCF","name":"DSC00004.ARW","ext":"ARW","size":300000,"crc32":"6dec2dd3"}
+```
+
+(from the host server, after a `/cfile` of that file).
+
+`size` is the file's size now (Fsys_Stat); `crc32` the kept CRC if the file still has the size
+and change stamp it had when that CRC was computed, else `null`. With `?crc=1` the file is read
+now, always (one paced read, stopped if the client leaves), and that CRC is answered and kept;
+if the file changed during the read the answer is `409 {"error":"file_changed"}` and nothing is
+kept. A client checks a download with `/cinfo` first and asks `?crc=1` only when `crc32` is
+`null` (a download made of bounded ranges), as `/manifest` serves the queue's CRCs.
+
+### Verified
+
+Offline: the portable checks (paging in order over scrambled listings, a folder appearing between
+pages, `after` and `limit` rules, names refused, the time bound, a file-system error on `A:/DCIM` and
+on a later folder, a client leaving inside a walk and between folders, `/cfile` Range and CRC,
+`/cinfo`, `?crc=1`, a same-size rewrite and a rewrite during a read, the catalog served with a
+published passphrase, previews by name of an `.ARW` and of a `.JPG` with and without EXIF, the `/manifest`
+folder), the same on Cortex-A5 in Unicorn, the host matrix over TCP (a 3,000-photo folder and three
+others: every photo once, in order, stable across page sizes, 16 names outside the catalog
+refused; the catalog served with the sample passphrase, an unreadable folder or `A:/DCIM` `503`, a same-size rewrite
+with no stale CRC, each `/manifest` entry's folder reaching the same bytes through `/cfile`), and
+the adapter shim (`wifisync_mod.c`'s walk: a page of 500 over 3,000 entries at 1 ms a FindNext in
+3.3 s with a sleep every 50 ms, the six pages of the folder, a capture during the sweep queued
+between pages, a walk too slow for the budget a `503` within 6 s; Fsys codes 2, `0x80000030` and
+`0x80010002` through the walk, the queue's walk unchanged; the change stamp from the stat buffer;
+the catalog served with the built-in passphrase).
+
+Emulator, 2026-12-01: the first package (`2e96aa01`) in the ILCE-6400 `8.2.5.7` emulator (QEMU
+`sony-a6400`, Mod Loader v2, BCM4339 model), ON from the menu (`camera_profile 2799968002`,
+`capture_hook 1`, `ap_rc 0`, `suspend_hook 1`, `mod_active 0`), a 4 GiB FAT32 card made by
+`tools.research.qemu_media.create_sdhc_fat32_image` with 2,000 `.JPG` and 1,000 `.ARW` in
+`100MSDCF` and 4 photos in `101MSDCF`, each directory entry given a write date and time from its
+number and the read-only bit on every seventh. Through the camera's own Fsys:
+
+* `/catalog` in pages of 500: 3,004 photos in 7 pages, every entry equal to the card's (folder,
+  name, extension, size, date, read-only), `done` on the last page; 3,006 directory entries a
+  page in 24 to 62 ms (guest clock, 70 pages); the worker thread used 58% of one CPU while a
+  client asked for those 70 pages back to back with no pause;
+* `/cpreview` of an `.ARW` and of a `.JPG`'s EXIF thumbnail, `/cfile` whole and in two ranges,
+  each CRC-32 equal to the file's; `X-CRC32: pending`, then known from `/cinfo` and on the next
+  `/cfile`;
+* 9 names outside `A:/DCIM/<folder>/<name>` (`..`, `%2F`, `MODS/WIFISYNC.CFG`, a long name)
+  answered `400`; the configuration file was never served;
+* the queue went on beside it (79 photos queued, `errors` 0); OFF from the menu logged
+  `worker_stop`, `capture_hook_removed` and `mod_off`; no kernel Oops.
+
+FindNext cost there: about 15 microseconds an entry, against the 1 ms the adapter shim assumes.
+
+Emulator, 2026-12-01, the package `2ac88fb0` (this code plus a passphrase lock on these routes,
+removed since by the owner's choice), same emulator and card generator, the card's `wifisync.cfg`
+with a passphrase of its own:
+
+* ON logged `walk_end 2`: the real firmware's `Fsys_FindNext` ends a directory with code 2;
+* `/catalog` in pages of 500: the 3,004 photos in 7 pages equal to the card's, `done` on the last
+  page (29 to 46 ms a page); no `cat_fsys_err`;
+* `/cfile` of a `.JPG` (`X-CRC32: pending`), then `/cinfo` gave its CRC and the next `/cfile` sent
+  it: the change stamp read the same through the two `Fsys_Stat` calls; an `.ARW` read in a
+  bounded range gave `crc32` `null`, then `?crc=1` its CRC;
+* the card removed (QMP `blockdev-remove-medium`): `/catalog`, `/catalog?after=100MSDCF` and
+  `?after=101MSDCF` answered `503 {"error":"busy"}`, the log `cat_fsys_err 2147483697`
+  (`0x80000031`), `/cinfo` `404 not_found` (by its code, the package before answered `200` with no file
+  and `done` true there; not run);
+* while it was out, one `.JPG`'s FAT write time was changed on the image (same bytes, same size);
+  card back: `/catalog` `200` again, that `.JPG`'s `crc32` `null` (its stamp changed) and its
+  `date` the new time, while the `.ARW` left alone kept its CRC;
+* `/manifest` entries ended with `"folder":"100MSDCF"`, and `/cfile/100MSDCF/DSC00001.JPG` gave the
+  bytes of `/file/1`;
+* after the card came back the emulated screen stayed black and the menu did not answer, so the
+  next check ran after a fresh boot with that card, its `wifisync.cfg` now without `psk` (the
+  built-in passphrase): ON logged `weak_passphrase 1`, the four routes answered
+  `403 {"error":"weak_passphrase"}` (the lock removed since), `/manifest` `200`; OFF from the
+  menu logged `worker_stop`, `capture_hook_removed` and `mod_off`; no kernel Oops in either boot.
 
 ## Smart Single-Best
 
@@ -886,7 +1118,7 @@ it never keeps the camera awake.
 ## Tests and receipts
 
 ```bash
-# 384 core checks on x86-64 (376 shared assertions + 8 host-only process checks; real files/sockets in the matrix below)
+# 474 core checks on x86-64 (466 shared assertions + 8 host-only process checks; real files/sockets in the matrix below)
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   gcc -std=c11 -Wall -Wextra -Werror -O2 -Imods/wifisync \
   -o artifacts/tests/wifisync/host/wifisync_checks \
@@ -894,7 +1126,7 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && \
   mods/wifisync/test_checks_host.c && \
   ./artifacts/tests/wifisync/host/wifisync_checks"
 
-# end-to-end protocol matrix (168 checks; on Linux also the adapter-shim checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
+# end-to-end protocol matrix (205 checks; on Linux also the adapter-shim checks) -> artifacts/tests/wifisync-host-matrix/receipt.json
 wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/test_wifisync_host.py"
 
 # the adapter itself (wifisync_mod.c) under a host shim, Linux only: its raw
@@ -902,7 +1134,7 @@ wsl.exe --exec bash -lc "cd '/mnt/c/.../a6400 project' && python3 mods/wifisync/
 # test_wifisync_host.py on Linux and by `python -m unittest discover -s tests`
 python3 -m unittest tests.test_wifisync_adapter_shim
 
-# Cortex-A5 Thumb + packaging + every camera profile against its firmware files (772 checks with
+# Cortex-A5 Thumb + packaging + every camera profile against its firmware files (862 checks with
 # the 8.2.5.7, ILCE-6600 1.10 and ILCE-7C 2.00 updater trees, the /usr trees of the 8.2.6.0, ILCE-6400A 1.01,
 # ILCE-6100, ILCE-7RM3A and ZV-E10 2.02 dumps and the /usr tree of the ILCE-7M3 4.04 updater, each with its
 # root version.txt beside it; a profile
@@ -933,8 +1165,10 @@ python -m tools.research.wifisync_camera_header --check
 
 * No `/dev/mem`, no flash access, no SD mount; WL_REG_ON uses the `/dev/gpio`
   ioctl only.
-* All writes are under `/tmp_bt/wifisync/`; the SD card is read-only through
-  Fsys and only `A:/mods/wifisync.cfg` / `A:/mods/wifisync_ap.sh` are read.
+* All writes are under `/tmp_bt/wifisync/`; the SD card is only read, through
+  Fsys: `A:/mods/wifisync.cfg`, `A:/mods/wifisync_ap.sh` and the photos under
+  `A:/DCIM`. The catalog routes reach `A:/DCIM/<DCF folder>/<DCF name>` only; a
+  request's name is checked before any Fsys call ([Names](#names)).
 * The capture hook is written by the mod at ON, at the chosen profile's
   `ConPutWriteStill`, only over its original 12 bytes, and the original bytes
   go back at OFF, only over the mod's own jump; both in three word steps

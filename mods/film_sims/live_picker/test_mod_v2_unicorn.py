@@ -96,8 +96,16 @@ class Harness:
         self.uc, self.A = uc, A
         self.code, self.payload, self.fields = code, payload, fields
         self.on_off, self.bss = on_off, bss
+        self.event_push_off = int(record.get("event_push_offset", "0x1"), 16)
+        self.render_hook_off = int(record.get("render_hook_offset", "0x0"), 16)
+        self.resume_render_end_off = int(record.get("resume_render_end_offset", "0x0"), 16)
+        self.ppf_hook_off = int(record.get("ppf_submit_hook_offset", "0x0"), 16)
+        self.resume_ppf_off = int(record.get("resume_ppf_submit_offset", "0x0"), 16)
+        self.pa_to_va_off = int(record.get("pa_to_va_offset", "0x0"), 16)
         self.fields_at = dict(fields)
         self.log = []
+        self.files = {}
+        self.open_paths = {}
         self.mmaps = []
         self.mapped = {}
         self.maps_text = MAPS
@@ -124,10 +132,45 @@ class Harness:
         self.m.mem_write(resume, b"\x70\x47")
         self.orig_calls = 0
         self.m.hook_add(uc.UC_HOOK_CODE, self._on_orig, begin=resume, end=resume)
+        self.render_resume = 0x06422BA6
+        self.m.mem_map(self.render_resume & ~0xFFF, 0x1000)
+        # Replay epilogue for live_original_render_end's `push.w {r4-r10,lr}`:
+        # pop.w {r4, r5, r6, r7, r8, r9, r10, pc} (bd e8 f0 87)
+        self.m.mem_write(self.render_resume, b"\xbd\xe8\xf0\x87")
+        self.render_orig_calls = 0
+        self.m.hook_add(uc.UC_HOOK_CODE, self._on_render_orig, begin=self.render_resume, end=self.render_resume)
+        if self.resume_render_end_off:
+            self.m.mem_write(BASE + self.resume_render_end_off, struct.pack("<I", self.render_resume | 1))
+        self.ppf_resume = 0x0644343C
+        self.m.mem_map(self.ppf_resume & ~0xFFF, 0x1000)
+        # Replay epilogue for live_original_ppf_submit's `push.w {r4-r8,lr}; sub sp, #0x10`:
+        # add sp, #0x10 (04 b0); movs r0, #0 (00 20); pop.w {r4, r5, r6, r7, r8, pc} (bd e8 f0 81)
+        self.m.mem_write(self.ppf_resume, b"\x04\xb0\x00\x20\xbd\xe8\xf0\x81")
+        self.ppf_orig_calls = 0
+        self.m.hook_add(uc.UC_HOOK_CODE, self._on_ppf_orig, begin=self.ppf_resume, end=self.ppf_resume)
+        if self.resume_ppf_off:
+            self.m.mem_write(BASE + self.resume_ppf_off, struct.pack("<I", self.ppf_resume | 1))
+        self.pa_to_va_map = {}
+        self.pa_to_va_stub = 0x06448150
+        self.m.mem_map(self.pa_to_va_stub & ~0xFFF, 0x1000)
+        self.m.mem_write(self.pa_to_va_stub, b"\x70\x47")  # bx lr
+        self.m.hook_add(uc.UC_HOOK_CODE, self._on_pa_to_va, begin=self.pa_to_va_stub, end=self.pa_to_va_stub)
+        if self.pa_to_va_off:
+            self.m.mem_write(BASE + self.pa_to_va_off, struct.pack("<I", self.pa_to_va_stub | 1))
         self.m.hook_add(uc.UC_HOOK_INTR, self._intr)
 
     def _on_orig(self, _mu, _address, _size, _user):
         self.orig_calls += 1
+
+    def _on_render_orig(self, _mu, _address, _size, _user):
+        self.render_orig_calls += 1
+
+    def _on_ppf_orig(self, _mu, _address, _size, _user):
+        self.ppf_orig_calls += 1
+
+    def _on_pa_to_va(self, mu, _address, _size, _user):
+        pa = mu.reg_read(self.A.UC_ARM_REG_R0)
+        mu.reg_write(self.A.UC_ARM_REG_R0, self.pa_to_va_map.get(pa, 0))
 
     # -- payload ---------------------------------------------------------------
     def set_field(self, name, value):
@@ -167,9 +210,14 @@ class Harness:
             if path == "/proc/self/maps":
                 self.maps_pos = 0
                 ret = FD_MAPS
+            elif path in ("/dev/mem", "/tmp_bt/mods/film_sim_live.log"):
+                ret = {"/dev/mem": FD_DEV_MEM, "/tmp_bt/mods/film_sim_live.log": FD_LOG}[path]
             else:
-                ret = {"/dev/mem": FD_DEV_MEM,
-                       "/tmp_bt/mods/film_sim_live.log": FD_LOG}.get(path, -1)
+                fd = 20 + len(self.open_paths)
+                self.open_paths[fd] = path
+                if (r[1] & 0x240) != 0:
+                    self.files[path] = bytearray()
+                ret = fd
         elif nr == 3:  # read
             if r[0] == FD_MAPS:
                 chunk = self.maps_text[self.maps_pos:self.maps_pos + r[2]].encode()
@@ -182,9 +230,11 @@ class Harness:
             data = bytes(mu.mem_read(r[1], r[2]))
             if r[0] == FD_LOG:
                 self.log.append(data.decode(errors="replace"))
+            elif r[0] in self.open_paths:
+                self.files.setdefault(self.open_paths[r[0]], bytearray()).extend(data)
             ret = len(data)
         elif nr == 192:  # mmap2
-            assert r[1] == 4096 and r[2] == 3 and r[3] == 1, f"unexpected mmap2 args {r}"
+            assert r[1] == 4096 and r[2] in (1, 3) and r[3] == 1, f"unexpected mmap2 args {r}"
             page_no = r[5]
             if page_no == 0:
                 raise AssertionError("mmap2 of physical page 0 (E0647)")
@@ -207,14 +257,23 @@ class Harness:
                     self.pages[page_no] = bytearray(mu.mem_read(addr, 0x1000))
         elif nr in (20, 224):  # getpid, gettid
             ret = 143
-        elif nr in (118, 38, 10):  # fsync, rename, unlink
+        elif nr == 10:  # unlink
+            path = bytes(mu.mem_read(r[0], 96)).split(b"\0")[0].decode(errors="replace")
+            self.files.pop(path, None)
+            ret = 0
+        elif nr in (118, 38):  # fsync, rename
+            if nr == 38:
+                src = bytes(mu.mem_read(r[0], 96)).split(b"\0")[0].decode(errors="replace")
+                dst = bytes(mu.mem_read(r[1], 96)).split(b"\0")[0].decode(errors="replace")
+                if src in self.files:
+                    self.files[dst] = self.files.pop(src)
             ret = 0
         elif nr != 6:
             raise AssertionError(f"unexpected syscall {nr}")
         mu.reg_write(A.UC_ARM_REG_R0, ret)
 
     # -- entry points ----------------------------------------------------------
-    def _run(self, entry, args=(), count=400000):
+    def _run(self, entry, args=(), count=1500000):
         A = self.A
         for reg, value in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2), args):
             self.m.reg_write(reg, value)
@@ -228,7 +287,22 @@ class Harness:
     def event(self, event_id):
         ev = STACK + 0x8000
         self.m.mem_write(ev, struct.pack("<II", event_id, event_id))
-        self._run(0x1, (0x1234, ev, 0))  # live_event_push is the first .text.arri_life symbol
+        self._run(self.event_push_off, (0x1234, ev, 0))
+
+    def render(self, pa=OSD_A_PA, w=640, h=480, fmt=2, target_h=None, target_w=None,
+               cmd=STACK + 0x7000, rec=STACK + 0x7100):
+        self.m.mem_write(cmd, bytes(0x60))
+        th = h if target_h is None else target_h
+        tw = w if target_w is None else target_w
+        rec_bytes = struct.pack("<IHHHHiIIQ", 0, th, tw, h, w, fmt, 0, pa, 0)
+        self.m.mem_write(rec, rec_bytes)
+        self._run(self.render_hook_off, (cmd, rec, 1))
+
+    def ppf_submit(self, src_pa, dst_pa, flags=0x4401, iw=640, ih=480, ow=640, oh=480,
+                   job=STACK + 0x7200):
+        job_bytes = struct.pack("<10I", src_pa, dst_pa, 0, 0, 0, flags, iw, ih, ow, oh)
+        self.m.mem_write(job, job_bytes)
+        return self._run(self.ppf_hook_off, (job,))
 
 
 class TestLivePicker(unittest.TestCase):
@@ -379,10 +453,10 @@ class TestLivePicker(unittest.TestCase):
         h.live_life(1)
         self.assertEqual(h.state_u32(36), OSD_VA_A, "osd_a is the payload address's mapping base")
         self.assertEqual(h.state_u32(40), OSD_VA_B, "osd_b is the payload address's mapping base")
-        # The banner's top-left border pixel proves the framebuffer was touched at those bases.
+        # The center ribbon hero card's top-edge border pixel (y=222, x=204) proves the framebuffer was drawn.
         for base in (OSD_VA_A, OSD_VA_B):
-            at = base + (42 * 640 + 120) * 2
-            self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFC2F)
+            at = base + (222 * 640 + 204) * 2
+            self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xAAAF)
         # A payload without OSD addresses leaves the banner off instead of guessing.
         empty = self.harness()
         empty.set_field("osd_a_pa", 0)
@@ -391,6 +465,104 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual((empty.state_u32(36), empty.state_u32(40)), (0, 0))
         self.assertEqual(bytes(empty.m.mem_read(OSD_VA_A, 0x1000)), b"\x00" * 0x1000,
                          "no banner without a payload address")
+
+    def test_ribbon_category_themes_s2_hide_and_touch_dispatch(self):
+        h = self.harness(presets=4)
+        h.set_field("names", b"Stock (Off)\0\0\0\0\0Acros\0\0\0\0\0\0\0\0\0\0\0Classic Chrome\0\0ETERNA\0\0\0\0\0\0\0\0\0\0")
+        h.m.mem_write(BASE + h.payload + h.fields["categories"], bytes([0, 1, 2, 3]))
+        h.m.mem_write(BASE + h.payload + h.fields["lut_idx"], bytes([0xFF, 0, 1, 2]))
+        h.live_life(1)
+
+        # Category 1 (B&W Acros) uses border 0xFFFF at (y=222, x=204).
+        at = OSD_VA_A + (222 * 640 + 204) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFFFF)
+
+        # Published /tmp_bt/mods/.live_touch_cb carries LVTC magic + Thumb callback address.
+        cb_blob = bytes(h.files["/tmp_bt/mods/.live_touch_cb"])
+        self.assertEqual(len(cb_blob), 12)
+        magic, fn_addr, _crc = struct.unpack("<3I", cb_blob)
+        self.assertEqual(magic, 0x4C565443)
+        self.assertEqual(fn_addr & 1, 1)
+        cb_off = fn_addr - BASE
+
+        def call_touch(kind, px, py, rx, ry):
+            A = h.A
+            h.m.reg_write(A.UC_ARM_REG_R3, ry)
+            sp = STACK + 0xF000
+            h.m.mem_write(sp - 4, struct.pack("<i", ry))
+            # Pass 5th arg [sp] via stack
+            for reg, val in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3),
+                                (kind, px, py, rx)):
+                h.m.reg_write(reg, val)
+            h.m.reg_write(A.UC_ARM_REG_SP, sp - 4)
+            h.m.reg_write(A.UC_ARM_REG_LR, STOP | 1)
+            h.m.emu_start((BASE + (cb_off & ~1)) | 1, STOP, count=1500000)
+            return h.m.reg_read(A.UC_ARM_REG_R0)
+
+        # Pre-forward hit-test: Touch AF at center (320, 120) returns 0; ribbon (320, 244) returns 1.
+        self.assertEqual(call_touch(0, 320, 120, 320, 120), 0)
+        self.assertEqual(call_touch(0, 320, 244, 320, 244), 1)
+
+        # Swipe left steps idx 1 -> 2 (Classic Chrome, border 0xFA2F).
+        call_touch(1, 400, 244, 300, 244)
+        self.assertEqual(h.state_u32(32), 2)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFA2F)
+
+        # Tap [Grain] chip (190, 205) cycles grain_override -> 1 and republishes FRC1.
+        call_touch(1, 190, 205, 190, 205)
+        self.assertIn("touch_grain 00000001", "".join(h.log))
+
+        # Tap [A/B] chip (525, 205) toggles peek_stock -> 1, then tapping again restores look.
+        call_touch(1, 525, 205, 525, 205)
+        self.assertIn("touch_peek 00000001", "".join(h.log))
+        call_touch(1, 525, 205, 525, 205)
+        self.assertIn("touch_peek 00000000", "".join(h.log))
+
+        # Half/full shutter S2 (0x15010032) auto-hides ribbon (armed=0) and draws compact bottom-left pill (6, 434).
+        h.event(0x15010032)
+        self.assertEqual(h.state_u32(20), 0)
+        self.assertIn("s2_hide", "".join(h.log))
+        badge_at = OSD_VA_A + (434 * 640 + 10) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFA2F)
+        # Compact pill (w=68, x=6..74) must leave x=88 clear (unlike wide idx=0 forefront button).
+        wide_tail_at = OSD_VA_A + (434 * 640 + 88) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at, 2))[0], 0x0000)
+
+        # Tap bottom-left badge (40, 454) re-summons ribbon (armed=1).
+        self.assertEqual(call_touch(0, 40, 454, 40, 454), 1)
+        call_touch(1, 40, 454, 40, 454)
+        self.assertEqual(h.state_u32(20), 1)
+        self.assertIn("touch_summon", "".join(h.log))
+
+        # Render-thread hook: simulated Sony OSD wipe on OSD_A_PA while armed -> render(OSD_A_PA)
+        # repaints OSD_VA_A immediately without touching OSD_VA_B, then render(OSD_B_PA) paints B.
+        h.m.mem_write(OSD_VA_A + (222 * 640) * 2, bytes(640 * 50 * 2))
+        h.m.mem_write(OSD_VA_B + (222 * 640) * 2, bytes(640 * 50 * 2))
+        h.render(OSD_A_PA, target_h=360, target_w=640)  # Video 16:9 letterbox target_h != 480 still paints!
+        self.assertEqual(h.render_orig_calls, 1)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFA2F)
+        at_b = OSD_VA_B + (222 * 640 + 204) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at_b, 2))[0], 0x0000)
+        h.render(OSD_B_PA)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at_b, 2))[0], 0xFA2F)
+
+        # Collapse via S2, wipe only corner pill area, keep sentinel pixel at (100, 454) -> render()
+        # refreshes ONLY the compact corner pill without wiping surrounding Sony HUD/OSD pixels.
+        h.event(0x15010032)
+        sentinel_at = OSD_VA_A + (454 * 640 + 100) * 2
+        h.m.mem_write(sentinel_at, struct.pack("<H", 0x1234))
+        h.m.mem_write(badge_at, struct.pack("<H", 0x0000))
+        h.m.mem_write(OSD_VA_A + ((434 + 2) * 640 + (6 + 12)) * 2, struct.pack("<H", 0x0000))
+        h.render(OSD_A_PA)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFA2F)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(sentinel_at, 2))[0], 0x1234)
+
+        # Menu open hides corner pill and suppresses render until menu closes.
+        h.event(KEY_MENU_EVENT)  # open menu -> menu_hidden = 1
+        h.render(OSD_A_PA)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0x0000)
+        h.event(KEY_MENU_EVENT)  # close menu -> corner pill returns
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(badge_at, 2))[0], 0xFA2F)
 
     def cc_word(self, h):
         return struct.unpack_from("<H", h.page_bytes(PA["cc"]), PA["cc"] & 0xFFF)[0]
@@ -418,9 +590,9 @@ class TestLivePicker(unittest.TestCase):
 
     def assert_banner_cleared(self, h):
         for base in (OSD_VA_A, OSD_VA_B):
-            for y in range(42, 42 + 26):
-                row = bytes(h.m.mem_read(base + (y * 640 + 120) * 2, 400 * 2))
-                self.assertEqual(row, bytes(800), f"banner row {y} at {base:#x} is cleared")
+            for y in range(188, 188 + 98):
+                row = bytes(h.m.mem_read(base + (y * 640 + 68) * 2, 500 * 2))
+                self.assertEqual(row, bytes(500 * 2), f"ribbon row {y} at {base:#x} is cleared")
 
     def test_stock_restores_the_live_cc_word(self):
         # BM-7.3: Stock (Off) restores the CC_TUNING word captured on the first arm, not 0xFFFF.
@@ -486,9 +658,9 @@ class TestLivePicker(unittest.TestCase):
         h.live_life(1)  # applies look 1: CC on, EC = the look's table, banner up
         self.assertEqual(self.ec_table(h), struct.pack("<96I", *range(96)))
         self.assertEqual(self.cc_word(h), 0x0000, "the applied look enables CC while it is on")
-        at = OSD_VA_A + (42 * 640 + 120) * 2
-        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFC2F,
-                         "the banner border is drawn while armed")
+        at = OSD_VA_A + (222 * 640 + 204) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xAAAF,
+                         "the ribbon border is drawn while armed")
         h.event(KEY_POWER_OFF)
         self.assertEqual(h.state_u32(20), 0, "the power lever disarms the picker")
         self.assertEqual(self.cc_word(h), 0x1234, "the captured stock CC word is restored")
@@ -498,10 +670,7 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual(ec, struct.pack("<96I", *stock_ec))
         self.assertNotEqual(ec, struct.pack("<96I", *range(96)), "the look's table is gone")
         self.assertIn("power_off_disarm", "".join(h.log))
-        for base in (OSD_VA_A, OSD_VA_B):
-            for y in range(42, 42 + 26):
-                row = bytes(h.m.mem_read(base + (y * 640 + 120) * 2, 400 * 2))
-                self.assertEqual(row, bytes(800), f"banner row {y} at {base:#x} is cleared")
+        self.assert_banner_cleared(h)
 
     def test_power_off_restores_when_locked_and_is_inert_on_stock(self):
         # H01 persistence hazard: even after ENTER lock or MENU disarm, a non-stock look stays in
@@ -570,7 +739,7 @@ class TestLivePicker(unittest.TestCase):
         log = "".join(h.log)
         self.assertIn("playback_disarm", log)
         self.assertNotIn("power_off_disarm", log, "Playback is not the lever path")
-        self.assertEqual(h.bss, 56, "the state stays inside the loader's 56-byte bss")
+        self.assertEqual(h.bss, 320, "the state stays inside the loader's 320-byte bss")
 
     def test_playback_return_rearms(self):
         # E9276: the shooting return (0x150702A2) re-arms and re-applies the current look.
@@ -586,9 +755,9 @@ class TestLivePicker(unittest.TestCase):
         self.assertEqual(h.state_u32(20), ARMED, "the return marker re-arms the picker")
         self.assertEqual(h.state_u32(24), 0, "a re-armed picker disarms on the next MENU")
         self.assertEqual(self.ec_table_live(h), look_ec, "the look is re-applied on return")
-        at = OSD_VA_A + (42 * 640 + 120) * 2
-        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xFC2F,
-                         "the banner is redrawn on return")
+        at = OSD_VA_A + (222 * 640 + 204) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(at, 2))[0], 0xAAAF,
+                         "the ribbon is redrawn on return")
         self.assertIn("playback_rearm", "".join(h.log))
 
     def test_playback_release_is_forwarded_while_disarmed(self):
@@ -897,6 +1066,8 @@ class MovieHarness:
         self.tmpl = tmpl
         self.state = 0
         self.log = []
+        self.files = {}
+        self.open_paths = {}
         self.resume_hits = 0
         self.callee_hits = 0
         self.replay_hits = 0
@@ -945,7 +1116,16 @@ class MovieHarness:
             ret = len(data)
         elif nr in (20, 224):  # getpid, gettid
             ret = 143
-        elif nr in (118, 38, 10):  # fsync, rename, unlink
+        elif nr == 10:  # unlink
+            path = bytes(mu.mem_read(r[0], 96)).split(b"\0")[0].decode(errors="replace")
+            self.files.pop(path, None)
+            ret = 0
+        elif nr in (118, 38):  # fsync, rename
+            if nr == 38:
+                src = bytes(mu.mem_read(r[0], 96)).split(b"\0")[0].decode(errors="replace")
+                dst = bytes(mu.mem_read(r[1], 96)).split(b"\0")[0].decode(errors="replace")
+                if src in self.files:
+                    self.files[dst] = self.files.pop(src)
             ret = 0
         elif nr != 6:
             raise AssertionError(f"unexpected syscall {nr}")
@@ -1416,6 +1596,735 @@ class TestKernelRoute(unittest.TestCase):
             found.append((imm(movt) << 16) | imm(movw))
         self.assertIn(KMOD_RESUME | 1, found,
                       "the trampoline resume branch must resolve to 0x63d8fed5 by BX")
+
+
+MOVIE_LIVE_MOD = ROOT / "mods/film_sims/MovieFilmSims.mod"
+MOVIE_SMNU_JSON = DEFAULT_ASSETS / "movie_smnu_template.json"
+MOVIE_8257_STD_EC_PA = 0x03E3E6CC
+MOVIE_8257_STD_FC_PA = 0x03E784F0
+MOVIE_8257_A0_PA = 0x0442D968
+MOVIE_8257_A1_PA = 0x0442D97A
+MOVIE_8257_B2_PA = 0x0442E88C
+MOVIE_8257_EC_PA = 0x03E3C9D8
+MOVIE_8257_B8_PA = 0x0442E8F8
+MOVIE_8257_CC_PA = 0x0442D8B8
+MOVIE_8257_REFADR_PA = 0x04490025
+
+
+class TestMovieLivePicker(unittest.TestCase):
+    """Unicorn verification of the shipped hookless SMNU dual-mode MovieFilmSims.mod (8.2.5.7)."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("unicorn is not installed (pip install unicorn==2.1.4)")
+        if not MOVIE_LIVE_MOD.is_file() or not MOVIE_SMNU_JSON.is_file():
+            raise unittest.SkipTest(f"{MOVIE_LIVE_MOD} or {MOVIE_SMNU_JSON} not built yet")
+        cls.record = json.loads(MOVIE_SMNU_JSON.read_text())
+        raw = MOVIE_LIVE_MOD.read_bytes()
+        magic, version, flags, name, code_len, _fnv, bss, on_off, off_off, hooks = struct.unpack_from(
+            "<III32s6I", raw)
+        assert magic == 0x444F4D53 and version == 2
+        cls.flags = flags
+        cls.hooks = hooks
+        cls.mod_name = name.split(b"\0", 1)[0].decode("ascii")
+        cls.code = bytearray(raw[68:68 + code_len])
+        cls.trailer = raw[68 + code_len:]
+        cls.on_off = on_off
+        cls.off_off = off_off
+        cls.bss = bss
+
+    def harness(self, stock_b0=0xFF, stock_b1=0xA5, stock_b2=0xFF):
+        h = Harness(self.code, self.record, self.record["payload"]["offset"],
+                    self.record["payload"]["fields"], self.on_off, self.bss)
+        oril = h.page(ORIL_PA)
+        struct.pack_into("<II", oril, 0xB8, ORIL_B8, ORIL_BC)
+        for pa in (
+            MOVIE_8257_STD_EC_PA, MOVIE_8257_STD_FC_PA,
+            MOVIE_8257_A0_PA, MOVIE_8257_A1_PA, MOVIE_8257_B2_PA,
+            MOVIE_8257_EC_PA, MOVIE_8257_B8_PA, MOVIE_8257_REFADR_PA,
+        ):
+            h.page(pa)
+        cc_page = h.page(MOVIE_8257_CC_PA)
+        off = MOVIE_8257_CC_PA & 0xFFF
+        cc_page[off] = stock_b0
+        cc_page[off + 1] = stock_b1
+        cc_page[off + 2] = stock_b2
+        return h
+
+    def test_header_and_default_slog3_mode_writes_without_touching_standard(self):
+        self.assertEqual(self.mod_name, "MovieFilmSims")
+        self.assertEqual(self.flags, 32, "SMOD_V2_FLAG_SUBMENU only")
+        self.assertEqual(self.hooks, 0, "hookless mod must carry 0 hooks")
+        self.assertEqual(self.on_off, self.off_off, "off_off must call movie_smnu_life(0)")
+        self.assertEqual(self.trailer[:4], b"SMNU")
+        self.assertEqual(self.trailer[4], 4, "3 radio chunks (14 entries) + 1 Mode toggle")
+        self.assertEqual(struct.unpack_from("<H", self.trailer, 6)[0], 3, "RADIO | AUTO_CLOSE")
+
+        h = self.harness(stock_b0=0x02, stock_b1=0xA5, stock_b2=0x01)
+        # Default radio_idx=1 is Acros in S-Log3 (PP8) Mode=0.
+        h.m.mem_write(BASE + h.state, bytes([1, 0]))
+        h.live_life(1)
+
+        # Default Mode 0 = S-Log3 (PP8): writes BT.709-remapped Record-31 EC, B8, RefAdr[0], LutMode.
+        cc_page = h.page(MOVIE_8257_CC_PA)
+        off = MOVIE_8257_CC_PA & 0xFFF
+        self.assertEqual(cc_page[off], 0x00, "+0x150 MOV LutMode must be enabled (0x00)")
+        self.assertEqual(cc_page[off + 1], 0xA5, "+0x151 neighbouring byte must stay untouched")
+        self.assertEqual(cc_page[off + 2], 0x00, "+0x152 MOV split LutMode must be enabled (0x00)")
+        sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
+        sl_k16, sl_k32, sl_k56 = sl_ec[16] >> 6, sl_ec[32] >> 6, sl_ec[56] >> 6
+        self.assertTrue(240 <= sl_k16 <= 275, f"expected Acros knot 16 in 240..=275, got {sl_k16}")
+        self.assertTrue(390 <= sl_k32 <= 425, f"expected Acros knot 32 in 390..=425, got {sl_k32}")
+        self.assertTrue(720 <= sl_k56 <= 790, f"expected Acros knot 56 in 720..=790, got {sl_k56}")
+        b8_acros = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertLess(abs(b8_acros[0] - b8_acros[6]), 20, "Acros B8 must be monochrome")
+        self.assertNotIn(MOVIE_8257_STD_EC_PA >> 12, h.mmaps, "Mode 0 must not touch Standard EC_REC28")
+        self.assertNotIn(MOVIE_8257_A0_PA >> 12, h.mmaps, "Mode 0 must not touch Standard A0")
+
+    def test_one_tap_radio_select_and_mode_toggle_to_standard(self):
+        h = self.harness(stock_b0=0xFF, stock_b1=0x5A, stock_b2=0xFF)
+        h.m.mem_write(BASE + h.state, bytes([1, 0]))
+        h.live_life(1)
+
+        # Select radio_idx=2 (Classic Chrome in S-Log3 Mode=0).
+        h.m.mem_write(BASE + h.state, bytes([2, 0]))
+        h.live_life(2)
+        sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
+        sl_k16, sl_k32 = sl_ec[16] >> 6, sl_ec[32] >> 6
+        self.assertTrue(235 <= sl_k16 <= 275, f"expected Classic Chrome knot 16 in 235..=275, got {sl_k16}")
+        self.assertTrue(400 <= sl_k32 <= 440, f"expected Classic Chrome knot 32 in 400..=440, got {sl_k32}")
+        b8_cc = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertGreater(abs(b8_cc[0] - b8_cc[6]), 100, "Classic Chrome B8 must be color")
+
+        # Toggle Mode -> Standard (PP Off) while Acros (radio_idx=1) is selected.
+        h.m.mem_write(BASE + h.state, bytes([1, 1]))
+        h.live_life(2)
+
+        sl_ec32_restored = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)[32] >> 6
+        self.assertEqual(sl_ec32_restored, 418, "switching to Standard must restore S-Log3 Record-31 stock")
+        self.assertEqual(
+            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
+            (1181, -188, 31, 51, 1024, -51, 118, -356, 1263),
+            "switching to Standard must restore stock COLOR_B8",
+        )
+        a0_acros = struct.unpack_from("<9h", h.page(MOVIE_8257_A0_PA), MOVIE_8257_A0_PA & 0xFFF)
+        self.assertLess(abs(a0_acros[0] - a0_acros[6]), 20, "Mode toggle must keep Acros active in Standard")
+
+    def test_off_restores_stock_b8_ec_lutmode_and_refadr(self):
+        h = self.harness(stock_b0=0xFF, stock_b1=0x5A, stock_b2=0xFF)
+        h.m.mem_write(BASE + h.state, bytes([1, 0]))
+        h.live_life(1)
+        h.live_life(0)
+
+        cc_page = h.page(MOVIE_8257_CC_PA)
+        off = MOVIE_8257_CC_PA & 0xFFF
+        self.assertEqual(cc_page[off], 0xFF, "OFF: +0x150 must restore captured stock byte")
+        self.assertEqual(cc_page[off + 1], 0x5A, "OFF: +0x151 must stay untouched")
+        self.assertEqual(cc_page[off + 2], 0xFF, "OFF: +0x152 must restore captured stock byte")
+
+        b8_off = MOVIE_8257_B8_PA & 0xFFF
+        got_b8 = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), b8_off)
+        self.assertEqual(got_b8, (1181, -188, 31, 51, 1024, -51, 118, -356, 1263))
+
+        ref_off = MOVIE_8257_REFADR_PA & 0xFFF
+        self.assertEqual(bytes(h.page(MOVIE_8257_REFADR_PA)[ref_off:ref_off + 1215]), b"\x00" * 1215)
+
+    def test_oril_mismatch_refuses_and_writes_nothing(self):
+        h = self.harness(stock_b0=0xFF, stock_b1=0x33, stock_b2=0xFF)
+        struct.pack_into("<I", h.page(ORIL_PA), 0xB8, 0xDEADBEEF)
+        h.live_life(1)
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0xFF)
+        self.assertNotIn(MOVIE_8257_STD_EC_PA >> 12, h.mmaps)
+        self.assertNotIn(MOVIE_8257_EC_PA >> 12, h.mmaps)
+        self.assertNotIn(MOVIE_8257_B8_PA >> 12, h.mmaps)
+
+
+PHOTO_LIVE_MOD = ROOT / "mods/film_sims/FilmSimulations.mod"
+PHOTO_LIVE_JSON = DEFAULT_ASSETS / "film_sim_live_template.json"
+PP_MODE_PA_8257 = 0x04407DD8
+PP_COLOR_PA_8257 = 0x04407DDC
+PP_GAMMA_PA_8257 = 0x04407DFD
+CC_OUT0_IDX_PA_8257 = 0x043AE994
+CC_OUT0_COPY2_PA_8257 = 0x043AEF3E
+CC_OUT1_IDX_PA_8257 = 0x043AFB84
+CC_OUT1_COPY2_PA_8257 = 0x043B012E
+CC_BUF_IDX_PA_8257 = 0x044997D9
+
+
+class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
+    """Unicorn verification of unified Photo + Movie (PP Off & PP8 S-Log3) FilmSimulations.mod."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("unicorn is not installed (pip install unicorn==2.1.4)")
+        if not PHOTO_LIVE_MOD.is_file() or not PHOTO_LIVE_JSON.is_file():
+            raise unittest.SkipTest(f"{PHOTO_LIVE_MOD} or {PHOTO_LIVE_JSON} not built yet")
+        cls.record = json.loads(PHOTO_LIVE_JSON.read_text())
+        raw = PHOTO_LIVE_MOD.read_bytes()
+        magic, version, flags, _name, code_len, _fnv, bss, on_off, off_off, hooks = struct.unpack_from(
+            "<III32s6I", raw)
+        assert magic == 0x444F4D53 and version == 2
+        cls.flags = flags
+        cls.code = bytearray(raw[68:68 + code_len])
+        cls.on_off = on_off
+        cls.off_off = off_off
+        cls.bss = bss
+        cls.payload = cls.record["payload"]["offset"]
+        cls.fields = cls.record["payload"]["fields"]
+        cls.bss_rel_off = struct.unpack_from("<I", cls.code, cls.payload + cls.fields["bss_rel_off"])[0]
+
+    def harness(self, pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0):
+        h = Harness(self.code, self.record, self.payload, self.fields, self.on_off, self.bss)
+        h.state = self.payload + self.bss_rel_off
+        h.oril = (ORIL_B8, ORIL_BC)
+        struct.pack_into("<II", h.page(ORIL_PA), 0xB8, ORIL_B8, ORIL_BC)
+        # Select target_idx = 1 (a6400_8257) at __smod_bss + 48.
+        h.m.mem_write(BASE + h.state + 48, struct.pack("<I", 1))
+        for pa in (
+            MOVIE_8257_STD_EC_PA, MOVIE_8257_STD_FC_PA,
+            MOVIE_8257_A0_PA, MOVIE_8257_A1_PA, MOVIE_8257_B2_PA,
+            0x0442D8C2, MOVIE_8257_REFADR_PA,
+            MOVIE_8257_EC_PA, MOVIE_8257_B8_PA, MOVIE_8257_CC_PA,
+            PP_MODE_PA_8257, PP_COLOR_PA_8257, PP_GAMMA_PA_8257,
+            CC_OUT0_IDX_PA_8257, CC_OUT0_COPY2_PA_8257,
+            CC_OUT1_IDX_PA_8257, CC_OUT1_COPY2_PA_8257, CC_BUF_IDX_PA_8257,
+        ):
+            h.page(pa)
+        struct.pack_into("<H", h.page(0x0442D8C2), 0x0442D8C2 & 0xFFF, 0xFFFF)
+        cc_page = h.page(MOVIE_8257_CC_PA)
+        cc_off = MOVIE_8257_CC_PA & 0xFFF
+        cc_page[cc_off] = 0x02
+        cc_page[cc_off + 1] = 0xA5
+        cc_page[cc_off + 2] = 0x01
+        self.set_pp(h, pp_mode, pp_color, pp_gamma)
+        h.page(CC_OUT0_IDX_PA_8257)[CC_OUT0_IDX_PA_8257 & 0xFFF] = cc_idx
+        h.page(CC_OUT1_IDX_PA_8257)[CC_OUT1_IDX_PA_8257 & 0xFFF] = cc_idx
+        h.page(CC_BUF_IDX_PA_8257)[CC_BUF_IDX_PA_8257 & 0xFFF] = active_buf
+        return h
+
+    def set_pp(self, h, pp_mode, pp_color, pp_gamma):
+        struct.pack_into("<I", h.page(PP_MODE_PA_8257), PP_MODE_PA_8257 & 0xFFF, pp_mode)
+        struct.pack_into("<I", h.page(PP_COLOR_PA_8257), PP_COLOR_PA_8257 & 0xFFF, pp_color)
+        h.page(PP_GAMMA_PA_8257)[PP_GAMMA_PA_8257 & 0xFFF] = pp_gamma
+        pg = PP_MODE_PA_8257 >> 12
+        if pg in h.mapped:
+            h.m.mem_write(h.mapped[pg], bytes(h.pages[pg]))
+
+    def cc_copies(self, h):
+        return (
+            struct.unpack_from("<9h", h.page(CC_OUT0_IDX_PA_8257 + 0x50), (CC_OUT0_IDX_PA_8257 + 0x50) & 0xFFF),
+            struct.unpack_from("<9h", h.page(CC_OUT0_COPY2_PA_8257), CC_OUT0_COPY2_PA_8257 & 0xFFF),
+            struct.unpack_from("<9h", h.page(CC_OUT1_IDX_PA_8257 + 0x50), (CC_OUT1_IDX_PA_8257 + 0x50) & 0xFFF),
+            struct.unpack_from("<9h", h.page(CC_OUT1_COPY2_PA_8257), CC_OUT1_COPY2_PA_8257 & 0xFFF),
+        )
+
+    def call_touch(self, h, kind, px, py, rx, ry):
+        magic, fn_addr, _crc = struct.unpack("<3I", bytes(h.files["/tmp_bt/mods/.live_touch_cb"]))
+        self.assertEqual(magic, 0x4C565443)
+        cb_off = fn_addr - BASE
+        A = h.A
+        sp = STACK + 0xF000
+        h.m.mem_write(sp - 4, struct.pack("<i", ry))
+        for reg, val in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3),
+                            (kind, px, py, rx)):
+            h.m.reg_write(reg, val)
+        h.m.reg_write(A.UC_ARM_REG_SP, sp - 4)
+        h.m.reg_write(A.UC_ARM_REG_LR, STOP | 1)
+        h.m.emu_start((BASE + (cb_off & ~1)) | 1, STOP, count=1500000)
+        return h.m.reg_read(A.UC_ARM_REG_R0)
+
+    def test_pp8_applies_slog3_b8_all_cc_out_copies_and_gates_chips(self):
+        h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=1)
+        h._run(int(self.record["on_off"], 16), (1,))
+
+        # Slot 1 is Acros in PP8: Record-31 EC, B8, all 4 cc_out copies, RefAdr[0], LutMode.
+        sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
+        self.assertTrue(240 <= (sl_ec[16] >> 6) <= 345)
+        self.assertTrue(440 <= (sl_ec[32] >> 6) <= 490)
+        b8 = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertLess(abs(b8[0] - b8[6]), 20, "Acros B8 must be monochrome")
+        for copy in self.cc_copies(h):
+            self.assertEqual(copy, b8, "every cc_out double-buffer Copy 1/Copy 2 must match B8")
+
+        cc_page = h.page(MOVIE_8257_CC_PA)
+        cc_off = MOVIE_8257_CC_PA & 0xFFF
+        self.assertEqual(cc_page[cc_off], 0x02, "Acros disables RefAdr so movie_cc_pa stays stock")
+        self.assertEqual(cc_page[cc_off + 1], 0xA5)
+        h.event(0x15010082)  # slot 2 (Astia, color LUT enabled)
+        cc_page = h.page(MOVIE_8257_CC_PA)
+        self.assertEqual(cc_page[cc_off], 0x00)
+        self.assertEqual(cc_page[cc_off + 2], 0x00)
+        self.assertNotIn(MOVIE_8257_STD_EC_PA >> 12, h.mmaps, "PP8 must not touch Photo EC_REC28")
+
+        # Tapping [GRN] chip region in PP8 must be ignored (grain_override stays 0).
+        self.call_touch(h, 1, 190, 205, 190, 205)
+        grain_ov = h.m.mem_read(BASE + h.state + 54, 1)[0]
+        self.assertEqual(grain_ov, 0, "[GRN] chip must be gated off in PP8")
+
+        # Tapping [A/B] chip (525, 205) toggles Stock Record-31 EC + Stock B8 + cc_out copies.
+        self.call_touch(h, 1, 525, 205, 525, 205)
+        b8_stock = (1181, -188, 31, 51, 1024, -51, 118, -356, 1263)
+        self.assertEqual(struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF), b8_stock)
+        for copy in self.cc_copies(h):
+            self.assertEqual(copy, b8_stock)
+
+        # KEY_POWER_OFF (H01) restores stock PP8 even while peek/armed.
+        h.event(KEY_POWER_OFF)
+        cc_after = h.page(MOVIE_8257_CC_PA)
+        self.assertEqual(cc_after[cc_off], 0x02)
+        self.assertEqual(cc_after[cc_off + 2], 0x01)
+        ref_off = MOVIE_8257_REFADR_PA & 0xFFF
+        self.assertEqual(bytes(h.page(MOVIE_8257_REFADR_PA)[ref_off:ref_off + 1215]), b"\x00" * 1215)
+
+    def test_std_to_pp8_to_other_pp_switch_and_independent_memory(self):
+        h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23)
+        h._run(int(self.record["on_off"], 16), (1,))  # starts in STD slot 1 (Acros)
+        h.event(0x15010082)  # KEY_RIGHT_PRESS -> STD slot 2 (Astia)
+        h.event(0x15010082)  # STD slot 3 (Classic Chrome)
+        self.assertEqual(h.state_u32(32), 3)
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x00, "STD enables movie_cc_pa")
+
+        # Switch to PP8 and trigger 4 UI-transition events (off-render-thread PP sync).
+        self.set_pp(h, 1, 11, 12)
+        before_mmaps = len(h.mmaps)
+        h.render()
+        self.assertEqual(len(h.mmaps), before_mmaps, "render hook must perform zero /dev/mem mmap2 calls")
+        for _ in range(4):
+            h.event(0x15070300)
+        # Should have switched to PP8 slot 1 (independent pp8_idx), restored STD tables, applied PP8.
+        self.assertEqual(h.state_u32(32), 1, "PP8 remembers its own slot 1")
+        b8_acros = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertLess(abs(b8_acros[0] - b8_acros[6]), 20)
+        std_a0 = struct.unpack_from("<9h", h.page(MOVIE_8257_A0_PA), MOVIE_8257_A0_PA & 0xFFF)
+        self.assertGreater(abs(std_a0[0] - std_a0[4]), 100, "STD A0 must be restored on PP8 switch")
+
+        # Verify live_trylock in render_hook is non-blocking when lock (offset 53) is held.
+        h.m.mem_write(BASE + h.state + 53, b"\x01")
+        h.render()
+        h.m.mem_write(BASE + h.state + 53, b"\x00")
+
+        # Switch to OTHER_PP (e.g. PP6 Cine2) and return from MENU: clean bypass + restore PP8.
+        h.event(KEY_MENU_EVENT)  # open menu -> menu_hidden=1
+        self.set_pp(h, 1, 5, 6)
+        h.event(KEY_MENU_EVENT)  # close menu -> sync_pipeline restores PP8 & enters PP BYPASS
+        self.assertEqual(
+            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
+            (1181, -188, 31, 51, 1024, -51, 118, -356, 1263),
+            "OTHER_PP must restore stock B8",
+        )
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x02)
+
+        # Switch back to STD via 4 UI-transition events -> restores remembered STD slot 3 (Classic Chrome)!
+        self.set_pp(h, 0, 11, 12)
+        for _ in range(4):
+            h.event(0x15070300)
+        self.assertEqual(h.state_u32(32), 3, "STD must resume its remembered slot 3")
+
+        # Simulate stuck menu_hidden=1 (e.g. Mode Dial / S1 exit): KEY_S1_PRESS clears it and draws pill.
+        h.event(KEY_MENU_EVENT)  # armed=0, menu_hidden=1
+        h.event(0x15010022)      # KEY_S1_PRESS
+        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0, "KEY_S1_PRESS must clear menu_hidden")
+
+        # Simulate stuck menu_hidden=1 again: tapping HUD-safe badge (460, 336) self-heals and arms ribbon.
+        h.event(KEY_MENU_EVENT)  # armed=0, menu_hidden=1
+        self.assertEqual(self.call_touch(h, 0, 40, 454, 40, 454), 1)
+        self.assertEqual(self.call_touch(h, 1, 40, 454, 40, 454), 1)
+        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0, "touch_summon must clear menu_hidden")
+        self.assertEqual(h.state_u32(20), 1, "touch_summon must arm ribbon")
+
+    def test_cc_out_index_guard_skips_copies_when_not_23(self):
+        h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=0)
+        sentinel = (1, 2, 3, 4, 5, 6, 7, 8, 9)
+        struct.pack_into("<9h", h.page(CC_OUT0_IDX_PA_8257 + 0x50), (CC_OUT0_IDX_PA_8257 + 0x50) & 0xFFF, *sentinel)
+        struct.pack_into("<9h", h.page(CC_OUT1_COPY2_PA_8257), CC_OUT1_COPY2_PA_8257 & 0xFFF, *sentinel)
+        h._run(int(self.record["on_off"], 16), (1,))
+        b8 = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertLess(abs(b8[0] - b8[6]), 20, "COLOR_B8 still written")
+        c0_1, _, _, c1_2 = self.cc_copies(h)
+        self.assertEqual(c0_1, sentinel, "cc_out0 Copy 1 must stay untouched when index != 23")
+        self.assertEqual(c1_2, sentinel, "cc_out1 Copy 2 must stay untouched when index != 23")
+
+    def test_movie_cc_lutmode_alternates_00_80_and_std_updates_cc_out(self):
+        h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23)
+        h._run(int(self.record["on_off"], 16), (1,))  # slot 1 = Acros (lut_en=0 in PP8!)
+        # Acros disables RefAdr -> movie_cc_pa stays at stock (0x02)
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x02)
+        h.event(0x15010082)  # slot 2 -> 0x00
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x00)
+        h.event(0x15010082)  # slot 3 -> 0x80 (forces Create3DLUT repack!)
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x80)
+        h.event(0x15010082)  # slot 4 -> 0x00
+        self.assertEqual(h.page(MOVIE_8257_CC_PA)[MOVIE_8257_CC_PA & 0xFFF], 0x00)
+
+        # In LIVE_PIPE_STD with Movie PP Off (cc_idx=1 -> A1), cc_out copies must update live!
+        h_std = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=1)
+        h_std._run(int(self.record["on_off"], 16), (1,))  # slot 1 (Acros)
+        a1_acros = struct.unpack_from("<9h", h_std.page(MOVIE_8257_A0_PA + 0x12), (MOVIE_8257_A0_PA + 0x12) & 0xFFF)
+        cc0 = struct.unpack_from("<9h", h_std.page(CC_OUT0_IDX_PA_8257 + 0x50), (CC_OUT0_IDX_PA_8257 + 0x50) & 0xFFF)
+        cc1_cp2 = struct.unpack_from("<9h", h_std.page(CC_OUT1_COPY2_PA_8257), CC_OUT1_COPY2_PA_8257 & 0xFFF)
+        self.assertEqual(cc0, a1_acros)
+        self.assertEqual(cc1_cp2, a1_acros)
+        # Disarm / restore to stock restores stock A1 into cc_out
+        h_std.event(KEY_POWER_OFF)
+        stock_a1 = struct.unpack_from("<9h", h_std.page(MOVIE_8257_A0_PA + 0x12), (MOVIE_8257_A0_PA + 0x12) & 0xFFF)
+        cc0_after = struct.unpack_from("<9h", h_std.page(CC_OUT0_IDX_PA_8257 + 0x50), (CC_OUT0_IDX_PA_8257 + 0x50) & 0xFFF)
+        self.assertEqual(cc0_after, stock_a1)
+
+    def test_auto_on_silent_pill_and_video_touch_activation(self):
+        self.assertEqual(self.flags, 0x40, "FilmSimulations.mod must carry TARGETS only (0x40, no AUTO_ON)")
+        h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=1)
+        before_mmaps = len(h.mmaps)
+        h.live_life(1)  # clean ON/OFF switch passes on=1 to live_mod_toggle -> live_life(2) silent badge!
+
+        # Armed=0 (collapsed), menu_hidden=1, idx=0 (Stock), zero ISP table writes.
+        self.assertEqual(h.state_u32(20), 0, "live_mod_toggle(1) must start collapsed (armed=0)")
+        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 1, "live_mod_toggle(1) sets menu_hidden=1")
+        self.assertEqual(h.state_u32(32), 0, "live_mod_toggle(1) starts at Stock slot 0")
+        self.assertIn("live_auto ", "".join(h.log))
+        self.assertIn("/tmp_bt/mods/.live_touch_cb", h.files)
+        # Only read-only preflight/detect pages mapped (ORIL, cc_tuning, movie_cc, pp_mode); no EC/B8 writes.
+        self.assertLessEqual(len(h.mmaps) - before_mmaps, 4)
+        self.assertEqual(
+            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
+            (23130,) * 9,
+            "live_mod_toggle(1) must not write COLOR_B8",
+        )
+
+        # Closing MENU clears menu_hidden and draws the HUD-safe badge (blue P8 border 0x3CDF at y=318, x=396).
+        h.event(KEY_MENU_EVENT)
+        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0)
+        pill_at = OSD_VA_A + (434 * 640 + 10) * 2
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(pill_at, 2))[0], 0x3CDF)
+
+        # Tapping badge opens ribbon, and swiping left applies Acros (slot 1) in PP8.
+        self.assertEqual(self.call_touch(h, 0, 40, 454, 40, 454), 1)
+        self.assertEqual(self.call_touch(h, 1, 40, 454, 40, 454), 1)
+        self.assertEqual(h.state_u32(20), 1)
+        self.assertEqual(self.call_touch(h, 1, 400, 244, 300, 244), 1)
+        self.assertEqual(h.state_u32(32), 1)
+        b8 = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertLess(abs(b8[0] - b8[6]), 20)
+
+        # Turning OFF via MENU -> Mods (live_mod_toggle(0)) clears banner, unlinks touch_cb, restores stock, clears magic.
+        h.live_life(0)
+        self.assertEqual(h.state_u32(0), 0, "OFF must clear LIVE_MAGIC")
+        self.assertNotIn("/tmp_bt/mods/.live_touch_cb", h.files)
+        self.assertEqual(
+            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
+            (1181, -188, 31, 51, 1024, -51, 118, -356, 1263),
+            "OFF must restore stock COLOR_B8",
+        )
+
+    def test_pipeline_chip_toggles_std_pp8_and_exits_other_pp(self):
+        # 1. Start in hardware PP Off (STD), open ribbon and advance to slot 2 (Astia).
+        h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
+        h._run(int(self.record["on_off"], 16), (1,))
+        h.event(0x15010082)  # KEY_RIGHT_PRESS -> STD slot 2
+        self.assertEqual(h.state_u32(32), 2)
+        self.assertEqual(h.m.mem_read(BASE + h.state + 68, 1)[0], 0)  # LIVE_PIPE_STD
+
+        # Tap pipeline chip at (110, 205) -> forces PP8 (pipe_override=2), restores STD, applies PP8.
+        self.assertEqual(self.call_touch(h, 0, 110, 205, 110, 205), 1)
+        self.assertEqual(self.call_touch(h, 1, 110, 205, 110, 205), 1)
+        self.assertEqual(h.m.mem_read(BASE + h.state + 84, 1)[0], 2)  # LIVE_PIPE_OVR_PP8
+        self.assertEqual(h.m.mem_read(BASE + h.state + 68, 1)[0], 1)  # LIVE_PIPE_PP8
+        self.assertEqual(h.state_u32(32), 1, "PP8 starts at its independent pp8_idx=1")
+        std_a0 = struct.unpack_from("<9h", h.page(MOVIE_8257_A0_PA), MOVIE_8257_A0_PA & 0xFFF)
+        self.assertGreater(abs(std_a0[0] - std_a0[4]), 100, "STD A0 restored when switching to PP8")
+        b8 = struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertLess(abs(b8[0] - b8[6]), 20, "Acros PP8 COLOR_B8 applied")
+        sl_ec = struct.unpack_from("<96I", h.page(MOVIE_8257_EC_PA), MOVIE_8257_EC_PA & 0xFFF)
+        self.assertTrue(240 <= (sl_ec[16] >> 6) <= 275, "PP8 Record-31 EC applied")
+
+        # Advance PP8 to slot 3, then tap (110, 205) again -> returns to STD (Auto=0), restores PP8, resumes STD slot 2.
+        h.event(0x15010082)
+        h.event(0x15010082)
+        self.assertEqual(h.state_u32(32), 3)
+        self.assertEqual(self.call_touch(h, 1, 110, 205, 110, 205), 1)
+        self.assertEqual(h.m.mem_read(BASE + h.state + 84, 1)[0], 0)  # LIVE_PIPE_OVR_AUTO
+        self.assertEqual(h.m.mem_read(BASE + h.state + 68, 1)[0], 0)  # LIVE_PIPE_STD
+        self.assertEqual(h.state_u32(32), 2, "STD resumes remembered slot 2")
+        self.assertEqual(
+            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
+            (1181, -188, 31, 51, 1024, -51, 118, -356, 1263),
+            "PP8 B8 restored when returning to STD",
+        )
+
+        # 2. Hardware in OTHER_PP (PP1 bypass): tapping (110, 205) exits bypass into PP8.
+        h2 = self.harness(pp_mode=1, pp_color=5, pp_gamma=6, cc_idx=23, active_buf=0)
+        h2._run(int(self.record["on_off"], 16), (1,))
+        self.assertEqual(h2.m.mem_read(BASE + h2.state + 68, 1)[0], 2)  # LIVE_PIPE_OTHER_PP
+        self.assertEqual(self.call_touch(h2, 1, 110, 205, 110, 205), 1)
+        self.assertEqual(h2.m.mem_read(BASE + h2.state + 84, 1)[0], 2)  # LIVE_PIPE_OVR_PP8
+        self.assertEqual(h2.m.mem_read(BASE + h2.state + 68, 1)[0], 1)  # LIVE_PIPE_PP8
+        b8_2 = struct.unpack_from("<9h", h2.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF)
+        self.assertLess(abs(b8_2[0] - b8_2[6]), 20)
+
+        # KEY_POWER_OFF clears pipe_override back to Auto (0) and restores stock.
+        h2.event(KEY_POWER_OFF)
+        self.assertEqual(h2.m.mem_read(BASE + h2.state + 84, 1)[0], 0)
+
+    def test_render_hook_skips_wrong_format_and_discovers_dynamic_video_osd_pa(self):
+        h = self.harness(pp_mode=1, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
+        h._run(int(self.record["on_off"], 16), (1,))
+        # Unmap OSD_VA_A to prove wrong-fmt/unknown-PA render calls do NOT blindly write to stale VAs.
+        h.m.mem_unmap(OSD_VA_A, 0x96000)
+        h.render(pa=OSD_A_PA, fmt=4)  # RGBA8888 (fmt != 2) must be skipped safely!
+
+        # A new 640x480 fmt=2 Video OSD PA (even with 16:9 letterbox target_h=360!) is recorded & painted!
+        dyn_pa = 0x23C00000
+        dyn_va = 0x35000000
+        h.m.mem_map(dyn_va, 0x96000)
+        h.m.mem_write(dyn_va, bytes(0x96000))
+        h.maps_text = f"{dyn_va:08x}-{dyn_va + 0x96000:08x} rw-s {dyn_pa:08x} 00:05 123 /dev/stream\n"
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 96, 4))[0], dyn_pa)
+        h.event(0x15070300)  # maps dyn_osd_va[0] via find_osd_maps
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 112, 4))[0], dyn_va)
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        # Center active hero card at (240, 228) should now be painted non-zero in dyn_va.
+        px = struct.unpack("<H", h.m.mem_read(dyn_va + (228 * 640 + 240) * 2, 2))[0]
+        self.assertNotEqual(px, 0)
+
+    def test_view_manager_gates_live_view_video_and_hides_in_gallery_menu_fn(self):
+        h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
+        pvm_off = int(self.record["p_view_mgr_offset"], 16)
+        idg_off = int(self.record["id_gen_get_offset"], 16)
+        VM_PAGE = 0x41000000
+        h.m.mem_map(VM_PAGE, 0x4000)
+        # Stub IdGenerator::Get at VM_PAGE + 0x100: bx lr (0x4770), intercepted by UC_HOOK_CODE.
+        idg_addr = VM_PAGE + 0x100
+        h.m.mem_write(idg_addr, b"\x70\x47")
+        view_ids = {}
+
+        def on_idgen(uc, address, size, user_data):
+            if address != idg_addr:
+                return
+            ptr = uc.reg_read(h.A.UC_ARM_REG_R0)
+            raw_s = bytes(uc.mem_read(ptr, 40)).split(b"\x00", 1)[0].decode("ascii", "ignore")
+            if raw_s not in view_ids:
+                view_ids[raw_s] = 0x100 + len(view_ids) + 1
+            uc.reg_write(h.A.UC_ARM_REG_R0, view_ids[raw_s])
+
+        from unicorn import UC_HOOK_CODE
+        h.m.hook_add(UC_HOOK_CODE, on_idgen, begin=idg_addr, end=idg_addr + 2)
+        pvm_addr = VM_PAGE + 0x200
+        vm_obj = VM_PAGE + 0x300
+        slots_addr = VM_PAGE + 0x400
+        h.m.mem_write(pvm_addr, struct.pack("<I", vm_obj))
+        h.m.mem_write(BASE + pvm_off, struct.pack("<I", pvm_addr))
+        h.m.mem_write(BASE + idg_off, struct.pack("<I", idg_addr | 1))
+
+        def set_views(active_names):
+            h.m.mem_write(vm_obj, struct.pack("<I", len(active_names)) + bytes(0x1c) + struct.pack("<I", slots_addr))
+            buf = bytearray()
+            for nm in active_names:
+                buf.extend(struct.pack("<IIII", 0, 0x42000000, view_ids[nm], 0))
+            h.m.mem_write(slots_addr, bytes(buf))
+
+        # Boot silently via AUTO_ON while in GLOBAL_MENU (unknown until init_view_ids populates view_ids).
+        h.live_life(1)
+        self.assertIn("view/MOVIE_REC_PATCH", view_ids)
+        self.assertIn("view/MOTIONVIDEO", view_ids)
+        self.assertIn("view/SINGLEPB", view_ids)
+
+        # 1. Menu active: render draws nothing, touch returns 0.
+        set_views(["view/STLREC", "view/GLOBAL_MENU"])
+        h.m.mem_write(OSD_VA_A, bytes(0x96000))
+        h.render(pa=OSD_A_PA, fmt=2)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (434 * 640 + 10) * 2, 2))[0], 0)
+        self.assertEqual(self.call_touch(h, 0, 40, 454, 40, 454), 0)
+
+        # 2. Switch to Mode-Dial Video Live View (view/MOTIONVIDEO) with 16:9 letterbox target_h=360:
+        # render IMMEDIATELY draws HUD-safe badge, touch summons ribbon, Stock writes 0 ISP pages!
+        set_views(["view/MOTIONVIDEO"])
+        h.render(pa=OSD_A_PA, fmt=2, target_h=360, target_w=640)
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (434 * 640 + 10) * 2, 2))[0], 0)
+        self.assertEqual(self.call_touch(h, 0, 40, 454, 40, 454), 1)
+        self.assertEqual(self.call_touch(h, 1, 40, 454, 40, 454), 1)
+        self.assertEqual(h.state_u32(20), 1)
+        for isp_pa in (MOVIE_8257_EC_PA, MOVIE_8257_B8_PA, MOVIE_8257_STD_EC_PA):
+            self.assertNotIn(isp_pa >> 12, h.mmaps, "Stock idx==0 must perform zero ISP table writes")
+        self.assertEqual(
+            struct.unpack_from("<9h", h.page(MOVIE_8257_B8_PA), MOVIE_8257_B8_PA & 0xFFF),
+            (23130,) * 9,
+        )
+
+        # 3. Enter Gallery (view/SINGLEPB) while ribbon armed -> touch rejected, event auto-hides ribbon.
+        set_views(["view/STLREC", "view/SINGLEPB"])
+        self.assertEqual(self.call_touch(h, 0, 250, 244, 250, 244), 0)
+        h.event(0x15070300)
+        self.assertEqual(h.state_u32(20), 0, "Gallery must auto-collapse armed ribbon")
+        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 1)
+
+        # 4. Return to Stills Live View (view/STLREC) -> HUD-safe badge auto-reappears!
+        set_views(["view/STLREC"])
+        h.event(0x15070300)
+        self.assertEqual(h.m.mem_read(BASE + h.state + 58, 1)[0], 0, "Live View return clears menu_hidden")
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(OSD_VA_A + (434 * 640 + 10) * 2, 2))[0], 0)
+
+    def test_intro_frames_auto_shrink_and_video_no_clear_on_armed_render(self):
+        h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
+        h.live_life(1)
+        h.event(KEY_MENU_EVENT)  # close MENU -> Stills Live View, idx=0, intro_frames=0
+
+        # Wide forefront button (128x38) is drawn initially, and badge_hit_x=140 accepts x=120.
+        wide_tail_at_a = OSD_VA_A + (434 * 640 + 88) * 2
+        wide_tail_at_b = OSD_VA_B + (434 * 640 + 88) * 2
+        pill_at_a = OSD_VA_A + (434 * 640 + 10) * 2
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at_a, 2))[0], 0)
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at_b, 2))[0], 0)
+        self.assertEqual(self.call_touch(h, 0, 120, 454, 120, 454), 1)
+
+        # Render 20 frames on OSD_A_PA -> intro_frames reaches 20, tail is cleared on A, compact "0 FS" drawn.
+        # Then rendering 1 frame on OSD_B_PA clears B's wide tail on its own first post-intro draw.
+        for _ in range(20):
+            h.render(pa=OSD_A_PA, fmt=2)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at_a, 2))[0], 0x0000)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(pill_at_a, 2))[0], 0xAAAF)
+        h.render(pa=OSD_B_PA, fmt=2)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(wide_tail_at_b, 2))[0], 0x0000)
+        # Compact badge_hit_x=84 rejects tap release at x=120 while accepting x=40.
+        self.assertEqual(self.call_touch(h, 1, 120, 454, 120, 454), 0)
+        self.assertEqual(self.call_touch(h, 0, 40, 454, 40, 454), 1)
+
+        # Summon ribbon (armed=1) and test armed Video dynamic OSD resolution + no clear_ribbon_region in mode==0.
+        self.assertEqual(self.call_touch(h, 1, 40, 454, 40, 454), 1)
+        self.assertEqual(h.state_u32(20), 1)
+        dyn_pa = 0x23C00000
+        dyn_va = 0x35000000
+        h.m.mem_map(dyn_va, 0x96000)
+        h.m.mem_write(dyn_va, bytes(0x96000))
+        h.maps_text = f"{dyn_va:08x}-{dyn_va + 0x96000:08x} rw-s {dyn_pa:08x} 00:05 123 /dev/stream\n"
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 96, 4))[0], dyn_pa)
+        h.event(0x15070300)  # resolves dyn_osd_va[0] BEFORE `if (s->armed != LIVE_ARMED)`
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 112, 4))[0], dyn_va)
+
+        # Write sentinel pixel inside ribbon gap (x=100, y=275) -> armed render(mode==0) must NOT blank it!
+        gap_at = dyn_va + (275 * 640 + 100) * 2
+        h.m.mem_write(gap_at, struct.pack("<H", 0xCAFE))
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(gap_at, 2))[0], 0xCAFE)
+        hero_at = dyn_va + (228 * 640 + 240) * 2
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(hero_at, 2))[0], 0)
+
+    def test_video_mode_unmapped_stills_osd_intro_shrink_no_crash(self):
+        # Regression test for 08bcec77: entering Video mode with idx==0 unmaps Stills OSD A/B.
+        # Crossing LIVE_INTRO_FRAMES=20 and hiding via MENU must never touch stale OSD_VA_A/B.
+        h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
+        h.live_life(1)
+        h.event(KEY_MENU_EVENT)  # Stills Live View, idx=0, OSD_VA_A/B mapped
+        self.assertEqual(h.state_u32(36), OSD_VA_A)
+        self.assertEqual(h.state_u32(40), OSD_VA_B)
+
+        # Simulate Sony switching to Video REC: unmap Stills OSD A/B, map single-buffered 0xFE33A000.
+        h.m.mem_unmap(OSD_VA_A, 0x96000)
+        h.m.mem_unmap(OSD_VA_B, 0x96000)
+        dyn_pa = 0xFE33A000
+        dyn_va = 0x35000000
+        h.m.mem_map(dyn_va, 0x96000)
+        h.m.mem_write(dyn_va, bytes(0x96000))
+        h.maps_text = f"{dyn_va:08x}-{dyn_va + 0x96000:08x} rw-s {dyn_pa:08x} 00:05 123 /dev/mem\n"
+
+        # First render discovers dyn_pa and invalidates stale Stills OSD VAs; tick maps dyn_va.
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        self.assertEqual((h.state_u32(36), h.state_u32(40)), (0, 0))
+        h.event(0x15070300)
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 112, 4))[0], dyn_va)
+
+        # Write sentinel in wide badge tail on dyn_va, then cross 20 frames + tick + MENU hide.
+        wide_tail_dyn = dyn_va + (434 * 640 + 88) * 2
+        pill_dyn = dyn_va + (434 * 640 + 10) * 2
+        h.m.mem_write(wide_tail_dyn, struct.pack("<H", 0xBEEF))
+        for _ in range(25):
+            h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(wide_tail_dyn, 2))[0], 0x0000)
+        self.assertNotEqual(struct.unpack("<H", h.m.mem_read(pill_dyn, 2))[0], 0)
+        h.event(0x15070300)
+        self.assertEqual((h.state_u32(36), h.state_u32(40)), (0, 0))
+        h.event(KEY_MENU_EVENT)  # menu_hidden=1 -> clear_banner() refreshes maps and clears dyn_va
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(pill_dyn, 2))[0], 0x0000)
+
+    def test_ppf_hook_tiled_video_osd_overlay_and_stills_return(self):
+        """Composite into PICA200 8x8 Morton-tiled GPU colorbuffer before PPF detile;
+        skip redundant linear render_hook repaint; clear ribbon ghost on collapse;
+        and clear dyn_osd_pa[0..3] on Stills return so vm_show never loops."""
+        h = self.harness(pp_mode=0, pp_color=11, pp_gamma=12, cc_idx=23, active_buf=0)
+        h.live_life(1)
+        h.event(KEY_MENU_EVENT)  # Stills Live View, idx=0, armed=0
+
+        dyn_pa = 0xFE33A000
+        dyn_va = 0x35000000
+        src_pa = 0x24000000
+        src_va = 0x36000000
+        h.m.mem_map(dyn_va, 0x96000)
+        h.m.mem_map(src_va, 0x96000)
+        h.m.mem_write(dyn_va, bytes(0x96000))
+        h.m.mem_write(src_va, bytes(0x96000))
+        h.pa_to_va_map[src_pa] = src_va
+
+        # Register dyn_pa via render_hook once, then map dyn_va on tick.
+        h.m.mem_unmap(OSD_VA_A, 0x96000)
+        h.m.mem_unmap(OSD_VA_B, 0x96000)
+        h.maps_text = f"{dyn_va:08x}-{dyn_va + 0x96000:08x} rw-s {dyn_pa:08x} 00:05 123 /dev/mem\n"
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        h.event(0x15070300)
+
+        def tiled_px(buf, x, y, flip=1):
+            sy = (480 - 1 - y) if flip else y
+            lx, ly = x & 7, sy & 7
+            m = (lx & 1) | ((ly & 1) << 1) | ((lx & 2) << 1) | ((ly & 2) << 2) | ((lx & 4) << 2) | ((ly & 4) << 3)
+            idx = (((sy >> 3) * (640 >> 3) + (x >> 3)) << 6) | m
+            return struct.unpack_from("<H", buf, idx * 2)[0]
+
+        # 1. PPF submit (640x480, ifmt=4 RGBA4444, ofmt=4, flip=1) draws wide badge into tiled src_va.
+        h.m.mem_write(dyn_va, bytes(0x96000))
+        h.ppf_submit(src_pa=src_pa, dst_pa=dyn_pa, flags=0x4401)
+        self.assertEqual(h.ppf_orig_calls, 1)
+        raw_src = bytes(h.m.mem_read(src_va, 0x96000))
+        # Wide badge top border at x=10, y=434 (flip=1 -> sy=45) and tail at x=88, y=454
+        self.assertEqual(tiled_px(raw_src, 10, 434, flip=1), 0xFC4F)
+        self.assertNotEqual(tiled_px(raw_src, 88, 454, flip=1), 0x0000)
+        # Immediate render_hook for dyn_pa must see ppf_painted_pa == dyn_pa and NOT write dyn_va.
+        h.render(pa=dyn_pa, fmt=2, target_h=360, target_w=640)
+        self.assertEqual(struct.unpack("<H", h.m.mem_read(dyn_va + (434 * 640 + 10) * 2, 2))[0], 0x0000)
+
+        # 2. Summon ribbon (armed=1), draw via PPF, then lock (armed=0) -> ribbon ghost cleared in src_va.
+        self.assertEqual(self.call_touch(h, 0, 40, 454, 40, 454), 1)
+        self.assertEqual(self.call_touch(h, 1, 40, 454, 40, 454), 1)
+        self.assertEqual(h.state_u32(20), 1)
+        h.ppf_submit(src_pa=src_pa, dst_pa=dyn_pa, flags=0x4401)
+        raw_src = bytes(h.m.mem_read(src_va, 0x96000))
+        self.assertNotEqual(tiled_px(raw_src, 220, 222, flip=1), 0x0000)
+
+        # Lock via touch -> armed=0, next PPF submit must clear old ribbon in src_va before drawing badge.
+        self.assertEqual(self.call_touch(h, 1, 318, 244, 318, 244), 1)
+        self.assertEqual(h.state_u32(20), 0)
+        h.ppf_submit(src_pa=src_pa, dst_pa=dyn_pa, flags=0x4401)
+        raw_src = bytes(h.m.mem_read(src_va, 0x96000))
+        self.assertEqual(tiled_px(raw_src, 220, 222, flip=1), 0x0000)
+        self.assertNotEqual(tiled_px(raw_src, 10, 434, flip=1), 0x0000)
+
+        # 3. Return to Stills: map OSD_VA_A/B and render(OSD_A_PA) -> clears dyn_osd_pa[0..3] & dyn_osd_need_map.
+        h.m.mem_map(OSD_VA_A, 0x96000)
+        h.m.mem_map(OSD_VA_B, 0x96000)
+        h.maps_text = MAPS
+        h.event(0x15070300)
+        h.render(pa=OSD_A_PA, fmt=2)
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 96, 4))[0], 0)
+        self.assertEqual(struct.unpack("<I", h.m.mem_read(BASE + h.state + 112, 4))[0], 0)
+        # Subsequent tick must NOT spam vm_show!
+        log_before = len(h.log)
+        h.event(0x15070300)
+        new_logs = b"".join(h.log[log_before:]).decode(errors="replace")
+        self.assertNotIn("vm_show", new_logs)
 
 
 if __name__ == "__main__":

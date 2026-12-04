@@ -64,7 +64,7 @@ case "$TARGET" in
         MOD_NAME="FilmPost_ilce6400_8257_qemu"
         ;;
     universal)
-        TARGET_CFLAGS=(-DTARGET_UNIVERSAL=1)
+        TARGET_CFLAGS=(-DTARGET_UNIVERSAL=1 -DFP_RUNTIME_MODE=1)
         MOD_NAME="FilmPost"
         ;;
     *)
@@ -79,6 +79,11 @@ if [[ "$FOLLOW_FILMSIM" -eq 1 ]]; then
     # default {4,0,0,0} record silently (see film_post_mod.c).
     TARGET_CFLAGS+=(-DFP_FOLLOW_FILMSIM=1 -DFP_FOLLOW_ACK_STOCK_PRODUCER=1)
     MOD_NAME="${MOD_NAME}_follow"
+    MODE_DEFAULT=0
+elif [[ "$TARGET" == "universal" ]]; then
+    MODE_DEFAULT=0
+else
+    MODE_DEFAULT=1
 fi
 
 if [[ -n "$OUT_DIR_ARG" ]]; then
@@ -206,6 +211,7 @@ EOF
         --submenu-item "Halation Mix:0:100%|75%|50%|125%" \
         --submenu-item "Film Grain:0:35mm ISO 250|35mm ISO 500|16mm ISO 250|8mm ISO 500|Off" \
         --submenu-item "JPEG Quality:0:High (92)|Very High (96)|Medium (85)|Diag: Probe Only|Diag: No Write" \
+        --submenu-item "Mode:${MODE_DEFAULT}:Follow FilmSim|Manual|Off (Bypass)" \
         ${PACK_EXTRA[@]+"${PACK_EXTRA[@]}"} \
         --out "$OUT/$MOD_NAME.mod"
 else
@@ -223,6 +229,7 @@ else
         --submenu-item "Halation Mix:0:100%|75%|50%|125%" \
         --submenu-item "Film Grain:0:35mm ISO 250|35mm ISO 500|16mm ISO 250|8mm ISO 500|Off" \
         --submenu-item "JPEG Quality:0:High (92)|Very High (96)|Medium (85)|Diag: Probe Only|Diag: No Write" \
+        --submenu-item "Mode:${MODE_DEFAULT}:Follow FilmSim|Manual|Off (Bypass)" \
         ${PACK_EXTRA[@]+"${PACK_EXTRA[@]}"} \
         --out "$OUT/$MOD_NAME.mod"
 fi

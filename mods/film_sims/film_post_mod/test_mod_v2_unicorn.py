@@ -235,9 +235,11 @@ class ModHarness:
         parsed = parse_mod_sections(raw)
         assert parsed["submenu"] is not None
         items = parsed["submenu"]["items"]
-        assert len(items) == 4
-        assert [it[0] for it in items] == ["Halation", "Halation Mix", "Film Grain", "JPEG Quality"]
-        assert [it[1] for it in items] == [4, 0, 0, 0], "Halation defaults to Off (4)"
+        assert len(items) in (4, 5)
+        assert [it[0] for it in items[:4]] == ["Halation", "Halation Mix", "Film Grain", "JPEG Quality"]
+        assert [it[1] for it in items[:4]] == [4, 0, 0, 0], "Halation defaults to Off (4)"
+        if len(items) == 5:
+            assert items[4][0] == "Mode"
 
         target = next(name for name, cfg in TARGETS.items() if cfg is target_cfg)
         if parsed["targets"] is not None:
@@ -972,6 +974,46 @@ class TestConsumerModeUnicorn(unittest.TestCase):
         self.assertNotIn("frs_follow", "".join(h.logs))
         self.assertGreater(stats["halo_r"], stats["halo_b"] + 3.0,
                            "a stale record must keep the SMNU halation")
+
+    def test_shipped_universal_auto_on_bypasses_when_unpaired_and_follows_when_valid(self):
+        shipped = Path(__file__).resolve().parent / "FilmPost.mod"
+        raw = shipped.read_bytes()
+        info = parse_smod(raw, filename="FilmPost.mod")
+        self.assertFalse(info.flags & 8, "shipped FilmPost.mod must not carry SMOD_V2_FLAG_AUTO_ON (0x08)")
+        smnu_at = raw.find(b"SMNU")
+        self.assertNotEqual(smnu_at, -1)
+        item_count = raw[smnu_at + 4]
+        mode_default = None
+        for idx in range(item_count):
+            off = smnu_at + 12 + idx * 136
+            lbl = raw[off + 4:off + 28].split(b"\x00", 1)[0].decode("ascii")
+            if lbl == "Mode":
+                mode_default = raw[off + 1]
+        self.assertEqual(mode_default, 0, "Mode must default to 0 (Follow FilmSim)")
+
+        # 1. No fuji_recipe_state.bin -> zero-cost bypass (0 mmaps, JPEG untouched).
+        h = ModHarness(shipped, TARGETS["ilce_6400_8257"])
+        h.call_thumb(h.parsed["on_off"], 1)
+        h.set_cfg(4, 0, 0, 0)
+        h.frs_blob = None
+        jpg = encode_test_jpeg(self.src_im, subsampling=1, quality=95)
+        still_addr, buf_addr = setup_still_info(
+            h.uc, 0x50000000, jpg, thumb_jpg=self.thumb_jpg, slot_off=0x90)
+        self.assertEqual(h.call_thumb(h.hook_entry_off, 1, 2, still_addr, 3), ORIG_RET_SENTINEL)
+        self.assertFalse(h.active_mmaps)
+        self.assertNotIn("frs_follow", "".join(h.logs))
+        _, sz0 = struct.unpack("<2I", h.uc.mem_read(still_addr + 0x08 + 0x90, 8))
+        self.assertEqual(bytes(h.uc.mem_read(buf_addr, sz0)), jpg)
+
+        # 2. Valid fuji_recipe_state.bin -> applies grain/halation.
+        h.frs_blob = frs_record(3, self.RECORD)
+        still_addr2, buf_addr2 = setup_still_info(
+            h.uc, 0x50000000, jpg, thumb_jpg=self.thumb_jpg, slot_off=0x90)
+        self.assertEqual(h.call_thumb(h.hook_entry_off, 1, 2, still_addr2, 3), ORIG_RET_SENTINEL)
+        self.assertIn("frs_follow 00000003 cfg=04000100", "".join(h.logs))
+        _, sz1 = struct.unpack("<2I", h.uc.mem_read(still_addr2 + 0x08 + 0x90, 8))
+        stats1 = region_stats(Image.open(io.BytesIO(bytes(h.uc.mem_read(buf_addr2, sz1)))).convert("RGB"))
+        self.assertGreater(stats1["mid_std"], 1.0, "Fuji Weak Small grain expected")
 
 
 class TestUpdaterLibmprPrologues(unittest.TestCase):

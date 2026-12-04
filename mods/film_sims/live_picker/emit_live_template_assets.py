@@ -44,12 +44,16 @@ OFFSET_FIELDS = (
     "ec_stock", "fc_stock", "a0_stock", "a1_stock", "b2_stock",
     "ec", "fc", "a0", "a1", "b2", "refadr",
     "oril_b8", "oril_bc", "osd_a_pa", "osd_b_pa",
-    "tgt_magic", "n_targets", "n_banks", "bank_off", "targets", "bss_rel_off", "film_post_cfg",
+    "tgt_magic", "n_targets", "n_banks", "bank_off", "targets", "bss_rel_off", "film_post_cfg", "categories",
+    "movie_magic", "movie_targets", "slog3_ec_stock", "b8_stock",
+    "slog3_ec", "b8", "slog3_refadr", "slog3_lut_enabled",
 )
 # (name, element size, elements per look or 1 for the shared stock tables)
 ARRAYS = {
     "ec_stock": (4, 96), "fc_stock": (2, 96), "a0_stock": (2, 9), "a1_stock": (2, 9), "b2_stock": (2, 9),
     "ec": (4, 96), "fc": (2, 96), "a0": (2, 9), "a1": (2, 9), "b2": (2, 9), "refadr": (1, 1215),
+    "slog3_ec_stock": (4, 96), "b8_stock": (2, 9),
+    "slog3_ec": (4, 96), "b8": (2, 9), "slog3_refadr": (1, 1215),
 }
 
 
@@ -81,8 +85,8 @@ def main() -> None:
         raise SystemExit(f"{args.mod}: the live skeleton needs FLAG_ACTION and FLAG_RELOC, flags={flags:#x}")
     if hooks != 1:
         raise SystemExit(f"{args.mod}: expected exactly one hook, got {hooks}")
-    if bss_size != 56:
-        raise SystemExit(f"{args.mod}: expected 56 bytes of bss, got {bss_size}")
+    if bss_size != 320:
+        raise SystemExit(f"{args.mod}: expected 320 bytes of bss, got {bss_size}")
     if not on_off & 1:
         raise SystemExit(f"{args.mod}: lifecycle entry {on_off:#x} is not Thumb")
     code_off = SMOD_HEADER_SIZE + hooks * SMOD_HOOK_SIZE
@@ -120,7 +124,7 @@ def main() -> None:
             need = elem * count
         elif name == "names":
             need = 16 * LIVE_MAX_SLOTS
-        elif name == "lut_idx":
+        elif name in ("lut_idx", "categories"):
             need = LIVE_MAX_SLOTS
         elif name == "log_path":
             need = 64
@@ -128,6 +132,10 @@ def main() -> None:
             need = 16
         elif name == "targets":
             need = 16 * 48
+        elif name == "movie_targets":
+            need = 16 * 44
+        elif name == "slog3_lut_enabled":
+            need = LIVE_MAX_LOOKS
         else:
             need = 4  # a uint32 scalar
         if end - start < need:
@@ -149,6 +157,30 @@ def main() -> None:
     resume_off = syms.get("live_resume_event_push", -1)
     if resume_off < 0 or (resume_off % 4) != 0 or resume_off + 4 > code_len:
         raise SystemExit(f"live_resume_event_push offset invalid (got {resume_off:#x})")
+    render_entry = syms.get("live_render_hook", 0)
+    if not render_entry & 1 or render_entry >= code_len:
+        raise SystemExit(f"live_render_hook is not a Thumb entry inside the code (got {render_entry:#x})")
+    resume_render_off = syms.get("live_resume_render_end", -1)
+    if resume_render_off < 0 or (resume_render_off % 4) != 0 or resume_render_off + 4 > code_len:
+        raise SystemExit(f"live_resume_render_end offset invalid (got {resume_render_off:#x})")
+    p_view_mgr_off = syms.get("live_p_view_mgr_slot", -1)
+    if p_view_mgr_off < 0 or (p_view_mgr_off % 4) != 0 or p_view_mgr_off + 4 > code_len:
+        raise SystemExit(f"live_p_view_mgr_slot offset invalid (got {p_view_mgr_off:#x})")
+    id_gen_get_off = syms.get("live_id_gen_get_slot", -1)
+    if id_gen_get_off < 0 or (id_gen_get_off % 4) != 0 or id_gen_get_off + 4 > code_len:
+        raise SystemExit(f"live_id_gen_get_slot offset invalid (got {id_gen_get_off:#x})")
+    mod_toggle_entry = syms.get("live_mod_toggle", 0)
+    if not mod_toggle_entry & 1 or mod_toggle_entry >= code_len:
+        raise SystemExit(f"live_mod_toggle is not a Thumb entry inside the code (got {mod_toggle_entry:#x})")
+    ppf_submit_entry = syms.get("live_ppf_hook", 0)
+    if not ppf_submit_entry & 1 or ppf_submit_entry >= code_len:
+        raise SystemExit(f"live_ppf_hook is not a Thumb entry inside the code (got {ppf_submit_entry:#x})")
+    resume_ppf_submit_off = syms.get("live_resume_ppf_submit", -1)
+    if resume_ppf_submit_off < 0 or (resume_ppf_submit_off % 4) != 0 or resume_ppf_submit_off + 4 > code_len:
+        raise SystemExit(f"live_resume_ppf_submit offset invalid (got {resume_ppf_submit_off:#x})")
+    pa_to_va_off = syms.get("live_pa_to_va_slot", -1)
+    if pa_to_va_off < 0 or (pa_to_va_off % 4) != 0 or pa_to_va_off + 4 > code_len:
+        raise SystemExit(f"live_pa_to_va_slot offset invalid (got {pa_to_va_off:#x})")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "film_sim_live_template.mod").write_bytes(blob)
@@ -167,12 +199,20 @@ def main() -> None:
         "bss_size": bss_size,
         "on_off": f"{on_off:#x}",
         "off_off": f"{off_off:#x}",
+        "mod_toggle_offset": f"{mod_toggle_entry:#x}",
         "code_offset": code_off,
         "code_len": code_len,
         "code_fnv1a_32": f"{checksum:#010x}",
         "reloc": {"libs": nlib, "words": nrel, "bytes": reloc_len + 4},
         "event_push_offset": f"{entry:#x}",
         "resume_event_push_offset": f"{resume_off:#x}",
+        "render_hook_offset": f"{render_entry:#x}",
+        "resume_render_end_offset": f"{resume_render_off:#x}",
+        "ppf_submit_hook_offset": f"{ppf_submit_entry:#x}",
+        "resume_ppf_submit_offset": f"{resume_ppf_submit_off:#x}",
+        "pa_to_va_offset": f"{pa_to_va_off:#x}",
+        "p_view_mgr_offset": f"{p_view_mgr_off:#x}",
+        "id_gen_get_offset": f"{id_gen_get_off:#x}",
         "payload": {
             "magic": f"{PAYLOAD_MAGIC:#010x}",
             "offset": payload_off,
