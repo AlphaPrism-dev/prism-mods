@@ -124,9 +124,12 @@ def host_checks(work: Path) -> None:
         variants.append(("host_adapter", ["-DWS_TRAMP_TEST_RESOLVER", "-I", rdir]))
     else:
         skip("host_adapter", "no wifisync_resolver.h (--resolver-dir or WIFISYNC_RESOLVER_DIR)")
+    # MinGW builds PE objects: GCC there warns that the ELF visibility attribute the mod uses is
+    # unsupported, and -Werror would stop the host build. The attribute only matters on the ARM ELF build.
+    pe_target = ["-Wno-attributes"] if os.name == "nt" else []
     for name, extra in variants:
         exe = work / f"test_trampoline_{name}"
-        subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-I", str(MOD), *extra,
+        subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", *pe_target, "-O2", "-I", str(MOD), *extra,
                         "-o", str(exe), str(MOD / "test_trampoline_host.c")], check=True)
         r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
         fails = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
