@@ -277,6 +277,59 @@ The `8.2.5.7` and `8.2.6.0` profiles keep the addresses, checks and
 (`tests/test_wifisync_hook_profile.py` checks them value by value); the Fsys
 identity bytes are now compared as length + FNV-1a.
 
+## Card watcher (no capture hook)
+
+`capture_hook=off` in `wifisync.cfg` runs WiFiSync without the capture hook:
+ON does not write `ConPutWriteStill` (OFF still takes back our own jump if an
+earlier ON whose OFF did not run left one), and the card scan alone finds new
+photos. It is also the mode when the camera profile's capture site is not the 12
+bytes the trampolines replay (`capture_site_unusable 4` in the log; the profile
+generator still requires a site, so today only a hand-made profile gets there).
+A capture site that holds other bytes still refuses ON (`mpr_hook_refused 3`),
+with or without the switch. The default stays the hook.
+
+ON logs `card_watcher <why>` (1 `capture_hook=off`, 2 no usable capture site);
+`/status` has `capture_mode` (`hook` or `watcher`), `capture_reason` (empty with
+the hook), `settling` (stems waiting, below) and `folder_switches`.
+
+What replaces the hook, in the core (`wifisync_core.c`, `watch_pick`,
+`ws_watch_folder`):
+
+* **Settle before offering.** A stem above the highest one ON's listing found
+  (every new stem without `folder=`) is only looked up (`Fsys_Stat`, no open)
+  until the sizes of its `.ARW` and `.JPG` have not changed for 0.8 s, two scans
+  on the camera (`WS_SETTLE_MS`). A `.JPG` with no `.ARW` waits 2 s
+  (`WS_SETTLE_JPG_MS`): an `.ARW` the camera writes up to about 2 s after its
+  `.JPG` is still the one file sent (Smart Single-Best). An `.ARW` name under
+  `min_arw` holds its stem (Fsys may show 0 bytes until a file is closed), for
+  30 s at most, then its `.JPG` is the shot. Up to 32 stems wait at once; the
+  new-capture window stops at a stem the table cannot hold and comes back to it.
+* **Look-behind.** Every 30 s the `probe_back` stems behind the mark are looked
+  at again, nearest first (the hook's resync runs after a capture): an `.ARW`
+  that came more than 2 s after its `.JPG` supersedes it then.
+* **Back-off.** A scan in which a waiting stem has grown since the last one reads
+  only the waiting stems: the camera is writing, the card is left to it, as the
+  hook's quiet window does during a burst.
+* **New folder.** Without `folder=`, the worker walks `A:/DCIM` once every 30 s.
+  A DCF folder that appears after ON is followed once no photo of the folder in
+  use is left to fetch and once it holds a photo; every photo in it is offered,
+  with its own delivered record. A new folder with no photo yet is listed again
+  at once, then after 10, 20 and 40 s, then every 60 s. With `folder=` the folder
+  stays the one named, as with the hook.
+
+Below the highest listed stem, and in the first sweep without a listing at ON (a
+cut listing), photos are taken as they are, as with the hook; the `/ack` size
+check (`409 file_changed`) stays the net for a file still being written.
+
+Host model (`wifisync_checks.c`, `run_watcher_cost_checks`): one scan a second,
+20 RAW+JPG shots at 11 frames a second written `.JPG` first, 3,000 photos in the
+folder, a missing name 0/2/10/30 ms to look up and a found one half that. Every
+shot sent once, as its `.ARW`, in order; busy over the burst 0% to about 16% of a
+core depending on the lookup cost. On a camera (one ILCE-6400 `8.2.5.7`, the
+universal test build `291add7a`, 2026-12-04): `card_watcher 1`, and photos
+arrived about 10 s after the shot (owner's observation; latency and battery not
+measured).
+
 ## Universal mode
 
 At every ON the mod also finds its addresses itself in the running camera, by
@@ -453,6 +506,9 @@ goes on the card by hand (step 1). Without it the access point uses a published 
      profile's radio file is used, and a value with a leading `/`, `..` or a
      character other than letters, digits, `.`, `_`, `-`, `/` is ignored, as is a
      `country=` other than up to 7 letters, digits and `/`
+   - optional lines of `wifisync.cfg`, each alone on its line with no space around
+     `=` and near the top of the file (only the first 2,047 bytes are read):
+     - `capture_hook=off`: the [card watcher](#card-watcher-no-capture-hook)
    - optional `wifisync_ap.sh` → `E:\mods\wifisync_ap.sh` (overrides the embedded script)
 2. Install/load Mod Loader v2 as usual (`tools/research/install_mlv2.py` or the
    Mod Manager GUI). The `.mod` is RAM-only; a camera restart unloads it.
@@ -467,7 +523,7 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/status` | GET | JSON: `camera_id`, `fw`, `target`, `build`, `model` and `firmware` (the camera the package is for, see [Without the suspend hook](#without-the-suspend-hook)), `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering`, and for a progress bar `queue_ready` (files still to fetch; unlike `queue_len` it skips a `.JPG` superseded by its `.ARW`) and `bytes_pending` (their total size, may exceed 2^32), `ap_up` (the mod's view of the AP), `ap_rc` (last `ap.sh` exit code; 124 = timed out and killed), `standby_deep` (effective standby mode; the submenu overrides `standby=`), `weak_passphrase` (1: the AP passphrase is a published one, the built-in default, which a `psk` under 8 characters also becomes, or the sample of `wifisync.cfg`; anyone nearby who knows it can join, fetch and acknowledge photos; ON is not refused, `weak_passphrase 1` is logged), `ap_health` (checked every 5 s without forking: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded, 8 wpa_supplicant alive, 16 operstate down), `last_ap_action`, `last_ap_ms` and `worker_beat_ms` (uptime ms), and `ack_mode` (`"per_file"`: a client may download and ack out of order), `acked_ahead` (records acked above the watermark) and `ring_free` (records the queue can still take, `1024 - queue_len`), the transfer timing since ON (see [Transfer timing](#transfer-timing)), `ap_recoveries` (AP recoveries since ON) and `last_recover_rc` (0 = AP back; otherwise `ap.sh up`'s code, 126 = stopped by OFF, 254 = WLAN chip not powered; 122 = refused, the chip may be dead, 123 = an older `ap.sh` call of ours still alive), `chip_dead` (0, or why the chip may be dead: 1 the kernel logged SDIO failures, 2 the driver stayed loaded across a camera suspend, 3 found dead before an OFF, 4 without the hook, OFF found no look by the worker for more than 10 s), `restart_needed` (1: the chip is dead with our modules loaded, Wi-Fi stays off until the camera restarts), `wakes` (camera wakes seen since ON), `suspend_hook` (1: the pre-suspend teardown is armed), `suspend_protection` (`"hook"`, `"unavailable for this firmware build"` or `"none"` while OFF), `listing_abandoned` (card listings cut this ON, see [Card listings](#card-listings)), `presuspends` and `last_presuspend_rc` (`ap.sh suspend`'s code, 0 = nothing of ours loaded, 122 = chip already dead, 123 = an older call still alive), `catalog` (1: the [card catalog](#card-catalog) routes below exist; absent in older packages), `catalog_pages`, `catalog_cut` (catalog requests whose listing was cut: its time bound or a card that could not be read), `cfiles_served`, `cpreviews_served`, and of the resolver at ON `resolver_mode`, `resolver_shadow`, `resolver_differs`, `resolver_found` ([Universal mode](#universal-mode)) |
+| `/status` | GET | JSON: `camera_id`, `fw`, `target`, `build`, `model` and `firmware` (the camera the package is for, see [Without the suspend hook](#without-the-suspend-hook)), `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering`, and for a progress bar `queue_ready` (files still to fetch; unlike `queue_len` it skips a `.JPG` superseded by its `.ARW`) and `bytes_pending` (their total size, may exceed 2^32), `ap_up` (the mod's view of the AP), `ap_rc` (last `ap.sh` exit code; 124 = timed out and killed), `standby_deep` (effective standby mode; the submenu overrides `standby=`), `weak_passphrase` (1: the AP passphrase is a published one, the built-in default, which a `psk` under 8 characters also becomes, or the sample of `wifisync.cfg`; anyone nearby who knows it can join, fetch and acknowledge photos; ON is not refused, `weak_passphrase 1` is logged), `ap_health` (checked every 5 s without forking: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded, 8 wpa_supplicant alive, 16 operstate down), `last_ap_action`, `last_ap_ms` and `worker_beat_ms` (uptime ms), and `ack_mode` (`"per_file"`: a client may download and ack out of order), `acked_ahead` (records acked above the watermark) and `ring_free` (records the queue can still take, `1024 - queue_len`), the transfer timing since ON (see [Transfer timing](#transfer-timing)), `ap_recoveries` (AP recoveries since ON) and `last_recover_rc` (0 = AP back; otherwise `ap.sh up`'s code, 126 = stopped by OFF, 254 = WLAN chip not powered; 122 = refused, the chip may be dead, 123 = an older `ap.sh` call of ours still alive), `chip_dead` (0, or why the chip may be dead: 1 the kernel logged SDIO failures, 2 the driver stayed loaded across a camera suspend, 3 found dead before an OFF, 4 without the hook, OFF found no look by the worker for more than 10 s), `restart_needed` (1: the chip is dead with our modules loaded, Wi-Fi stays off until the camera restarts), `wakes` (camera wakes seen since ON), `suspend_hook` (1: the pre-suspend teardown is armed), `suspend_protection` (`"hook"`, `"unavailable for this firmware build"` or `"none"` while OFF), `listing_abandoned` (card listings cut this ON, see [Card listings](#card-listings)), `presuspends` and `last_presuspend_rc` (`ap.sh suspend`'s code, 0 = nothing of ours loaded, 122 = chip already dead, 123 = an older call still alive), `catalog` (1: the [card catalog](#card-catalog) routes below exist; absent in older packages), `catalog_pages`, `catalog_cut` (catalog requests whose listing was cut: its time bound or a card that could not be read), `cfiles_served`, `cpreviews_served`, `capture_mode` (`hook` or `watcher`), `capture_reason`, `settling` and `folder_switches` ([Card watcher](#card-watcher-no-capture-hook)), and of the resolver at ON `resolver_mode`, `resolver_shadow`, `resolver_differs`, `resolver_found` ([Universal mode](#universal-mode)) |
 | `/log` | GET | The last 32 log lines kept in RAM, oldest first, as `ms message value`, where `ms` is the monotonic clock since the camera booted (not since ON, unlike `uptime_ms`, `last_ap_ms` and `worker_beat_ms` in `/status`) (`ap_call_up` is logged before each `ap.sh` call, `ap_timeout` and `ap_rc` after it); each request adds `req <route> <seq> <range start>` before it is served and `req_end <rc> <ms>` after it. The same lines go to `/tmp_bt/mods/wifisync.log`, which stops just under 64 KiB with one `log_full` line |
 | `/events?since=N` | GET | Long poll (20 s): returns immediately when a scan enqueues a photo or the capture hook fires (`"woke":true`; after a bare capture notice `head` may not have advanced yet) |
 | `/manifest?since=N` | GET | Bounded page of unacknowledged files (`seq_id`, `name`, `ext`, `size`, `mtime`, `crc32` or `null`, and last `folder`: the DCF folder the card scan found the file in, e.g. `"100MSDCF"`, kept if the watched folder changes later, `null` when the watched folder is not a DCF folder; absent in older packages). `folder` and `name` are the photo's key in the [card catalog](#card-catalog) (`/cfile/<folder>/<name>`) |
