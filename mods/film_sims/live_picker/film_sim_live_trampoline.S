@@ -27,6 +27,48 @@ live_resume_event_push:
  * straight after the word, so the packer's relocation scan swallows the payload into one data
  * region and the resume address is never relocated (clang/lld, macOS build). Never called. */
 .balign 4
+.global live_original_render_end
+.hidden live_original_render_end
+.thumb_func
+live_original_render_end:
+    push.w {r4, r5, r6, r7, r8, r9, r10, lr}
+    add.w r8, r0, #8
+    add r7, sp, #0
+    mov r4, r0
+    ldr.w pc, [pc, #0]
+.global live_resume_render_end
+.hidden live_resume_render_end
+live_resume_render_end:
+    .word 0x00000000
+.balign 4
+.global live_original_ppf_submit
+.hidden live_original_ppf_submit
+.thumb_func
+live_original_ppf_submit:
+    push.w {r4, r5, r6, r7, r8, lr}
+    sub sp, #0x10
+    mov r5, r0
+    add r7, sp, #0x10
+    ldr r3, [r0, #0x30]
+    ldr.w pc, [pc, #0]
+.global live_resume_ppf_submit
+.hidden live_resume_ppf_submit
+live_resume_ppf_submit:
+    .word 0x00000000
+.global live_p_view_mgr_slot
+.hidden live_p_view_mgr_slot
+live_p_view_mgr_slot:
+    .word 0x00000000
+.global live_id_gen_get_slot
+.hidden live_id_gen_get_slot
+live_id_gen_get_slot:
+    .word 0x00000000
+.global live_pa_to_va_slot
+.hidden live_pa_to_va_slot
+live_pa_to_va_slot:
+    .word 0x00000000
+
+.balign 4
 .global live_trampoline_end
 .hidden live_trampoline_end
 .thumb_func

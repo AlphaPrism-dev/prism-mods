@@ -77,9 +77,36 @@ struct live_payload {
     } targets[16];
     uint32_t bss_rel_off;
     uint8_t  film_post_cfg[LIVE_MAX_SLOTS][4];
+    uint8_t  categories[LIVE_MAX_SLOTS];
+    /* Optional LVM2 Movie PP8 (S-Log3) extension (appended at tail so LVL1/LVT1 offsets stay
+     * identical). When movie_magic == LIVE_MOVIE_MAGIC, movie_targets[target_idx] carries the
+     * body's Picture Profile + Movie Record-31 + COLOR_B8 + cc_out double-buffer PAs, and the
+     * arrays below carry the calibrated S-Log3 tables for slots 1..n_looks. */
+    uint32_t movie_magic;
+    struct live_movie_target_desc {
+        uint32_t record31_ec_pa;
+        uint32_t color_b8_pa;
+        uint32_t movie_cc_pa;
+        uint32_t pp_mode_pa;
+        uint32_t pp_color_mode_pa;
+        uint32_t pp_gamma_type_pa;
+        uint32_t cc_out0_idx_pa;
+        uint32_t cc_out0_copy2_pa;
+        uint32_t cc_out1_idx_pa;
+        uint32_t cc_out1_copy2_pa;
+        uint32_t cc_buf_idx_pa;
+    } movie_targets[16];
+    uint32_t slog3_ec_stock[96];
+    int16_t  b8_stock[9];
+    uint16_t _mv_pad0;
+    uint32_t slog3_ec[LIVE_MAX_LOOKS][96];
+    int16_t  b8[LIVE_MAX_LOOKS][9];
+    uint8_t  slog3_refadr[LIVE_MAX_LOOKS][1215];
+    uint8_t  slog3_lut_enabled[LIVE_MAX_LOOKS];
 };
 
 #define LIVE_TARGETS_MAGIC 0x4C565431u /* "LVT1" */
+#define LIVE_MOVIE_MAGIC   0x4C564D32u /* "LVM2" */
 #define LIVE_MAX_TARGETS   16u
 #define LIVE_MAX_BANKS     4u
 
