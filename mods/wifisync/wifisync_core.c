@@ -1513,6 +1513,7 @@ static const char *capture_reason(const ws_server *s) {
         if (why == WS_WATCH_NO_SITE) return "no capture site in the camera profile";
         return "other";
     }
+    if (why == WS_WATCH_UNTESTED) return "body not tested, allow_untested=1";
     return "other";
 }
 
@@ -1535,9 +1536,27 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_puts(w, s->firmware);
     buf_puts(w, "\",\"camera_profile\":\"");   /* additive: camera_profiles/<id>.json in use */
     buf_puts(w, s->profile);
+    /* Additive: the body as read at ON, its trust level and the run mode
+     * (wifisync_trust.c); the adapter keeps the strings to [A-Za-z0-9._-]. */
+    buf_puts(w, "\",\"body_code\":");
+    buf_putu(w, s->ident.body_code);
+    buf_puts(w, ",\"body_name\":\"");
+    buf_puts(w, s->ident.body_name);
+    buf_puts(w, "\",\"system_version\":\"");
+    buf_puts(w, s->ident.system_version);
+    buf_puts(w, "\",\"os_build\":\"");
+    buf_puts(w, s->ident.os_build);
+    buf_puts(w, "\",\"trust\":\"");
+    buf_puts(w, s->ident.trust);
+    buf_puts(w, "\",\"mode\":\"");
+    buf_puts(w, s->ident.mode);
+    buf_puts(w, "\",\"mode_reason\":\"");
+    buf_puts(w, s->ident.mode_reason);
+    buf_puts(w, "\",\"allow_untested\":");
+    buf_putu(w, s->ident.allow_untested);
     /* Additive: the resolver (wifisync_resolver.c) at ON, and the Wi-Fi power
      * pin in use; the adapter keeps the strings to [a-z0-9_,]. */
-    buf_puts(w, "\",\"resolver_mode\":\"");
+    buf_puts(w, ",\"resolver_mode\":\"");
     buf_puts(w, s->rsv.mode);
     buf_puts(w, "\",\"resolver_shadow\":\"");
     buf_puts(w, s->rsv.shadow);
@@ -3345,7 +3364,9 @@ static void cfg_copy(char *dst, uint32_t cap, const char *v, uint32_t n) {
  * module parameter path, never in anything a shell expands. */
 static int cfg_nvram_ok(const char *v, uint32_t n) {
     uint32_t i;
-    if (n == 0 || n >= sizeof(((ws_config *)0)->nvram) || v[0] == '/') return 0;
+    /* Not "/..." (outside the folder) and not "-...": ap.sh echoes the value,
+     * and "-n" there would print nothing (an empty name). */
+    if (n == 0 || n >= sizeof(((ws_config *)0)->nvram) || v[0] == '/' || v[0] == '-') return 0;
     for (i = 0; i < n; i++) {
         char ch = v[i];
         if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
@@ -3470,6 +3491,11 @@ int ws_parse_cfg(ws_config *c, const char *text) {
                 /* off (or 0): no Backup_read_4Byte call at ON; on (or 1): the default. */
                 if (cfg_is(v, vn, "off") || cfg_is(v, vn, "0")) c->pin_read_off = 1;
                 else if (cfg_is(v, vn, "on") || cfg_is(v, vn, "1")) c->pin_read_off = 0;
+            }
+            else if (ws_streq(key, "allow_untested")) {
+                /* Exactly "1" or "0"; anything else ("yes", " 1", "1 # x")
+                 * leaves the value as it was: the dry run by default. */
+                if (vn == 1 && (v[0] == '0' || v[0] == '1')) c->allow_untested = (uint8_t)(v[0] - '0');
             }
             else if (ws_streq(key, "camera_id")) {
                 uint32_t x = 0, i;

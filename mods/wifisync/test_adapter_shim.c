@@ -48,9 +48,9 @@ static ws_camera_profile shim_profiles[2];
 /* The resolver at ON (wifisync_mod.c, on_prepare): the shim stands in for the
  * running camera, whose ELF images it does not have. By default it finds what
  * the camera profile in use says, so resolver=shadow goes on exactly as
- * before; a test changes one finding (g_rs_tweak). The resolver itself is
- * tested on the real libraries by tests/test_wifisync_resolver.py and
- * mods/wifisync/test_resolver_unicorn.py. */
+ * before; a test changes one finding (g_rs_tweak), or gives a body without a
+ * profile (g_rs_own). The resolver itself is tested on the real libraries by
+ * tests/test_wifisync_resolver.py and mods/wifisync/test_resolver_unicorn.py. */
 #define WS_FOUND_STUB 1
 #include "wifisync_pin.h"
 struct ws_found;
@@ -77,6 +77,7 @@ __typeof__(__smod_bss[0]) __smod_bss[(sizeof(struct ws_mod_state) + 64u) / sizeo
 #define RS_STAGE_SUSPEND 3
 static void (*g_rs_tweak)(struct ws_found *f, int stage);
 static void (*g_pin_tweak)(ws_pin_camera *cam);
+static int g_rs_own;            /* 1: the resolver sees the shim's camera even without a profile */
 static uint32_t g_pin_reads;    /* Backup_read_4Byte stand-in calls (one per ON at most) */
 
 static int ff_open(const char *path, uint32_t *handle, int flags);
@@ -91,7 +92,7 @@ static void shim_found_images(struct ws_found *f) {
     for (k = 0; k < WS_IMG_COUNT; k++) {
         rs_image_init(&f->img[k]);
         f->img[k].dyn_form = k == WS_IMG_IM ? RS_DYN_SAME : RS_DYN_RELOCATED;
-        f->open_rc[k] = camera_profile() ? RS_OK : RS_E_NO_BASE;
+        f->open_rc[k] = (camera_profile() || g_rs_own) ? RS_OK : RS_E_NO_BASE;
     }
 }
 
@@ -130,7 +131,8 @@ static void shim_found_conput(struct ws_found *f, const uint8_t *jump) {
 }
 
 static void shim_found_suspend(struct ws_found *f) {
-    const ws_hook_profile *hp = camera_profile() ? hook_profile_in_use() : 0;
+    const ws_hook_profile *hp = camera_profile() ? hook_profile_in_use()
+                              : g_rs_own ? &shim_profiles[1].suspend : 0;
     ws_memset(&f->susp, 0, sizeof(f->susp));
     f->susp_ours = f->susp_mixed = 0;
     f->susp_rc = f->open_rc[WS_IMG_IM];
@@ -453,14 +455,16 @@ static void fresh(void) {
     /* ON's profile is chosen (fsys_resolve() ran): the 8.2.5.7 one, libmpr here. */
     WS_STATE->cam_profile = 2u;
     WS_STATE->mpr_base = (uint32_t)(uintptr_t)shim_mpr_lib;
-    /* The universal mod: the pin ON decides (group 9, bit 18 on this body) and
-     * the stand-in resolver as the profile. */
+    /* The universal mod: the pin ON decides (group 9, bit 18 on this body), the
+     * stand-in resolver as the profile, and the radio file of the ILCE-6400. */
     WS_STATE->pin_group = 9u;
     WS_STATE->pin_bit = 18u;
     g_rs_tweak = 0;
     g_pin_tweak = 0;
+    g_rs_own = 0;
     g_pin_reads = 0;
     g_pin_ms = 0;
+    shim_file_put("/usr/share/network/nvram/high/bcm4339_H_14.txt", "boardtype=0x0646\n");
 }
 
 /* ws_server set up as ON does, for the paths that need it (worker loop). */
@@ -1723,7 +1727,8 @@ static void t_hook_check_after_libraries(void) {
     shim_file_put(LIBMPR_PATH, "not this build");
     shim_im_fn[4] ^= 0xFFu;
     ws_on(1);
-    chk("on_refused_profile_before_reading_im_elf", shim_log_has("on_refused_profile") &&
+    chk("on_refused_profile_before_reading_im_elf", shim_log_has("on_refused_fsys_unresolved") &&
+                                                    shim_log_has("camera_profile_none") &&
                                                     !shim_log_has("on_refused_hook") &&
                                                     !shim_log_has("suspend_hook_unavailable"));
 }
@@ -2044,7 +2049,7 @@ static void t_camera_profiles(void) {
     snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
     g_sh.next_child.polls_to_exit = 1;
     ws_on(1);
-    chk("profile_other_body_refuses_on", shim_log_has("on_refused_profile") && shim_log_has("camera_profile_none") &&
+    chk("profile_other_body_refuses_on", shim_log_has("on_refused_fsys_unresolved") && shim_log_has("camera_profile_none") &&
                                          WS_STATE->cam_profile == 0u && site_is_orig() && shim_called(125) == 0 &&
                                          shim_called(281) == 0);
     {
@@ -2066,7 +2071,7 @@ static void t_camera_profiles(void) {
     ws_on(1);
     chk("profile_none_refuses_on", shim_log_has("camera_profile_none") && shim_log_has("lib_mpr_len") &&
                                    shim_log_has("lib_mpr_fnv") && shim_log_has("lib_fsys_fnv") &&
-                                   shim_log_has("on_refused_profile") && !shim_log_has("mod_active") &&
+                                   shim_log_has("on_refused_fsys_unresolved") && !shim_log_has("mod_active") &&
                                    WS_STATE->cam_profile == 0u && WS_STATE->ready == 0u &&
                                    shim_called(281) == 0 && g_sh.nchildren == 0u && site_is_orig() &&
                                    shim_called(125) == 0 && shim_got[0] == GOT_PLT0);
@@ -2515,12 +2520,19 @@ static void t_card_watcher(void) {
     watcher_off();
 }
 
-/* ---- the universal mod: resolver=shadow and the Wi-Fi pin ----------------- */
+/* ---- the universal mod: resolver=shadow, trust, the Wi-Fi pin ------------ */
 /* Nothing of the camera written and nothing started: the capture site and
  * im.elf's GOT words as they were, no socket, no ap.sh, no GPIO. */
 static int nothing_written(void) {
     return site_is_orig() && shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0 && shim_called(125) == 0 &&
            shim_called(281) == 0 && g_sh.nchildren == 0u && g_sh.gpio_mode == 0u && !shim_log_has("mod_active");
+}
+/* A body without a camera profile (another body code), seen by the resolver. */
+static void uni_own_on(const char *version, const char *cfg_text) {
+    profile_fresh();
+    shim_file_put(VERSION_PATH, version);
+    g_rs_own = 1;
+    watcher_on(cfg_text);
 }
 static void tw_fsys(struct ws_found *f, int st) { if (st == RS_STAGE_FSYS) f->fsys_fn[WS_FSYS_CLOSE] += 2u; }
 static void tw_site(struct ws_found *f, int st) { if (st == RS_STAGE_CONPUT) f->site += 4u; }
@@ -2577,6 +2589,8 @@ static void t_universal(void) {
         !strcmp(WS_STATE->srv.rsv.mode, "shadow") && !strcmp(WS_STATE->srv.rsv.shadow, "same") &&
         WS_STATE->srv.rsv.found == (WS_RSV_FSYS | WS_RSV_CAPTURE | WS_RSV_SUSPEND | WS_RSV_PIN) &&
         !strcmp(WS_STATE->srv.rsv.pin, "9,18") && !strcmp(WS_STATE->srv.rsv.pin_source, "profile") &&
+        !strcmp(WS_STATE->srv.ident.trust, "camera") && !strcmp(WS_STATE->srv.ident.mode, "hooks") &&
+        WS_STATE->srv.ident.body_code == 38111u &&
         WS_STATE->srv.rsv.differs == 0u);
     watcher_off();
     chk("uni_shadow_off_restores", shim_log_has("capture_hook_removed") && site_is_orig() &&
@@ -2620,6 +2634,51 @@ static void t_universal(void) {
     chk("uni_shadow_no_site_both_watcher", shim_log_has("mod_active") && log_is("shadow_same", 0) &&
                                            WS_STATE->srv.watcher_why == WS_WATCH_NO_SITE && site_is_orig());
     watcher_off();
+
+    /* A body nobody prepared (ILCE-7C code, no profile): a dry run by default,
+     * everything read and logged, nothing written. */
+    uni_own_on("39119_05.2021111501", 0);
+    /* Without a profile no hook can be written yet (the generic trampoline
+     * and the GOT words by name come with resolver=decide): neither counts. */
+    chk("uni_unknown_dry_run", log_is("on_refused_dry_run", WS_RES_FSYS | WS_RES_PIN | WS_RES_RADIO) &&
+                               shim_log_has("shadow_no_profile") && shim_log_has("unknown_dry_run_none") &&
+                               g_pin_reads == 1u && nothing_written());
+    /* allow_untested=1: the card watcher only, no code patch, no GOT word. */
+    uni_own_on("39119_05.2021111501", "allow_untested=1\n");
+    chk("uni_unknown_allowed_watcher_only",
+        shim_log_has("mod_active") && WS_STATE->srv.watcher_why == WS_WATCH_UNTESTED && site_is_orig() &&
+        shim_called(125) == 0 && shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0 && WS_STATE->hook_unavail == 1u &&
+        !strcmp(WS_STATE->srv.ident.trust, "unknown") && !strcmp(WS_STATE->srv.ident.mode, "watcher") &&
+        !strcmp(WS_STATE->srv.rsv.shadow, "no_profile") && !strcmp(WS_STATE->srv.rsv.pin_source, "camera") &&
+        g_sh.gpio_mode != 0u);
+    watcher_off();
+    chk("uni_unknown_allowed_off_untouched", site_is_orig() && shim_called(125) == 0 && shim_got[0] == GOT_PLT0);
+    /* No pin from the camera: wl_reg_on= from the card, else refused. */
+    profile_fresh(); shim_file_put(VERSION_PATH, "39119_05.2021111501"); g_rs_own = 1; g_pin_tweak = pin_none;
+    watcher_on("allow_untested=1\n");
+    chk("uni_unknown_no_pin_refused", shim_log_has("on_refused_pin_unresolved") && nothing_written());
+    profile_fresh(); shim_file_put(VERSION_PATH, "39119_05.2021111501"); g_rs_own = 1; g_pin_tweak = pin_none;
+    watcher_on("allow_untested=1\nwl_reg_on=9,18\n");
+    chk("uni_unknown_pin_from_card", shim_log_has("mod_active") && !strcmp(WS_STATE->srv.rsv.pin_source, "cfg") &&
+                                     WS_STATE->pin_group == 9u && WS_STATE->pin_bit == 18u);
+    watcher_off();
+    /* No radio file: refused. */
+    profile_fresh(); shim_file_put(VERSION_PATH, "39119_05.2021111501"); g_rs_own = 1;
+    shim_file_del("/usr/share/network/nvram/high/bcm4339_H_14.txt");
+    watcher_on("allow_untested=1\n");
+    chk("uni_unknown_no_radio_refused", shim_log_has("on_refused_radio_missing") && log_is("radio_file", 0) &&
+                                        nothing_written());
+
+    /* A profile on a body outside the validated list (as the ILCE-7C's): its
+     * pin constant is never used; the camera gives none, so ON is refused. */
+    profile_fresh();
+    shim_profiles[1].body_code = 39119u;
+    shim_file_put(VERSION_PATH, "39119_05.2021111501");
+    chosen_then_fake_fsys();
+    g_pin_tweak = pin_none;
+    watcher_on("allow_untested=1\n");
+    chk("uni_unlisted_profile_no_constant_pin", shim_log_has("camera_profile") && shim_log_has("on_refused_pin_unresolved") &&
+                                                !shim_log_has("pin_profile_group") && nothing_written());
 }
 
 /* ---- review hardening (N4 to N8): the capture hook written last, OFF reads

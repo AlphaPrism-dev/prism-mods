@@ -1208,6 +1208,7 @@ static void run_cfg_checks(void) {
     {
         static const char *bad[] = { "nvram=/etc/passwd\n", "nvram=../../etc/x\n", "nvram=a b.txt\n",
                                      "nvram=$(reboot)\n", "nvram=x;y\n", "nvram=\n",
+                                     "nvram=-n\n", "nvram=-e/high/x.txt\n",   /* ap.sh echoes it */
                                      "nvram=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt\n" };
         uint32_t k, kept = 0;
         for (k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
@@ -1223,6 +1224,50 @@ static void run_cfg_checks(void) {
     ws_memset(&c, 0, sizeof(c));
     (void)ws_parse_cfg(&c, "country=US\ncountry=\n");
     chk("cfg_country_empty_leaves_sony", c.country[0] == 0);
+
+    /* allow_untested: only "1" or "0" on a line of its own changes it; a
+     * comment, a blank or anything else leaves the dry run (0). */
+    ws_memset(&c, 0, sizeof(c));
+    chk("cfg_allow_untested_set", ws_parse_cfg(&c, "# untested body\n\nallow_untested=1\r\n") == 0 &&
+                                  c.allow_untested == 1u);
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "\t  allow_untested=1\nchannel=40\n");
+    chk("cfg_allow_untested_indented", c.allow_untested == 1u && c.channel == 40u);
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "# allow_untested=1\n#allow_untested=1\n   # allow_untested=1\r\n");
+    chk("cfg_allow_untested_commented_out", c.allow_untested == 0u);
+    {
+        static const char *bad[] = { "allow_untested=yes\n", "allow_untested= 1\n", "allow_untested=1 # on\n",
+                                     "allow_untested=11\n", "allow_untested=\n", "allow_untested=-1\n",
+                                     "allow_untested=2\n", "ALLOW_UNTESTED=1\n", "allow_untested =1\n",
+                                     "allow_untested\n", "allow_untested=\x01\n", "allow_untestedX=1\n",
+                                     "allow_untested=1x\n", "xallow_untested=1\n" };
+        uint32_t k, kept = 0;
+        for (k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
+            ws_memset(&c, 0, sizeof(c));
+            (void)ws_parse_cfg(&c, bad[k]);
+            kept += c.allow_untested == 0u;
+        }
+        chk("cfg_allow_untested_garbage_ignored", kept == sizeof(bad) / sizeof(bad[0]));
+    }
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "allow_untested=1\nallow_untested=0\n");
+    chk("cfg_allow_untested_last_wins", c.allow_untested == 0u);
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "allow_untested=1\nallow_untested=on\n");
+    chk("cfg_allow_untested_garbage_keeps_value", c.allow_untested == 1u);
+    {
+        /* Past many comment lines and up to the last byte the mod reads. */
+        static char big[WS_CFG_MAX];
+        const char *tail = "allow_untested=1";
+        uint32_t i = 0, k;
+        while (i + 3u < sizeof(big) - 17u) { big[i++] = '#'; big[i++] = 'x'; big[i++] = '\n'; }
+        for (k = 0; tail[k]; k++) big[i++] = tail[k];
+        big[i] = 0;
+        ws_memset(&c, 0, sizeof(c));
+        (void)ws_parse_cfg(&c, big);
+        chk("cfg_allow_untested_after_many_comments", c.allow_untested == 1u && i + 1u <= WS_CFG_MAX);
+    }
 
     /* pin_read: on by default; off/0 or on/1 alone on the line. */
     ws_memset(&c, 0, sizeof(c));
@@ -2461,6 +2506,13 @@ static void run_status_widest_checks(void) {
     for (i = 0; i + 1u < sizeof(g_srv.model); i++) g_srv.model[i] = 'M';
     for (i = 0; i + 1u < sizeof(g_srv.firmware); i++) g_srv.firmware[i] = 'V';
     for (i = 0; i + 1u < sizeof(g_srv.profile); i++) g_srv.profile[i] = 'P';
+    g_srv.ident.body_code = g_srv.ident.allow_untested = 0xFFFFFFFFu;
+    for (i = 0; i + 1u < sizeof(g_srv.ident.body_name); i++) g_srv.ident.body_name[i] = 'N';
+    for (i = 0; i + 1u < sizeof(g_srv.ident.system_version); i++) g_srv.ident.system_version[i] = 'S';
+    for (i = 0; i + 1u < sizeof(g_srv.ident.os_build); i++) g_srv.ident.os_build[i] = 'O';
+    for (i = 0; i + 1u < sizeof(g_srv.ident.trust); i++) g_srv.ident.trust[i] = 'R';
+    for (i = 0; i + 1u < sizeof(g_srv.ident.mode); i++) g_srv.ident.mode[i] = 'W';
+    for (i = 0; i + 1u < sizeof(g_srv.ident.mode_reason); i++) g_srv.ident.mode_reason[i] = 'Y';
     for (i = 0; i + 1u < sizeof(g_srv.rsv.mode); i++) g_srv.rsv.mode[i] = 'K';
     for (i = 0; i + 1u < sizeof(g_srv.rsv.shadow); i++) g_srv.rsv.shadow[i] = 'H';
     for (i = 0; i + 1u < sizeof(g_srv.rsv.pin); i++) g_srv.rsv.pin[i] = 'G';
@@ -2487,6 +2539,11 @@ static void run_status_widest_checks(void) {
                                       contains(g_conn.resp, "\"camera_profile\":\"PPPPPPPPPPPPPPPPPPPPPPP\",") &&
                                       contains(g_conn.resp, "\"suspend_protection\":\"unavailable for this firmware build\"") &&
                                       contains(g_conn.resp, "\"settling\":32,\"folder_switches\":4294967295,"));
+    chk("status_widest_has_trust", contains(g_conn.resp, "\"body_code\":4294967295,\"body_name\":\"NNNNNNNNNNN\",") &&
+                                   contains(g_conn.resp, "\"system_version\":\"SSSSSSSSSSSSSSSSSSSSSSS\",") &&
+                                   contains(g_conn.resp, "\"os_build\":\"OOOOOOOOOOOOOOO\",\"trust\":\"RRRRRRR\",") &&
+                                   contains(g_conn.resp, "\"mode\":\"WWWWWWW\",\"mode_reason\":\"YYYYYYYYYYYYYYY\",") &&
+                                   contains(g_conn.resp, "\"allow_untested\":4294967295,\"resolver_mode\":"));
     chk("status_widest_has_resolver", contains(g_conn.resp, "\"resolver_mode\":\"KKKKKKK\",\"resolver_shadow\":\"HHHHHHHHHHH\",") &&
                                       contains(g_conn.resp, "\"resolver_differs\":4294967295,\"resolver_found\":4294967295,") &&
                                       contains(g_conn.resp, "\"wl_reg_on\":\"GGGGGGG\",\"pin_source\":\"UUUUUUU\",\"queue_len\":"));

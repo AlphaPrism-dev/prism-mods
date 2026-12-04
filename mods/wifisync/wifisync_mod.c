@@ -34,12 +34,16 @@
  *     the Wi-Fi power pin is read the way Sony reads it (wifisync_pin.c);
  *   - resolver=shadow: the camera profile decides as before, and any
  *     difference between it and the resolver refuses ON;
+ *   - the body identity and the validated list (wifisync_trust.c) say how
+ *     far ON may go: hooks, card watcher, a dry run that writes nothing, or
+ *     refused.
  */
 #include <stdint.h>
 
 #include "wifisync_core.h"
 #include "wifisync_camera_profiles.h"
 #include "wifisync_resolver.h"      /* before the trampoline: its adapter to the resolver */
+#include "wifisync_trust.h"
 #include "wifisync_pin_rs.h"
 
 /* ------------------------------------------------------------ camera profiles */
@@ -462,9 +466,12 @@ struct ws_mod_state {
                                      * everything else of ON went through */
     /* The universal mod: what ON found and decided (zeroed with the rest). */
     uint32_t   pin_group, pin_bit;  /* WL_REG_ON in use; 0, 0: none, gpio_mode() refuses */
+    char       fw_line[24];         /* the first line of /proc/version as read at ON (/status fw) */
     ws_pin_value pin_cfg;           /* wl_reg_on= of wifisync.cfg */
     ws_pin_camera pin_cam;          /* the pin as the camera gave it */
     ws_pin_decision pin;            /* the pin decided at ON */
+    ws_identity ident;              /* /version.txt and /proc/version */
+    ws_trust_decision trust;
     ws_resolver_status rsv;         /* copied into srv.rsv after ws_init */
     struct ws_found {               /* the resolver at ON (kept here, off the menu thread's stack) */
         rs_image   img[WS_IMG_COUNT];   /* WS_IMG_*: libmpr.so, libInfraFsys.so, im.elf, libbackup.so */
@@ -3032,6 +3039,40 @@ static __attribute__((noinline)) void found_pin(struct ws_found *f, ws_pin_camer
 #define WS_FOUND_PIN(f, cam)   found_pin(f, cam)
 #endif
 
+/* /version.txt and /proc/version, read once at ON. */
+static __attribute__((noinline)) void identity_read(void) {
+    char sys[WS_ID_SYS_READ + 1u], kv[WS_ID_KVER_READ + 1u];
+    uint32_t sn = 0, kn = 0, i = 0;
+    int so = read_file(VERSION_PATH, sys, sizeof(sys), &sn) == 0;
+    int ko = read_file("/proc/version", kv, sizeof(kv), &kn) == 0;
+    ws_identity_parse(&WS_STATE->ident, so ? sys : 0, sn, ko ? kv : 0, kn);
+    if (ko && kn > 8u)
+        while (i + 1u < sizeof(WS_STATE->fw_line) && kv[i] && kv[i] != '\n') { WS_STATE->fw_line[i] = kv[i]; i++; }
+    WS_STATE->fw_line[i] = 0;
+}
+
+/* 1 when the radio settings file ap.sh will load exists: nvram= (the card's or
+ * the camera profile's), else the first of the two names Sony's firmwares use. */
+static int radio_file(const char *name) {
+    char path[96];
+    const char *pre = "/usr/share/network/nvram/";
+    uint32_t i = 0, k = 0;
+    int fd;
+    while (pre[k]) path[i++] = pre[k++];
+    for (k = 0; name[k] && i + 1u < sizeof(path); k++) path[i++] = name[k];
+    path[i] = 0;
+    if (name[k]) return 0;
+    fd = ml_open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ml_close(fd);
+    return 1;
+}
+
+static __attribute__((noinline)) int radio_found(const ws_config *c) {
+    if (c->nvram[0]) return radio_file(c->nvram);
+    return radio_file("high/bcm4339_H_14.txt") || radio_file("2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt");
+}
+
 static void str_set(char *dst, uint32_t cap, const char *src) {
     uint32_t i = 0;
     while (src[i] && i + 1u < cap) { dst[i] = src[i]; i++; }
@@ -3083,22 +3124,19 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
     struct ws_found *f = &WS_STATE->found;
     const ws_camera_profile *p;
     uint8_t jump[WS_CAPTURE_LEN];
-    uint32_t differs = 0, found = 0, k, n;
-    int prc, p_site, p_susp, r_susp;
+    uint32_t differs = 0, found = 0, resolved = 0, k, n;
+    int prc, shadow, p_site, p_susp, r_susp, listed;
 
-    /* The camera profile of this body and build, its Fsys entry points and
-     * capture site checked. No profile: this package does not know this
-     * firmware, nothing of it is used. */
+    identity_read();
+    listed = ws_trust_lookup(WS_STATE->ident.body_code, WS_STATE->ident.build) != WS_TRUST_UNKNOWN;
+    /* The camera profile of this body and build (-2: none; -1: it matched,
+     * and its own checks refused, as before). */
     prc = fsys_resolve();
-    if (prc == -2) {
-        platform_log("on_refused_profile", 0);
-        return -1;
-    }
-    if (prc != 0) {
+    if (prc == -1) {
         platform_log("on_refused_fsys", 0);
         return -1;
     }
-    p = camera_profile();
+    p = prc == 0 ? camera_profile() : 0;
 
     /* The resolver: the four images and the six Fsys entries. */
     WS_FOUND_IMAGES(f);
@@ -3106,24 +3144,37 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
     found_log(f);
     if (f->fsys_rc == RS_OK) found |= WS_RSV_FSYS;
 
-    /* Fsys reads wifisync.cfg: only entries both sources agree on. */
-    for (k = 0; k < WS_FSYS_FNS && f->fsys_rc == RS_OK; k++)
-        if (f->fsys_fn[k] != fsys_entry(k)) break;
-    if (f->fsys_rc != RS_OK || k < WS_FSYS_FNS) {
-        differs |= WS_RSV_FSYS;
-        WS_STATE->fsys.ready = 0;                /* not called: the config stays the default */
+    /* Fsys reads wifisync.cfg before the mode is known: only entries both
+     * sources agree on (the resolver's alone when no profile matched). */
+    if (p) {
+        for (k = 0; k < WS_FSYS_FNS && f->fsys_rc == RS_OK; k++)
+            if (f->fsys_fn[k] != fsys_entry(k)) break;
+        if (f->fsys_rc != RS_OK || k < WS_FSYS_FNS) {
+            differs |= WS_RSV_FSYS;
+            WS_STATE->fsys.ready = 0;            /* not called: the config stays the default */
+        }
+    } else if (f->fsys_rc == RS_OK) {
+        WS_STATE->fsys.open       = (fsys_open_t)f->fsys_fn[WS_FSYS_OPEN];
+        WS_STATE->fsys.read       = (fsys_read_t)f->fsys_fn[WS_FSYS_READ];
+        WS_STATE->fsys.close      = (fsys_close_t)f->fsys_fn[WS_FSYS_CLOSE];
+        WS_STATE->fsys.stat       = (fsys_stat_t)f->fsys_fn[WS_FSYS_STAT];
+        WS_STATE->fsys.find_first = (fsys_findfirst_t)f->fsys_fn[WS_FSYS_FINDFIRST];
+        WS_STATE->fsys.find_next  = (fsys_findnext_t)f->fsys_fn[WS_FSYS_FINDNEXT];
+        WS_STATE->fsys.ready = 1;
     }
+    if (WS_STATE->fsys.ready) resolved |= WS_RES_FSYS;
     WS_STATE->custom_folder = (uint32_t)load_config(cfg);
-
-    /* ConPutWriteStill, with our own jump of this profile accepted there (an
-     * ON whose OFF did not run). */
-    {
+    /* The profile decides and the resolver must agree. With no profile there
+     * is nothing to compare: the resolver's values are the only ones (and the
+     * trust table below limits what they may do). */
+    shadow = p != 0;
+    if (shadow) {
         uint32_t tramp = 0;
         (void)capture_site(&tramp);
         for (k = 0; k < 8u; k++) jump[k] = ws_jump_head[k];
         for (k = 0; k < 4u; k++) jump[8u + k] = (uint8_t)(tramp >> (k * 8u));
     }
-    WS_FOUND_CONPUT(f, jump);
+    WS_FOUND_CONPUT(f, shadow ? jump : 0);
     platform_log("rs_capture", f->conput_rc);
     if (f->conput_rc == RS_OK) {
         found |= WS_RSV_CAPTURE;
@@ -3131,15 +3182,16 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
         platform_log("rs_literal_form", f->conput.literal_form);
     }
     p_site = p && !WS_STATE->no_capture_site && WS_STATE->mpr_base;
-    {
+    if (p) {
         uint32_t tramp = 0, ps = p_site ? capture_site(&tramp) : 0u;
         if ((f->conput_rc == RS_OK) != (p_site != 0) || (p_site && f->site != ps)) differs |= WS_RSV_CAPTURE;
     }
+    if (shadow && p_site) resolved |= WS_RES_CAPTURE;   /* the hook needs the profile's site */
 
     /* The /sys/power/state writer and its GOT words. A word that is neither
      * the lazy stub, nor in libc or libpthread, nor our own hook (another
      * mod's hook, for one) is not found: with a profile, a difference. */
-    p_susp = (int)suspend_hook_check();
+    p_susp = p ? (int)suspend_hook_check() : 1;
     WS_FOUND_SUSPEND(f);
     r_susp = f->susp_rc == RS_OK;
     platform_log("rs_suspend", f->susp_rc);
@@ -3149,7 +3201,7 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
         return -1;
     }
     if (r_susp) found |= WS_RSV_SUSPEND;
-    {
+    if (p) {
         const ws_hook_profile *hp = p_susp == 0 ? hook_profile_in_use() : 0;
         if ((hp != 0) != (r_susp != 0)) {
             differs |= WS_RSV_SUSPEND;
@@ -3161,8 +3213,12 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
                 differs |= WS_RSV_SUSPEND;
         }
     }
+    if (shadow && p_susp == 0) resolved |= WS_RES_SUSPEND;   /* the hook needs the profile's section */
 
-    if (differs) {
+    if (radio_found(cfg)) resolved |= WS_RES_RADIO;
+    platform_log("radio_file", (resolved & WS_RES_RADIO) ? 1u : 0u);
+
+    if (shadow && differs) {
         /* Before the pin: no call into Sony's backup service for an ON that
          * is refused anyway. */
         platform_log("shadow_differs", differs);
@@ -3174,12 +3230,13 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
      * Sony's backup service, which has no timeout (pin_read_start is logged
      * just before it). */
     {
-        /* The profile's pin (camera_profiles/, wl_reg_on) when it knows one;
-         * a profile that does not (the ZV-E10's) takes the camera's, else
-         * wl_reg_on=, else ON is refused: never another body's pin. */
+        /* The profile's pin (camera_profiles/, wl_reg_on) only for a body and
+         * build of the validated list: never a guess on another body (the
+         * ILCE-7C's 7,5 comes from factory presets, the ZV-E10's is not known),
+         * whose pin comes only from the camera or wl_reg_on=. */
         ws_pin_value prof;
         uint32_t pg = 0, pb = 0;
-        int prof_pin = wl_reg_pin(p, &pg, &pb);
+        int prof_pin = p && listed && wl_reg_pin(p, &pg, &pb);
         prof.group = pg;
         prof.bit = pb;
         prof.why = prof_pin ? WS_PIN_OK : WS_PIN_E_NONE;
@@ -3193,26 +3250,39 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
             WS_FOUND_PIN(f, &WS_STATE->pin_cam);
             platform_log("pin_read_ms", platform_now() - t0);
         }
-        (void)ws_pin_decide(prof_pin ? WS_PIN_MODE_SHADOW : WS_PIN_MODE_CAMERA, &WS_STATE->pin_cam,
+        (void)ws_pin_decide(shadow && prof_pin ? WS_PIN_MODE_SHADOW : WS_PIN_MODE_CAMERA, &WS_STATE->pin_cam,
                             &WS_STATE->pin_cfg, &prof, &WS_STATE->pin);
         ws_pin_log(&WS_STATE->pin_cam, &WS_STATE->pin_cfg, &prof, &WS_STATE->pin, platform_log_cb, 0);
         if (prof_pin && WS_STATE->pin.shadow == WS_PIN_SHADOW_DIFFERS) differs |= WS_RSV_PIN;
     }
     if (WS_STATE->pin_cam.v.why == WS_PIN_OK) found |= WS_RSV_PIN;
-    if (differs) {
+    if (WS_STATE->pin.why == WS_PIN_OK) resolved |= WS_RES_PIN;
+    if (shadow && differs) {
         platform_log("shadow_differs", differs);
         platform_log("on_refused_shadow", differs);
         return -1;
     }
-    if (WS_STATE->pin.why != WS_PIN_OK) {
-        platform_log("on_refused_pin_unresolved", 0);
+    if (p) platform_log("shadow_same", differs);
+    else platform_log("shadow_no_profile", 0);
+
+    /* How far this body and build may go (wifisync_trust.c). */
+    ws_trust_decide(&WS_STATE->trust, &WS_STATE->ident, cfg->allow_untested, resolved);
+    ws_trust_log(&WS_STATE->ident, &WS_STATE->trust, cfg->allow_untested, resolved, platform_log_cb, 0);
+    if (!WS_STATE->trust.on_allowed) {
+        char msg[32];
+        const char *pre = "on_refused_", *why = WS_STATE->trust.mode == WS_MODE_DRY_RUN ? "dry_run"
+                                                    : ws_reason_name(WS_STATE->trust.reason);
+        uint32_t i = 0;
+        while (*pre) msg[i++] = *pre++;
+        while (*why && i + 1u < sizeof(msg)) msg[i++] = *why++;
+        msg[i] = 0;
+        platform_log(msg, resolved);
         return -1;
     }
-    platform_log("shadow_same", differs);
 
     /* What /status reports of the resolver (copied into srv after ws_init). */
     str_set(WS_STATE->rsv.mode, sizeof(WS_STATE->rsv.mode), "shadow");
-    str_set(WS_STATE->rsv.shadow, sizeof(WS_STATE->rsv.shadow), "same");
+    str_set(WS_STATE->rsv.shadow, sizeof(WS_STATE->rsv.shadow), !p ? "no_profile" : "same");
     WS_STATE->rsv.differs = differs;
     WS_STATE->rsv.found = found;
     n = put_dec(WS_STATE->rsv.pin, WS_STATE->pin.group);
@@ -3225,17 +3295,16 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
     WS_STATE->pin_group = WS_STATE->pin.group;
     WS_STATE->pin_bit = WS_STATE->pin.bit;
 
-    /* The suspend hook, when this im.elf has the profile's section; else this
-     * ON runs without it (see suspend_hook_check). */
-    WS_STATE->hook_unavail = (uint32_t)p_susp;
+    /* The suspend writer this ON uses, when the trust allows the hook. */
+    WS_STATE->hook_unavail = WS_STATE->trust.suspend_hook ? 0u : 1u;
 
     /* The capture path. The hook itself is written last of ON (ws_on), so
      * that an ON refused on the way never leaves it written. */
     WS_STATE->capture_plan = 0;
     if (cfg->capture_hook_off) {
         *watch_why = WS_WATCH_CFG;
-    } else if (WS_STATE->no_capture_site) {
-        *watch_why = WS_WATCH_NO_SITE;
+    } else if (!WS_STATE->trust.capture_hook) {
+        *watch_why = WS_STATE->trust.trust == WS_TRUST_UNKNOWN ? WS_WATCH_UNTESTED : WS_WATCH_NO_SITE;
     } else {
         WS_STATE->capture_plan = 1u;
     }
@@ -3364,8 +3433,9 @@ __attribute__((used)) void ws_on(int on) {
      * (its file unwritten or unreadable) must not take this state for its own. */
     WS_STATE->session = platform_now() | 1u;
     /* Everything ON needs, read and checked before anything is written: the
-     * camera profile, the resolver's findings, wifisync.cfg, the Wi-Fi power
-     * pin (on_prepare, above). The hooks are written last, below. */
+     * body, the camera profile, the resolver's findings, wifisync.cfg, the
+     * Wi-Fi power pin; then the trust table says how far ON may go
+     * (on_prepare, above). The suspend hook is written last, below. */
     if (on_prepare(&cfg, &watch_why) != 0) {
         /* Refused, nothing of the camera written. The Fsys entries it chose
          * are not used either: a later submenu change (ws_cfg) reads no
@@ -3389,7 +3459,8 @@ __attribute__((used)) void ws_on(int on) {
         WS_STATE->disc_max_idx = 0;
     }
     if (WS_STATE->custom_folder) cfg.scan_budget = 32u;   /* throttle Fsys in the first sweep */
-    cfg.camera_id = camera_profile()->camera_id_lo | camera_profile()->camera_id_hi << 16;   /* /status camera_id */
+    if (camera_profile())                     /* /status camera_id: the profile's (else wifisync.cfg's) */
+        cfg.camera_id = camera_profile()->camera_id_lo | camera_profile()->camera_id_hi << 16;
     write_effective_cfg(&cfg);
 
     /* Optional SD override of the AP script (read-only), else the embedded one. */
@@ -3433,13 +3504,22 @@ __attribute__((used)) void ws_on(int on) {
         /* What /status reports of the camera: the chosen profile's. ON runs
          * only once its libraries (size and first 4 KiB hash) were found, so
          * "build" is checked on the body; "model" and "firmware" (the menu
-         * version) are the profile's, not read from the camera. */
+         * version) are the profile's, not read from the camera. Without a
+         * profile: the build and body name read at ON. */
         const ws_camera_profile *cp = camera_profile();
-        copy_val(WS_STATE->srv.target, sizeof(WS_STATE->srv.target), cp->target, sizeof(cp->target));
-        copy_val(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), cp->build, sizeof(cp->build));
-        copy_val(WS_STATE->srv.model, sizeof(WS_STATE->srv.model), cp->model, sizeof(cp->model));
-        copy_val(WS_STATE->srv.firmware, sizeof(WS_STATE->srv.firmware), cp->firmware, sizeof(cp->firmware));
-        copy_val(WS_STATE->srv.profile, sizeof(WS_STATE->srv.profile), cp->id, sizeof(cp->id));
+        if (cp) {
+            copy_val(WS_STATE->srv.target, sizeof(WS_STATE->srv.target), cp->target, sizeof(cp->target));
+            copy_val(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), cp->build, sizeof(cp->build));
+            copy_val(WS_STATE->srv.model, sizeof(WS_STATE->srv.model), cp->model, sizeof(cp->model));
+            copy_val(WS_STATE->srv.firmware, sizeof(WS_STATE->srv.firmware), cp->firmware, sizeof(cp->firmware));
+            copy_val(WS_STATE->srv.profile, sizeof(WS_STATE->srv.profile), cp->id, sizeof(cp->id));
+        } else {
+            copy_val(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), WS_STATE->ident.build,
+                     sizeof(WS_STATE->ident.build));
+            copy_val(WS_STATE->srv.model, sizeof(WS_STATE->srv.model), WS_STATE->ident.name,
+                     sizeof(WS_STATE->ident.name));
+        }
+        ws_trust_status_fill(&WS_STATE->srv.ident, &WS_STATE->ident, &WS_STATE->trust, cfg.allow_untested);
         ws_memcpy(&WS_STATE->srv.rsv, &WS_STATE->rsv, sizeof(WS_STATE->rsv));
     }
     WS_STATE->srv.suspend_unavail = WS_STATE->hook_unavail;
@@ -3451,18 +3531,10 @@ __attribute__((used)) void ws_on(int on) {
     /* Not refused (the owner's setup may use it), but said: anyone nearby
      * who knows a published passphrase can join, fetch and acknowledge. */
     if (WS_STATE->srv.weak_passphrase) platform_log("weak_passphrase", 1);
-    {
-        char kv[64];
-        uint32_t n = 0;
-        if (read_file("/proc/version", kv, sizeof(kv), &n) == 0 && n > 8) {
-            uint32_t i = 0;
-            while (i + 1u < sizeof(WS_STATE->srv.fw) && kv[i] && kv[i] != '\n') { WS_STATE->srv.fw[i] = kv[i]; i++; }
-            WS_STATE->srv.fw[i] = 0;
-        } else {
-            copy_val(WS_STATE->srv.fw, sizeof(WS_STATE->srv.fw), camera_profile()->model,
-                     sizeof(camera_profile()->model));
-        }
-    }
+    if (WS_STATE->fw_line[0])                 /* /proc/version's first line, as read at ON */
+        copy_val(WS_STATE->srv.fw, sizeof(WS_STATE->srv.fw), WS_STATE->fw_line, sizeof(WS_STATE->fw_line));
+    else
+        copy_val(WS_STATE->srv.fw, sizeof(WS_STATE->srv.fw), WS_STATE->srv.model, sizeof(WS_STATE->srv.model));
     /* Before the restore: the delivered record is keyed by the folder in use. */
     if (WS_STATE->custom_folder) plan_folder();
     {

@@ -190,7 +190,11 @@ typedef struct ws_config {
     char     nvram[48];
     char     country[8];
     uint8_t  allow_2g;
-    uint8_t  reserved2[2];
+    /* 1: a body and build not in the validated list may start, in card
+     * watcher mode only (wifisync_trust.c); 0 (default): a dry run there.
+     * Only "allow_untested=1" or "=0" changes it. */
+    uint8_t  allow_untested;
+    uint8_t  reserved2;
     /* 1: pin_read=off, the Wi-Fi power pin is not asked of the camera (no
      * Backup_read_4Byte call): it comes from the camera profile or
      * wl_reg_on=, else ON is refused. 0 (default): asked once at ON. */
@@ -249,11 +253,30 @@ int ws_cat_name_ok(const char *s);
 /* FAT date and time as "YYYY-MM-DDTHH:MM:SS" (camera local time, no zone)
  * into out (20 bytes). 0, or -1 for a value that is not a valid date. */
 int ws_fat_datetime(uint16_t fat_date, uint16_t fat_time, char out[20]);
+/* Body identity and trust, as /status reports them: wifisync_trust.c fills
+ * this at ON (ws_trust_status_fill, after ws_init); empty and 0 on the host.
+ * Every string holds only letters, digits, '.', '_' and '-'. Identity is
+ * never used to pick an address or the Wi-Fi power pin. */
+#define WS_ID_NAME    12u            /* "ILCE-6400A" + NUL */
+#define WS_ID_SYSVER  24u            /* "38111_03.2019052701" + NUL, at most 23 characters */
+#define WS_ID_BUILD   16u            /* "8.2.5.7" + NUL, at most "255.255.255.255" */
+typedef struct ws_trust_status {
+    uint32_t body_code;              /* /version.txt digits before "_", 0 unknown */
+    uint32_t allow_untested;         /* wifisync.cfg allow_untested at ON */
+    char     body_name[WS_ID_NAME];  /* display name of the body code, "" not in the table */
+    char     system_version[WS_ID_SYSVER];   /* /version.txt first line, "" missing or odd */
+    char     os_build[WS_ID_BUILD];  /* Sony CE Linux build, "" unknown */
+    char     trust[8];               /* "camera", "offline" or "unknown" */
+    char     mode[8];                /* "hooks", "watcher", "dry_run" or "refused" */
+    char     mode_reason[16];        /* why ON was refused or degraded, "" none */
+} ws_trust_status;
+
 /* What the mod found by itself at ON (the resolver), as /status reports it;
  * set by the adapter after ws_init(), empty and 0 on the host. */
 typedef struct ws_resolver_status {
     char     mode[8];                /* "shadow" */
-    char     shadow[12];             /* "same", "differs" (ON refused, never seen in /status) */
+    char     shadow[12];             /* "same", "differs" (ON refused, never seen in /status),
+                                      * "no_profile" */
     uint32_t differs;                /* WS_RSV_* bits where the resolver and the profile differ */
     uint32_t found;                  /* WS_RSV_* bits the resolver found and verified */
     char     pin[8];                 /* the Wi-Fi power pin in use, "group,bit" ("9,18") */
@@ -444,6 +467,7 @@ typedef struct ws_server {
     char        folder_seen[WS_PATH_MAX];   /* newest DCF folder at the last check ("" before the first) */
     char        folder_new[WS_PATH_MAX];    /* a folder to move to ("" none) */
     ws_settle   settle[WS_SETTLE_SLOTS];
+    ws_trust_status ident;           /* set by the adapter: body identity, trust, run mode */
     ws_resolver_status rsv;          /* set by the adapter: what the resolver found and how it was used */
 } ws_server;
 
@@ -591,6 +615,7 @@ int ws_jpeg_exif_tiff(const uint8_t *head, uint32_t head_len, uint32_t *tiff_off
  * the adapter calls ws_watch_folder to follow the camera into a new folder. */
 #define WS_WATCH_CFG        1u       /* capture_hook=off in wifisync.cfg */
 #define WS_WATCH_NO_SITE    2u       /* the camera profile has no capture site the hook can use */
+#define WS_WATCH_UNTESTED   3u       /* a body not in the validated list, started with allow_untested=1 */
 /* Turn the card watcher on for this ON (after ws_init, before the first scan). */
 void ws_watch_start(ws_server *s, uint32_t why);
 /* Stems waiting for their sizes to settle. */
