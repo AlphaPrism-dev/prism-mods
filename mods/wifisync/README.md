@@ -285,13 +285,14 @@ before it writes anything (`on_prepare()` in `wifisync_mod.c`). The reads, in or
 
 1. The camera profile, as before (libraries' size and first 4 KiB, body code); no
    profile, no ON (`on_refused_profile`).
-1. The resolver, on `libmpr.so` and `libInfraFsys.so`
+1. The resolver, on `libmpr.so`, `libInfraFsys.so` and `im.elf`
    from one pass over `/proc/self/maps` (its working images are kept in the mod's
    state, not on Sony's menu thread stack). The form of each in-memory `.dynamic`
    is logged once (`dyn_form_*`: 1 same, 2 as in the file, 3 relocated).
 1. `A:/mods/wifisync.cfg`, read only through Fsys entries both sources agree on.
    When they disagree the config is not read and ON is refused.
-1. `ConPutWriteStill`.
+1. `ConPutWriteStill`, and the `/sys/power/state` writer of `im.elf` (its string,
+   the GOT words of `open` and `close`, the load of the string inside the writer).
 
 Only then the access point and the worker start; the capture hook is written after
 them and the suspend hook last, so an ON refused on the way never leaves a hook
@@ -299,12 +300,24 @@ written.
 
 In shadow mode any difference refuses ON before anything is written:
 `shadow_differs <bits>` and `on_refused_shadow <bits>` (1 Fsys entries, 2 capture
-site). When everything matches, ON writes what the profile says, as before.
+site, 4 suspend writer). When everything matches, ON writes what the profile says,
+as before (the same jump at the same site, the same GOT words).
+
+The `im.elf` GOT words of `open` and `close`: the resolver takes a lazy stub or an
+address in libc's executable mapping; `wifisync_mod.c` also takes an address in
+libpthread's (glibc 2.11's libpthread exports cancellable `open` and `close`, and
+binds them first when it is loaded before libc), and our own two hooks (an ON whose
+OFF did not run). Any other word, for one another mod's hook that holds them, is
+not found (`rs_suspend 42`, `RS_E_GOT_WORD`): with a profile that is a difference,
+and ON is refused before anything is written (`on_refused_shadow 4`). Before this
+check the mod saved such a word as "the original" and restored it at OFF, pointing
+`open` back into code the other mod may have unloaded.
 
 Log lines of the resolver (one each per ON): `rs_lib_mpr`, `rs_lib_fsys`,
-the two `dyn_form_*`, `rs_fsys` (with `rs_fsys_fn` and
+`rs_im_elf` (0, or why the image could not be read), the three `dyn_form_*`,
+`rs_libc`, `rs_libpthread`, `rs_fsys` (with `rs_fsys_fn` and
 `rs_fsys_why` when refused), `rs_capture` (`rs_capture_off`,
-`rs_literal_form`),
+`rs_literal_form`), `rs_suspend` (`rs_suspend_step` when refused),
 then `shadow_same 0`.
 
 `/status` adds `resolver_mode` (`shadow`), `resolver_shadow` (`same`),
@@ -314,6 +327,8 @@ On a real camera (one ILCE-6400 `8.2.5.7`, 2026-12-04, the universal test build
 `291add7a`, the same resolver and comparisons as here on an older tree): in shadow
 mode `shadow_same 0`, the capture hook and the suspend hook placed, the access point
 up and photos synced.
+A first ON that day was refused with `on_refused_shadow 4` and `rs_suspend 42`:
+another mod held `im.elf`'s `open` and `close` GOT words, which is the refusal above.
 
 ## Resolver
 
