@@ -52,15 +52,18 @@ static ws_camera_profile shim_profiles[2];
  * tested on the real libraries by tests/test_wifisync_resolver.py and
  * mods/wifisync/test_resolver_unicorn.py. */
 #define WS_FOUND_STUB 1
+#include "wifisync_pin.h"
 struct ws_found;
 static void shim_found_images(struct ws_found *f);
 static void shim_found_fsys(struct ws_found *f);
 static void shim_found_conput(struct ws_found *f, const uint8_t *jump);
 static void shim_found_suspend(struct ws_found *f);
+static void shim_found_pin(struct ws_found *f, ws_pin_camera *cam);
 #define WS_FOUND_IMAGES(f)     shim_found_images(f)
 #define WS_FOUND_FSYS(f)       shim_found_fsys(f)
 #define WS_FOUND_CONPUT(f, j)  shim_found_conput(f, j)
 #define WS_FOUND_SUSPEND(f)    shim_found_suspend(f)
+#define WS_FOUND_PIN(f, cam)   shim_found_pin(f, cam)
 
 #include "wifisync_mod.c"
 
@@ -73,6 +76,8 @@ __typeof__(__smod_bss[0]) __smod_bss[(sizeof(struct ws_mod_state) + 64u) / sizeo
 #define RS_STAGE_CONPUT  2
 #define RS_STAGE_SUSPEND 3
 static void (*g_rs_tweak)(struct ws_found *f, int stage);
+static void (*g_pin_tweak)(ws_pin_camera *cam);
+static uint32_t g_pin_reads;    /* Backup_read_4Byte stand-in calls (one per ON at most) */
 
 static int ff_open(const char *path, uint32_t *handle, int flags);
 static int ff_read(int h, void *buf, int32_t len);
@@ -145,6 +150,21 @@ static void shim_found_suspend(struct ws_found *f) {
         else if (oo || oc) { f->susp_mixed = 1; f->susp_rc = RS_E_GOT_WORD; f->susp.step = 2; }
     }
     if (g_rs_tweak) g_rs_tweak(f, RS_STAGE_SUSPEND);
+}
+
+static uint32_t g_pin_ms;       /* how long the stand-in Backup calls take */
+static void shim_found_pin(struct ws_found *f, ws_pin_camera *cam) {
+    (void)f;
+    g_pin_reads++;
+    pin_log_cb(0, "pin_read_start", 0);         /* as ws_pin_rs_read, just before the call */
+    g_sh.now_ms += g_pin_ms;
+    ws_pin_camera_init(cam);
+    cam->fn = 0x1235u;
+    cam->reads = 2u;
+    cam->raw_group = 9u;
+    cam->raw_bit = 18u;
+    (void)ws_pin_derive(cam->raw_group, cam->raw_bit, &cam->v);
+    if (g_pin_tweak) g_pin_tweak(cam);
 }
 
 static const char k_im_fn[0x5C] =
@@ -433,8 +453,14 @@ static void fresh(void) {
     /* ON's profile is chosen (fsys_resolve() ran): the 8.2.5.7 one, libmpr here. */
     WS_STATE->cam_profile = 2u;
     WS_STATE->mpr_base = (uint32_t)(uintptr_t)shim_mpr_lib;
-    /* The universal mod: the stand-in resolver as the profile. */
+    /* The universal mod: the pin ON decides (group 9, bit 18 on this body) and
+     * the stand-in resolver as the profile. */
+    WS_STATE->pin_group = 9u;
+    WS_STATE->pin_bit = 18u;
     g_rs_tweak = 0;
+    g_pin_tweak = 0;
+    g_pin_reads = 0;
+    g_pin_ms = 0;
 }
 
 /* ws_server set up as ON does, for the paths that need it (worker loop). */
@@ -1763,18 +1789,32 @@ static int log_line_is(const char *line) {
     snprintf(needle, sizeof(needle), "\n%s\n", line);
     return strstr(f->data, needle) != 0;
 }
+/* The camera's Backup gives `group`, `bit` (the stand-in reads 9, 18 by default). */
+static void pin_cam_7_5(ws_pin_camera *c) {
+    c->raw_group = 7u;
+    c->raw_bit = 5u;
+    (void)ws_pin_derive(c->raw_group, c->raw_bit, &c->v);
+}
+static void pin_cam_silent(ws_pin_camera *c) {
+    c->raw_group = c->raw_bit = WS_PIN_NO_ANSWER;
+    (void)ws_pin_derive(c->raw_group, c->raw_bit, &c->v);
+}
 static void t_wl_reg_on(void) {
     int opens, ioctls;
-    /* A profile with the ILCE-7C's pin: ON's cold start drives group 7, bit 5. */
+    /* A profile with the ILCE-7C's pin on a camera whose Backup gives the same
+     * (resolver=shadow on a validated body): ON's cold start drives group 7,
+     * bit 5, and OFF lowers the same pin. */
     profile_fresh();
     shim_profiles[1].wl_reg_group = 7u;
     shim_profiles[1].wl_reg_bit = 5u;
     chosen_then_fake_fsys();
+    g_pin_tweak = pin_cam_7_5;
     snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
     g_sh.next_child.polls_to_exit = 1;
     g_sh.gpio_group = g_sh.gpio_bit = 0;
     ws_on(1);
-    chk("wl_reg_on_drives_the_profile_pin", shim_log_has("mod_active") && log_line_is("wl_reg_on 1797") &&
+    chk("wl_reg_on_drives_the_profile_pin", shim_log_has("mod_active") && log_line_is("pin_shadow 0") &&
+                                            log_line_is("pin_group 7") && log_line_is("pin_bit 5") &&
                                             shim_called(54) >= 2 && g_sh.gpio_group == 7u && g_sh.gpio_bit == 5u &&
                                             g_sh.gpio_mode == GPIO_MODE_OUT_HIGH);
     g_sh.next_child.polls_to_exit = 1;
@@ -1783,37 +1823,36 @@ static void t_wl_reg_on(void) {
     chk("wl_reg_on_off_lowers_the_same_pin", g_sh.gpio_group == 7u && g_sh.gpio_bit == 5u &&
                                              g_sh.gpio_mode == GPIO_MODE_OUT_LOW);
 
-    /* No profile chosen, or one whose pin is not known: /dev/gpio is not even opened. */
+    /* No pin decided at ON, or one out of range: /dev/gpio is not even opened. */
     fresh();
-    WS_STATE->cam_profile = 0;
+    WS_STATE->pin_group = WS_STATE->pin_bit = 0;
     opens = shim_called(5);
     ioctls = shim_called(54);
-    chk("wl_reg_on_none_without_a_profile", gpio_mode(GPIO_MODE_OUT_HIGH) == -1 &&
-                                            shim_called(5) == opens && shim_called(54) == ioctls);
+    chk("wl_reg_on_none_without_a_decided_pin", gpio_mode(GPIO_MODE_OUT_HIGH) == -1 &&
+                                                shim_called(5) == opens && shim_called(54) == ioctls);
     fresh();
-    shim_profiles[1].wl_reg_group = WS_WL_REG_UNKNOWN;
-    shim_profiles[1].wl_reg_bit = WS_WL_REG_UNKNOWN;
-    opens = shim_called(5);
-    ioctls = shim_called(54);
-    chk("wl_reg_on_none_when_not_known", gpio_mode(GPIO_MODE_OUT_LOW) == -1 &&
-                                         shim_called(5) == opens && shim_called(54) == ioctls);
+    WS_STATE->pin_group = WS_WL_REG_GROUP_MAX + 1u;
+    chk("wl_reg_on_none_group_out_of_range", gpio_mode(GPIO_MODE_OUT_LOW) == -1 &&
+                                             shim_called(5) == opens && shim_called(54) == ioctls);
     fresh();
-    shim_profiles[1].wl_reg_bit = WS_WL_REG_BIT_MAX + 1u;     /* out of range: not a pin either */
-    chk("wl_reg_on_none_out_of_range", gpio_mode(GPIO_MODE_OUT_LOW) == -1 && shim_called(54) == ioctls);
+    WS_STATE->pin_bit = WS_WL_REG_BIT_MAX + 1u;
+    chk("wl_reg_on_none_bit_out_of_range", gpio_mode(GPIO_MODE_OUT_LOW) == -1 && shim_called(54) == ioctls);
 
-    /* ON with such a profile: refused once the profile is chosen, before the
-     * suspend hook, the capture hook, the AP or the pin. Its resolved Fsys
-     * entries are the stand-in library's bytes (data): a missing refusal
-     * crashes here, which the crash guard reports as this check's FAIL. */
+    /* A profile whose pin is not known, a camera that gives none and no
+     * wl_reg_on= line: ON is refused before the suspend hook, the capture
+     * hook, the AP or the pin (wifisync.cfg is read first: it may hold
+     * wl_reg_on= or pin_read=off). */
     profile_fresh();
     shim_profiles[1].wl_reg_group = WS_WL_REG_UNKNOWN;
     shim_profiles[1].wl_reg_bit = WS_WL_REG_UNKNOWN;
+    chosen_then_fake_fsys();
+    g_pin_tweak = pin_cam_silent;
     snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
     g_sh.next_child.polls_to_exit = 1;
     shim_step = "wl_reg_on_unknown_refuses_on";
     ws_on(1);
-    chk("wl_reg_on_unknown_refuses_on", shim_log_has("camera_profile") && shim_log_has("on_refused_wl_reg_on") &&
-                                        !shim_log_has("wl_reg_on") && !shim_log_has("mod_active") &&
+    chk("wl_reg_on_unknown_refuses_on", shim_log_has("camera_profile") && shim_log_has("on_refused_pin_unresolved") &&
+                                        !shim_log_has("mod_active") &&
                                         WS_STATE->cam_profile == 2u && WS_STATE->ready == 0u &&
                                         site_is_orig() && shim_called(125) == 0 && shim_called(54) == 0 &&
                                         shim_called(281) == 0 && g_sh.nchildren == 0u &&
@@ -1829,7 +1868,7 @@ static void t_wl_reg_on(void) {
     shim_step = "wl_reg_on_unknown_cfg_uses_no_fsys";
     ws_cfg(1);
     chk("wl_reg_on_unknown_cfg_uses_no_fsys", WS_STATE->fsys.ready == 0u && g_ff_opens == 0u &&
-                                              !shim_log_has("cfg_changed") && !shim_log_has("config_default") &&
+                                              !shim_log_has("cfg_changed") &&
                                               shim_file_get("/tmp_bt/wifisync/wifisync.cfg") == 0);
     ws_on(0);
     chk("wl_reg_on_unknown_off_writes_nothing", site_is_orig() && shim_called(125) == 0 &&
@@ -2476,7 +2515,7 @@ static void t_card_watcher(void) {
     watcher_off();
 }
 
-/* ---- the universal mod: resolver=shadow -------------------------------- */
+/* ---- the universal mod: resolver=shadow and the Wi-Fi pin ----------------- */
 /* Nothing of the camera written and nothing started: the capture site and
  * im.elf's GOT words as they were, no socket, no ap.sh, no GPIO. */
 static int nothing_written(void) {
@@ -2496,17 +2535,48 @@ static void tw_ldr(struct ws_found *f, int st) { if (st == RS_STAGE_SUSPEND) f->
 static void tw_foreign(struct ws_found *f, int st) {
     if (st == RS_STAGE_SUSPEND) { f->susp_rc = RS_E_GOT_WORD; f->susp.step = 2u; }
 }
+static void pin_other(ws_pin_camera *c) { c->raw_bit = 19u; (void)ws_pin_derive(c->raw_group, c->raw_bit, &c->v); }
+static void pin_none(ws_pin_camera *c) {
+    c->raw_group = c->raw_bit = WS_PIN_NO_ANSWER;
+    (void)ws_pin_derive(c->raw_group, c->raw_bit, &c->v);
+}
+
+
+/* pin_read=off, the time the Backup calls take, and the line before them kept. */
+static void t_pin_read(void) {
+    uni_on("pin_read=off\n");
+    chk("pin_read_off_shadow_runs_on_profile_pin", shim_log_has("mod_active") && log_is("pin_read_off", 1) &&
+                                                   g_pin_reads == 0u && !shim_log_has("pin_read_start") &&
+                                                   !strcmp(WS_STATE->srv.rsv.pin_source, "profile") &&
+                                                   WS_STATE->pin_group == 9u && WS_STATE->pin_bit == 18u);
+    watcher_off();
+    /* The duration of the calls, logged as a value. */
+    profile_fresh(); chosen_then_fake_fsys(); g_pin_ms = 37u; watcher_on(0);
+    chk("pin_read_ms_logged", shim_log_has("mod_active") && log_is("pin_read_ms", 37u));
+    watcher_off();
+    /* A log file already full: "pin_read_start" is still written to it. */
+    profile_fresh(); chosen_then_fake_fsys();
+    g_sh.seek_end_extra = WS_LOG_FILE_STOP;
+    watcher_on(0);
+    g_sh.seek_end_extra = 0;
+    chk("pin_read_start_kept_when_log_full", shim_log_has("log_full") && shim_log_has("pin_read_start") &&
+                                             !shim_log_has("pin_read_ms"));
+    watcher_off();
+}
+
 static void t_universal(void) {
 
     /* resolver=shadow (default), everything equal: as before, plus the logs. */
     uni_on(0);
     chk("uni_shadow_same_on_as_before",
         shim_log_has("mod_active") && log_is("shadow_same", 0) &&
+        g_pin_reads == 1u && log_is("pin_shadow", WS_PIN_SHADOW_SAME) && log_is("pin_source", WS_PIN_SRC_PROFILE) &&
         WS_STATE->capture_hook == 1u && site_is_jump_to(WS_CAPTURE_HOOK_ADDR(1u)) && got_is_ours() &&
         g_sh.gpio_mode != 0u);
     chk("uni_shadow_status",
         !strcmp(WS_STATE->srv.rsv.mode, "shadow") && !strcmp(WS_STATE->srv.rsv.shadow, "same") &&
-        WS_STATE->srv.rsv.found == (WS_RSV_FSYS | WS_RSV_CAPTURE | WS_RSV_SUSPEND) &&
+        WS_STATE->srv.rsv.found == (WS_RSV_FSYS | WS_RSV_CAPTURE | WS_RSV_SUSPEND | WS_RSV_PIN) &&
+        !strcmp(WS_STATE->srv.rsv.pin, "9,18") && !strcmp(WS_STATE->srv.rsv.pin_source, "profile") &&
         WS_STATE->srv.rsv.differs == 0u);
     watcher_off();
     chk("uni_shadow_off_restores", shim_log_has("capture_hook_removed") && site_is_orig() &&
@@ -2517,9 +2587,10 @@ static void t_universal(void) {
     g_rs_tweak = 0;
     profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_fsys; watcher_on(0);
     chk("uni_shadow_fsys_differs_refused", log_is("on_refused_shadow", WS_RSV_FSYS) && nothing_written() &&
-                                           shim_log_has("config_default"));
+                                           g_pin_reads == 0u && shim_log_has("config_default"));
     profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_site; watcher_on(0);
-    chk("uni_shadow_site_differs_refused", log_is("on_refused_shadow", WS_RSV_CAPTURE) && nothing_written());
+    chk("uni_shadow_site_differs_refused", log_is("on_refused_shadow", WS_RSV_CAPTURE) && nothing_written() &&
+                                           g_pin_reads == 0u);
     profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_no_site; watcher_on("capture_hook=off\n");
     chk("uni_shadow_site_not_found_refused", log_is("on_refused_shadow", WS_RSV_CAPTURE) && nothing_written());
     /* A GOT word of im.elf's writer that is not the profile's (or that another
@@ -2531,6 +2602,14 @@ static void t_universal(void) {
                                                log_is("rs_suspend", RS_E_GOT_WORD) && nothing_written());
     profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_ldr; watcher_on(0);
     chk("uni_shadow_load_outside_writer_refused", log_is("on_refused_shadow", WS_RSV_SUSPEND) && nothing_written());
+    profile_fresh(); chosen_then_fake_fsys(); g_pin_tweak = pin_other; watcher_on(0);
+    chk("uni_shadow_pin_differs_refused", log_is("on_refused_shadow", WS_RSV_PIN) && nothing_written() &&
+                                          g_pin_reads == 1u && log_is("pin_raw_bit", 19u));
+    /* A camera that gives no pin does not refuse shadow: the profile's is used. */
+    profile_fresh(); chosen_then_fake_fsys(); g_pin_tweak = pin_none; watcher_on(0);
+    chk("uni_shadow_pin_unread_profile_used", shim_log_has("mod_active") && WS_STATE->pin_group == 9u &&
+                                              WS_STATE->pin_bit == 18u && log_is("pin_shadow", WS_PIN_SHADOW_NO_CAMERA));
+    watcher_off();
 
     /* A profile with no usable capture site, and the resolver finds none:
      * the same, so the card watcher (as before the resolver). */
@@ -2680,6 +2759,7 @@ int shim_run_all(void) {
     t_catalog_fsys_codes();
     t_card_watcher();
     t_universal();
+    t_pin_read();
     t_hardening();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;

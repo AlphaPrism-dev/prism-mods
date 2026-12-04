@@ -1224,6 +1224,15 @@ static void run_cfg_checks(void) {
     (void)ws_parse_cfg(&c, "country=US\ncountry=\n");
     chk("cfg_country_empty_leaves_sony", c.country[0] == 0);
 
+    /* pin_read: on by default; off/0 or on/1 alone on the line. */
+    ws_memset(&c, 0, sizeof(c));
+    chk("cfg_pin_read_default_on", ws_parse_cfg(&c, "channel=40\n") == 0 && c.pin_read_off == 0u);
+    (void)ws_parse_cfg(&c, "# fallback\r\npin_read=off\r\n");
+    chk("cfg_pin_read_off", c.pin_read_off == 1u);
+    (void)ws_parse_cfg(&c, "pin_read=maybe\npin_read= on\n");
+    chk("cfg_pin_read_garbage_keeps_value", c.pin_read_off == 1u);
+    (void)ws_parse_cfg(&c, "pin_read=1\n");
+    chk("cfg_pin_read_on_again", c.pin_read_off == 0u);
 }
 
 /* /status progress fields: a late .ARW leaves its superseded .JPG in the
@@ -2454,6 +2463,8 @@ static void run_status_widest_checks(void) {
     for (i = 0; i + 1u < sizeof(g_srv.profile); i++) g_srv.profile[i] = 'P';
     for (i = 0; i + 1u < sizeof(g_srv.rsv.mode); i++) g_srv.rsv.mode[i] = 'K';
     for (i = 0; i + 1u < sizeof(g_srv.rsv.shadow); i++) g_srv.rsv.shadow[i] = 'H';
+    for (i = 0; i + 1u < sizeof(g_srv.rsv.pin); i++) g_srv.rsv.pin[i] = 'G';
+    for (i = 0; i + 1u < sizeof(g_srv.rsv.pin_source); i++) g_srv.rsv.pin_source[i] = 'U';
     g_srv.rsv.differs = g_srv.rsv.found = 0xFFFFFFFFu;
     g_srv.suspend_hook = 0;                              /* the longest suspend_protection */
     g_srv.suspend_unavail = 1;
@@ -2477,7 +2488,8 @@ static void run_status_widest_checks(void) {
                                       contains(g_conn.resp, "\"suspend_protection\":\"unavailable for this firmware build\"") &&
                                       contains(g_conn.resp, "\"settling\":32,\"folder_switches\":4294967295,"));
     chk("status_widest_has_resolver", contains(g_conn.resp, "\"resolver_mode\":\"KKKKKKK\",\"resolver_shadow\":\"HHHHHHHHHHH\",") &&
-                                      contains(g_conn.resp, "\"resolver_differs\":4294967295,\"resolver_found\":4294967295,\"queue_len\":"));
+                                      contains(g_conn.resp, "\"resolver_differs\":4294967295,\"resolver_found\":4294967295,") &&
+                                      contains(g_conn.resp, "\"wl_reg_on\":\"GGGGGGG\",\"pin_source\":\"UUUUUUU\",\"queue_len\":"));
     WS_DBG("status_widest_body=%u\n", (unsigned)body);
 }
 

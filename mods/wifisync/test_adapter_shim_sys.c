@@ -216,7 +216,7 @@ int ws_shim_svc(int n, int a, int b, int c, int d, int e, int f) {
         shim_fd *x = fd_get(a);
         if (!x || x->kind != SHIM_FD_FILE) return -9;
         x->pos = (c == 2) ? x->file->len : (uint32_t)b;
-        return (int)x->pos;
+        return (int)(x->pos + (c == 2 ? g_sh.seek_end_extra : 0u));
     }
     case 37: {  /* kill */
         int pid = a, i;

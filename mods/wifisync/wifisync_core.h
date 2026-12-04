@@ -190,7 +190,11 @@ typedef struct ws_config {
     char     nvram[48];
     char     country[8];
     uint8_t  allow_2g;
-    uint8_t  reserved2[3];
+    uint8_t  reserved2[2];
+    /* 1: pin_read=off, the Wi-Fi power pin is not asked of the camera (no
+     * Backup_read_4Byte call): it comes from the camera profile or
+     * wl_reg_on=, else ON is refused. 0 (default): asked once at ON. */
+    uint8_t  pin_read_off;
 } ws_config;
 
 /* ---- card catalog: GET /catalog, /cpreview, /cfile, /cinfo ----------------
@@ -252,10 +256,13 @@ typedef struct ws_resolver_status {
     char     shadow[12];             /* "same", "differs" (ON refused, never seen in /status) */
     uint32_t differs;                /* WS_RSV_* bits where the resolver and the profile differ */
     uint32_t found;                  /* WS_RSV_* bits the resolver found and verified */
+    char     pin[8];                 /* the Wi-Fi power pin in use, "group,bit" ("9,18") */
+    char     pin_source[8];          /* "camera", "cfg" or "profile" */
 } ws_resolver_status;
 #define WS_RSV_FSYS     0x01u        /* the six Fsys entries */
 #define WS_RSV_CAPTURE  0x02u        /* ConPutWriteStill */
 #define WS_RSV_SUSPEND  0x04u        /* the /sys/power/state writer and its GOT words */
+#define WS_RSV_PIN      0x08u        /* the Wi-Fi power pin read from the camera */
 
 #define WS_PEND_MAX 4u               /* process groups of ours tracked until they are gone */
 

@@ -77,6 +77,7 @@ typedef struct shim_state {
     uint32_t   setaff_fail_mask; /* sched_setaffinity fails for a single CPU of this mask */
     uint32_t   last_aff;         /* the last mask sched_setaffinity was given */
     uint32_t   sleep_cut_ms;     /* the next nanosleep sleeps only this long (once), 0 off */
+    uint32_t   seek_end_extra;   /* added to what lseek(SEEK_END) returns (a log file nearly full) */
     int        mmap_prot;
     void      *mmap_area;
     uint32_t   clones, dmbs;

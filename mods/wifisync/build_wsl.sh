@@ -46,8 +46,9 @@ arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_core.c" -
 arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_mod.c"  -o "$OUT/wifisync_mod.o"
 arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -c "$MD/wifisync_hook.S" -o "$OUT/wifisync_hook.o"
 # The universal mod's units, with the mod's flags: the resolver (addresses found in the
-# running camera).
-UNITS=(wifisync_resolver)
+# running camera) and the Wi-Fi power pin read from the camera (with its adapter
+# to the resolver).
+UNITS=(wifisync_resolver wifisync_pin wifisync_pin_rs)
 for u in "${UNITS[@]}"; do
   arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -c "$MD/$u.c" -o "$OUT/$u.o"
 done

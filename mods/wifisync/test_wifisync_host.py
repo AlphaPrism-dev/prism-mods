@@ -769,6 +769,8 @@ CFG_CASES = {
     "empty": (b"", 0, ["ssid=A6400-5G-SYNC"]),
     "capture_hook_off": (b"# watcher\r\ncapture_hook=off\r\n", 0, ["capture_hook=off"]),
     "capture_hook_bad": (b"capture_hook=maybe\n", 0, ["capture_hook=on"]),
+    "pin_read_off": (b"pin_read=off\r\n", 0, ["pin_read=off"]),
+    "pin_read_garbage": (b"pin_read=never\n", 0, ["pin_read=on"]),
 }
 
 
@@ -800,7 +802,7 @@ def run_cfg_values(server_exe: Path) -> None:
     out = _print_cfg(server_exe, MOD / "wifisync.cfg")
     for piece in ("folder=1 ", "dcim_dir=A:/DCIM/100MSDCF ", "ssid=A6400-5G-SYNC ", "psk=change-this-passphrase ",
                   "channel=36 ", "width=80 ", "idle_sec=45 ", "standby=0 ", "min_jpg=1024 ", "min_arw=100000 ",
-                  "capture_hook=on "):
+                  "capture_hook=on ", "pin_read=on "):
         check(f"cfg_shipped_{piece.strip().split('=')[0]}", piece in out + " ", repr(out))
 
 

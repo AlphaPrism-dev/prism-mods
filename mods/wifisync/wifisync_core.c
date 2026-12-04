@@ -1535,8 +1535,8 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_puts(w, s->firmware);
     buf_puts(w, "\",\"camera_profile\":\"");   /* additive: camera_profiles/<id>.json in use */
     buf_puts(w, s->profile);
-    /* Additive: the resolver (wifisync_resolver.c) at ON; the adapter keeps
-     * the strings to [a-z_]. */
+    /* Additive: the resolver (wifisync_resolver.c) at ON, and the Wi-Fi power
+     * pin in use; the adapter keeps the strings to [a-z0-9_,]. */
     buf_puts(w, "\",\"resolver_mode\":\"");
     buf_puts(w, s->rsv.mode);
     buf_puts(w, "\",\"resolver_shadow\":\"");
@@ -1545,6 +1545,11 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->rsv.differs);
     buf_puts(w, ",\"resolver_found\":");
     buf_putu(w, s->rsv.found);
+    buf_puts(w, ",\"wl_reg_on\":\"");
+    buf_puts(w, s->rsv.pin);
+    buf_puts(w, "\",\"pin_source\":\"");
+    buf_puts(w, s->rsv.pin_source);
+    buf_puts(w, "\"");
     buf_puts(w, ",\"queue_len\":");
     buf_putu(w, ws_queue_pending(s));
     buf_puts(w, ",\"queue_head\":");
@@ -3460,6 +3465,11 @@ int ws_parse_cfg(ws_config *c, const char *text) {
                  * on (or 1): the hook where the camera profile allows it (default). */
                 if (cfg_is(v, vn, "off") || cfg_is(v, vn, "0")) c->capture_hook_off = 1;
                 else if (cfg_is(v, vn, "on") || cfg_is(v, vn, "1")) c->capture_hook_off = 0;
+            }
+            else if (ws_streq(key, "pin_read")) {
+                /* off (or 0): no Backup_read_4Byte call at ON; on (or 1): the default. */
+                if (cfg_is(v, vn, "off") || cfg_is(v, vn, "0")) c->pin_read_off = 1;
+                else if (cfg_is(v, vn, "on") || cfg_is(v, vn, "1")) c->pin_read_off = 0;
             }
             else if (ws_streq(key, "camera_id")) {
                 uint32_t x = 0, i;
