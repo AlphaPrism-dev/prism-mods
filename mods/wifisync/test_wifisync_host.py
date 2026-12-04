@@ -774,8 +774,11 @@ CFG_CASES = {
     "allow_untested_on": (b"# untested body\r\n\r\nallow_untested=1\r\n", 0, ["allow_untested=1"]),
     "allow_untested_commented": (b"# allow_untested=1\n#allow_untested=1\nchannel=40\n", 0,
                                  ["allow_untested=0", "channel=40"]),
+    # resolver: shadow (default) or decide; anything else leaves shadow.
+    "resolver_decide": (b"# universal\r\nresolver=decide\r\n", 0, ["resolver=decide"]),
     "pin_read_off": (b"pin_read=off\r\n", 0, ["pin_read=off"]),
     "pin_read_garbage": (b"pin_read=never\n", 0, ["pin_read=on"]),
+    "resolver_garbage": (b"resolver=yes\nresolver= decide\nresolver=decide # on\n", 0, ["resolver=shadow"]),
     "allow_untested_garbage": (b"allow_untested=yes\nallow_untested= 1\nallow_untested=1 # on\n"
                                b"allow_untested=2\nALLOW_UNTESTED=1\nallow_untested =1\n", 0,
                                ["allow_untested=0"]),
@@ -810,7 +813,8 @@ def run_cfg_values(server_exe: Path) -> None:
     out = _print_cfg(server_exe, MOD / "wifisync.cfg")
     for piece in ("folder=1 ", "dcim_dir=A:/DCIM/100MSDCF ", "ssid=A6400-5G-SYNC ", "psk=change-this-passphrase ",
                   "channel=36 ", "width=80 ", "idle_sec=45 ", "standby=0 ", "min_jpg=1024 ", "min_arw=100000 ",
-                  "capture_hook=on ", "allow_untested=0 ", "pin_read=on "):
+                  "capture_hook=on ", "allow_untested=0 ", "resolver=shadow ",
+                  "pin_read=on "):
         check(f"cfg_shipped_{piece.strip().split('=')[0]}", piece in out + " ", repr(out))
 
 

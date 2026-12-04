@@ -194,7 +194,11 @@ typedef struct ws_config {
      * watcher mode only (wifisync_trust.c); 0 (default): a dry run there.
      * Only "allow_untested=1" or "=0" changes it. */
     uint8_t  allow_untested;
-    uint8_t  reserved2;
+    /* 1: resolver=decide, the addresses the mod finds itself in the running
+     * camera are used (the camera profile is only compared); 0 (default):
+     * resolver=shadow, the camera profile decides and the resolver's findings
+     * must equal it. Only "resolver=decide" or "resolver=shadow" changes it. */
+    uint8_t  resolver_decide;
     /* 1: pin_read=off, the Wi-Fi power pin is not asked of the camera (no
      * Backup_read_4Byte call): it comes from the camera profile or
      * wl_reg_on=, else ON is refused. 0 (default): asked once at ON. */
@@ -274,9 +278,9 @@ typedef struct ws_trust_status {
 /* What the mod found by itself at ON (the resolver), as /status reports it;
  * set by the adapter after ws_init(), empty and 0 on the host. */
 typedef struct ws_resolver_status {
-    char     mode[8];                /* "shadow" */
+    char     mode[8];                /* "shadow" or "decide" (wifisync.cfg resolver=) */
     char     shadow[12];             /* "same", "differs" (ON refused, never seen in /status),
-                                      * "no_profile" */
+                                      * "no_profile", "compared" (decide: profile cross-checked) */
     uint32_t differs;                /* WS_RSV_* bits where the resolver and the profile differ */
     uint32_t found;                  /* WS_RSV_* bits the resolver found and verified */
     char     pin[8];                 /* the Wi-Fi power pin in use, "group,bit" ("9,18") */
@@ -616,6 +620,7 @@ int ws_jpeg_exif_tiff(const uint8_t *head, uint32_t head_len, uint32_t *tiff_off
 #define WS_WATCH_CFG        1u       /* capture_hook=off in wifisync.cfg */
 #define WS_WATCH_NO_SITE    2u       /* the camera profile has no capture site the hook can use */
 #define WS_WATCH_UNTESTED   3u       /* a body not in the validated list, started with allow_untested=1 */
+#define WS_WATCH_NOT_FOUND  4u       /* resolver=decide: ConPutWriteStill not found or not verified */
 /* Turn the card watcher on for this ON (after ws_init, before the first scan). */
 void ws_watch_start(ws_server *s, uint32_t why);
 /* Stems waiting for their sizes to settle. */

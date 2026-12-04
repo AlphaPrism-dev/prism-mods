@@ -32,8 +32,10 @@
  *     itself in the running camera, by name in the mapped libraries and
  *     im.elf, each checked against a masked signature or its own structure;
  *     the Wi-Fi power pin is read the way Sony reads it (wifisync_pin.c);
- *   - resolver=shadow: the camera profile decides as before, and any
- *     difference between it and the resolver refuses ON;
+ *   - resolver=shadow (default): the camera profile decides as before, and
+ *     any difference between it and the resolver refuses ON; resolver=decide:
+ *     the resolver's addresses are used (the capture hook through the
+ *     generic trampoline, wifisync_trampoline.c), the profile only compared;
  *   - the body identity and the validated list (wifisync_trust.c) say how
  *     far ON may go: hooks, card watcher, a dry run that writes nothing, or
  *     refused.
@@ -43,6 +45,7 @@
 #include "wifisync_core.h"
 #include "wifisync_camera_profiles.h"
 #include "wifisync_resolver.h"      /* before the trampoline: its adapter to the resolver */
+#include "wifisync_trampoline.h"
 #include "wifisync_trust.h"
 #include "wifisync_pin_rs.h"
 
@@ -462,9 +465,17 @@ struct ws_mod_state {
     uint32_t   no_capture_site;     /* 1: the profile has no capture site the hook can use: the
                                      * card watcher, the site is never read again nor written */
     uint32_t   capture_plan;        /* the capture hook ON decided: 0 none (card watcher),
-                                     * 1 the profile's trampoline; written last, once
-                                     * everything else of ON went through */
+                                     * 1 the profile's trampoline, 2 the generic one; written
+                                     * last, once everything else of ON went through */
     /* The universal mod: what ON found and decided (zeroed with the rest). */
+    uint32_t   site_jump;           /* our jump found at the capture site at ON: 0 none,
+                                     * 1 the profile's trampoline, 2 the generic one */
+    ws_tramp_plan tplan;            /* resolver=decide: the generic trampoline's site and words
+                                     * (tplan.site 0: not prepared) */
+    uint32_t   susp_path;           /* the suspend writer in use: its "/sys/power/state", */
+    uint32_t   susp_open_got;       /* im.elf's GOT words of open and close (0: no suspend hook) */
+    uint32_t   susp_close_got;
+    uint32_t   susp_from_profile;   /* 1: those came from the camera profile (resolver=shadow) */
     uint32_t   pin_group, pin_bit;  /* WL_REG_ON in use; 0, 0: none, gpio_mode() refuses */
     char       fw_line[24];         /* the first line of /proc/version as read at ON (/status fw) */
     ws_pin_value pin_cfg;           /* wl_reg_on= of wifisync.cfg */
@@ -796,6 +807,13 @@ static int fsys_resolve(void) {
         platform_log("fsys_prologue_refused", 0);
         return -1;
     }
+    if (why == 3u && capture_site_state(mpr_base + p->capture.off, ws_tramp_entry_addr()) == 1) {
+        /* The generic trampoline's jump (resolver=decide, an ON whose OFF did
+         * not run): ours. Only resolver=decide may go on over it. */
+        platform_log("mpr_hook_installed", 2);
+        WS_STATE->site_jump = 2;
+        why = 0u;
+    }
     if (why == 4u) {
         /* The profile names no capture site the trampolines can replay (the
          * Fsys entries passed, they are checked first): ON goes on with the
@@ -806,7 +824,10 @@ static int fsys_resolve(void) {
         platform_log("mpr_hook_refused", why);  /* other bytes at the site: fail closed */
         return -1;
     }
-    if (why == 1u) platform_log("mpr_hook_installed", 0);
+    if (why == 1u) {
+        platform_log("mpr_hook_installed", 0);
+        WS_STATE->site_jump = 1;
+    }
     WS_STATE->mpr_base = mpr_base;
     WS_STATE->fsys.open       = (fsys_open_t)((base + p->fsys_fn[WS_FSYS_OPEN].off) | 1u);
     WS_STATE->fsys.read       = (fsys_read_t)((base + p->fsys_fn[WS_FSYS_READ].off) | 1u);
@@ -964,10 +985,81 @@ static int capture_hook_install(void) {
     return 0;
 }
 
+/* resolver=decide: the site the resolver found and verified, and the
+ * generic trampoline's two words for it (in the mod's own memory), so that
+ * OFF can take back a jump of ours found there. Writes no camera byte. */
+static int capture_generic_prepare(void) {
+    uint32_t rc;
+    if (WS_STATE->found.conput_rc != RS_OK) return -1;
+    rc = ws_tramp_prepare(WS_STATE->found.site, ws_con_put_orig, &WS_STATE->tplan);
+    if (rc != WS_TRAMP_OK) {
+        WS_STATE->tplan.site = 0;
+        platform_log("capture_generic_refused", rc);
+        return -1;
+    }
+    return 0;
+}
+
+/* resolver=decide: the generic trampoline's jump at the resolved site (the
+ * same three-step write as the profile's). 0 in place, -1 refused. */
+static __attribute__((noinline)) int capture_generic_install(void) {
+    uint32_t rc;
+    if (!WS_STATE->tplan.site && capture_generic_prepare() != 0) {
+        platform_log("capture_hook_refused", 4);
+        return -1;
+    }
+    rc = ws_tramp_install(&WS_STATE->tplan, (volatile uint8_t *)WS_STATE->tplan.site, site_change);
+    _Static_assert(WS_TRAMP_OK == 0u && WS_TRAMP_KEPT == 1u && WS_TRAMP_E_WRITE == WS_TRAMP_E_SITE + 1u &&
+                   WS_TRAMP_E_READBACK == WS_TRAMP_E_SITE + 2u, "the log values below");
+    if (rc <= WS_TRAMP_KEPT) {
+        WS_STATE->capture_hook = 1;
+        platform_log("capture_generic", 1);
+        platform_log("capture_hook", rc + 1u);        /* 1 written, 2 already ours (as the profile's) */
+        return 0;
+    }
+    /* As the profile's: 1 other bytes, 2 the write failed, 3 not read back as
+     * written; 10 + the trampoline's code otherwise. (Arithmetic, not a chain
+     * of tests: GCC would make a TBB jump table of that.) A write not read
+     * back: OFF writes the original bytes back. */
+    if (rc == WS_TRAMP_E_READBACK) WS_STATE->capture_written = 1;
+    platform_log("capture_hook_refused", (rc >= WS_TRAMP_E_SITE && rc <= WS_TRAMP_E_READBACK)
+                                         ? rc - WS_TRAMP_E_SITE + 1u : 10u + rc);
+    return -1;
+}
+
 /* OFF: the original bytes back, only over our own jump. */
 static void capture_hook_remove(void) {
-    uint32_t tramp = 0, site = capture_site(&tramp);
+    uint32_t tramp = 0, site, rc;
     int st;
+    if (WS_STATE->tplan.site) {
+        /* resolver=decide: the generic trampoline's jump; its words are left
+         * as they are (a thread may still be inside it). */
+        site = WS_STATE->tplan.site;
+        if (!maps_covers(site, WS_CAPTURE_LEN, 0)) {    /* libmpr.so no longer there */
+            platform_log("capture_site_unmapped", 0);
+            WS_STATE->capture_hook = WS_STATE->capture_written = 0;
+            return;
+        }
+        rc = ws_tramp_restore(&WS_STATE->tplan, (volatile uint8_t *)site, site_change);
+        if (rc == WS_TRAMP_E_SITE && WS_STATE->capture_written) {
+            /* This ON's own write that did not read back: the original bytes. */
+            rc = site_change(site, WS_STATE->tplan.orig) != 0 ? WS_TRAMP_E_WRITE
+               : ws_tramp_site_state(&WS_STATE->tplan, (volatile uint8_t *)site) != WS_TRAMP_SITE_ORIGINAL
+                 ? WS_TRAMP_E_READBACK : WS_TRAMP_OK;
+            if (rc == WS_TRAMP_OK) platform_log("capture_hook_removed", 3);
+        } else if (rc == WS_TRAMP_OK) {
+            platform_log("capture_hook_removed", 0);
+        }
+        if (rc == WS_TRAMP_E_SITE) {
+            if (WS_STATE->capture_hook) platform_log("capture_hook_lost", 0);
+        } else if (rc != WS_TRAMP_KEPT && rc != WS_TRAMP_OK) {
+            platform_log("capture_hook_restore_failed", rc);
+            return;
+        }
+        WS_STATE->capture_hook = WS_STATE->capture_written = 0;
+        return;
+    }
+    site = capture_site(&tramp);
     if (!site) return;
     if (!maps_covers(site, WS_CAPTURE_LEN, 0)) {        /* libmpr.so no longer there */
         platform_log("capture_site_unmapped", 0);
@@ -2244,9 +2336,11 @@ static const ws_hook_profile *hook_profile_in_use(void) {
         ? &WS_CAMERA_PROFILES[i - 1u].suspend : 0;
 }
 
+/* The suspend writer's string chosen at ON (the camera profile's, or the
+ * resolver's with resolver=decide); 0 before ON chose it. */
 __attribute__((used)) static int im_open_hook(const char *path, int flags, int mode) {
-    const ws_hook_profile *p = hook_profile_in_use();
-    int susp = p && path == (const char *)p->range[WS_HOOK_PATH].addr;
+    uint32_t sp = WS_STATE->susp_path;
+    int susp = sp && (uint32_t)path == sp;
     int fd;
     if (susp) presuspend();             /* before the write: the chip is still alive */
     fd = sc3(SYS_open, (int)path, flags, mode);
@@ -2324,20 +2418,42 @@ static __attribute__((noinline)) uint32_t suspend_hook_check(void) {
     return 0u;
 }
 
+/* The suspend writer ON chose (susp_*): with resolver=shadow the camera
+ * profile's section, checked again here as before; with resolver=decide the
+ * GOT words the resolver found by name, 2 when only one of them is ours. */
+static uint32_t suspend_writer_check(void) {
+    volatile uint32_t *go = (volatile uint32_t *)WS_STATE->susp_open_got;
+    volatile uint32_t *gc = (volatile uint32_t *)WS_STATE->susp_close_got;
+    if (WS_STATE->susp_from_profile) {
+        uint32_t why = suspend_hook_check();
+        const ws_hook_profile *p = hook_profile_in_use();
+        if (why) return why;
+        if (!p || p->open_got != WS_STATE->susp_open_got || p->close_got != WS_STATE->susp_close_got ||
+            p->range[WS_HOOK_PATH].addr != WS_STATE->susp_path) return 1u;
+        return 0u;
+    }
+    if (!WS_STATE->susp_path || !go || !gc) return 1u;
+    if ((*go == (uint32_t)im_open_hook) != (*gc == (uint32_t)im_close_hook)) return 2u;
+    return 0u;
+}
+
 /* Returns 1 when the hook is in place (suspend_hook 1), 0 when refused. */
 static int suspend_hook_install(void) {
-    const ws_hook_profile *p;
     volatile uint32_t *go, *gc;
     uint32_t ho = (uint32_t)im_open_hook, hc = (uint32_t)im_close_hook;
-    uint32_t why = suspend_hook_check();
+    uint32_t why = suspend_writer_check();
     if (why) {
         platform_log("suspend_hook_refused", why);
         return 0;
     }
-    p = hook_profile_in_use();
-    go = (volatile uint32_t *)p->open_got;
-    gc = (volatile uint32_t *)p->close_got;
-    platform_log("hook_profile", p->id_lo | p->id_hi << 16);
+    go = (volatile uint32_t *)WS_STATE->susp_open_got;
+    gc = (volatile uint32_t *)WS_STATE->susp_close_got;
+    if (WS_STATE->susp_from_profile) {
+        const ws_hook_profile *p = hook_profile_in_use();
+        platform_log("hook_profile", p->id_lo | p->id_hi << 16);
+    } else {
+        platform_log("suspend_writer_resolved", WS_STATE->susp_path);
+    }
     if (*go == ho && *gc == hc) {           /* still ours from an ON without OFF */
         WS_STATE->srv.suspend_hook = 1;
         platform_log("suspend_hook", 2);
@@ -2374,10 +2490,9 @@ static int suspend_hook_install(void) {
 }
 
 static void suspend_hook_remove(void) {
-    const ws_hook_profile *p = hook_profile_in_use();
-    if (p) {
-        volatile uint32_t *go = (volatile uint32_t *)p->open_got;
-        volatile uint32_t *gc = (volatile uint32_t *)p->close_got;
+    if (WS_STATE->susp_open_got && WS_STATE->susp_close_got) {
+        volatile uint32_t *go = (volatile uint32_t *)WS_STATE->susp_open_got;
+        volatile uint32_t *gc = (volatile uint32_t *)WS_STATE->susp_close_got;
         if (*go == (uint32_t)im_open_hook && WS_STATE->got_open_orig) *go = WS_STATE->got_open_orig;
         WS_DMB();
         if (*gc == (uint32_t)im_close_hook && WS_STATE->got_close_orig) *gc = WS_STATE->got_close_orig;
@@ -3164,17 +3279,27 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
     }
     if (WS_STATE->fsys.ready) resolved |= WS_RES_FSYS;
     WS_STATE->custom_folder = (uint32_t)load_config(cfg);
-    /* The profile decides and the resolver must agree. With no profile there
-     * is nothing to compare: the resolver's values are the only ones (and the
-     * trust table below limits what they may do). */
-    shadow = p != 0;
+    /* resolver=shadow: the profile decides and the resolver must agree. With
+     * no profile there is nothing to shadow: the resolver's values are the
+     * only ones (and the trust table below limits what they may do). */
+    shadow = p && !cfg->resolver_decide;
+    platform_log("resolver_decide", cfg->resolver_decide);
+
+    /* ConPutWriteStill: our jump there must be the one this mode uses. */
+    if ((shadow && WS_STATE->site_jump == 2u) || (!shadow && WS_STATE->site_jump == 1u)) {
+        platform_log("capture_hook_other_mode", WS_STATE->site_jump);
+        platform_log("on_refused_capture_hook", 0);
+        return -1;
+    }
     if (shadow) {
         uint32_t tramp = 0;
         (void)capture_site(&tramp);
         for (k = 0; k < 8u; k++) jump[k] = ws_jump_head[k];
         for (k = 0; k < 4u; k++) jump[8u + k] = (uint8_t)(tramp >> (k * 8u));
+    } else {
+        ws_tramp_jump(jump);
     }
-    WS_FOUND_CONPUT(f, shadow ? jump : 0);
+    WS_FOUND_CONPUT(f, jump);
     platform_log("rs_capture", f->conput_rc);
     if (f->conput_rc == RS_OK) {
         found |= WS_RSV_CAPTURE;
@@ -3186,7 +3311,7 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
         uint32_t tramp = 0, ps = p_site ? capture_site(&tramp) : 0u;
         if ((f->conput_rc == RS_OK) != (p_site != 0) || (p_site && f->site != ps)) differs |= WS_RSV_CAPTURE;
     }
-    if (shadow && p_site) resolved |= WS_RES_CAPTURE;   /* the hook needs the profile's site */
+    if (shadow ? p_site : f->conput_rc == RS_OK) resolved |= WS_RES_CAPTURE;
 
     /* The /sys/power/state writer and its GOT words. A word that is neither
      * the lazy stub, nor in libc or libpthread, nor our own hook (another
@@ -3213,7 +3338,7 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
                 differs |= WS_RSV_SUSPEND;
         }
     }
-    if (shadow && p_susp == 0) resolved |= WS_RES_SUSPEND;   /* the hook needs the profile's section */
+    if (shadow ? p_susp == 0 : r_susp) resolved |= WS_RES_SUSPEND;
 
     if (radio_found(cfg)) resolved |= WS_RES_RADIO;
     platform_log("radio_file", (resolved & WS_RES_RADIO) ? 1u : 0u);
@@ -3223,6 +3348,14 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
          * is refused anyway. */
         platform_log("shadow_differs", differs);
         platform_log("on_refused_shadow", differs);
+        return -1;
+    }
+    /* resolver=decide on a body and build of the validated list: its profile
+     * was proven there, so a capture site or suspend writer the resolver puts
+     * elsewhere refuses ON (nothing written) rather than being hooked. */
+    if (!shadow && p && listed && (differs & (WS_RSV_CAPTURE | WS_RSV_SUSPEND))) {
+        platform_log("decide_differs", differs);
+        platform_log("on_refused_decide", differs & (WS_RSV_CAPTURE | WS_RSV_SUSPEND));
         return -1;
     }
 
@@ -3262,7 +3395,7 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
         platform_log("on_refused_shadow", differs);
         return -1;
     }
-    if (p) platform_log("shadow_same", differs);
+    if (p) platform_log(shadow ? "shadow_same" : "decide_differs", differs);
     else platform_log("shadow_no_profile", 0);
 
     /* How far this body and build may go (wifisync_trust.c). */
@@ -3281,8 +3414,8 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
     }
 
     /* What /status reports of the resolver (copied into srv after ws_init). */
-    str_set(WS_STATE->rsv.mode, sizeof(WS_STATE->rsv.mode), "shadow");
-    str_set(WS_STATE->rsv.shadow, sizeof(WS_STATE->rsv.shadow), !p ? "no_profile" : "same");
+    str_set(WS_STATE->rsv.mode, sizeof(WS_STATE->rsv.mode), cfg->resolver_decide ? "decide" : "shadow");
+    str_set(WS_STATE->rsv.shadow, sizeof(WS_STATE->rsv.shadow), !p ? "no_profile" : shadow ? "same" : "compared");
     WS_STATE->rsv.differs = differs;
     WS_STATE->rsv.found = found;
     n = put_dec(WS_STATE->rsv.pin, WS_STATE->pin.group);
@@ -3297,16 +3430,34 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
 
     /* The suspend writer this ON uses, when the trust allows the hook. */
     WS_STATE->hook_unavail = WS_STATE->trust.suspend_hook ? 0u : 1u;
+    WS_STATE->susp_path = WS_STATE->susp_open_got = WS_STATE->susp_close_got = 0;
+    WS_STATE->susp_from_profile = 0;
+    if (!WS_STATE->hook_unavail) {
+        if (shadow) {
+            const ws_hook_profile *hp = hook_profile_in_use();
+            WS_STATE->susp_path = hp->range[WS_HOOK_PATH].addr;
+            WS_STATE->susp_open_got = hp->open_got;
+            WS_STATE->susp_close_got = hp->close_got;
+            WS_STATE->susp_from_profile = 1;
+        } else {
+            uint32_t b = f->img[WS_IMG_IM].bias;
+            WS_STATE->susp_path = b + f->susp.path;
+            WS_STATE->susp_open_got = b + f->susp.open_slot;
+            WS_STATE->susp_close_got = b + f->susp.close_slot;
+        }
+    }
 
     /* The capture path. The hook itself is written last of ON (ws_on), so
      * that an ON refused on the way never leaves it written. */
+    if (!shadow) (void)capture_generic_prepare();   /* OFF takes back a jump of ours found there */
     WS_STATE->capture_plan = 0;
     if (cfg->capture_hook_off) {
         *watch_why = WS_WATCH_CFG;
     } else if (!WS_STATE->trust.capture_hook) {
-        *watch_why = WS_STATE->trust.trust == WS_TRUST_UNKNOWN ? WS_WATCH_UNTESTED : WS_WATCH_NO_SITE;
+        *watch_why = WS_STATE->trust.trust == WS_TRUST_UNKNOWN ? WS_WATCH_UNTESTED
+                   : (shadow && WS_STATE->no_capture_site) ? WS_WATCH_NO_SITE : WS_WATCH_NOT_FOUND;
     } else {
-        WS_STATE->capture_plan = 1u;
+        WS_STATE->capture_plan = shadow ? 1u : 2u;
     }
     return 0;
 }
@@ -3597,7 +3748,8 @@ __attribute__((used)) void ws_on(int on) {
     /* The capture hook, last but the suspend hook: everything else of ON
      * went through. Refused: undo this ON the way OFF does, which also puts
      * back the original bytes of a write that did not read back. */
-    if (WS_STATE->capture_plan && capture_hook_install() != 0) {
+    if (WS_STATE->capture_plan &&
+        (WS_STATE->capture_plan == 1u ? capture_hook_install() : capture_generic_install()) != 0) {
         platform_log("on_refused_capture_hook", 0);
         ws_on(0);
         return;

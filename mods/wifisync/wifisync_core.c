@@ -1514,6 +1514,7 @@ static const char *capture_reason(const ws_server *s) {
         return "other";
     }
     if (why == WS_WATCH_UNTESTED) return "body not tested, allow_untested=1";
+    if (why == WS_WATCH_NOT_FOUND) return "capture site not found";
     return "other";
 }
 
@@ -3486,6 +3487,13 @@ int ws_parse_cfg(ws_config *c, const char *text) {
                  * on (or 1): the hook where the camera profile allows it (default). */
                 if (cfg_is(v, vn, "off") || cfg_is(v, vn, "0")) c->capture_hook_off = 1;
                 else if (cfg_is(v, vn, "on") || cfg_is(v, vn, "1")) c->capture_hook_off = 0;
+            }
+            else if (ws_streq(key, "resolver")) {
+                /* shadow (default): the camera profile decides; decide: the
+                 * addresses the mod finds in the running camera are used.
+                 * Anything else leaves the value as it was. */
+                if (cfg_is(v, vn, "decide")) c->resolver_decide = 1;
+                else if (cfg_is(v, vn, "shadow")) c->resolver_decide = 0;
             }
             else if (ws_streq(key, "pin_read")) {
                 /* off (or 0): no Backup_read_4Byte call at ON; on (or 1): the default. */

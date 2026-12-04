@@ -5,7 +5,7 @@
 # ILCE-7M3 4.04, and on offline proof only ILCE-7C 2.00 and ZV-E10 2.02); the mod
 # picks the profile at ON from the body (/version.txt) and the running libraries.
 # At ON it also finds its addresses itself in the running camera (wifisync.cfg
-# resolver=shadow, mods/wifisync/README.md).
+# resolver=shadow or decide, mods/wifisync/README.md).
 # Usage: build_wsl.sh OUTPUT_DIR [--target multi]
 # The former per-body targets (ilce_6400, ilce_6400_8257) and ilce_6400a are
 # accepted as names of the same package, so older commands keep working.
@@ -46,9 +46,9 @@ arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_core.c" -
 arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_mod.c"  -o "$OUT/wifisync_mod.o"
 arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -c "$MD/wifisync_hook.S" -o "$OUT/wifisync_hook.o"
 # The universal mod's units, with the mod's flags: the resolver (addresses found in the
-# running camera), the body identity and trust table, and the Wi-Fi power pin read
-# from the camera (with its adapter to the resolver).
-UNITS=(wifisync_resolver wifisync_trust wifisync_pin wifisync_pin_rs)
+# running camera), the generic capture trampoline, the body identity and trust table, and
+# the Wi-Fi power pin read from the camera (with its adapter to the resolver).
+UNITS=(wifisync_resolver wifisync_trampoline wifisync_trust wifisync_pin wifisync_pin_rs)
 for u in "${UNITS[@]}"; do
   arm-linux-gnueabi-gcc "${common[@]}" -I"$MD" -c "$MD/$u.c" -o "$OUT/$u.o"
 done
@@ -126,9 +126,11 @@ if [ $((CODE + BSS_ALIGNED)) -gt $((1024 * 1024)) ]; then
 fi
 
 # No hook record: the mod writes the capture hook itself, at the chosen
-# profile's ConPutWriteStill. The only relocated words are the two of each
-# trampoline (the address of ConPutWriteStill's literal word and the resume
-# address), all in libmpr.so.
+# profile's ConPutWriteStill (resolver=shadow) or at the one the resolver
+# found (resolver=decide, the generic trampoline, whose two words are written
+# at ON and are 0 in the package). The only relocated words are the two of
+# each profile trampoline (the address of ConPutWriteStill's literal word and
+# the resume address), all in libmpr.so.
 python3 - "$OUT/pack.json" <<'PY'
 import json, sys
 sys.path.insert(0, ".")

@@ -1269,6 +1269,36 @@ static void run_cfg_checks(void) {
         chk("cfg_allow_untested_after_many_comments", c.allow_untested == 1u && i + 1u <= WS_CFG_MAX);
     }
 
+    /* resolver: shadow by default; "decide" or "shadow" alone on the line
+     * changes it, anything else leaves it as it was. */
+    ws_memset(&c, 0, sizeof(c));
+    chk("cfg_resolver_default_shadow", ws_parse_cfg(&c, "channel=40\n") == 0 && c.resolver_decide == 0u);
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "# universal\r\nresolver=decide\r\n");
+    chk("cfg_resolver_decide", c.resolver_decide == 1u);
+    (void)ws_parse_cfg(&c, "resolver=shadow\n");
+    chk("cfg_resolver_shadow_back", c.resolver_decide == 0u);
+    (void)ws_parse_cfg(&c, "resolver=DECIDE\n");
+    chk("cfg_resolver_any_case", c.resolver_decide == 1u);   /* as capture_hook=OFF */
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "#resolver=decide\n   # resolver=decide\n");
+    chk("cfg_resolver_commented_out", c.resolver_decide == 0u);
+    {
+        static const char *bad[] = { "resolver=decide # yes\n", "resolver= decide\n",
+                                     "resolver=1\n", "resolver=on\n", "resolver=\n", "RESOLVER=decide\n",
+                                     "resolver =decide\n", "resolverX=decide\n", "resolver=decidex\n" };
+        uint32_t k, kept = 0;
+        for (k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
+            ws_memset(&c, 0, sizeof(c));
+            (void)ws_parse_cfg(&c, bad[k]);
+            kept += c.resolver_decide == 0u;
+        }
+        chk("cfg_resolver_garbage_ignored", kept == sizeof(bad) / sizeof(bad[0]));
+    }
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "resolver=decide\nresolver=maybe\n");
+    chk("cfg_resolver_garbage_keeps_value", c.resolver_decide == 1u);
+
     /* pin_read: on by default; off/0 or on/1 alone on the line. */
     ws_memset(&c, 0, sizeof(c));
     chk("cfg_pin_read_default_on", ws_parse_cfg(&c, "channel=40\n") == 0 && c.pin_read_off == 0u);

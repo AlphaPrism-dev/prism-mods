@@ -456,14 +456,20 @@ static void fresh(void) {
     WS_STATE->cam_profile = 2u;
     WS_STATE->mpr_base = (uint32_t)(uintptr_t)shim_mpr_lib;
     /* The universal mod: the pin ON decides (group 9, bit 18 on this body), the
-     * stand-in resolver as the profile, and the radio file of the ILCE-6400. */
+     * stand-in resolver as the profile, the generic trampoline's words as the
+     * loader leaves them (0), and the radio file of the ILCE-6400. */
     WS_STATE->pin_group = 9u;
     WS_STATE->pin_bit = 18u;
+    WS_STATE->susp_path = (uint32_t)(uintptr_t)shim_power_path;      /* the profile's writer, */
+    WS_STATE->susp_open_got = (uint32_t)(uintptr_t)&shim_got[0];     /* as a shadow ON chooses it */
+    WS_STATE->susp_close_got = (uint32_t)(uintptr_t)&shim_got[1];
+    WS_STATE->susp_from_profile = 1;
     g_rs_tweak = 0;
     g_pin_tweak = 0;
     g_rs_own = 0;
     g_pin_reads = 0;
     g_pin_ms = 0;
+    ws_tramp_words[0] = ws_tramp_words[1] = 0;
     shim_file_put("/usr/share/network/nvram/high/bcm4339_H_14.txt", "boardtype=0x0646\n");
 }
 
@@ -2520,7 +2526,7 @@ static void t_card_watcher(void) {
     watcher_off();
 }
 
-/* ---- the universal mod: resolver=shadow, trust, the Wi-Fi pin ------------ */
+/* ---- the universal mod: resolver=shadow / decide, trust, the Wi-Fi pin -- */
 /* Nothing of the camera written and nothing started: the capture site and
  * im.elf's GOT words as they were, no socket, no ap.sh, no GPIO. */
 static int nothing_written(void) {
@@ -2562,6 +2568,13 @@ static void t_pin_read(void) {
                                                    !strcmp(WS_STATE->srv.rsv.pin_source, "profile") &&
                                                    WS_STATE->pin_group == 9u && WS_STATE->pin_bit == 18u);
     watcher_off();
+    uni_on("pin_read=off\nresolver=decide\n");
+    chk("pin_read_off_decide_needs_wl_reg_on", shim_log_has("on_refused_pin_unresolved") && g_pin_reads == 0u &&
+                                               nothing_written());
+    uni_on("pin_read=off\nresolver=decide\nwl_reg_on=9,18\n");
+    chk("pin_read_off_decide_card_pin", shim_log_has("mod_active") && g_pin_reads == 0u &&
+                                        !strcmp(WS_STATE->srv.rsv.pin_source, "cfg"));
+    watcher_off();
     /* The duration of the calls, logged as a value. */
     profile_fresh(); chosen_then_fake_fsys(); g_pin_ms = 37u; watcher_on(0);
     chk("pin_read_ms_logged", shim_log_has("mod_active") && log_is("pin_read_ms", 37u));
@@ -2577,11 +2590,14 @@ static void t_pin_read(void) {
 }
 
 static void t_universal(void) {
+    uint8_t jump[WS_CAPTURE_LEN];
+    uint32_t site = (uint32_t)(uintptr_t)(shim_mpr_lib + SHIM_CAPTURE_OFF);
 
     /* resolver=shadow (default), everything equal: as before, plus the logs. */
     uni_on(0);
     chk("uni_shadow_same_on_as_before",
         shim_log_has("mod_active") && log_is("shadow_same", 0) &&
+        log_is("resolver_decide", 0) && WS_STATE->susp_from_profile == 1u && WS_STATE->tplan.site == 0u &&
         g_pin_reads == 1u && log_is("pin_shadow", WS_PIN_SHADOW_SAME) && log_is("pin_source", WS_PIN_SRC_PROFILE) &&
         WS_STATE->capture_hook == 1u && site_is_jump_to(WS_CAPTURE_HOOK_ADDR(1u)) && got_is_ours() &&
         g_sh.gpio_mode != 0u);
@@ -2635,12 +2651,70 @@ static void t_universal(void) {
                                            WS_STATE->srv.watcher_why == WS_WATCH_NO_SITE && site_is_orig());
     watcher_off();
 
+    /* resolver=decide: the generic trampoline at the resolved site, the GOT
+     * words found by name, the camera's pin; the profile only compared. */
+    uni_on("resolver=decide\n");
+    ws_tramp_jump(jump);
+    chk("uni_decide_generic_trampoline",
+        shim_log_has("mod_active") && log_is("capture_generic", 1) && log_is("capture_hook", 1) &&
+        !memcmp(shim_mpr_lib + SHIM_CAPTURE_OFF, jump, WS_CAPTURE_LEN) && WS_STATE->tplan.site == site &&
+        ws_tramp_words[0] == site + WS_TRAMP_LITERAL && ws_tramp_words[1] == ((site + WS_TRAMP_RESUME) | 1u) &&
+        log_is("decide_differs", 0));
+    chk("uni_decide_suspend_by_name", got_is_ours() && WS_STATE->susp_from_profile == 0u &&
+                                      WS_STATE->susp_path == (uint32_t)(uintptr_t)shim_power_path &&
+                                      shim_log_has("suspend_writer_resolved"));
+    chk("uni_decide_status", !strcmp(WS_STATE->srv.rsv.mode, "decide") && !strcmp(WS_STATE->srv.rsv.shadow, "compared") &&
+                             !strcmp(WS_STATE->srv.rsv.pin_source, "camera") && WS_STATE->pin_group == 9u &&
+                             WS_STATE->pin_bit == 18u && log_is("pin_source", WS_PIN_SRC_CAMERA));
+    watcher_off();
+    chk("uni_decide_off_restores", shim_log_has("capture_hook_removed") && site_is_orig() &&
+                                   shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0 &&
+                                   ws_tramp_words[0] == site + WS_TRAMP_LITERAL);
+    /* decide on a body of the validated list (this ILCE-6400 8.2.5.7): a
+     * suspend writer or capture site other than the profile's refuses ON,
+     * nothing written, Sony's backup service not called. */
+    profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_ldr; watcher_on("resolver=decide\n");
+    chk("uni_decide_listed_suspend_differs_refused", log_is("on_refused_decide", WS_RSV_SUSPEND) && nothing_written() &&
+                                                     g_pin_reads == 0u);
+    profile_fresh(); chosen_then_fake_fsys(); g_rs_tweak = tw_site; watcher_on("resolver=decide\n");
+    chk("uni_decide_listed_site_differs_refused", log_is("on_refused_decide", WS_RSV_CAPTURE) && nothing_written());
+    /* On a body outside the list (a profile on ILCE-7C code) decide only
+     * compares: a difference is logged and ON goes on (watcher only there). */
+    profile_fresh();
+    shim_profiles[1].body_code = 39119u;
+    shim_file_put(VERSION_PATH, "39119_05.2021111501");
+    chosen_then_fake_fsys();
+    g_rs_tweak = tw_ldr;
+    watcher_on("resolver=decide\nallow_untested=1\n");
+    chk("uni_decide_unlisted_difference_logged_only", shim_log_has("mod_active") &&
+                                                      log_is("decide_differs", WS_RSV_SUSPEND) &&
+                                                      WS_STATE->srv.watcher_why == WS_WATCH_UNTESTED && site_is_orig());
+    watcher_off();
+    /* decide over the profile trampoline's jump (an OFF that did not run): refused. */
+    profile_fresh();
+    {
+        uint32_t i, tr = WS_CAPTURE_HOOK_ADDR(1u);
+        for (i = 0; i < 8u; i++) shim_mpr_lib[SHIM_CAPTURE_OFF + i] = ws_jump_head[i];
+        for (i = 0; i < 4u; i++) shim_mpr_lib[SHIM_CAPTURE_OFF + 8u + i] = (uint8_t)(tr >> (i * 8u));
+    }
+    chosen_then_fake_fsys();
+    watcher_on("resolver=decide\n");
+    chk("uni_decide_over_profile_jump_refused", shim_log_has("capture_hook_other_mode") &&
+                                               shim_log_has("on_refused_capture_hook") && !shim_log_has("mod_active") &&
+                                               site_is_jump_to(WS_CAPTURE_HOOK_ADDR(1u)) && shim_called(281) == 0);
+    /* capture_hook=off with decide: no code patch at the site. */
+    uni_on("resolver=decide\ncapture_hook=off\n");
+    chk("uni_decide_watcher_no_patch", shim_log_has("mod_active") && WS_STATE->srv.watcher_why == WS_WATCH_CFG &&
+                                       site_is_orig() && WS_STATE->capture_hook == 0u && shim_called(125) == 0 &&
+                                       got_is_ours());
+    watcher_off();
+    chk("uni_decide_watcher_off_untouched", site_is_orig() && shim_called(125) == 0 && !shim_log_has("capture_hook_removed"));
+
     /* A body nobody prepared (ILCE-7C code, no profile): a dry run by default,
      * everything read and logged, nothing written. */
     uni_own_on("39119_05.2021111501", 0);
-    /* Without a profile no hook can be written yet (the generic trampoline
-     * and the GOT words by name come with resolver=decide): neither counts. */
-    chk("uni_unknown_dry_run", log_is("on_refused_dry_run", WS_RES_FSYS | WS_RES_PIN | WS_RES_RADIO) &&
+    chk("uni_unknown_dry_run", log_is("on_refused_dry_run", WS_RES_FSYS | WS_RES_CAPTURE | WS_RES_SUSPEND |
+                                                            WS_RES_PIN | WS_RES_RADIO) &&
                                shim_log_has("shadow_no_profile") && shim_log_has("unknown_dry_run_none") &&
                                g_pin_reads == 1u && nothing_written());
     /* allow_untested=1: the card watcher only, no code patch, no GOT word. */
@@ -2736,6 +2810,16 @@ static void t_hardening(void) {
     chk("n8_readback_failure_restored", log_is("capture_hook_refused", 3) && log_is("capture_hook_removed", 3) &&
                                         site_is_orig() && WS_STATE->capture_written == 0u &&
                                         !shim_log_has("mod_active"));
+    /* The same with resolver=decide (the generic trampoline). */
+    profile_fresh();
+    chosen_then_fake_fsys();
+    g_flushes = 0;
+    g_corrupt_at = 12;
+    g_sh.on_call = corrupt_after_flush;
+    watcher_on("resolver=decide\n");
+    g_sh.on_call = 0;
+    chk("n8_generic_readback_failure_restored", log_is("capture_hook_refused", 3) &&
+                                                log_is("capture_hook_removed", 3) && site_is_orig());
 
     /* N5: at OFF the saved site is read only while libmpr.so is still mapped. */
     uni_on(0);
