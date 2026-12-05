@@ -235,11 +235,17 @@ class ModHarness:
         parsed = parse_mod_sections(raw)
         assert parsed["submenu"] is not None
         items = parsed["submenu"]["items"]
+<<<<<<< HEAD
         assert len(items) in (4, 5)
         assert [it[0] for it in items[:4]] == ["Halation", "Halation Mix", "Film Grain", "JPEG Quality"]
         assert [it[1] for it in items[:4]] == [4, 0, 0, 0], "Halation defaults to Off (4)"
         if len(items) == 5:
             assert items[4][0] == "Mode"
+=======
+        assert len(items) == 4
+        assert [it[0] for it in items] == ["Halation", "Halation Mix", "Film Grain", "JPEG Quality"]
+        assert [it[1] for it in items] == [4, 0, 0, 0], "Halation defaults to Off (4)"
+>>>>>>> origin/feat/bm-blockers-phase-a
 
         target = next(name for name, cfg in TARGETS.items() if cfg is target_cfg)
         if parsed["targets"] is not None:
@@ -975,6 +981,7 @@ class TestConsumerModeUnicorn(unittest.TestCase):
         self.assertGreater(stats["halo_r"], stats["halo_b"] + 3.0,
                            "a stale record must keep the SMNU halation")
 
+<<<<<<< HEAD
     def test_shipped_universal_auto_on_bypasses_when_unpaired_and_follows_when_valid(self):
         shipped = Path(__file__).resolve().parent / "FilmPost.mod"
         raw = shipped.read_bytes()
@@ -1015,6 +1022,8 @@ class TestConsumerModeUnicorn(unittest.TestCase):
         stats1 = region_stats(Image.open(io.BytesIO(bytes(h.uc.mem_read(buf_addr2, sz1)))).convert("RGB"))
         self.assertGreater(stats1["mid_std"], 1.0, "Fuji Weak Small grain expected")
 
+=======
+>>>>>>> origin/feat/bm-blockers-phase-a
 
 class TestUpdaterLibmprPrologues(unittest.TestCase):
     """BM-4.1: the declared ilce_6400_8257 hook VAs must land on the real 12-byte prologues
