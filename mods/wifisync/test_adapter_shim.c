@@ -2856,6 +2856,110 @@ static void t_hardening(void) {
     watcher_off();
 }
 
+
+/* ---- Live ISP: what reaches /dev/mem (the shim records each access) --- */
+#define SHIM_ISP_LOG 64u
+static struct { uint32_t pa, len; int write; } g_isp_log[SHIM_ISP_LOG];
+static uint32_t g_isp_n;
+static int shim_isp_rw_pa(int fd, uint32_t pa, void *buf, uint32_t len, int write) {
+    if (fd < 0 || !buf || len == 0u) return -1;
+    if (g_isp_n < SHIM_ISP_LOG) {
+        g_isp_log[g_isp_n].pa = pa;
+        g_isp_log[g_isp_n].len = len;
+        g_isp_log[g_isp_n].write = write;
+    }
+    g_isp_n++;
+    if (!write) memset(buf, 0x11, len);
+    return 0;
+}
+static uint32_t isp_writes_at(uint32_t pa) {
+    uint32_t i, n = 0;
+    for (i = 0; i < g_isp_n && i < SHIM_ISP_LOG; i++) if (g_isp_log[i].write && g_isp_log[i].pa == pa) n++;
+    return n;
+}
+static uint32_t isp_writes(void) {
+    uint32_t i, n = 0;
+    for (i = 0; i < g_isp_n && i < SHIM_ISP_LOG; i++) if (g_isp_log[i].write) n++;
+    return n;
+}
+static uint32_t devmem_opens(void) {
+    uint32_t i, n = 0;
+    for (i = 0; i < g_sh.ncalls && i < SHIM_CALLS; i++)
+        if (g_sh.calls[i].nr == 5 && !strcmp((const char *)(uintptr_t)(uint32_t)g_sh.calls[i].a, "/dev/mem")) n++;
+    return n;
+}
+static void isp_body(const char *target, const char *build) {
+    fresh();
+    snprintf(WS_STATE->srv.target, sizeof(WS_STATE->srv.target), "%s", target);
+    snprintf(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), "%s", build);
+    shim_file_put("/dev/mem", "");
+    g_isp_n = 0;
+}
+static void t_isp_writes(void) {
+    static const char tone[] = "{\"contrast\":20,\"shadows\":-10}";
+    static const char matrix[] = "{\"a0\":[1024,0,0,0,1024,0,0,0,1024]}";
+    static const char both[] = "{\"a0\":[1024,0,0,0,1024,0,0,0,1024],\"contrast\":5}";
+    struct ws_isp_addrs a;
+    char out[512];
+    int rc;
+    uint32_t w;
+
+    /* 8.2.5.7 (target ilce_6400_8257): unsupported, /dev/mem never opened. */
+    isp_body("ilce_6400_8257", "8.2.5.7");
+    WS_STATE->isp.stock_saved = 1u;
+    WS_STATE->isp.active = 1u;          /* even if something said active */
+    WS_STATE->isp.wrote = WS_ISP_WROTE_TONE | WS_ISP_WROTE_MATRIX;
+    out[0] = 0;
+    (void)platform_isp_status(0, out, sizeof(out));
+    rc = platform_isp_apply(0, both, sizeof(both) - 1u);
+    chk("isp_8257_unsupported", strstr(out, "{\"supported\":false}") != 0 && rc == -2 &&
+                                platform_isp_reset(0) == 0 && g_isp_n == 0u && devmem_opens() == 0u);
+
+    /* 8.2.6.0, the only build with addresses. */
+    isp_body("ilce_6400", "8.2.6.0");
+    chk("isp_8260_addrs", isp_get_addrs(&a) == 1);
+    (void)platform_isp_status(0, out, sizeof(out));
+    chk("isp_status_reads_only", strstr(out, "\"supported\":true") != 0 && g_isp_n > 0u && isp_writes() == 0u);
+
+    /* Tone only: apply writes ec and fc; reset puts back ec and fc only. */
+    isp_body("ilce_6400", "8.2.6.0");
+    rc = platform_isp_apply(0, tone, sizeof(tone) - 1u);
+    chk("isp_tone_apply_writes_curves", rc == 0 && isp_writes() == 2u &&
+                                        isp_writes_at(a.ec_pa) == 1u && isp_writes_at(a.fc_pa) == 1u);
+    g_isp_n = 0;
+    rc = platform_isp_reset(0);
+    chk("isp_reset_after_tone_restores_curves_only",
+        rc == 0 && isp_writes() == 2u && isp_writes_at(a.ec_pa) == 1u && isp_writes_at(a.fc_pa) == 1u &&
+        isp_writes_at(a.a0_pa) == 0u && isp_writes_at(a.a1_pa) == 0u && isp_writes_at(a.b2_pa) == 0u &&
+        isp_writes_at(a.cc_pa) == 0u && isp_writes_at(a.cc_out0_copy2_pa) == 0u &&
+        isp_writes_at(a.cc_out1_copy2_pa) == 0u && !WS_STATE->isp.active && WS_STATE->isp.wrote == 0u);
+    g_isp_n = 0;
+    chk("isp_second_reset_writes_nothing", platform_isp_reset(0) == 0 && g_isp_n == 0u);
+
+    /* Matrix only: reset puts back a0, a1, b2 and the live buffers, not the curves, never cc. */
+    isp_body("ilce_6400", "8.2.6.0");
+    rc = platform_isp_apply(0, matrix, sizeof(matrix) - 1u);
+    w = isp_writes();
+    chk("isp_matrix_apply", rc == 0 && w >= 5u && isp_writes_at(a.ec_pa) == 0u && isp_writes_at(a.cc_pa) == 0u);
+    g_isp_n = 0;
+    rc = platform_isp_reset(0);
+    chk("isp_reset_after_matrix_restores_matrix_only",
+        rc == 0 && isp_writes() == w && isp_writes_at(a.a0_pa) == 1u && isp_writes_at(a.a1_pa) == 1u &&
+        isp_writes_at(a.b2_pa) == 1u && isp_writes_at(a.cc_out0_copy2_pa) >= 1u &&
+        isp_writes_at(a.ec_pa) == 0u && isp_writes_at(a.fc_pa) == 0u && isp_writes_at(a.cc_pa) == 0u);
+
+    /* Both, in two applies: reset puts back both, still never cc. */
+    isp_body("ilce_6400", "8.2.6.0");
+    (void)platform_isp_apply(0, matrix, sizeof(matrix) - 1u);
+    (void)platform_isp_apply(0, tone, sizeof(tone) - 1u);
+    g_isp_n = 0;
+    rc = platform_isp_reset(0);
+    chk("isp_reset_after_both_restores_both",
+        rc == 0 && isp_writes_at(a.ec_pa) == 1u && isp_writes_at(a.fc_pa) == 1u && isp_writes_at(a.a0_pa) == 1u &&
+        isp_writes_at(a.b2_pa) == 1u && isp_writes_at(a.cc_pa) == 0u);
+    (void)both;
+}
+
 int shim_run_all(void) {
     t_run_ap();
     t_sock_send();
@@ -2904,6 +3008,7 @@ int shim_run_all(void) {
     t_universal();
     t_pin_read();
     t_hardening();
+    t_isp_writes();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }

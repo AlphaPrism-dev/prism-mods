@@ -583,6 +583,7 @@ struct ws_mod_state {
         int16_t  b2_stock[9];
         int16_t  cc0_stock[9];
         int16_t  cc1_stock[9];
+        uint8_t  wrote;         /* WS_ISP_WROTE_*: what an apply wrote since the last reset */
     } isp;
     volatile uint32_t session;
 };
@@ -1903,6 +1904,8 @@ static int platform_save_sta_cfg(void *ctx, const char *text, uint32_t len) {
 
 #define WS_ISP_PA_MIN  0x035C6000u
 #define WS_ISP_PA_MAX  0x05000000u
+#define WS_ISP_WROTE_TONE    1u     /* ec, fc */
+#define WS_ISP_WROTE_MATRIX  2u     /* a0, a1, b2 and the two live colour buffers */
 
 struct ws_isp_addrs {
     uint32_t ec_pa;
@@ -1965,7 +1968,11 @@ static void isp_append_i32(char *out, uint32_t *o, uint32_t cap, int32_t v) {
     if (*o < cap) out[*o] = 0;
 }
 
-#ifndef WS_ADAPTER_SHIM
+#ifdef WS_ADAPTER_SHIM
+/* The host shim records each access instead of mapping /dev/mem. */
+static int shim_isp_rw_pa(int fd, uint32_t pa, void *buf, uint32_t len, int write);
+#define isp_rw_pa shim_isp_rw_pa
+#else
 static int isp_rw_pa(int fd, uint32_t pa, void *buf, uint32_t len, int write) {
     uint8_t *p = (uint8_t *)buf;
     if (fd < 0 || !buf || len == 0u) return -1;
@@ -1994,6 +2001,7 @@ static int isp_rw_pa(int fd, uint32_t pa, void *buf, uint32_t len, int write) {
     }
     return 0;
 }
+#endif
 
 static int isp_capture_stock(int fd, const struct ws_isp_addrs *a) {
     if (WS_STATE->isp.stock_saved) return 0;
@@ -2031,7 +2039,6 @@ static void isp_write_live_cc(int fd, const struct ws_isp_addrs *a,
     if (a_mat) isp_write_cc_buf(fd, a_idx, a_cp2, a_mat);
     if (i_mat) isp_write_cc_buf(fd, i_idx, i_cp2, i_mat);
 }
-#endif
 
 static const char *isp_find_key(const char *body, uint32_t len, const char *key) {
     uint32_t klen = ws_strlen(key);
@@ -2078,7 +2085,6 @@ static int platform_isp_status(void *ctx, char *out, uint32_t cap) {
         return 0;
     }
     ws_memset(cur_a0, 0, sizeof(cur_a0));
-#ifndef WS_ADAPTER_SHIM
     {
         int fd = sc3(SYS_open, (int)"/dev/mem", 0x101000 /*O_RDONLY|O_SYNC*/, 0);
         if (fd >= 0) {
@@ -2091,7 +2097,6 @@ static int platform_isp_status(void *ctx, char *out, uint32_t cap) {
             sc3(SYS_close, fd, 0, 0);
         }
     }
-#endif
     cfg_append(out, &o, cap, "{\"supported\":true,\"active\":");
     cfg_append(out, &o, cap, WS_STATE->isp.active ? "true" : "false");
     cfg_append(out, &o, cap, ",\"a0\":[");
@@ -2151,7 +2156,6 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
     if (shadows > 100) shadows = 100;
     if (!have_a0 && !have_tone) return -1;
 
-#ifndef WS_ADAPTER_SHIM
     {
         int fd = sc3(SYS_open, (int)"/dev/mem", 0x101002 /*O_RDWR|O_SYNC*/, 0);
         if (fd < 0) return -1;
@@ -2164,6 +2168,7 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
             (void)isp_rw_pa(fd, a.a1_pa, a0, sizeof(a0), 1);
             (void)isp_rw_pa(fd, a.b2_pa, a0, sizeof(a0), 1);
             isp_write_live_cc(fd, &a, a0, a0);
+            WS_STATE->isp.wrote |= WS_ISP_WROTE_MATRIX;
         }
         if (have_tone) {
             uint32_t ec_new[96];
@@ -2194,11 +2199,11 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
             }
             (void)isp_rw_pa(fd, a.ec_pa, ec_new, sizeof(ec_new), 1);
             (void)isp_rw_pa(fd, a.fc_pa, fc_new, sizeof(fc_new), 1);
+            WS_STATE->isp.wrote |= WS_ISP_WROTE_TONE;
         }
         WS_STATE->isp.active = 1u;
         sc3(SYS_close, fd, 0, 0);
     }
-#endif
     return 0;
 }
 
@@ -2207,20 +2212,25 @@ static int platform_isp_reset(void *ctx) {
     (void)ctx;
     if (!WS_STATE->isp.stock_saved || !WS_STATE->isp.active) return 0;
     if (!isp_get_addrs(&a)) return 0;
-#ifndef WS_ADAPTER_SHIM
     {
         int fd = sc3(SYS_open, (int)"/dev/mem", 0x101002 /*O_RDWR|O_SYNC*/, 0);
         if (fd < 0) return -1;
-        (void)isp_rw_pa(fd, a.ec_pa, WS_STATE->isp.ec_stock, sizeof(WS_STATE->isp.ec_stock), 1);
-        (void)isp_rw_pa(fd, a.fc_pa, WS_STATE->isp.fc_stock, sizeof(WS_STATE->isp.fc_stock), 1);
-        (void)isp_rw_pa(fd, a.a0_pa, WS_STATE->isp.a0_stock, sizeof(WS_STATE->isp.a0_stock), 1);
-        (void)isp_rw_pa(fd, a.a1_pa, WS_STATE->isp.a1_stock, sizeof(WS_STATE->isp.a1_stock), 1);
-        (void)isp_rw_pa(fd, a.b2_pa, WS_STATE->isp.b2_stock, sizeof(WS_STATE->isp.b2_stock), 1);
-        (void)isp_rw_pa(fd, a.cc_pa, &WS_STATE->isp.cc_stock, sizeof(WS_STATE->isp.cc_stock), 1);
-        isp_write_live_cc(fd, &a, WS_STATE->isp.cc0_stock, WS_STATE->isp.cc1_stock);
+        /* Only what an apply of this session wrote: a table apply never
+         * touched (cc never is) may have been changed by the camera since the
+         * snapshot, and the snapshot would overwrite the live value. */
+        if (WS_STATE->isp.wrote & WS_ISP_WROTE_TONE) {
+            (void)isp_rw_pa(fd, a.ec_pa, WS_STATE->isp.ec_stock, sizeof(WS_STATE->isp.ec_stock), 1);
+            (void)isp_rw_pa(fd, a.fc_pa, WS_STATE->isp.fc_stock, sizeof(WS_STATE->isp.fc_stock), 1);
+        }
+        if (WS_STATE->isp.wrote & WS_ISP_WROTE_MATRIX) {
+            (void)isp_rw_pa(fd, a.a0_pa, WS_STATE->isp.a0_stock, sizeof(WS_STATE->isp.a0_stock), 1);
+            (void)isp_rw_pa(fd, a.a1_pa, WS_STATE->isp.a1_stock, sizeof(WS_STATE->isp.a1_stock), 1);
+            (void)isp_rw_pa(fd, a.b2_pa, WS_STATE->isp.b2_stock, sizeof(WS_STATE->isp.b2_stock), 1);
+            isp_write_live_cc(fd, &a, WS_STATE->isp.cc0_stock, WS_STATE->isp.cc1_stock);
+        }
         sc3(SYS_close, fd, 0, 0);
     }
-#endif
+    WS_STATE->isp.wrote = 0u;
     WS_STATE->isp.active = 0u;
     return 0;
 }
