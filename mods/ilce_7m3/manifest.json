@@ -1,0 +1,30 @@
+{
+  "target": "ILCE-7M3",
+  "firmware": "4.04",
+  "files": {
+    "MLV2.TAR": {
+      "bytes": 727040,
+      "sha256": "82b2264d9adc1a7ab8067df938d89836654e7b97ac408c509ff1d4f2d9aa48fe"
+    },
+    "libJit.so": {
+      "bytes": 21212,
+      "sha256": "27f3f9a541c38a8bda630a33e9589f810c7e600da9ff30ade80dfa5381654d57"
+    },
+    "ModsTabLook.mod": {
+      "bytes": 1996,
+      "sha256": "d3c6cf786da79235f7ff113e7a4f98d049547d695ecfd6fdbd119a7605c90da7"
+    },
+    "MenuTouchFull.mod": {
+      "bytes": 3020,
+      "sha256": "ef01ace46848e389bc6507204c4ad8f93c074a83d04af2e83d9e2c77be971506"
+    },
+    "Arrivederci.mod": {
+      "bytes": 1140,
+      "sha256": "82b17130b4e92ec0e7315a4803762d0128a851915cfd23de255e524878f5eac2"
+    },
+    "HelloA7M3.mod": {
+      "bytes": 532,
+      "sha256": "27dae1807a787ce91366a3b1ebaec1836b8006e41c1d1f44cab223d0e026f256"
+    }
+  }
+}

@@ -90,7 +90,11 @@ def _c_bytes(name: str, data: bytes) -> str:
 
 if "--from-v5-mod" in sys.argv:
     is_zve10 = "--zve10" in sys.argv
-    pos_args = [a for a in sys.argv[1:] if a not in ("--from-v5-mod", "--zve10")]
+    u16_gamma = "--u16-gamma" in sys.argv
+    no_sabin = "--no-sabin" in sys.argv
+    no_refadr = "--no-refadr" in sys.argv
+    gamma_c_type = "uint16_t" if u16_gamma else "uint32_t"
+    pos_args = [a for a in sys.argv[1:] if a not in ("--from-v5-mod", "--zve10", "--u16-gamma", "--no-sabin", "--no-refadr")]
     mod_path = Path(pos_args[1]) if len(pos_args) > 1 else (
         root / "mods/arri_isp/arrivederci/Arrivederci.mod"
     )
@@ -112,14 +116,14 @@ if "--from-v5-mod" in sys.argv:
     sabin_dcv_4k = code[0x18808 : 0x18808 + 10728]
     sabin_dcv_bayer = code[0x1B1F0 : 0x1B1F0 + 18288]
     assert len(sabin_dcv_bayer) == 18288 and 0x1B1F0 + 18288 == code_size
-    sabin_hdr = (
+    sabin_hdr = "" if no_sabin else (
         "#define SABIN_EMBEDDED 1\n"
         + _c_bytes("SABIN_DCV_BAYER", sabin_dcv_bayer)
         + _c_bytes("SABIN_DCV_4K", sabin_dcv_4k)
         + _c_bytes("SABIN_Y_TAP_1", sabin_y_tap_1)
         + _c_bytes("SABIN_Y_TAP_2", sabin_y_tap_2)
     )
-    refadr_hdr = "#define REFADR_EMBEDDED 1\n" + _c_bytes("REFADR_ARRI", refadr_bytes)
+    refadr_hdr = "" if no_refadr else ("#define REFADR_EMBEDDED 1\n" + _c_bytes("REFADR_ARRI", refadr_bytes))
     wb_hdr = ""
     if is_zve10:
         wb_arri = color_arri * 3
@@ -132,7 +136,7 @@ if "--from-v5-mod" in sys.argv:
         )
     legacy = (
         "#define GAMMA_HAS_LEGACY 1\n"
-        f"static const uint32_t GAMMA_LEGACY[96] = {{{fmt(gamma_legacy, True)}}};\n"
+        f"static const {gamma_c_type} GAMMA_LEGACY[96] = {{{fmt(gamma_legacy, True)}}};\n"
         "#define COLOR_HAS_LEGACY 1\n"
         f"static const int16_t COLOR_LEGACY[9] = {{{fmt(color_legacy, False)}}};\n"
     )
@@ -140,8 +144,8 @@ if "--from-v5-mod" in sys.argv:
         verify_target(gamma_stock, color_stock)
     Path(pos_args[0]).write_text(
         "#include <stdint.h>\n"
-        f"static const uint32_t GAMMA_STOCK[96] = {{{fmt(gamma_stock, True)}}};\n"
-        f"static const uint32_t GAMMA_ARRI[96] = {{{fmt(gamma_arri, True)}}};\n"
+        f"static const {gamma_c_type} GAMMA_STOCK[96] = {{{fmt(gamma_stock, True)}}};\n"
+        f"static const {gamma_c_type} GAMMA_ARRI[96] = {{{fmt(gamma_arri, True)}}};\n"
         f"static const int16_t COLOR_STOCK[9] = {{{fmt(color_stock, False)}}};\n"
         f"static const int16_t COLOR_ARRI[9] = {{{fmt(color_arri, False)}}};\n"
         + wb_hdr + legacy + sabin_hdr + refadr_hdr
