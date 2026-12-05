@@ -3909,7 +3909,8 @@ void ws_ap_watch_reset(ws_server *s) {
 
 int ws_sta_fallback(ws_server *s, uint32_t rc) {
     if (s->cfg.mode != WS_MODE_STA) return 0;
-    if (rc != WS_AP_STA_ASSOC && rc != WS_AP_STA_NO_IP) return 0;
+    if (rc != WS_AP_STA_ASSOC && rc != WS_AP_STA_NO_IP && rc != WS_AP_STA_UNUSABLE &&
+        rc != WS_WAIT_TIMED_OUT) return 0;
     s->cfg.mode = WS_MODE_AP;
     s->sta_fallback = rc;
     s->sta_save_pending = 0;          /* settings that did not join are never saved */

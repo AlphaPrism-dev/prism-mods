@@ -537,10 +537,11 @@ static void run_sta_checks(void) {
     (void)ws_http_serve(&g_srv, &kc);
     chk("sta_fallback_in_status", contains(g_conn.resp, "\"sta_fallback\":7,\"mode\":\"ap\""));
 
-    /* Which codes fall back: ap.sh's own STA failures only. */
+    /* Which codes fall back: ap.sh's own STA failures (7, 8, 9) and a STA
+     * attempt cut at its cap (124); not a setup failure, a stop or a refusal. */
     {
-        static const uint32_t yes[] = { WS_AP_STA_ASSOC, WS_AP_STA_NO_IP };
-        static const uint32_t no[] = { 0u, 1u, 5u, WS_AP_SONY_BUSY, 4u, 6u, 122u, 123u, 124u, 126u, 254u, 255u };
+        static const uint32_t yes[] = { WS_AP_STA_ASSOC, WS_AP_STA_NO_IP, WS_AP_STA_UNUSABLE, WS_WAIT_TIMED_OUT };
+        static const uint32_t no[] = { 0u, 1u, 5u, WS_AP_SONY_BUSY, 4u, 6u, 122u, 123u, 125u, 126u, 254u, 255u };
         uint32_t i, good = 0;
         for (i = 0; i < sizeof(yes) / sizeof(yes[0]); i++) {
             g_srv.cfg.mode = WS_MODE_STA;

@@ -1760,7 +1760,6 @@ static int dead_chip_step(void) {
 /* Cold start: reset pulse only when SDIO modules are unloaded, then ap.sh up.
  * Returns ap.sh's code, or 254 when the WLAN chip could not be powered. */
 static void refresh_active_ip(void);
-static void write_effective_cfg(const ws_config *c);
 
 static int ap_cold_start(void) {
     int rc;
@@ -1775,18 +1774,21 @@ static int ap_cold_start(void) {
     if (rc != 0) return 254;
     delay_ms(150);
     if (WS_STATE->srv.cfg.mode != WS_MODE_STA) {
-        rc = run_ap("up");
+        /* After a STA fallback of this session the effective config can say
+         * mode=sta again (ws_cfg() reloads the card): up_ap brings the AP up
+         * whatever it says, and nothing rewrites that file from here. */
+        rc = run_ap(WS_STATE->srv.sta_fallback ? "up_ap" : "up");
     } else {
         uint32_t t0 = platform_now(), used, left;
         rc = run_ap_cap("up", WS_STA_UP_CAP_MS);
-        /* STA could not join (ap.sh said why): the normal AP for this ON, so
-         * the phone can still reach the camera. Both calls together stay
-         * within WS_UP_CAP_MS: the AP gets what the STA attempt left. */
+        /* STA could not join, could not be tried (ap.sh said why) or was cut
+         * at its cap: the normal AP for this ON, so the phone can still reach
+         * the camera. Both calls together stay within WS_UP_CAP_MS: the AP
+         * gets what the STA attempt left. */
         if (rc != 0 && ws_sta_fallback(&WS_STATE->srv, (uint32_t)rc)) {
             used = platform_now() - t0;
             left = used < WS_UP_CAP_MS ? WS_UP_CAP_MS - used : 0u;
-            write_effective_cfg(&WS_STATE->srv.cfg);
-            if (left >= WS_FALLBACK_MIN_MS) rc = run_ap_cap("up", left);
+            if (left >= WS_FALLBACK_MIN_MS) rc = run_ap_cap("up_ap", left);
             else platform_log("sta_fallback_no_time", left);
         }
     }
@@ -1794,8 +1796,12 @@ static int ap_cold_start(void) {
         WS_STATE->ap_up = 1;
         kmsg_rebase();
         refresh_active_ip();
-        /* Joined: settings from POST /config or BLE go to the card now. */
-        if (WS_STATE->srv.cfg.mode == WS_MODE_STA) (void)ws_sta_joined(&WS_STATE->srv);
+        /* Joined: settings from POST /config or BLE go to the card now, and
+         * an earlier fallback of this session is over. */
+        if (WS_STATE->srv.cfg.mode == WS_MODE_STA) {
+            WS_STATE->srv.sta_fallback = 0;
+            (void)ws_sta_joined(&WS_STATE->srv);
+        }
     }
     WS_STATE->srv.ap_up = WS_STATE->ap_up;
     return rc;
@@ -5242,6 +5248,9 @@ __attribute__((used)) void ws_cfg(int reason) {
     if (!WS_STATE->fsys.ready) return;
     (void)load_config(&cfg);                  /* folder= takes effect at the next ON */
     apply_submenu(&cfg);
+    /* This ON fell back from STA to the AP: the card still says mode=sta,
+     * the session stays AP until OFF (ws_sta_fallback()). */
+    if (WS_STATE->srv.sta_fallback && WS_STATE->srv.cfg.mode != WS_MODE_STA) cfg.mode = WS_MODE_AP;
     write_effective_cfg(&cfg);
     platform_log("cfg_changed", (uint32_t)reason);
     /* AP channel/width changes take effect on the next ON. */

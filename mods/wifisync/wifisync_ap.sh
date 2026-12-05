@@ -12,6 +12,7 @@ SYS=/sys
 KMOD=/usr/kmod
 NVRAM=/usr/share/network/nvram
 IP=192.168.122.1
+BUSYBOX=/bin/busybox
 say() { echo "[wifisync] $*" >> "$LOG"; }
 val() {
   key=$1
@@ -95,6 +96,18 @@ retry_ms() {
   done
 }
 wlan_present() { [ -d "$SYS/class/net/$IFACE" ]; }
+# A DHCP client for STA: udhcpc, or BusyBox's applet (listed when BusyBox runs
+# without arguments). The ILCE-6400 2.00 (8.2.5.7) firmware has neither: its
+# BusyBox 1.13.4 has no udhcpc applet and /usr/sbin holds only pump and dhcpd,
+# so STA there needs static_ip.
+dhcp_client() {
+  type udhcpc >/dev/null 2>&1 && return 0
+  [ -x "$BUSYBOX" ] || return 1
+  case " $("$BUSYBOX" 2>&1) " in
+    *[!a-z_]udhcpc[!a-z_]*) return 0 ;;
+  esac
+  return 1
+}
 ap_completed() {
   wpa_cli -p "$DIR/ctrl" -i "$IFACE" status 2>/dev/null | grep -q 'wpa_state=COMPLETED'
 }
@@ -180,6 +193,7 @@ up() {
   rotate "$DIR/wpa.log"
   mode=$(val mode) || mode=ap
   [ "$mode" = sta ] || mode=ap
+  [ "${force_ap:-0}" = 1 ] && mode=ap
   ssid=$(val ssid) || ssid=A6400-5G-SYNC
   psk=$(val psk) || psk=a6400-wifisync
   sta_ssid=$(val sta_ssid) || sta_ssid=
@@ -196,7 +210,11 @@ up() {
     case "$chan" in 36|40|44|48) ;; *) say "bad_channel $chan"; return 1 ;; esac
     case "$width" in 20|40|80) ;; *) width=80 ;; esac
   else
-    [ -n "$sta_ssid" ] || { say "sta_ssid_missing"; return 1; }
+    # STA that cannot work is refused before anything is loaded (code 9), so
+    # the mod's AP fallback starts from an unloaded chip: no network named,
+    # or no address possible (no DHCP client in this firmware, no static_ip).
+    [ -n "$sta_ssid" ] || { say "sta_failed sta_ssid_missing"; return 9; }
+    [ -n "$static_ip" ] || dhcp_client || { say "sta_failed no_dhcp_client (set static_ip)"; return 9; }
   fi
   if sony_holds_chip; then
     say "busy Sony WiFi ON"
@@ -269,9 +287,9 @@ up() {
     chmod 600 "$DIR/wpa.conf"
     wpa_supplicant -B -Dnl80211 -i "$IFACE" -c "$DIR/wpa.conf" -P "$DIR/wpa.pid" -f "$DIR/wpa.log"
     # Bounded so a network that is absent or refuses the passphrase fails
-    # inside the 20 s the mod gives a STA `up` (wlan0 3 s, association 8 s,
-    # DHCP 2 + 2 s, one 1 s stop pause; the commands take the rest), and the
-    # mod brings the normal AP up instead in the 10 s left (codes 7 and 8).
+    # inside the 20 s the mod gives a STA `up` (wlan0 3 s, association and
+    # DHCP 8 + 2 + 2 s together, one 1 s stop pause; the commands take the
+    # rest), and the mod brings the normal AP up instead in the 10 s left.
     if type wpa_cli >/dev/null 2>&1; then
       retry_ms 8000 300 ap_completed || { say sta_failed association; stop_user; return 7; }
     elif retry_ms 8000 300 ap_seen; then
@@ -279,6 +297,10 @@ up() {
     else
       say "sta_failed association (no_wpa_cli, operstate $op)"; stop_user; return 7
     fi
+    # What the association did not use of its 8 s goes to the DHCP wait:
+    # a slow DHCP server gets up to 10 s after a quick join, the sum stays.
+    [ "$left" -gt 0 ] || left=0
+    dhcp_ms=$((2000 + left))
     ours "$DIR/wpa.pid" wpa_supplicant || { say wpa_not_running; return 5; }
     if [ -n "$static_ip" ]; then
       ifconfig "$IFACE" "$static_ip" netmask "$static_mask" up 2>>"$LOG"
@@ -301,12 +323,12 @@ up() {
       chmod 755 "$DIR/udhcpc.sh"
       if type udhcpc >/dev/null 2>&1; then
         udhcpc -i "$IFACE" -p "$DIR/udhcpc.pid" -s "$DIR/udhcpc.sh" -t 2 -T 1 -A 1 -b -x hostname:a6400 2>>"$LOG" || say udhcpc_failed
-      elif [ -x /bin/busybox ]; then
-        /bin/busybox udhcpc -i "$IFACE" -p "$DIR/udhcpc.pid" -s "$DIR/udhcpc.sh" -t 2 -T 1 -A 1 -b -x hostname:a6400 2>>"$LOG" || say udhcpc_failed
+      elif [ -x "$BUSYBOX" ]; then
+        "$BUSYBOX" udhcpc -i "$IFACE" -p "$DIR/udhcpc.pid" -s "$DIR/udhcpc.sh" -t 2 -T 1 -A 1 -b -x hostname:a6400 2>>"$LOG" || say udhcpc_failed
       else
         say udhcpc_missing
       fi
-      retry_ms 2000 200 test -s "$DIR/sta.ip" || { say sta_failed no_ip; stop_user; return 8; }
+      retry_ms "$dhcp_ms" 200 test -s "$DIR/sta.ip" || { say sta_failed no_ip; stop_user; return 8; }
     fi
     sta_ip=
     [ -f "$DIR/sta.ip" ] && read -r sta_ip 2>/dev/null < "$DIR/sta.ip"
@@ -406,6 +428,9 @@ set_state() {
 }
 case "${1:-status}" in
   up) up ;;
+  # The mod's AP fallback after a failed STA attempt: the AP whatever mode
+  # the effective config says (the card's mode=sta stays for the next ON).
+  up_ap) force_ap=1; up ;;
   down) down ;;
   standby) (wl -i "$IFACE" PM 2 || wl -i "$IFACE" pm 2 || true) >/dev/null 2>&1; set_state STANDBY ;;
   active) (wl -i "$IFACE" PM 0 || wl -i "$IFACE" pm 0 || true) >/dev/null 2>&1; wl -i "$IFACE" ampdu_rts 0 >/dev/null 2>&1 || true; wl -i "$IFACE" mpc 0 >/dev/null 2>&1 || true; set_state ACTIVE ;;
@@ -413,6 +438,6 @@ case "${1:-status}" in
   # killed wpa_supplicant and dhcpd; stop the interface and unload, fast.
   suspend) say suspend; ifconfig "$IFACE" down 2>/dev/null; unload_mods; ! loaded bcmdhd ;;
   status) cat "$STATE" 2>/dev/null || echo 'state=OFF' ;;
-  *) echo 'usage: ap.sh up|down|standby|active|suspend|status' >&2; exit 2 ;;
+  *) echo 'usage: ap.sh up|up_ap|down|standby|active|suspend|status' >&2; exit 2 ;;
 esac
 exit $?

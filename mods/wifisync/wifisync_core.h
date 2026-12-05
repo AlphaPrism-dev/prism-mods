@@ -781,15 +781,19 @@ int ws_on_gate(uint32_t ready, uint32_t worker_running);
 int ws_on_refused_needs_down(uint32_t ap_rc);
 
 /* ap.sh `up` exit codes of a failed STA attempt: association not completed
- * within its bound, no address from DHCP within its bound. */
+ * within its bound, no address from DHCP within its bound, STA not tried
+ * because it cannot work (no sta_ssid, or no DHCP client in the firmware and
+ * no static_ip: the ILCE-6400 2.00 8.2.5.7 has no udhcpc). */
 #define WS_AP_STA_ASSOC     7u
 #define WS_AP_STA_NO_IP     8u
-/* After ap.sh `up` in STA mode: 1 when rc is 7 or 8, the network did not
- * take the camera (a setup failure such as a module or wlan0 missing, 1,
- * would fail the AP the same way). Then the server goes to AP mode for this
- * ON (sta_fallback = rc) and the adapter writes its effective config again
- * and brings the normal AP up. 0 otherwise (success, other ap.sh codes,
- * Sony's Wi-Fi busy, a refused, stopped or timed-out call). */
+#define WS_AP_STA_UNUSABLE  9u
+/* After ap.sh `up` in STA mode: 1 when rc is 7, 8, 9 or WS_WAIT_TIMED_OUT
+ * (the STA attempt cut at its cap): the network did not take the camera. A
+ * setup failure such as a module or wlan0 missing (1, 5) would fail the AP
+ * the same way. Then the server goes to AP mode until OFF (sta_fallback =
+ * rc) and the adapter brings the normal AP up (ap.sh up_ap). 0 otherwise
+ * (success, other ap.sh codes, Sony's Wi-Fi busy, a refused or stopped
+ * call). */
 int ws_sta_fallback(ws_server *s, uint32_t rc);
 /* The camera has joined the STA network (ap.sh `up` returned 0 in STA mode):
  * settings received by POST /config or BLE are saved to the card now, never
