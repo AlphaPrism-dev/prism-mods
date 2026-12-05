@@ -15,6 +15,7 @@ build as firmware 2.00, like the captured `8.2.6.0` build that `mods/open_gate/`
 | `DcvSoft.mod` | `DCV Soft 50%` | `2,344` | `481713ef0cf26278024125bd6a6a093a398564972813caed7a6595a55dca49c0` |
 | `SLog3Ext.mod` | `S-Log3 Ext` | `1,624` | `d7df39d4d9482d9d091527b3ccb6a1d788e08903222f4bf4ee0d70b073ba1f8b` |
 | `ModsTabLook.mod` | `Mods Tab Look` | `2,000` | `72c981e1b1749b9364166278f919c2a81c96cc26fe7b2d45de0b3af397894f34` |
+| `Arrivederci.mod` | `Arrivederci` (tone curve only) | `1,692` | `a34256b880d2d798d33e3c2765c665149490764e85bb62ee996091a9d2b0ca13` |
 | [`WiFiSync.mod`](../wifisync/WiFiSync.mod) (in `mods/wifisync/`, one package for every body) | `WiFiSync` | `85,936` | `306b36dfc022e591464d4d751886fc02034307d0ac2a3330c17e40876b2d6c33` |
 
 `WiFiSync.mod` is not a port for this build: the one package carries a camera profile per body
@@ -34,6 +35,7 @@ bash mods/movie_nr/build_wsl.sh artifacts/tests/movie-nr
 bash mods/dcv_soft/build_wsl.sh artifacts/tests/dcv-soft
 bash mods/slog3_ext/build_wsl.sh artifacts/tests/slog3-ext
 bash mods/mods_tab_look/build_mtl_v2_wsl.sh artifacts/tests/mtl-8257 --target ilce_6400_8257
+bash mods/arri_isp/arrivederci/build_v3_wsl.sh artifacts/tests/arri-8257 --from-v5-mod --target ilce_6400_8257
 ```
 
 Open Gate verification, method and limits: [external receipt](../../docs/evidence/external-open-gate-retail-200/README.md).
@@ -55,6 +57,25 @@ masked signature with the firmware profile tool. The Mods tab shows the artwork 
 v2 core that looks for the hook at this address too (`mtl_present()` in `core.c`); the core of
 release `mlv2-layout-build-5` looks only at the `8.2.6.0` address, so with it the mod switches on
 and hooks the lookup, but the tab keeps the sixth tab's icon. Unicorn only; not tested on a camera.
+
+`Arrivederci.mod` (Arrivederci, 8.2.5.7): the S-Log3 tone curve only. It swaps the 96 words of
+EC record 31 at PA `0x03e3c9d8` (stock words checked against this build's `av-cam.bin` by
+`make_data.py --target a6400_8257`), and nothing else: no B8 color matrix (`COLOR_PA` unset), no
+`/usr/sabin` bind mounts (`ARRI_NO_SABIN`), no CC tuning or `RefAdr` write. Unlike the 8.2.6.0
+package, it leaves nothing for Sony's backup to save at power-off:
+
+- Record 31 is read-only image data. Its stock words sit once in `av-cam.bin` at PA `0x03e3c9d8`
+  and are absent from the updater's factory `Backup.bin` (SHA-256 `241c8521…6154`).
+- That factory `Backup.bin` does hold the color-mode block (head, the CC tuning words at `+0x150`
+  and `+0x15A`, A0, and the 8.2.5.7 stock B8 at file offset `188032`), so B8 and the CC tuning
+  words are backup-backed on this build too. This package writes neither.
+
+Two reproducible builds gave the same file (Docker `wifisync-build:24.04`, `arm-linux-gnueabi-gcc`
+13.3.0). Checks, all offline: `test_mod_v2_unicorn.py` (ON, OFF, legacy curve, repeated ON/OFF,
+foreign content untouched; only the record-31 page is ever mapped; no mount), the Mod Loader v2
+Unicorn suite with this file, and ON, OFF, ON from the Mods tab in the packaged 8.2.5.7 QEMU boot
+(record 31 read back as the ARRI curve, stock, ARRI; B8 and the movie CC word unchanged; log
+`gamma=w color=u sabin=n lut3d=n`). Not run on a camera.
 
 ## Same file or port
 

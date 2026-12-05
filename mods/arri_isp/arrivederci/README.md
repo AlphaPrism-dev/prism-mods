@@ -95,5 +95,19 @@ Correction (E9277): earlier text said the 8.2.5.7 stock words differ, so `swap()
 `x`. Measured: the record-31 stock EC on 8.2.5.7 is byte-identical to the 8.2.6.0 table (0 of 96
 words differ), so the content compare would accept it. The unproven part is an on-guest swap on
 8.2.5.7, and `COLOR_PA` stays unset (no B8 write) until one is recorded. `GAMMA_ARRI` and
-`COLOR_ARRI` are the look itself, not build data. Use the default build on the captured image;
-treat the 8.2.5.7 build as address-moved but unrun.
+`COLOR_ARRI` are the look itself, not build data. Use the default build on the captured image.
+
+### ILCE-6400 8.2.5.7 package (tone curve only)
+
+`build_v3_wsl.sh NEW_DIR --from-v5-mod --target ilce_6400_8257` builds
+[`mods/ilce_6400_8257/Arrivederci.mod`](../../ilce_6400_8257/Arrivederci.mod) (1,692 B, SHA-256
+`a34256b8…ca13`, reproducible). It swaps record 31 only: no B8, no sabin mounts, no CC tuning or
+`RefAdr` write, so nothing it writes is saved by Sony's backup. The updater's factory `Backup.bin`
+holds the 8.2.5.7 color-mode block (stock B8 at file offset 188032, CC tuning words at `+0x150`
+and `+0x15A`) and not the record-31 words. Checked offline in Unicorn and in the packaged 8.2.5.7
+QEMU boot (ON, OFF, ON from the Mods tab); not run on a camera. The 8.2.5.7 B8 address
+(`0x0442E8F8`, E9246) stays out of the build: writing it would bring back the backup persistence.
+
+`build_v3_wsl.sh` now compiles a copy of `arrivederci.c` placed next to the generated header:
+compiled in place, `#include "arrivederci_data.h"` found the tracked v5 header first. The default
+build is unchanged (its generated header equals the tracked one).
