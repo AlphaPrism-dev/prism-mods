@@ -63,12 +63,20 @@ case "$TARGET" in
         TARGET_CFLAGS=(-DTARGET_A6400_8257=1 -DTARGET_A6400_8257_QEMU=1)
         MOD_NAME="FilmPost_ilce6400_8257_qemu"
         ;;
+    ilce_7c_203)
+        # ILCE-7C Ver.2.03 libmpr.so (1ea528de..., ref base 0x07144000).
+        HOOK_SPEC="0x079e99f4:b0b582b000af044608467960:fp_hook_write_still"
+        HOOK_ENC_SPEC="0x079e9974:b0b50c46054600af03c9a269:fp_hook_encode_still"
+        TARGET_CFLAGS=(-DTARGET_ILCE7C_203=1)
+        MOD_NAME="FilmPost_ilce7c_203"
+        ;;
     universal)
+        # Note: TARGET_UNIVERSAL hardcodes 0x603a in fp_orig_write_still; ilce_7c_203 uses --target ilce_7c_203.
         TARGET_CFLAGS=(-DTARGET_UNIVERSAL=1 -DFP_RUNTIME_MODE=1)
         MOD_NAME="FilmPost"
         ;;
     *)
-        echo "Unsupported target '$TARGET' (expected ilce_6400, ilce_6400_8257, ilce_6400_8257_qemu, or universal)" >&2
+        echo "Unsupported target '$TARGET' (expected ilce_6400, ilce_6400_8257, ilce_6400_8257_qemu, ilce_7c_203, or universal)" >&2
         exit 2 ;;
 esac
 RELOC_LAYOUT="$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce6400.txt"
