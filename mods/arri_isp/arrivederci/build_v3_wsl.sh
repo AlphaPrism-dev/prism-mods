@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build Arrivederci (SMOD v2) with the fitted Classic matrix. Usage:
-#   build_v3_wsl.sh NEW_OUTPUT_DIR (MATRIX_FIT_JSON | --from-v5-mod) [--target ilce_6400|ilce_6400a]
+#   build_v3_wsl.sh NEW_OUTPUT_DIR (MATRIX_FIT_JSON | --from-v5-mod) [--target ilce_6400|ilce_6400a|ilce_7m3]
 # MATRIX_FIT_JSON comes from fit_matrix.py (run on Windows with a NumPy Python).
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -16,17 +16,21 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 target_defs=()
+data_flags=()
 if [[ "$TARGET" == "ilce_6400a" ]]; then
   target_defs=(-DTARGET_ILCE6400A=1)
+elif [[ "$TARGET" == "ilce_7m3" ]]; then
+  target_defs=(-DTARGET_ILCE7M3=1 -mfpu=vfpv3-d16)
+  data_flags=(--u16-gamma --no-sabin --no-refadr)
 elif [[ "$TARGET" != "ilce_6400" ]]; then
   echo "Unsupported target: $TARGET" >&2; exit 2
 fi
 mkdir "$OUT"
 if [[ "$FIT" == "--from-v5-mod" ]]; then
-  python3 mods/arri_isp/arrivederci/make_data.py "$OUT/arrivederci_data.h" --from-v5-mod
+  python3 mods/arri_isp/arrivederci/make_data.py "$OUT/arrivederci_data.h" --from-v5-mod ${data_flags[@]+"${data_flags[@]}"}
 else
   cp "$FIT" "$OUT/arrivederci-matrix-fit.json"
-  python3 mods/arri_isp/arrivederci/make_data.py "$OUT/arrivederci_data.h" "$OUT/arrivederci-matrix-fit.json"
+  python3 mods/arri_isp/arrivederci/make_data.py "$OUT/arrivederci_data.h" "$OUT/arrivederci-matrix-fit.json" ${data_flags[@]+"${data_flags[@]}"}
 fi
 arm-linux-gnueabi-gcc -mthumb -mcpu=cortex-a5 -mfloat-abi=softfp -Os -ffreestanding -fno-builtin \
   -nostdlib -nostartfiles -fno-stack-protector -fomit-frame-pointer -Wall -Wextra -Werror \

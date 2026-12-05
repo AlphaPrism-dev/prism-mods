@@ -56,7 +56,7 @@ python -m tools.research.check_mod_across_builds mods/rear_lcd_60fps/RearLcd60fp
   --other 8.2.5.7 <dir with the 8.2.5.7 libbackup.so and viewUnified2.so>
 ```
 
-Not run on an `8.2.5.7` camera yet. If a camera's bytes differed anyway, Mod Loader v2 refuses the hook before patching (`tgl_err 2`, the mod shows ERR).
+Tried once on a real `ILCE-6400` `8.2.5.7` camera (owner's observation, reported 2026-12-04; no log collected, so not "Verified on camera" under [STATUS_LABELS](../../docs/STATUS_LABELS.md)). Not run on an `8.2.6.0` camera yet. If a camera's bytes differed anyway, Mod Loader v2 refuses the hook before patching (`tgl_err 2`, the mod shows ERR).
 
 ---
 
