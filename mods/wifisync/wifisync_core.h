@@ -784,10 +784,11 @@ int ws_on_refused_needs_down(uint32_t ap_rc);
  * within its bound, no address from DHCP within its bound. */
 #define WS_AP_STA_ASSOC     7u
 #define WS_AP_STA_NO_IP     8u
-/* After ap.sh `up` in STA mode: 1 when rc is a STA failure that ap.sh itself
- * reported (1 setup, 5 wpa_supplicant not running, 7, 8). Then the server
- * goes to AP mode for this ON (sta_fallback = rc) and the adapter writes its
- * effective config again and brings the normal AP up. 0 otherwise (success,
+/* After ap.sh `up` in STA mode: 1 when rc is 7 or 8, the network did not
+ * take the camera (a setup failure such as a module or wlan0 missing, 1,
+ * would fail the AP the same way). Then the server goes to AP mode for this
+ * ON (sta_fallback = rc) and the adapter writes its effective config again
+ * and brings the normal AP up. 0 otherwise (success, other ap.sh codes,
  * Sony's Wi-Fi busy, a refused, stopped or timed-out call). */
 int ws_sta_fallback(ws_server *s, uint32_t rc);
 /* The camera has joined the STA network (ap.sh `up` returned 0 in STA mode):

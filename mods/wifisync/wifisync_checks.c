@@ -539,8 +539,8 @@ static void run_sta_checks(void) {
 
     /* Which codes fall back: ap.sh's own STA failures only. */
     {
-        static const uint32_t yes[] = { 1u, 5u, WS_AP_STA_ASSOC, WS_AP_STA_NO_IP };
-        static const uint32_t no[] = { 0u, WS_AP_SONY_BUSY, 122u, 123u, 124u, 126u, 254u, 255u };
+        static const uint32_t yes[] = { WS_AP_STA_ASSOC, WS_AP_STA_NO_IP };
+        static const uint32_t no[] = { 0u, 1u, 5u, WS_AP_SONY_BUSY, 4u, 6u, 122u, 123u, 124u, 126u, 254u, 255u };
         uint32_t i, good = 0;
         for (i = 0; i < sizeof(yes) / sizeof(yes[0]); i++) {
             g_srv.cfg.mode = WS_MODE_STA;

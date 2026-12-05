@@ -269,11 +269,12 @@ up() {
     chmod 600 "$DIR/wpa.conf"
     wpa_supplicant -B -Dnl80211 -i "$IFACE" -c "$DIR/wpa.conf" -P "$DIR/wpa.pid" -f "$DIR/wpa.log"
     # Bounded so a network that is absent or refuses the passphrase fails
-    # inside the mod's 30 s cap (modules 3 s, association 10 s, DHCP 5 s),
-    # and the mod brings the normal AP up instead (codes 7 and 8).
+    # inside the 20 s the mod gives a STA `up` (wlan0 3 s, association 8 s,
+    # DHCP 2 + 2 s, one 1 s stop pause; the commands take the rest), and the
+    # mod brings the normal AP up instead in the 10 s left (codes 7 and 8).
     if type wpa_cli >/dev/null 2>&1; then
-      retry_ms 10000 300 ap_completed || { say sta_failed association; stop_user; return 7; }
-    elif retry_ms 10000 300 ap_seen; then
+      retry_ms 8000 300 ap_completed || { say sta_failed association; stop_user; return 7; }
+    elif retry_ms 8000 300 ap_seen; then
       say "no_wpa_cli: sta_connected ($seen)"
     else
       say "sta_failed association (no_wpa_cli, operstate $op)"; stop_user; return 7
@@ -299,13 +300,13 @@ up() {
       } > "$DIR/udhcpc.sh"
       chmod 755 "$DIR/udhcpc.sh"
       if type udhcpc >/dev/null 2>&1; then
-        udhcpc -i "$IFACE" -p "$DIR/udhcpc.pid" -s "$DIR/udhcpc.sh" -t 6 -T 2 -A 2 -b -x hostname:a6400 2>>"$LOG" || say udhcpc_failed
+        udhcpc -i "$IFACE" -p "$DIR/udhcpc.pid" -s "$DIR/udhcpc.sh" -t 2 -T 1 -A 1 -b -x hostname:a6400 2>>"$LOG" || say udhcpc_failed
       elif [ -x /bin/busybox ]; then
-        /bin/busybox udhcpc -i "$IFACE" -p "$DIR/udhcpc.pid" -s "$DIR/udhcpc.sh" -t 6 -T 2 -A 2 -b -x hostname:a6400 2>>"$LOG" || say udhcpc_failed
+        /bin/busybox udhcpc -i "$IFACE" -p "$DIR/udhcpc.pid" -s "$DIR/udhcpc.sh" -t 2 -T 1 -A 1 -b -x hostname:a6400 2>>"$LOG" || say udhcpc_failed
       else
         say udhcpc_missing
       fi
-      retry_ms 5000 200 test -s "$DIR/sta.ip" || { say sta_failed no_ip; stop_user; return 8; }
+      retry_ms 2000 200 test -s "$DIR/sta.ip" || { say sta_failed no_ip; stop_user; return 8; }
     fi
     sta_ip=
     [ -f "$DIR/sta.ip" ] && read -r sta_ip 2>/dev/null < "$DIR/sta.ip"
