@@ -39,11 +39,15 @@ ours() {
 stop_user() {
   t=0
   ours "$DIR/dhcpd.pid" dhcpd && { kill "$pid" 2>/dev/null; t=1; }
+  ours "$DIR/udhcpc.pid" udhcpc && { kill "$pid" 2>/dev/null; t=1; }
+  ours "$DIR/udhcpc.pid" busybox && { kill "$pid" 2>/dev/null; t=1; }
   ours "$DIR/wpa.pid" wpa_supplicant && { kill "$pid" 2>/dev/null; t=1; }
   [ "$t" = 1 ] && sleep 1
   ours "$DIR/dhcpd.pid" dhcpd && kill -9 "$pid" 2>/dev/null
+  ours "$DIR/udhcpc.pid" udhcpc && kill -9 "$pid" 2>/dev/null
+  ours "$DIR/udhcpc.pid" busybox && kill -9 "$pid" 2>/dev/null
   ours "$DIR/wpa.pid" wpa_supplicant && kill -9 "$pid" 2>/dev/null
-  rm -f "$DIR/dhcpd.pid" "$DIR/wpa.pid"
+  rm -f "$DIR/dhcpd.pid" "$DIR/udhcpc.pid" "$DIR/wpa.pid" "$DIR/sta.ip"
   ifconfig "$IFACE" down 2>/dev/null
 }
 # Sony's own Wi-Fi holds the chip: bcmdhd is loaded and ap.sh did not load it.
@@ -126,7 +130,7 @@ unload_mods() {
     if loaded bcmdhd || loaded mmcioWrapper; then
       say rmmod_failed
     else
-      rm -f "$DIR/owned"
+      rm -f "$DIR/owned" "$DIR/op_mode"
     fi
   fi
   echo 'state=OFF' > "$STATE" 2>/dev/null
@@ -147,30 +151,140 @@ rotate() { [ -f "$1" ] && mv -f "$1" "$1.1"; return 0; }
 up() {
   rotate "$LOG"
   rotate "$DIR/wpa.log"
+  mode=$(val mode) || mode=ap
+  [ "$mode" = sta ] || mode=ap
   ssid=$(val ssid) || ssid=A6400-5G-SYNC
   psk=$(val psk) || psk=a6400-wifisync
+  sta_ssid=$(val sta_ssid) || sta_ssid=
+  sta_psk=$(val sta_psk) || sta_psk=
+  static_ip=$(val static_ip) || static_ip=
+  static_mask=$(val static_mask) || static_mask=255.255.255.0
+  static_gw=$(val static_gw) || static_gw=
   chan=$(val channel) || chan=36
   width=$(val width) || width=80
   nvram=$(val nvram) || nvram=high/bcm4339_H_14.txt
   country=$(val country) || country=
   allow_2g=$(val allow_2g) || allow_2g=0
-  case "$chan" in 36|40|44|48) ;; *) say "bad_channel $chan"; return 1 ;; esac
-  case "$width" in 20|40|80) ;; *) width=80 ;; esac
+  if [ "$mode" = ap ]; then
+    case "$chan" in 36|40|44|48) ;; *) say "bad_channel $chan"; return 1 ;; esac
+    case "$width" in 20|40|80) ;; *) width=80 ;; esac
+  else
+    [ -n "$sta_ssid" ] || { say "sta_ssid_missing"; return 1; }
+  fi
   if sony_holds_chip; then
     say "busy Sony WiFi ON"
     return 3
   fi
+  cur_mode=
+  [ -f "$DIR/op_mode" ] && read -r cur_mode 2>/dev/null < "$DIR/op_mode"
+  if loaded bcmdhd && [ -n "$cur_mode" ] && [ "$cur_mode" != "$mode" ]; then
+    say "mode_switch $cur_mode to $mode"
+    stop_user
+    unload_mods
+  fi
   : > "$DIR/owned"
+  echo "$mode" > "$DIR/op_mode"
+  want_op=2
+  [ "$mode" = sta ] && want_op=0
   if [ ! -d "$SYS/class/net/$IFACE" ]; then
     ins_if wlanIrq /usr/kmod/wlanIrq.ko "" || return 1
     ins_if compat /usr/kmod/compat.ko "" || return 1
     ins_if cfg80211 /usr/kmod/cfg80211.ko "" || return 1
     ins_if mmc_core /usr/kmod/mmc_core.ko "" || return 1
     ins_if mmcioWrapper /usr/kmod/mmcioWrapper.ko "" || return 1
-    ins_if bcmdhd /usr/kmod/bcmdhd.ko "firmware_path=/usr/wlan/bcm/bcm4339.bin nvram_path=/usr/share/network/nvram/$nvram op_mode=2" || return 1
+    ins_if bcmdhd /usr/kmod/bcmdhd.ko "firmware_path=/usr/wlan/bcm/bcm4339.bin nvram_path=/usr/share/network/nvram/$nvram op_mode=$want_op" || return 1
     retry_ms 3000 100 wlan_present || { say wlan0_missing; return 1; }
   fi
   stop_user
+  if [ "$mode" = sta ]; then
+    ifconfig "$IFACE" 0.0.0.0 up 2>>"$LOG" || ifconfig "$IFACE" up 2>>"$LOG"
+    tuned=
+    tune core/wmem_max 1048576
+    tune core/rmem_max 1048576
+    tune ipv4/tcp_wmem '4096 131072 1048576'
+    tune ipv4/tcp_rmem '4096 131072 1048576'
+    say "net_buffers$tuned"
+    wl -i "$IFACE" wme 1 >/dev/null 2>&1 || true
+    wl -i "$IFACE" ampdu_ba_wsize 64 >/dev/null 2>&1 || true
+    wl -i "$IFACE" txbf 1 >/dev/null 2>&1 || true
+    wl -i "$IFACE" frameburst 1 >/dev/null 2>&1 || true
+    wl -i "$IFACE" wme 1 >/dev/null 2>&1 || true
+    wl -i "$IFACE" ampdu_rts 0 >/dev/null 2>&1 || true
+    wl -i "$IFACE" mpc 0 >/dev/null 2>&1 || true
+    set_bw_cap "$width"
+    wl -i "$IFACE" PM 0 >/dev/null 2>&1 || wl -i "$IFACE" pm 0 >/dev/null 2>&1 || true
+    [ -n "$country" ] && wl -i "$IFACE" country "$country" 2>>"$LOG"
+    {
+      echo "ctrl_interface=$DIR/ctrl"
+      echo 'ap_scan=1'
+      for prio in 10 1; do
+        echo 'network={'
+        echo "  ssid=\"$sta_ssid\""
+        echo '  scan_ssid=1'
+        if [ "$prio" = 10 ]; then
+          echo '  freq_list=5180 5200 5220 5240 5260 5280 5300 5320 5500 5520 5540 5560 5580 5600 5620 5640 5660 5680 5700 5745 5765 5785 5805 5825'
+        fi
+        echo "  priority=$prio"
+        if [ -n "$sta_psk" ]; then
+          echo '  key_mgmt=WPA-PSK'
+          echo "  psk=\"$sta_psk\""
+        else
+          echo '  key_mgmt=NONE'
+        fi
+        echo '}'
+      done
+    } > "$DIR/wpa.conf"
+    chmod 600 "$DIR/wpa.conf"
+    wpa_supplicant -B -Dnl80211 -i "$IFACE" -c "$DIR/wpa.conf" -P "$DIR/wpa.pid" -f "$DIR/wpa.log"
+    if type wpa_cli >/dev/null 2>&1; then
+      retry_ms 15000 300 ap_completed || say sta_not_completed
+    elif retry_ms 15000 300 ap_seen; then
+      say "no_wpa_cli: sta_connected ($seen)"
+    else
+      say "no_wpa_cli: sta_unconfirmed (operstate $op)"
+    fi
+    ours "$DIR/wpa.pid" wpa_supplicant || { say wpa_not_running; return 5; }
+    if [ -n "$static_ip" ]; then
+      ifconfig "$IFACE" "$static_ip" netmask "$static_mask" up 2>>"$LOG"
+      [ -n "$static_gw" ] && route add default gw "$static_gw" 2>>"$LOG" || true
+      echo "$static_ip" > "$DIR/sta.ip"
+    else
+      {
+        echo '#!/bin/sh'
+        echo "DIR=$DIR"
+        echo 'case "$1" in'
+        echo '  deconfig) ifconfig "$interface" 0.0.0.0; rm -f "$DIR/sta.ip" ;;'
+        echo '  bound|renew)'
+        echo '    ifconfig "$interface" "$ip" ${subnet:+netmask "$subnet"} up'
+        echo '    if [ -n "${router:-}" ]; then'
+        echo '      for r in $router; do route add default gw "$r" dev "$interface" 2>/dev/null; break; done'
+        echo '    fi'
+        echo '    echo "$ip" > "$DIR/sta.ip" ;;'
+        echo 'esac'
+      } > "$DIR/udhcpc.sh"
+      chmod 755 "$DIR/udhcpc.sh"
+      if type udhcpc >/dev/null 2>&1; then
+        udhcpc -i "$IFACE" -p "$DIR/udhcpc.pid" -s "$DIR/udhcpc.sh" -t 6 -T 2 -A 2 -b -x hostname:a6400 2>>"$LOG" || say udhcpc_failed
+      elif [ -x /bin/busybox ]; then
+        /bin/busybox udhcpc -i "$IFACE" -p "$DIR/udhcpc.pid" -s "$DIR/udhcpc.sh" -t 6 -T 2 -A 2 -b -x hostname:a6400 2>>"$LOG" || say udhcpc_failed
+      else
+        say udhcpc_missing
+      fi
+      retry_ms 6000 200 test -s "$DIR/sta.ip" || say sta_no_ip
+    fi
+    sta_ip=
+    [ -f "$DIR/sta.ip" ] && read -r sta_ip 2>/dev/null < "$DIR/sta.ip"
+    wl -i "$IFACE" PM 0 >/dev/null 2>&1 || wl -i "$IFACE" pm 0 >/dev/null 2>&1 || true
+    wl -i "$IFACE" ampdu_rts 0 >/dev/null 2>&1 || true
+    wl -i "$IFACE" mpc 0 >/dev/null 2>&1 || true
+    now=$(wl -i "$IFACE" chanspec 2>/dev/null)
+    rate=$(wl -i "$IFACE" rate 2>/dev/null)
+    pm=$(wl -i "$IFACE" PM 2>/dev/null || wl -i "$IFACE" pm 2>/dev/null)
+    say "sta link chanspec=${now:-?} rate=${rate:-?} pm=${pm:-?}"
+    echo "state=ACTIVE mode=sta ssid=$sta_ssid ip=${sta_ip:-none}" > "$STATE"
+    say "up ok sta ip=${sta_ip:-none}"
+    return 0
+  fi
   ifconfig "$IFACE" "$IP" netmask 255.255.255.0 up
   tuned=
   tune core/wmem_max 1048576
@@ -241,15 +355,24 @@ up() {
   # What the AP really runs on (see set_bw_cap), read once it is up.
   now=$(wl -i "$IFACE" chanspec 2>/dev/null)
   say "chanspec now ${now:-unknown}"
-  echo "state=ACTIVE chanspec=$spec ssid=$ssid ip=$IP" > "$STATE"
+  echo "state=ACTIVE mode=ap chanspec=$spec ssid=$ssid ip=$IP" > "$STATE"
   say "up ok $spec"
   return 0
+}
+set_state() {
+  line=
+  [ -f "$STATE" ] && read -r line 2>/dev/null < "$STATE"
+  case "$line" in
+    state=ACTIVE*) echo "state=$1${line#state=ACTIVE}" > "$STATE" ;;
+    state=STANDBY*) echo "state=$1${line#state=STANDBY}" > "$STATE" ;;
+    *) echo "state=$1" > "$STATE" ;;
+  esac
 }
 case "${1:-status}" in
   up) up ;;
   down) down ;;
-  standby) wl -i "$IFACE" pm 2 2>>"$LOG" && echo 'state=STANDBY' > "$STATE" ;;
-  active) wl -i "$IFACE" pm 0 2>>"$LOG" && echo 'state=ACTIVE' > "$STATE" ;;
+  standby) (wl -i "$IFACE" PM 2 || wl -i "$IFACE" pm 2 || true) >/dev/null 2>&1; set_state STANDBY ;;
+  active) (wl -i "$IFACE" PM 0 || wl -i "$IFACE" pm 0 || true) >/dev/null 2>&1; wl -i "$IFACE" ampdu_rts 0 >/dev/null 2>&1 || true; wl -i "$IFACE" mpc 0 >/dev/null 2>&1 || true; set_state ACTIVE ;;
   # Sony is about to suspend and the chip is still alive: the mod already
   # killed wpa_supplicant and dhcpd; stop the interface and unload, fast.
   suspend) say suspend; ifconfig "$IFACE" down 2>/dev/null; unload_mods; ! loaded bcmdhd ;;

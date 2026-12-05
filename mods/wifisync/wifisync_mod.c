@@ -108,6 +108,9 @@ static const uint8_t ws_jump_head[8] = { 0xdf, 0xf8, 0x04, 0xf0, 0x00, 0xbf, 0x0
 #define SYS_mprotect    125
 #define SYS_sched_setaffinity 241
 #define SYS_sched_getaffinity 242
+#define SYS_futex       240
+#define FUTEX_WAIT_PRIV 128
+#define FUTEX_WAKE_PRIV 129
 #define ARM_cacheflush  0x0F0002
 
 #define O_RDONLY        0
@@ -116,6 +119,7 @@ static const uint8_t ws_jump_head[8] = { 0xdf, 0xf8, 0x04, 0xf0, 0x00, 0xbf, 0x0
 
 #define AF_INET         2
 #define SOCK_STREAM     1
+#define SOCK_DGRAM      2
 #define SOL_SOCKET      1
 #define SO_REUSEADDR    2
 #define POLLIN          1
@@ -373,6 +377,7 @@ typedef int  (*fsys_close_t)(int handle);
 typedef int  (*fsys_stat_t)(const char *path, void *statbuf);
 typedef int  (*fsys_findfirst_t)(const char *pattern, uint32_t attr_mask, void *find_info);
 typedef int  (*fsys_findnext_t)(void *find_info);
+typedef int  (*fsys_write_t)(int handle, const void *buf, int32_t len);
 
 /* Every writable byte lives in the SMOD v2 bss region mapped after the code,
  * so the mod file stays small and the loader's --bss budget is explicit.
@@ -395,9 +400,55 @@ struct ws_mod_state {
         fsys_stat_t      stat;
         fsys_findfirst_t find_first;
         fsys_findnext_t  find_next;
+        fsys_write_t     write;
         uint32_t         ready;
     } fsys;
     int32_t    listen_fd;
+    int32_t    udp_fd;
+    uint32_t   net_reconfig;
+    struct {
+        void     *bsa_ble_cb;
+        void    (*prev_se_cback)(int, void *);
+        int     (*se_reg_init)(void *);
+        int     (*se_reg)(void *);
+        int     (*se_dereg_init)(void *);
+        int     (*se_dereg)(void *);
+        int     (*se_create_init)(void *);
+        int     (*se_create)(void *);
+        int     (*se_addchar_init)(void *);
+        int     (*se_addchar)(void *);
+        int     (*se_start_init)(void *);
+        int     (*se_start)(void *);
+        int     (*se_sendrsp_init)(void *);
+        int     (*se_sendrsp)(void *);
+        int     (*se_sendind_init)(void *);
+        int     (*se_sendind)(void *);
+        uint8_t   registered;
+        uint8_t   server_if;
+        uint8_t   notify_after_reconfig;
+        volatile uint8_t connected;
+        volatile uint8_t notify_enabled;
+        volatile uint8_t creating;
+        volatile uint8_t evt_create;
+        volatile uint8_t evt_addchar;
+        volatile uint8_t evt_start;
+        volatile uint8_t has_pending;
+        uint8_t   rx_active;
+        uint8_t   rx_seq;
+        uint16_t  rx_len;
+        uint16_t  service_id;
+        uint16_t  prov_attr;
+        uint16_t  stat_attr;
+        uint16_t  cccd_attr;
+        uint16_t  conn_id;
+        volatile uint16_t last_attr;
+        volatile uint32_t cback_hits;
+        volatile uint32_t last_evt;
+        volatile uint32_t last_sif;
+        char      rx_buf[257];
+        char      pending_json[257];
+        char      last_status[160];
+    } ble;
     uint32_t   worker_stack;
     uint32_t   stop_flag;
     uint32_t   worker_running;
@@ -417,11 +468,22 @@ struct ws_mod_state {
                                     * that saw no sleep (without the hook; see off_sleep_why) */
     uint32_t   disc_max_idx;
     uint32_t   last_cap_seen;
+    uint32_t   yield_cnt;
     uint32_t   last_cap_event_ms;
     uint32_t   rediscover_pending;
     uint32_t   worker_tid;
     uint32_t   kmsg_seen;           /* newest kernel SDIO failure stamp already handled */
     volatile uint32_t ap_busy;      /* an ap.sh call is being waited for */
+    struct {
+        uint8_t  buf[262144];
+        uint8_t  stack[8192] __attribute__((aligned(8)));
+        volatile uint32_t busy;
+        volatile uint32_t stop;
+        volatile uint32_t running;
+        int32_t  fd;
+        int32_t  err;
+        uint32_t len;
+    } tx;
     volatile uint32_t resumed;      /* susp_gen of the suspend im.elf just ended (it closed
                                      * /sys/power/state), 0 none */
     volatile uint32_t susp_gen;     /* pre-suspend teardowns begun, counted on im.elf's thread */
@@ -436,6 +498,18 @@ struct ws_mod_state {
     /* Set by ON once it may start. Mod Loader v2 zeroes this whole state at
      * every ON (load_code), also under a worker that outlived the last OFF:
      * that worker sees session 0 and ends at its next stop check. */
+    struct {
+        uint8_t  stock_saved;
+        uint8_t  active;
+        uint16_t cc_stock;
+        uint32_t ec_stock[96];
+        uint16_t fc_stock[96];
+        int16_t  a0_stock[9];
+        int16_t  a1_stock[9];
+        int16_t  b2_stock[9];
+        int16_t  cc0_stock[9];
+        int16_t  cc1_stock[9];
+    } isp;
     volatile uint32_t session;
 };
 
@@ -708,6 +782,135 @@ static __attribute__((noipa, used)) uint32_t camera_code_check(const ws_camera_p
  * resolve the Fsys entry points from it. -2: no profile has these libraries
  * (their fingerprint is logged for a new one, docs/WIFISYNC_PORTING.md);
  * -1: a profile matched but its code checks failed; 0 ready. */
+/* Resolve optional Fsys_Write from /usr/lib/libInfraFsys.so .dynsym.
+ * Fail-closed: if not found or outside mapped code, leave fsys.write NULL. */
+static uint32_t resolve_so_sym(const char *elf_path, uint32_t base,
+                               const char *sym_name, int is_data) {
+#ifdef WS_ADAPTER_SHIM
+    (void)elf_path; (void)base; (void)sym_name; (void)is_data;
+    return 0;
+#else
+    int fd = ml_open(elf_path, O_RDONLY);
+    uint8_t eh[52];
+    uint32_t shoff, shent, shnum, i;
+    uint32_t sym_off = 0, sym_sz = 0, str_off = 0, str_sz = 0;
+    uint32_t sym_link = 0;
+    uint32_t want_len = ws_strlen(sym_name);
+    if (fd < 0 || !base || want_len == 0 || want_len >= 48u) {
+        if (fd >= 0) ml_close(fd);
+        return 0;
+    }
+    if (ml_read(fd, eh, sizeof(eh)) != (int)sizeof(eh) ||
+        eh[0] != 0x7Fu || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F') {
+        ml_close(fd);
+        return 0;
+    }
+    shoff = (uint32_t)eh[32] | ((uint32_t)eh[33] << 8) | ((uint32_t)eh[34] << 16) | ((uint32_t)eh[35] << 24);
+    shent = (uint32_t)eh[46] | ((uint32_t)eh[47] << 8);
+    shnum = (uint32_t)eh[48] | ((uint32_t)eh[49] << 8);
+    if (shent < 40u || shent > 64u || shnum > 64u) { ml_close(fd); return 0; }
+    for (i = 0; i < shnum; i++) {
+        uint8_t sh[64];
+        uint32_t stype;
+        if (sc3(SYS_lseek, fd, (int)(shoff + i * shent), 0) < 0) break;
+        if (ml_read(fd, sh, shent) != (int)shent) break;
+        stype = (uint32_t)sh[4] | ((uint32_t)sh[5] << 8) | ((uint32_t)sh[6] << 16) | ((uint32_t)sh[7] << 24);
+        if (stype == 11u /* SHT_DYNSYM */) {
+            sym_off = (uint32_t)sh[16] | ((uint32_t)sh[17] << 8) | ((uint32_t)sh[18] << 16) | ((uint32_t)sh[19] << 24);
+            sym_sz  = (uint32_t)sh[20] | ((uint32_t)sh[21] << 8) | ((uint32_t)sh[22] << 16) | ((uint32_t)sh[23] << 24);
+            sym_link = (uint32_t)sh[24] | ((uint32_t)sh[25] << 8) | ((uint32_t)sh[26] << 16) | ((uint32_t)sh[27] << 24);
+            break;
+        }
+    }
+    if (!sym_off || !sym_sz || sym_link >= shnum) { ml_close(fd); return 0; }
+    {
+        uint8_t sh[64];
+        if (sc3(SYS_lseek, fd, (int)(shoff + sym_link * shent), 0) < 0 ||
+            ml_read(fd, sh, shent) != (int)shent) {
+            ml_close(fd);
+            return 0;
+        }
+        str_off = (uint32_t)sh[16] | ((uint32_t)sh[17] << 8) | ((uint32_t)sh[18] << 16) | ((uint32_t)sh[19] << 24);
+        str_sz  = (uint32_t)sh[20] | ((uint32_t)sh[21] << 8) | ((uint32_t)sh[22] << 16) | ((uint32_t)sh[23] << 24);
+    }
+    for (i = 0; i + 16u <= sym_sz; i += 16u) {
+        uint8_t sym[16];
+        uint32_t st_name, st_value;
+        char name[48];
+        if (sc3(SYS_lseek, fd, (int)(sym_off + i), 0) < 0 || ml_read(fd, sym, 16) != 16) break;
+        st_name  = (uint32_t)sym[0] | ((uint32_t)sym[1] << 8) | ((uint32_t)sym[2] << 16) | ((uint32_t)sym[3] << 24);
+        st_value = (uint32_t)sym[4] | ((uint32_t)sym[5] << 8) | ((uint32_t)sym[6] << 16) | ((uint32_t)sym[7] << 24);
+        if (!st_value || st_name + want_len + 1u > str_sz) continue;
+        if (sc3(SYS_lseek, fd, (int)(str_off + st_name), 0) < 0 ||
+            ml_read(fd, name, want_len + 1u) < (int)(want_len + 1u)) continue;
+        if (name[want_len] != 0) continue;
+        if (ws_streq(name, sym_name)) {
+            uint32_t addr = base + st_value;
+            ml_close(fd);
+            if (!maps_covers(addr & ~1u, is_data ? 4u : 16u, is_data)) return 0;
+            return addr;
+        }
+    }
+    ml_close(fd);
+    return 0;
+#endif
+}
+
+static fsys_write_t resolve_fsys_write(uint32_t fsys_base) {
+    uint32_t addr = resolve_so_sym(LIBFSYS_PATH, fsys_base, "Fsys_Write", 0);
+    return addr ? (fsys_write_t)(addr | 1u) : (fsys_write_t)0;
+}
+
+#ifndef WS_ADAPTER_SHIM
+static int find_so_base(const char *so_name, uint32_t *base_out, char *path_out, uint32_t path_cap) {
+    int fd = ml_open("/proc/self/maps", O_RDONLY);
+    char buf[512], line[256];
+    uint32_t lp = 0;
+    int n, i, found = 0;
+    if (fd < 0) return 0;
+    while (!found && (n = ml_read(fd, buf, sizeof(buf))) > 0) {
+        for (i = 0; i < n && !found; i++) {
+            if (buf[i] != '\n') {
+                if (lp + 1u < sizeof(line)) line[lp++] = buf[i];
+                continue;
+            }
+            line[lp] = 0;
+            lp = 0;
+            {
+                uint32_t adv = 0, lo, off;
+                const char *q = line;
+                const char *p;
+                lo = parse_hex_u32(q, &adv);
+                if (!adv || q[adv] != '-') continue;
+                q += adv + 1u;
+                (void)parse_hex_u32(q, &adv);
+                if (!adv || q[adv] != ' ') continue;
+                q += adv + 1u;
+                if (q[0] != 'r' || q[2] != 'x') continue;
+                q += 5u;
+                off = parse_hex_u32(q, &adv);
+                if (!adv || off != 0) continue;
+                p = line;
+                while (*p && *p != '/') p++;
+                if (*p == '/') {
+                    uint32_t plen = ws_strlen(p);
+                    uint32_t slen = ws_strlen(so_name);
+                    if (plen >= slen && ws_streq(p + plen - slen, so_name)) {
+                        uint32_t k = 0;
+                        *base_out = lo;
+                        while (p[k] && k + 1u < path_cap) { path_out[k] = p[k]; k++; }
+                        path_out[k] = 0;
+                        found = 1;
+                    }
+                }
+            }
+        }
+    }
+    ml_close(fd);
+    return found;
+}
+#endif
+
 static int fsys_resolve(void) {
     const ws_camera_profile *p;
     uint32_t base, mpr_base, why;
@@ -752,6 +955,7 @@ static int fsys_resolve(void) {
     WS_STATE->fsys.stat       = (fsys_stat_t)((base + p->fsys_fn[WS_FSYS_STAT].off) | 1u);
     WS_STATE->fsys.find_first = (fsys_findfirst_t)((base + p->fsys_fn[WS_FSYS_FINDFIRST].off) | 1u);
     WS_STATE->fsys.find_next  = (fsys_findnext_t)((base + p->fsys_fn[WS_FSYS_FINDNEXT].off) | 1u);
+    WS_STATE->fsys.write      = resolve_fsys_write(base);
     WS_STATE->fsys.ready = 1;
     return 0;
 }
@@ -999,7 +1203,14 @@ static void platform_yield(void *ctx) {
      * the worker (see off_sleep_why): OFF in the middle of a long send is
      * not a stalled worker. */
     if (WS_STATE->hook_unavail && !clocks_jumped()) alive_stamp();
-    delay_ms(2);
+    WS_STATE->yield_cnt++;
+    if ((WS_STATE->yield_cnt & 7u) == 0u) {
+        delay_ms(2);
+    } else {
+#ifndef WS_ADAPTER_SHIM
+        (void)sc3(158 /*SYS_sched_yield*/, 0, 0, 0);
+#endif
+    }
 }
 
 /* ---- AP script -----------------------------------------------------------
@@ -1351,6 +1562,8 @@ static int dead_chip_step(void) {
 
 /* Cold start: reset pulse only when SDIO modules are unloaded, then ap.sh up.
  * Returns ap.sh's code, or 254 when the WLAN chip could not be powered. */
+static void refresh_active_ip(void);
+
 static int ap_cold_start(void) {
     int rc;
     if (wlan_mods_loaded()) {
@@ -1367,9 +1580,1054 @@ static int ap_cold_start(void) {
     if (rc == 0) {
         WS_STATE->ap_up = 1;
         kmsg_rebase();
+        refresh_active_ip();
     }
     WS_STATE->srv.ap_up = WS_STATE->ap_up;
     return rc;
+}
+
+static void cfg_append(char *out, uint32_t *o, uint32_t cap, const char *s);
+static void ble_refresh_status(void);
+
+static void refresh_active_ip(void) {
+    char buf[160];
+    uint32_t len = 0, i = 0;
+    if (WS_STATE->srv.cfg.mode != WS_MODE_STA) {
+        ws_memcpy(WS_STATE->srv.active_ip, "192.168.122.1", 14u);
+        ble_refresh_status();
+        return;
+    }
+    WS_STATE->srv.active_ip[0] = 0;
+    if (read_file("/tmp_bt/wifisync/ap.state", buf, sizeof(buf) - 1u, &len) == 0 && len > 0) {
+        buf[len] = 0;
+        while (i + 3u < len) {
+            if (ws_strneq(buf + i, "ip=", 3u) && (i == 0 || buf[i - 1] == ' ' || buf[i - 1] == '\n')) {
+                const char *v = buf + i + 3u;
+                uint32_t o = 0;
+                while (v[o] && v[o] != ' ' && v[o] != '\n' && v[o] != '\r' &&
+                       o + 1u < sizeof(WS_STATE->srv.active_ip)) {
+                    WS_STATE->srv.active_ip[o] = v[o];
+                    o++;
+                }
+                WS_STATE->srv.active_ip[o] = 0;
+                if (ws_streq(WS_STATE->srv.active_ip, "none")) WS_STATE->srv.active_ip[0] = 0;
+                ble_refresh_status();
+                return;
+            }
+            i++;
+        }
+    }
+    if (read_file("/tmp_bt/wifisync/sta.ip", buf, sizeof(buf) - 1u, &len) == 0 && len > 0) {
+        uint32_t o = 0;
+        while (o < len && buf[o] != '\n' && buf[o] != '\r' && buf[o] != ' ' &&
+               o + 1u < sizeof(WS_STATE->srv.active_ip)) {
+            WS_STATE->srv.active_ip[o] = buf[o];
+            o++;
+        }
+        WS_STATE->srv.active_ip[o] = 0;
+    }
+    ble_refresh_status();
+}
+
+static void sta_save_diag(const char *msg) {
+#ifdef WS_ADAPTER_SHIM
+    (void)msg;
+#else
+    int fd = ml_open("/tmp_bt/wifisync/sta_save.log", O_WR_TRUNC);
+    if (fd >= 0) {
+        (void)ml_write(fd, msg, ws_strlen(msg));
+        (void)ml_write(fd, "\n", 1u);
+        ml_close(fd);
+    }
+#endif
+}
+
+static int platform_save_sta_cfg(void *ctx, const char *text, uint32_t len) {
+    fsys_open_t  fo = WS_ONCE(WS_STATE->fsys.open);
+    fsys_write_t fw = WS_ONCE(WS_STATE->fsys.write);
+    fsys_close_t fc = WS_ONCE(WS_STATE->fsys.close);
+    char path[WS_PATH_MAX];
+    void *h = 0;
+    int wr = -1, opened = 0, last_rc = 0;
+    const char *pstr;
+    uint32_t pi, fi;
+    (void)ctx;
+    if (!WS_STATE->fsys.ready || !fo || !fw || !fc || !text || !len) {
+        sta_save_diag("fail_not_ready");
+        return -1;
+    }
+    for (pi = 0; pi < 2u && !opened; pi++) {
+        uint32_t k = 0;
+        pstr = (pi == 0u) ? "A:/mods/ws_sta.cfg" : "A:/ws_sta.cfg";
+        while (pstr[k]) { path[k] = pstr[k]; k++; }
+        path[k] = 0;
+        for (fi = 0; fi < 2u; fi++) {
+            int rc;
+            h = 0;
+            rc = fo(path, (uint32_t *)&h, (fi == 0u) ? 0x06u : 0x0Eu);
+            if (rc == 0) {
+                opened = 1;
+                break;
+            }
+            last_rc = rc;
+        }
+    }
+    if (!opened) {
+        char diag[48];
+        uint32_t o = 0, v = (uint32_t)last_rc;
+        int sh;
+        cfg_append(diag, &o, sizeof(diag), "fail_open 0x");
+        for (sh = 28; sh >= 0 && o + 1u < sizeof(diag); sh -= 4) {
+            uint32_t d = (v >> (uint32_t)sh) & 0xFu;
+            diag[o++] = (char)(d < 10u ? ('0' + d) : ('a' + (d - 10u)));
+        }
+        diag[o] = 0;
+        sta_save_diag(diag);
+        platform_log("sta_cfg_open_fail", (uint32_t)last_rc);
+        return -1;
+    }
+    wr = fw((int)(uint32_t)h, text, (int32_t)len);
+    (void)fc((int)(uint32_t)h);
+    if (wr < 0) {
+        sta_save_diag("fail_write");
+        platform_log("sta_cfg_write_fail", (uint32_t)wr);
+        return -1;
+    }
+    {
+        char diag[64];
+        uint32_t o = 0;
+        cfg_append(diag, &o, sizeof(diag), "ok ");
+        cfg_append(diag, &o, sizeof(diag), path);
+        sta_save_diag(diag);
+    }
+    platform_log("sta_cfg_saved", len);
+    return 0;
+}
+
+/* ---- Live ISP table control (ILCE-6400 2.00 8.2.5.7 / 8.2.6.0) --------- */
+
+#define WS_ISP_PA_MIN  0x035C6000u
+#define WS_ISP_PA_MAX  0x05000000u
+
+struct ws_isp_addrs {
+    uint32_t ec_pa;
+    uint32_t fc_pa;
+    uint32_t a0_pa;
+    uint32_t a1_pa;
+    uint32_t b2_pa;
+    uint32_t cc_pa;
+    uint32_t cc_buf_idx_pa;
+    uint32_t cc_out0_idx_pa;
+    uint32_t cc_out0_copy2_pa;
+    uint32_t cc_out1_idx_pa;
+    uint32_t cc_out1_copy2_pa;
+};
+
+static int isp_get_addrs(struct ws_isp_addrs *a) {
+    if (!a || !ws_streq(WS_STATE->srv.target, "ilce_6400")) return 0;
+    if (ws_streq(WS_STATE->srv.build, "8.2.6.0")) {
+        a->ec_pa            = 0x03E55330u;
+        a->fc_pa            = 0x03E8F154u;
+        a->a0_pa            = 0x0444A244u;
+        a->a1_pa            = 0x0444A256u;
+        a->b2_pa            = 0x0444B168u;
+        a->cc_pa            = 0x0444A19Eu;
+        a->cc_buf_idx_pa    = 0x044B73D8u;
+        a->cc_out0_idx_pa   = 0x043CB270u;
+        a->cc_out0_copy2_pa = 0x043CB81Au;
+        a->cc_out1_idx_pa   = 0x043CC460u;
+        a->cc_out1_copy2_pa = 0x043CCA0Au;
+        return 1;
+    }
+    if (ws_streq(WS_STATE->srv.build, "8.2.5.7")) {
+        a->ec_pa            = 0x03E3E6CCu;
+        a->fc_pa            = 0x03E784F0u;
+        a->a0_pa            = 0x0442D968u;
+        a->a1_pa            = 0x0442D97Au;
+        a->b2_pa            = 0x0442E88Cu;
+        a->cc_pa            = 0x0442D8C2u;
+        a->cc_buf_idx_pa    = 0x044997D9u;
+        a->cc_out0_idx_pa   = 0x043AE994u;
+        a->cc_out0_copy2_pa = 0x043AEF3Eu;
+        a->cc_out1_idx_pa   = 0x043AFB84u;
+        a->cc_out1_copy2_pa = 0x043B012Eu;
+        return 1;
+    }
+    return 0;
+}
+
+static void isp_append_i32(char *out, uint32_t *o, uint32_t cap, int32_t v) {
+    char tmp[12];
+    uint32_t n = 0;
+    uint32_t uv;
+    if (v < 0) {
+        if (*o + 1u < cap) out[(*o)++] = '-';
+        uv = (uint32_t)(-v);
+    } else {
+        uv = (uint32_t)v;
+    }
+    if (uv == 0u) {
+        if (*o + 1u < cap) out[(*o)++] = '0';
+    } else {
+        while (uv && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (uv % 10u));
+            uv /= 10u;
+        }
+        while (n) {
+            if (*o + 1u < cap) out[(*o)++] = tmp[--n];
+            else break;
+        }
+    }
+    if (*o < cap) out[*o] = 0;
+}
+
+#ifndef WS_ADAPTER_SHIM
+static int isp_rw_pa(int fd, uint32_t pa, void *buf, uint32_t len, int write) {
+    uint8_t *p = (uint8_t *)buf;
+    if (fd < 0 || !buf || len == 0u) return -1;
+    if (pa < WS_ISP_PA_MIN || pa >= WS_ISP_PA_MAX || len > WS_ISP_PA_MAX - pa) return -1;
+    while (len > 0u) {
+        uint32_t page = pa >> 12;
+        uint32_t off = pa & 0xFFFu;
+        uint32_t chunk = 4096u - off;
+        long addr;
+        if (chunk > len) chunk = len;
+        addr = sc6(192 /*SYS_mmap2*/, 0, 4096, write ? 3 : 1, 1 /*MAP_SHARED*/, fd, (int)page);
+        if (addr < 0 && addr > -4096) return -1;
+        {
+            volatile uint8_t *m = (volatile uint8_t *)(uint32_t)addr + off;
+            uint32_t i;
+            if (write) {
+                for (i = 0; i < chunk; i++) m[i] = p[i];
+            } else {
+                for (i = 0; i < chunk; i++) p[i] = m[i];
+            }
+        }
+        (void)sc3(91 /*SYS_munmap*/, (int)addr, 4096, 0);
+        pa += chunk;
+        p += chunk;
+        len -= chunk;
+    }
+    return 0;
+}
+
+static int isp_capture_stock(int fd, const struct ws_isp_addrs *a) {
+    if (WS_STATE->isp.stock_saved) return 0;
+    if (isp_rw_pa(fd, a->ec_pa, WS_STATE->isp.ec_stock, sizeof(WS_STATE->isp.ec_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->fc_pa, WS_STATE->isp.fc_stock, sizeof(WS_STATE->isp.fc_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->a0_pa, WS_STATE->isp.a0_stock, sizeof(WS_STATE->isp.a0_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->a1_pa, WS_STATE->isp.a1_stock, sizeof(WS_STATE->isp.a1_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->b2_pa, WS_STATE->isp.b2_stock, sizeof(WS_STATE->isp.b2_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->cc_pa, &WS_STATE->isp.cc_stock, sizeof(WS_STATE->isp.cc_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->cc_out0_idx_pa + 0x50u, WS_STATE->isp.cc0_stock, sizeof(WS_STATE->isp.cc0_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->cc_out1_idx_pa + 0x50u, WS_STATE->isp.cc1_stock, sizeof(WS_STATE->isp.cc1_stock), 0) != 0) return -1;
+    WS_STATE->isp.stock_saved = 1u;
+    return 0;
+}
+
+static void isp_write_cc_buf(int fd, uint32_t idx_pa, uint32_t copy2_pa, const int16_t *mat) {
+    (void)isp_rw_pa(fd, idx_pa + 0x50u, (void *)mat, 18u, 1);
+    (void)isp_rw_pa(fd, copy2_pa, (void *)mat, 18u, 1);
+}
+
+static void isp_write_live_cc(int fd, const struct ws_isp_addrs *a,
+                              const int16_t *mat0, const int16_t *mat1) {
+    uint8_t active_buf = 0;
+    uint32_t a_idx, a_cp2, i_idx, i_cp2;
+    const int16_t *a_mat, *i_mat;
+    if (isp_rw_pa(fd, a->cc_buf_idx_pa, &active_buf, 1u, 0) != 0) active_buf = 0;
+    active_buf &= 1u;
+    a_idx = active_buf ? a->cc_out1_idx_pa : a->cc_out0_idx_pa;
+    a_cp2 = active_buf ? a->cc_out1_copy2_pa : a->cc_out0_copy2_pa;
+    i_idx = active_buf ? a->cc_out0_idx_pa : a->cc_out1_idx_pa;
+    i_cp2 = active_buf ? a->cc_out0_copy2_pa : a->cc_out1_copy2_pa;
+    a_mat = active_buf ? mat1 : mat0;
+    i_mat = active_buf ? mat0 : mat1;
+    if (i_mat) isp_write_cc_buf(fd, i_idx, i_cp2, i_mat);
+    if (a_mat) isp_write_cc_buf(fd, a_idx, a_cp2, a_mat);
+    if (i_mat) isp_write_cc_buf(fd, i_idx, i_cp2, i_mat);
+}
+#endif
+
+static const char *isp_find_key(const char *body, uint32_t len, const char *key) {
+    uint32_t klen = ws_strlen(key);
+    uint32_t i;
+    for (i = 0; i + klen + 2u < len; i++) {
+        if (body[i] == '"' && ws_strneq(body + i + 1u, key, klen) && body[i + 1u + klen] == '"') {
+            const char *p = body + i + 2u + klen;
+            while (p < body + len && (*p == ' ' || *p == '\t' || *p == ':')) p++;
+            return p;
+        }
+    }
+    return 0;
+}
+
+static int isp_parse_i32(const char **pp, const char *end, int32_t *out) {
+    const char *p = *pp;
+    int neg = 0;
+    int32_t v = 0;
+    int any = 0;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == ',' || *p == '[')) p++;
+    if (p < end && *p == '-') { neg = 1; p++; }
+    while (p < end && *p >= '0' && *p <= '9') {
+        if (v < 100000) v = v * 10 + (*p - '0');
+        any = 1;
+        p++;
+    }
+    if (!any) return -1;
+    *out = neg ? -v : v;
+    *pp = p;
+    return 0;
+}
+
+static int platform_isp_status(void *ctx, char *out, uint32_t cap) {
+    struct ws_isp_addrs a;
+    uint32_t o = 0;
+    int16_t cur_a0[9];
+    uint16_t cur_cc = 0;
+    uint8_t cc_buf = 0, cc_idx0 = 0, cc_idx1 = 0;
+    uint32_t i;
+    (void)ctx;
+    if (!isp_get_addrs(&a)) {
+        cfg_append(out, &o, cap, "{\"supported\":false}");
+        if (cap) out[(o < cap) ? o : (cap - 1u)] = 0;
+        return 0;
+    }
+    ws_memset(cur_a0, 0, sizeof(cur_a0));
+#ifndef WS_ADAPTER_SHIM
+    {
+        int fd = sc3(SYS_open, (int)"/dev/mem", 0x101000 /*O_RDONLY|O_SYNC*/, 0);
+        if (fd >= 0) {
+            (void)isp_capture_stock(fd, &a);
+            (void)isp_rw_pa(fd, a.a0_pa, cur_a0, sizeof(cur_a0), 0);
+            (void)isp_rw_pa(fd, a.cc_pa, &cur_cc, sizeof(cur_cc), 0);
+            (void)isp_rw_pa(fd, a.cc_buf_idx_pa, &cc_buf, 1u, 0);
+            (void)isp_rw_pa(fd, a.cc_out0_idx_pa, &cc_idx0, 1u, 0);
+            (void)isp_rw_pa(fd, a.cc_out1_idx_pa, &cc_idx1, 1u, 0);
+            sc3(SYS_close, fd, 0, 0);
+        }
+    }
+#endif
+    cfg_append(out, &o, cap, "{\"supported\":true,\"active\":");
+    cfg_append(out, &o, cap, WS_STATE->isp.active ? "true" : "false");
+    cfg_append(out, &o, cap, ",\"a0\":[");
+    for (i = 0; i < 9u; i++) {
+        if (i) cfg_append(out, &o, cap, ",");
+        isp_append_i32(out, &o, cap, cur_a0[i]);
+    }
+    cfg_append(out, &o, cap, "],\"stock_a0\":[");
+    for (i = 0; i < 9u; i++) {
+        if (i) cfg_append(out, &o, cap, ",");
+        isp_append_i32(out, &o, cap, WS_STATE->isp.a0_stock[i]);
+    }
+    cfg_append(out, &o, cap, "],\"cc\":");
+    isp_append_i32(out, &o, cap, (int32_t)cur_cc);
+    cfg_append(out, &o, cap, ",\"cc_buf\":");
+    isp_append_i32(out, &o, cap, (int32_t)(cc_buf & 1u));
+    cfg_append(out, &o, cap, ",\"cc_idx\":[");
+    isp_append_i32(out, &o, cap, (int32_t)cc_idx0);
+    cfg_append(out, &o, cap, ",");
+    isp_append_i32(out, &o, cap, (int32_t)cc_idx1);
+    cfg_append(out, &o, cap, "]}");
+    if (cap) out[(o < cap) ? o : (cap - 1u)] = 0;
+    return 0;
+}
+
+static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
+    struct ws_isp_addrs a;
+    const char *end = body + len;
+    const char *p;
+    int16_t a0[9];
+    int have_a0 = 0, have_tone = 0;
+    int32_t contrast = 0, highlights = 0, shadows = 0;
+    uint32_t i;
+    (void)ctx;
+    if (!isp_get_addrs(&a)) return -2;
+    if (!body || !len) return -1;
+    p = isp_find_key(body, len, "a0");
+    if (p && *p == '[') {
+        p++;
+        for (i = 0; i < 9u; i++) {
+            int32_t v = 0;
+            if (isp_parse_i32(&p, end, &v) != 0) return -1;
+            if (v < -4096) v = -4096;
+            if (v > 4096) v = 4096;
+            a0[i] = (int16_t)v;
+        }
+        have_a0 = 1;
+    }
+    if ((p = isp_find_key(body, len, "contrast")) != 0 && isp_parse_i32(&p, end, &contrast) == 0) have_tone = 1;
+    if ((p = isp_find_key(body, len, "highlights")) != 0 && isp_parse_i32(&p, end, &highlights) == 0) have_tone = 1;
+    if ((p = isp_find_key(body, len, "shadows")) != 0 && isp_parse_i32(&p, end, &shadows) == 0) have_tone = 1;
+    if (contrast < -100) contrast = -100;
+    if (contrast > 100) contrast = 100;
+    if (highlights < -100) highlights = -100;
+    if (highlights > 100) highlights = 100;
+    if (shadows < -100) shadows = -100;
+    if (shadows > 100) shadows = 100;
+    if (!have_a0 && !have_tone) return -1;
+
+#ifndef WS_ADAPTER_SHIM
+    {
+        int fd = sc3(SYS_open, (int)"/dev/mem", 0x101002 /*O_RDWR|O_SYNC*/, 0);
+        if (fd < 0) return -1;
+        if (isp_capture_stock(fd, &a) != 0) {
+            sc3(SYS_close, fd, 0, 0);
+            return -1;
+        }
+        if (have_a0) {
+            (void)isp_rw_pa(fd, a.a0_pa, a0, sizeof(a0), 1);
+            (void)isp_rw_pa(fd, a.a1_pa, a0, sizeof(a0), 1);
+            (void)isp_rw_pa(fd, a.b2_pa, a0, sizeof(a0), 1);
+            isp_write_live_cc(fd, &a, a0, a0);
+        }
+        if (have_tone) {
+            uint32_t ec_new[96];
+            uint16_t fc_new[96];
+            uint32_t ec_max = WS_STATE->isp.ec_stock[95];
+            uint16_t fc_max = WS_STATE->isp.fc_stock[95];
+            for (i = 0; i < 96u; i++) {
+                int32_t x = (int32_t)i; /* 0..95 */
+                int32_t d_hi = (x > 48) ? ((highlights * (x - 48)) / 47) : 0;
+                int32_t d_sh = (x < 48) ? ((shadows * (48 - x)) / 48) : 0;
+                int32_t d_ct = (contrast * (x - 48)) / 48;
+                int32_t scale = 1024 + d_hi * 4 + d_sh * 4 + d_ct * 3;
+                int64_t ev;
+                int32_t fv;
+                if (scale < 384) scale = 384;
+                if (scale > 2048) scale = 2048;
+                ev = ((int64_t)WS_STATE->isp.ec_stock[i] * (int64_t)scale) >> 10;
+                if (ev < 0) ev = 0;
+                if ((uint32_t)ev > ec_max) ev = (int64_t)ec_max;
+                if (i > 0u && (uint32_t)ev < ec_new[i - 1u]) ev = (int64_t)ec_new[i - 1u];
+                ec_new[i] = (uint32_t)ev;
+
+                fv = (int32_t)(((int64_t)WS_STATE->isp.fc_stock[i] * (int64_t)scale) >> 10);
+                if (fv < 0) fv = 0;
+                if ((uint16_t)fv > fc_max) fv = (int32_t)fc_max;
+                if (i > 0u && (uint16_t)fv < fc_new[i - 1u]) fv = (int32_t)fc_new[i - 1u];
+                fc_new[i] = (uint16_t)fv;
+            }
+            (void)isp_rw_pa(fd, a.ec_pa, ec_new, sizeof(ec_new), 1);
+            (void)isp_rw_pa(fd, a.fc_pa, fc_new, sizeof(fc_new), 1);
+        }
+        WS_STATE->isp.active = 1u;
+        sc3(SYS_close, fd, 0, 0);
+    }
+#endif
+    return 0;
+}
+
+static int platform_isp_reset(void *ctx) {
+    struct ws_isp_addrs a;
+    (void)ctx;
+    if (!WS_STATE->isp.stock_saved || !WS_STATE->isp.active) return 0;
+    if (!isp_get_addrs(&a)) return 0;
+#ifndef WS_ADAPTER_SHIM
+    {
+        int fd = sc3(SYS_open, (int)"/dev/mem", 0x101002 /*O_RDWR|O_SYNC*/, 0);
+        if (fd < 0) return -1;
+        (void)isp_rw_pa(fd, a.ec_pa, WS_STATE->isp.ec_stock, sizeof(WS_STATE->isp.ec_stock), 1);
+        (void)isp_rw_pa(fd, a.fc_pa, WS_STATE->isp.fc_stock, sizeof(WS_STATE->isp.fc_stock), 1);
+        (void)isp_rw_pa(fd, a.a0_pa, WS_STATE->isp.a0_stock, sizeof(WS_STATE->isp.a0_stock), 1);
+        (void)isp_rw_pa(fd, a.a1_pa, WS_STATE->isp.a1_stock, sizeof(WS_STATE->isp.a1_stock), 1);
+        (void)isp_rw_pa(fd, a.b2_pa, WS_STATE->isp.b2_stock, sizeof(WS_STATE->isp.b2_stock), 1);
+        (void)isp_rw_pa(fd, a.cc_pa, &WS_STATE->isp.cc_stock, sizeof(WS_STATE->isp.cc_stock), 1);
+        isp_write_live_cc(fd, &a, WS_STATE->isp.cc0_stock, WS_STATE->isp.cc1_stock);
+        sc3(SYS_close, fd, 0, 0);
+    }
+#endif
+    WS_STATE->isp.active = 0u;
+    return 0;
+}
+
+static void write_effective_cfg(const ws_config *c);
+
+static int platform_apply_net_cfg(void *ctx, const ws_config *cfg) {
+    (void)ctx;
+    write_effective_cfg(cfg);
+    WS_STATE->net_reconfig = 1u;
+    return 0;
+}
+
+static void ble_refresh_status(void) {
+    char *dst = WS_STATE->ble.last_status;
+    uint32_t o = 0, cap = sizeof(WS_STATE->ble.last_status);
+    const char *mode_s = (WS_STATE->srv.cfg.mode == WS_MODE_STA) ? "sta" : "ap";
+    const char *ip_s = WS_STATE->srv.active_ip;
+    const char *ssid_s = (WS_STATE->srv.cfg.mode == WS_MODE_STA)
+                             ? WS_STATE->srv.cfg.sta_ssid
+                             : WS_STATE->srv.cfg.ssid;
+    const char *st_s = WS_STATE->ap_up ? "ACTIVE" : "STARTING";
+    cfg_append(dst, &o, cap, mode_s);
+    cfg_append(dst, &o, cap, "|");
+    cfg_append(dst, &o, cap, ip_s);
+    cfg_append(dst, &o, cap, "|8765|");
+    cfg_append(dst, &o, cap, ssid_s);
+    cfg_append(dst, &o, cap, "|");
+    cfg_append(dst, &o, cap, st_s);
+}
+
+#ifndef WS_ADAPTER_SHIM
+#define BSA_BLE_SE_DEREG_EVT      13
+#define BSA_BLE_SE_CREATE_EVT     14
+#define BSA_BLE_SE_ADDCHAR_EVT    15
+#define BSA_BLE_SE_START_EVT      16
+#define BSA_BLE_SE_WRITE_EVT      17
+#define BSA_BLE_SE_READ_EVT       18
+#define BSA_BLE_SE_EXEC_WRITE_EVT 19
+#define BSA_BLE_SE_OPEN_EVT       20
+#define BSA_BLE_SE_CLOSE_EVT      21
+
+#define BSA_GATT_PERM_READ      0x01u
+#define BSA_GATT_PERM_WRITE     0x10u
+#define BSA_GATT_PROP_READ      0x02u
+#define BSA_GATT_PROP_WR_NR     0x04u
+#define BSA_GATT_PROP_WRITE     0x08u
+#define BSA_GATT_PROP_NOTIFY    0x10u
+
+typedef struct __attribute__((packed)) {
+    uint16_t len;
+    uint16_t pad;
+    uint8_t  uu[16];
+} ws_bsa_uuid_t;
+
+typedef struct __attribute__((packed)) {
+    ws_bsa_uuid_t uuid;
+    uint8_t       server_if;
+    uint8_t       pad[3];
+    void         *p_cback;
+} ws_bsa_se_reg_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t       server_if;
+    uint8_t       pad0[3];
+    ws_bsa_uuid_t service_uuid;
+    uint8_t       inst;
+    uint8_t       pad1;
+    uint16_t      num_handle;
+    uint8_t       is_primary;
+    uint8_t       pad2[3];
+} ws_bsa_se_create_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t       is_descr;
+    uint8_t       pad;
+    uint16_t      service_id;
+    ws_bsa_uuid_t char_uuid;
+    uint16_t      perm;
+    uint8_t       property;
+    uint8_t       pad2;
+} ws_bsa_se_addchar_t;
+
+typedef struct __attribute__((packed)) {
+    uint16_t service_id;
+    uint8_t  sup_transport;
+    uint8_t  pad;
+} ws_bsa_se_start_t;
+
+typedef struct __attribute__((packed)) {
+    uint16_t conn_id;
+    uint16_t trans_id;
+    uint8_t  status;
+    uint8_t  pad0;
+    uint16_t handle;
+    uint16_t offset;
+    uint16_t len;
+    uint8_t  auth_req;
+    uint8_t  value[600];
+    uint8_t  pad1;
+} ws_bsa_se_sendrsp_t;
+
+typedef struct __attribute__((packed)) {
+    uint16_t conn_id;
+    uint16_t attr_id;
+    uint16_t len;
+    uint8_t  value[600];
+    uint8_t  need_confirm;
+    uint8_t  pad;
+} ws_bsa_se_sendind_t;
+
+typedef union __attribute__((packed)) {
+    struct __attribute__((packed)) {
+        uint8_t  server_if;
+        uint8_t  remote_bda[6];
+        uint8_t  pad;
+        uint16_t conn_id;
+        uint16_t reason;
+    } open_close;
+    struct __attribute__((packed)) {
+        uint8_t  server_if;
+        uint8_t  pad;
+        uint16_t service_id;
+        uint16_t attr_id;
+        uint16_t status;
+    } create_add;
+    struct __attribute__((packed)) {
+        uint8_t  remote_bda[6];
+        uint8_t  pad[2];
+        uint32_t trans_id;
+        uint16_t conn_id;
+        uint16_t handle;
+        uint16_t offset;
+        uint16_t len;
+        uint8_t  value[600];
+        uint8_t  need_rsp;
+        uint8_t  is_prep;
+        uint16_t status;
+    } rw;
+} ws_bsa_ble_msg_t;
+
+static void ws_make_uuid128(ws_bsa_uuid_t *u, uint32_t top32) {
+    static const uint8_t base_le[16] = {
+        0x79, 0x53, 0x69, 0x46, 0x69, 0x57, 0x12, 0x8f,
+        0x53, 0x4a, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00
+    };
+    ws_memset(u, 0, sizeof(*u));
+    u->len = 16;
+    ws_memcpy(u->uu, base_le, 16u);
+    u->uu[12] = (uint8_t)(top32 & 0xFFu);
+    u->uu[13] = (uint8_t)((top32 >> 8) & 0xFFu);
+    u->uu[14] = (uint8_t)((top32 >> 16) & 0xFFu);
+    u->uu[15] = (uint8_t)((top32 >> 24) & 0xFFu);
+}
+
+static void ws_make_uuid16(ws_bsa_uuid_t *u, uint16_t uuid16) {
+    ws_memset(u, 0, sizeof(*u));
+    u->len = 2;
+    u->uu[0] = (uint8_t)(uuid16 & 0xFFu);
+    u->uu[1] = (uint8_t)((uuid16 >> 8) & 0xFFu);
+}
+
+static void ble_send_rsp(uint16_t conn_id, uint32_t trans_id, uint16_t handle,
+                         const uint8_t *data, uint16_t len) {
+    ws_bsa_se_sendrsp_t rsp;
+    if (!WS_STATE->ble.se_sendrsp_init || !WS_STATE->ble.se_sendrsp) return;
+    WS_STATE->ble.se_sendrsp_init(&rsp);
+    rsp.conn_id = conn_id;
+    rsp.trans_id = (uint16_t)trans_id;
+    rsp.status = 0;
+    rsp.handle = handle;
+    rsp.offset = 0;
+    if (len > sizeof(rsp.value)) len = (uint16_t)sizeof(rsp.value);
+    rsp.len = len;
+    rsp.auth_req = 1u;
+    if (data && len) ws_memcpy(rsp.value, data, len);
+    (void)WS_STATE->ble.se_sendrsp(&rsp);
+}
+
+static void ble_handle_write_chunk(const uint8_t *data, uint16_t len) {
+    uint8_t flags, seq;
+    uint16_t pay_len;
+    if (!data || len < 3u) return;
+    flags = data[0];
+    seq = data[1];
+    pay_len = (uint16_t)(len - 2u);
+    if (flags & 1u) {
+        WS_STATE->ble.rx_len = 0;
+        WS_STATE->ble.rx_seq = 0;
+        WS_STATE->ble.rx_active = 1u;
+    }
+    if (!WS_STATE->ble.rx_active || seq != WS_STATE->ble.rx_seq) {
+        WS_STATE->ble.rx_active = 0;
+        return;
+    }
+    if ((uint32_t)WS_STATE->ble.rx_len + pay_len >= sizeof(WS_STATE->ble.rx_buf)) {
+        WS_STATE->ble.rx_active = 0;
+        return;
+    }
+    ws_memcpy(WS_STATE->ble.rx_buf + WS_STATE->ble.rx_len, data + 2, pay_len);
+    WS_STATE->ble.rx_len = (uint16_t)(WS_STATE->ble.rx_len + pay_len);
+    WS_STATE->ble.rx_seq++;
+    if (flags & 2u) {
+        WS_STATE->ble.rx_active = 0;
+        ws_memcpy(WS_STATE->ble.pending_json, WS_STATE->ble.rx_buf, WS_STATE->ble.rx_len);
+        WS_STATE->ble.pending_json[WS_STATE->ble.rx_len] = 0;
+        WS_STATE->ble.has_pending = 1u;
+    }
+}
+
+static void ws_ble_se_cback(int event, void *raw_msg) {
+    ws_bsa_ble_msg_t *m = (ws_bsa_ble_msg_t *)raw_msg;
+    int ours = 0;
+    WS_STATE->ble.cback_hits++;
+    WS_STATE->ble.last_evt = (uint32_t)event;
+    if (m) WS_STATE->ble.last_sif = m->create_add.server_if;
+    if (!m) {
+        if (WS_STATE->ble.prev_se_cback) WS_STATE->ble.prev_se_cback(event, raw_msg);
+        return;
+    }
+    if (event == BSA_BLE_SE_CREATE_EVT && WS_STATE->ble.creating &&
+        m->create_add.server_if == WS_STATE->ble.server_if) {
+        WS_STATE->ble.service_id = m->create_add.service_id;
+        WS_STATE->ble.evt_create = 1u;
+        ours = 1;
+    } else if (event == BSA_BLE_SE_ADDCHAR_EVT && WS_STATE->ble.creating &&
+               m->create_add.server_if == WS_STATE->ble.server_if) {
+        WS_STATE->ble.last_attr = m->create_add.attr_id;
+        WS_STATE->ble.evt_addchar = 1u;
+        ours = 1;
+    } else if (event == BSA_BLE_SE_START_EVT && WS_STATE->ble.creating &&
+               m->create_add.server_if == WS_STATE->ble.server_if) {
+        WS_STATE->ble.evt_start = 1u;
+        ours = 1;
+    } else if (event == BSA_BLE_SE_OPEN_EVT) {
+        if (m->open_close.server_if == WS_STATE->ble.server_if) {
+            WS_STATE->ble.conn_id = m->open_close.conn_id;
+            WS_STATE->ble.connected = 1u;
+        }
+    } else if (event == BSA_BLE_SE_CLOSE_EVT) {
+        if (m->open_close.server_if == WS_STATE->ble.server_if &&
+            m->open_close.conn_id == WS_STATE->ble.conn_id) {
+            WS_STATE->ble.connected = 0;
+            WS_STATE->ble.notify_enabled = 0;
+            WS_STATE->ble.rx_active = 0;
+        }
+    } else if (event == BSA_BLE_SE_READ_EVT && m->rw.handle != 0 &&
+               (m->rw.handle == WS_STATE->ble.stat_attr ||
+                m->rw.handle == WS_STATE->ble.cccd_attr ||
+                m->rw.handle == WS_STATE->ble.prov_attr)) {
+        if (m->rw.handle == WS_STATE->ble.stat_attr) {
+            ble_send_rsp(m->rw.conn_id, m->rw.trans_id, m->rw.handle,
+                         (const uint8_t *)WS_STATE->ble.last_status,
+                         (uint16_t)ws_strlen(WS_STATE->ble.last_status));
+        } else {
+            uint8_t cccd[2];
+            cccd[0] = (uint8_t)(WS_STATE->ble.notify_enabled ? 1 : 0);
+            cccd[1] = 0;
+            ble_send_rsp(m->rw.conn_id, m->rw.trans_id, m->rw.handle, cccd, 2u);
+        }
+        ours = 1;
+    } else if (event == BSA_BLE_SE_WRITE_EVT && m->rw.handle != 0 &&
+               (m->rw.handle == WS_STATE->ble.prov_attr ||
+                m->rw.handle == WS_STATE->ble.cccd_attr ||
+                m->rw.handle == WS_STATE->ble.stat_attr)) {
+        if (m->rw.handle == WS_STATE->ble.cccd_attr && m->rw.len >= 2u) {
+            WS_STATE->ble.notify_enabled = (m->rw.value[0] & 1u) ? 1u : 0;
+        } else if (m->rw.handle == WS_STATE->ble.prov_attr) {
+            ble_handle_write_chunk(m->rw.value, m->rw.len);
+        }
+        if (m->rw.need_rsp) {
+            ble_send_rsp(m->rw.conn_id, m->rw.trans_id, m->rw.handle, 0, 0);
+        }
+        ours = 1;
+    }
+    if (!ours && WS_STATE->ble.prev_se_cback) {
+        WS_STATE->ble.prev_se_cback(event, raw_msg);
+    }
+}
+
+static int ble_wait_flag(volatile uint8_t *flag, uint32_t timeout_ms) {
+    uint32_t waited = 0;
+    while (!*flag && waited < timeout_ms) {
+        delay_ms(20);
+        waited += 20;
+    }
+    return *flag ? 0 : -1;
+}
+#endif
+
+static void ble_append_u32(char *out, uint32_t *o, uint32_t cap, uint32_t v) {
+    char tmp[12];
+    uint32_t n = 0;
+    if (v == 0) { cfg_append(out, o, cap, "0"); return; }
+    while (v > 0 && n < sizeof(tmp)) { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; }
+    while (n > 0 && *o + 1u < cap) out[(*o)++] = tmp[--n];
+    if (*o < cap) out[*o] = 0;
+}
+
+static void ble_write_state(const char *s) {
+#ifdef WS_ADAPTER_SHIM
+    (void)s;
+#else
+    int fd = ml_open("/tmp_bt/wifisync/ble.state", O_WR_TRUNC);
+    if (fd >= 0) {
+        (void)ml_write(fd, s, ws_strlen(s));
+        (void)ml_write(fd, "\n", 1u);
+        ml_close(fd);
+    }
+#endif
+}
+
+static void ble_send_status_notify(void) {
+#ifndef WS_ADAPTER_SHIM
+    if (WS_STATE->ble.connected && WS_STATE->ble.notify_enabled &&
+        WS_STATE->ble.stat_attr && WS_STATE->ble.se_sendind_init && WS_STATE->ble.se_sendind) {
+        ws_bsa_se_sendind_t ind;
+        uint16_t slen = (uint16_t)ws_strlen(WS_STATE->ble.last_status);
+        if (slen > sizeof(ind.value)) slen = (uint16_t)sizeof(ind.value);
+        WS_STATE->ble.se_sendind_init(&ind);
+        ind.conn_id = WS_STATE->ble.conn_id;
+        ind.attr_id = WS_STATE->ble.stat_attr;
+        ind.len = slen;
+        ws_memcpy(ind.value, WS_STATE->ble.last_status, slen);
+        ind.need_confirm = 0;
+        (void)WS_STATE->ble.se_sendind(&ind);
+    }
+#endif
+}
+
+static void ble_prov_stop(void) {
+#ifndef WS_ADAPTER_SHIM
+    if (WS_STATE->ble.registered && WS_STATE->ble.se_dereg_init && WS_STATE->ble.se_dereg) {
+        uint8_t dereg[4];
+        WS_STATE->ble.se_dereg_init(dereg);
+        dereg[0] = WS_STATE->ble.server_if;
+        (void)WS_STATE->ble.se_dereg(dereg);
+    }
+    if (WS_STATE->ble.bsa_ble_cb) {
+        void (**slot)(int, void *) = (void (**)(int, void *))WS_STATE->ble.bsa_ble_cb;
+        if (slot[1] == ws_ble_se_cback) {
+            slot[1] = WS_STATE->ble.prev_se_cback;
+        }
+    }
+    if (WS_STATE->ble.registered) {
+        delay_ms(20);
+        platform_log("ble_prov_stop", WS_STATE->ble.server_if);
+    }
+    ws_memset(&WS_STATE->ble, 0, sizeof(WS_STATE->ble));
+#endif
+}
+
+static void ble_prov_start(const ws_config *cfg) {
+#ifdef WS_ADAPTER_SHIM
+    (void)cfg;
+#else
+    char bt_path[128];
+    uint32_t bt_base = 0;
+    int fd_sock, rc;
+    ws_bsa_se_reg_t reg;
+    ws_bsa_se_create_t cr;
+    ws_bsa_se_addchar_t ac;
+    ws_bsa_se_start_t ss;
+    void (**slot)(int, void *);
+
+    if (cfg->ble_prov_off || WS_STATE->ble.registered) return;
+    fd_sock = sc3(33 /*SYS_access*/, (int)"/tmp_bt/bt-daemon-socket", 0, 0);
+    if (fd_sock != 0) {
+        ble_write_state("no_sock");
+        return;
+    }
+    if (!find_so_base("libInfraBluetoothCore.so", &bt_base, bt_path, sizeof(bt_path))) {
+        ble_write_state("no_so");
+        return;
+    }
+
+    WS_STATE->ble.bsa_ble_cb     = (void *)resolve_so_sym(bt_path, bt_base, "bsa_ble_cb", 1);
+    WS_STATE->ble.se_reg_init    = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeAppRegisterInit", 0);
+    WS_STATE->ble.se_reg         = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeAppRegister", 0);
+    WS_STATE->ble.se_dereg_init  = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeAppDeregisterInit", 0);
+    WS_STATE->ble.se_dereg       = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeAppDeregister", 0);
+    WS_STATE->ble.se_create_init = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeCreateServiceInit", 0);
+    WS_STATE->ble.se_create      = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeCreateService", 0);
+    WS_STATE->ble.se_addchar_init= (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeAddCharInit", 0);
+    WS_STATE->ble.se_addchar     = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeAddChar", 0);
+    WS_STATE->ble.se_start_init  = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeStartServiceInit", 0);
+    WS_STATE->ble.se_start       = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeStartService", 0);
+    WS_STATE->ble.se_sendrsp_init= (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeSendRspInit", 0);
+    WS_STATE->ble.se_sendrsp     = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeSendRsp", 0);
+    WS_STATE->ble.se_sendind_init= (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeSendIndInit", 0);
+    WS_STATE->ble.se_sendind     = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeSendInd", 0);
+
+    if (!WS_STATE->ble.bsa_ble_cb || !WS_STATE->ble.se_reg_init || !WS_STATE->ble.se_reg ||
+        !WS_STATE->ble.se_dereg_init || !WS_STATE->ble.se_dereg ||
+        !WS_STATE->ble.se_create_init || !WS_STATE->ble.se_create ||
+        !WS_STATE->ble.se_addchar_init || !WS_STATE->ble.se_addchar ||
+        !WS_STATE->ble.se_start_init || !WS_STATE->ble.se_start ||
+        !WS_STATE->ble.se_sendrsp_init || !WS_STATE->ble.se_sendrsp) {
+        ble_write_state("sym_miss");
+        platform_log("ble_sym_miss", 0);
+        return;
+    }
+
+    slot = (void (**)(int, void *))WS_STATE->ble.bsa_ble_cb;
+    WS_STATE->ble.prev_se_cback = slot[1];
+
+    WS_STATE->ble.se_reg_init(&reg);
+    ws_make_uuid128(&reg.uuid, 0xb10c0000u);
+    reg.p_cback = (void *)ws_ble_se_cback;
+    rc = WS_STATE->ble.se_reg(&reg);
+    if (rc != 0) {
+        slot[1] = WS_STATE->ble.prev_se_cback;
+        ble_write_state("reg_fail");
+        platform_log("ble_reg_fail", (uint32_t)rc);
+        return;
+    }
+    WS_STATE->ble.server_if = reg.server_if;
+    WS_STATE->ble.registered = 1u;
+    WS_STATE->ble.creating = 1u;
+
+    WS_STATE->ble.evt_create = 0;
+    WS_STATE->ble.se_create_init(&cr);
+    cr.server_if = WS_STATE->ble.server_if;
+    ws_make_uuid128(&cr.service_uuid, 0xb10c0001u);
+    cr.num_handle = 8u;
+    cr.inst = 0;
+    cr.is_primary = 1u;
+    {
+        int cr_rc = WS_STATE->ble.se_create(&cr);
+        if (cr_rc != 0 || ble_wait_flag(&WS_STATE->ble.evt_create, 3000u) != 0) {
+            char st[96];
+            uint32_t o = 0;
+            WS_STATE->ble.creating = 0;
+            cfg_append(st, &o, sizeof(st), "create_fail rc=");
+            ble_append_u32(st, &o, sizeof(st), (uint32_t)cr_rc);
+            cfg_append(st, &o, sizeof(st), " sif=");
+            ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.server_if);
+            cfg_append(st, &o, sizeof(st), " hits=");
+            ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.cback_hits);
+            cfg_append(st, &o, sizeof(st), " evt=");
+            ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.last_evt);
+            cfg_append(st, &o, sizeof(st), " esif=");
+            ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.last_sif);
+            ble_write_state(st);
+            platform_log("ble_create_fail", (uint32_t)cr_rc);
+            ble_prov_stop();
+            return;
+        }
+    }
+
+    WS_STATE->ble.evt_addchar = 0;
+    WS_STATE->ble.se_addchar_init(&ac);
+    ac.service_id = WS_STATE->ble.service_id;
+    ws_make_uuid128(&ac.char_uuid, 0xb10c0002u);
+    ac.perm = BSA_GATT_PERM_WRITE;
+    ac.property = BSA_GATT_PROP_WRITE | BSA_GATT_PROP_WR_NR;
+    ac.is_descr = 0;
+    if (WS_STATE->ble.se_addchar(&ac) == 0 && ble_wait_flag(&WS_STATE->ble.evt_addchar, 3000u) == 0) {
+        WS_STATE->ble.prov_attr = WS_STATE->ble.last_attr;
+    }
+
+    WS_STATE->ble.evt_addchar = 0;
+    WS_STATE->ble.se_addchar_init(&ac);
+    ac.service_id = WS_STATE->ble.service_id;
+    ws_make_uuid128(&ac.char_uuid, 0xb10c0003u);
+    ac.perm = BSA_GATT_PERM_READ;
+    ac.property = BSA_GATT_PROP_READ | BSA_GATT_PROP_NOTIFY;
+    ac.is_descr = 0;
+    if (WS_STATE->ble.se_addchar(&ac) == 0 && ble_wait_flag(&WS_STATE->ble.evt_addchar, 3000u) == 0) {
+        WS_STATE->ble.stat_attr = WS_STATE->ble.last_attr;
+    }
+
+    WS_STATE->ble.evt_addchar = 0;
+    WS_STATE->ble.se_addchar_init(&ac);
+    ac.service_id = WS_STATE->ble.service_id;
+    ws_make_uuid16(&ac.char_uuid, 0x2902u);
+    ac.perm = BSA_GATT_PERM_READ | BSA_GATT_PERM_WRITE;
+    ac.property = 0;
+    ac.is_descr = 1u;
+    if (WS_STATE->ble.se_addchar(&ac) == 0 && ble_wait_flag(&WS_STATE->ble.evt_addchar, 3000u) == 0) {
+        WS_STATE->ble.cccd_attr = WS_STATE->ble.last_attr;
+    }
+
+    WS_STATE->ble.evt_start = 0;
+    WS_STATE->ble.se_start_init(&ss);
+    ss.service_id = WS_STATE->ble.service_id;
+    ss.sup_transport = 2u; /* LE */
+    if (WS_STATE->ble.se_start(&ss) == 0) (void)ble_wait_flag(&WS_STATE->ble.evt_start, 3000u);
+    WS_STATE->ble.creating = 0;
+
+    ble_refresh_status();
+    {
+        char st[96];
+        uint32_t o = 0;
+        cfg_append(st, &o, sizeof(st), "ready sid=");
+        ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.service_id);
+        cfg_append(st, &o, sizeof(st), " p=");
+        ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.prov_attr);
+        cfg_append(st, &o, sizeof(st), " s=");
+        ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.stat_attr);
+        cfg_append(st, &o, sizeof(st), " c=");
+        ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.cccd_attr);
+        ble_write_state(st);
+    }
+    platform_log("ble_prov_ready", WS_STATE->ble.service_id);
+#endif
+}
+
+static void ble_prov_poll(ws_server *srv) {
+#ifdef WS_ADAPTER_SHIM
+    (void)srv;
+#else
+    char json_copy[257];
+    char err_code[32];
+    int rc;
+    if (!WS_STATE->ble.registered || !WS_STATE->ble.has_pending) return;
+    ws_memcpy(json_copy, WS_STATE->ble.pending_json, sizeof(json_copy));
+    WS_STATE->ble.has_pending = 0;
+    json_copy[256] = 0;
+    rc = ws_apply_config_json(srv, json_copy, ws_strlen(json_copy), err_code, sizeof(err_code));
+    if (rc < 0) {
+        uint32_t o = 0;
+        cfg_append(WS_STATE->ble.last_status, &o, sizeof(WS_STATE->ble.last_status), "err||8765||");
+        cfg_append(WS_STATE->ble.last_status, &o, sizeof(WS_STATE->ble.last_status),
+                   err_code[0] ? err_code : "CONFIG_FAILED");
+        ble_send_status_notify();
+    } else {
+        ble_refresh_status();
+        WS_STATE->ble.notify_after_reconfig = 1u;
+    }
+#endif
+}
+
+static int bind_udp(uint16_t port) {
+#ifdef WS_ADAPTER_SHIM
+    (void)port;
+    return -1;
+#else
+    int fd, one = 1;
+    struct sockaddr_in addr;
+    fd = sc3(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    (void)sc6(SYS_setsockopt, fd, SOL_SOCKET, SO_REUSEADDR, (int)&one, 4, 0);
+    (void)sc6(SYS_setsockopt, fd, SOL_SOCKET, 6 /*SO_BROADCAST*/, (int)&one, 4, 0);
+    ws_memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = (uint16_t)((port >> 8) | (port << 8));
+    addr.sin_addr = 0;
+    if (sc3(SYS_bind, fd, (int)&addr, sizeof(addr)) != 0) { ml_close(fd); return -1; }
+    return fd;
+#endif
+}
+
+static void udp_poll_step(int ufd) {
+#ifdef WS_ADAPTER_SHIM
+    (void)ufd;
+#else
+    char req[64];
+    struct sockaddr_in peer;
+    uint32_t plen = sizeof(peer);
+    int n;
+    if (ufd < 0) return;
+    ws_memset(&peer, 0, sizeof(peer));
+    n = sc6(SYS_recvfrom, ufd, (int)req, sizeof(req) - 1u, MSG_DONTWAIT, (int)&peer, (int)&plen);
+    if (n <= 0) return;
+    req[n] = 0;
+    if (ws_strneq(req, "WIFISYNC_DISCOVER", 17u)) {
+        char resp[192];
+        uint32_t o = 0;
+        const char *ip = WS_STATE->srv.active_ip[0]
+            ? WS_STATE->srv.active_ip
+            : (WS_STATE->srv.cfg.mode == WS_MODE_STA ? "" : "192.168.122.1");
+        const char *ssid = (WS_STATE->srv.cfg.mode == WS_MODE_STA)
+            ? WS_STATE->srv.cfg.sta_ssid
+            : WS_STATE->srv.cfg.ssid;
+        const char *hx = "0123456789abcdef";
+        int b;
+        cfg_append(resp, &o, sizeof(resp), "WIFISYNC_HERE {\"ip\":\"");
+        cfg_append(resp, &o, sizeof(resp), ip);
+        cfg_append(resp, &o, sizeof(resp), "\",\"port\":8765,\"mode\":\"");
+        cfg_append(resp, &o, sizeof(resp), WS_STATE->srv.cfg.mode == WS_MODE_STA ? "sta" : "ap");
+        cfg_append(resp, &o, sizeof(resp), "\",\"ssid\":\"");
+        cfg_append(resp, &o, sizeof(resp), ssid);
+        cfg_append(resp, &o, sizeof(resp), "\",\"camera_id\":\"");
+        for (b = 28; b >= 0; b -= 4) {
+            if (o + 1u < sizeof(resp)) resp[o++] = hx[(WS_STATE->srv.cfg.camera_id >> b) & 0xFu];
+        }
+        cfg_append(resp, &o, sizeof(resp), "\"}");
+        (void)sc6(SYS_sendto, ufd, (int)resp, (int)o, 0, (int)&peer, (int)plen);
+    }
+#endif
 }
 
 static int platform_set_power(void *ctx, uint32_t state) {
@@ -1940,16 +3198,118 @@ static int sock_send(void *ctx, const void *buf, uint32_t len) {
     int fd = (int)(uint32_t)ctx;
     const uint8_t *p = (const uint8_t *)buf;
     while (len) {
-        int n;
-        if (sock_ready(fd, POLLOUT) != 0) return -1;
-        n = sc6(SYS_sendto, fd, (int)p, (int)len, MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0);
-        if (n == -11 /*EAGAIN*/ || n == -4 /*EINTR*/) { delay_ms(10); continue; }
+        int n = sc6(SYS_sendto, fd, (int)p, (int)len, MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0);
+        if (n == -4 /*EINTR*/) continue;
+        if (n == -11 /*EAGAIN*/) {
+            if (sock_ready(fd, POLLOUT) != 0) return -1;
+            continue;
+        }
         if (n <= 0) return -1;      /* 0: no progress, never spin on this thread */
         p += n;
         len -= (uint32_t)n;
     }
     return 0;
 }
+
+#ifndef WS_ADAPTER_SHIM
+static void ws_futex_wait(volatile uint32_t *uaddr, uint32_t val, uint32_t ms) {
+    struct timespec_ ts;
+    ts.tv_sec = (int32_t)(ms / 1000u);
+    ts.tv_nsec = (int32_t)((ms % 1000u) * 1000000u);
+    (void)sc6(SYS_futex, (int)uaddr, FUTEX_WAIT_PRIV, (int)val, (int)&ts, 0, 0);
+}
+
+static void ws_futex_wake(volatile uint32_t *uaddr) {
+    (void)sc6(SYS_futex, (int)uaddr, FUTEX_WAKE_PRIV, 1, 0, 0, 0);
+}
+
+static void tx_thread_entry(void) {
+    WS_STATE->tx.running = 1u;
+    ws_futex_wake(&WS_STATE->tx.running);
+    while (!WS_STATE->tx.stop) {
+        if (!WS_STATE->tx.busy) {
+            ws_futex_wait(&WS_STATE->tx.busy, 0u, 100u);
+            continue;
+        }
+        WS_DMB();
+        if (sock_send((void *)(uint32_t)WS_STATE->tx.fd,
+                      WS_STATE->tx.buf, WS_STATE->tx.len) != 0) {
+            WS_STATE->tx.err = -1;
+        }
+        WS_DMB();
+        WS_STATE->tx.busy = 0u;
+        ws_futex_wake(&WS_STATE->tx.busy);
+    }
+    WS_STATE->tx.running = 0u;
+    ws_futex_wake(&WS_STATE->tx.running);
+}
+
+static void tx_start(void) {
+    uint32_t top = ((uint32_t)&WS_STATE->tx.stack[sizeof(WS_STATE->tx.stack)]) & ~7u;
+    uint32_t waited = 0;
+    WS_STATE->tx.busy = 0;
+    WS_STATE->tx.stop = 0;
+    WS_STATE->tx.running = 0;
+    WS_STATE->tx.err = 0;
+    if (ml_clone(tx_thread_entry, top) > 0) {
+        while (!WS_STATE->tx.running && waited < 500u) {
+            ws_futex_wait(&WS_STATE->tx.running, 0u, 20u);
+            waited += 20u;
+        }
+    }
+}
+
+static void tx_stop(void) {
+    uint32_t waited = 0;
+    if (!WS_STATE->tx.running) return;
+    WS_STATE->tx.stop = 1u;
+    ws_futex_wake(&WS_STATE->tx.busy);
+    while (WS_STATE->tx.running && waited < 500u) {
+        ws_futex_wait(&WS_STATE->tx.running, 1u, 20u);
+        waited += 20u;
+    }
+}
+
+static int tx_flush(void) {
+    int err;
+    while (WS_STATE->tx.busy) {
+        ws_futex_wait(&WS_STATE->tx.busy, 1u, 50u);
+    }
+    WS_DMB();
+    err = WS_STATE->tx.err;
+    WS_STATE->tx.err = 0;
+    return err;
+}
+
+static int sock_send_async(void *ctx, const void *buf, uint32_t len) {
+    if (!WS_STATE->tx.running || len < 4096u || len > sizeof(WS_STATE->tx.buf)) {
+        if (tx_flush() != 0) return -1;
+        return sock_send(ctx, buf, len);
+    }
+    while (WS_STATE->tx.busy) {
+        ws_futex_wait(&WS_STATE->tx.busy, 1u, 50u);
+    }
+    WS_DMB();
+    if (WS_STATE->tx.err != 0) {
+        WS_STATE->tx.err = 0;
+        return -1;
+    }
+    ws_memcpy(WS_STATE->tx.buf, buf, len);
+    WS_STATE->tx.fd = (int32_t)(uint32_t)ctx;
+    WS_STATE->tx.len = len;
+    WS_DMB();
+    WS_STATE->tx.busy = 1u;
+    ws_futex_wake(&WS_STATE->tx.busy);
+    return 0;
+}
+#else
+static void tx_start(void) {}
+static void tx_stop(void) {}
+static int  tx_flush(void) { return 0; }
+static int  sock_send_async(void *ctx, const void *buf, uint32_t len) {
+    return sock_send(ctx, buf, len);
+}
+#endif
 
 /* ws_conn.gone: the client hung up (a poll that does not wait). */
 static int sock_gone(void *ctx) {
@@ -2274,10 +3634,12 @@ static void presuspend(void) {
     uint32_t t0 = platform_now();
     int rc = 0;
     if (!WS_STATE->ready) return;
+    (void)platform_isp_reset(0);
     WS_STATE->susp_gen++;                   /* first: the worker compares it after its wake pass */
     WS_DMB();
     WS_STATE->srv.suspending = 1;           /* the worker stops and starts nothing */
     WS_STATE->resumed = 0;                  /* a wake not handled yet is superseded by this suspend */
+    ble_prov_stop();
     platform_log("presuspend", WS_STATE->srv.presuspends + 1u);
     clk.ctx = 0;
     clk.now_ms = platform_now_cb;
@@ -2385,6 +3747,7 @@ static void ws_worker(void) {
     /* The listener this thread was started with: it polls, accepts on and
      * closes this one, whatever WS_STATE->listen_fd holds later. */
     int lfd = WS_STATE->listen_fd;
+    int ufd = WS_STATE->udp_fd;
     uint32_t last_health_ms = 0, last_mono = platform_now(), last_wall = platform_sleep_clock_ms();
     uint32_t last_real = clock_ms(0 /*CLOCK_REALTIME*/, 0);
     uint32_t session = WS_STATE->session;
@@ -2412,6 +3775,7 @@ static void ws_worker(void) {
         WS_STATE->srv.worker_policy = (uint32_t)sc3(SYS_sched_getscheduler, 0, 0, 0);
         platform_log("worker_sched_now", WS_STATE->srv.worker_policy);
     }
+    tx_start();
     while (!WS_STATE->stop_flag && session && WS_STATE->session == session) {
         uint32_t beat = platform_now(), wall = platform_sleep_clock_ms(), wake_gen;
         uint32_t real = clock_ms(0, 0);
@@ -2480,6 +3844,42 @@ static void ws_worker(void) {
                 if ((act & WS_AP_RECOVER) && !WS_STATE->stop_flag) ap_recover();
             }
         }
+        if (WS_STATE->net_reconfig && !WS_STATE->stop_flag && !WS_STATE->srv.suspending) {
+            WS_STATE->net_reconfig = 0;
+            platform_log("net_reconfig", WS_STATE->srv.cfg.mode);
+            (void)run_ap("down");
+            WS_STATE->ap_up = 0;
+            WS_STATE->srv.ap_up = 0;
+            if (ap_cold_start() == 0) {
+                WS_STATE->srv.power = WS_POWER_ACTIVE;
+                WS_STATE->srv.last_activity_ms = platform_now();
+            }
+            refresh_active_ip();
+            if (WS_STATE->ble.notify_after_reconfig) {
+                WS_STATE->ble.notify_after_reconfig = 0;
+                ble_send_status_notify();
+            }
+        }
+        udp_poll_step(ufd);
+        ble_prov_poll(&WS_STATE->srv);
+        if (WS_STATE->net_reconfig && !WS_STATE->stop_flag && !WS_STATE->srv.suspending) {
+            WS_STATE->net_reconfig = 0;
+            platform_log("net_reconfig", WS_STATE->srv.cfg.mode);
+            (void)run_ap("down");
+            WS_STATE->ap_up = 0;
+            WS_STATE->srv.ap_up = 0;
+            if (ap_cold_start() == 0) {
+                WS_STATE->srv.power = WS_POWER_ACTIVE;
+                WS_STATE->srv.last_activity_ms = platform_now();
+            }
+            refresh_active_ip();
+            if (WS_STATE->ble.notify_after_reconfig) {
+                WS_STATE->ble.notify_after_reconfig = 0;
+                ble_send_status_notify();
+            }
+        }
+        udp_poll_step(ufd);
+        ble_prov_poll(&WS_STATE->srv);
         struct pollfd_ p;
         p.fd = lfd;
         p.events = POLLIN;
@@ -2509,11 +3909,13 @@ static void ws_worker(void) {
                 (void)sc6(SYS_setsockopt, fd, 6 /*IPPROTO_TCP*/, 1 /*TCP_NODELAY*/, (int)&nodelay, 4, 0);
                 k.ctx = (void *)(uint32_t)fd;
                 k.recv = sock_recv;
-                k.send = sock_send;
+                k.send = sock_send_async;
                 k.wait = sock_wait;
                 k.idle = sock_idle;
                 k.gone = sock_gone;
+                WS_STATE->tx.err = 0;
                 (void)ws_http_serve(&WS_STATE->srv, &k);
+                (void)tx_flush();
                 ml_close(fd);
             }
         }
@@ -2528,8 +3930,12 @@ static void ws_worker(void) {
         }
     }
     platform_log("worker_stop", 0);
+    (void)platform_isp_reset(0);
+    tx_stop();
     if (lfd >= 0) ml_close(lfd);
+    if (ufd >= 0) ml_close(ufd);
     if (WS_STATE->listen_fd == lfd) WS_STATE->listen_fd = -1;
+    if (WS_STATE->udp_fd == ufd) WS_STATE->udp_fd = -1;
     WS_STATE->worker_running = 0;
     /* Last: ON is refused while this file names a live "wifisync" thread, so
      * once it is gone this thread must not write to the state any more (a
@@ -2602,6 +4008,29 @@ static int load_config(ws_config *c) {
     } else {
         platform_log("config_default", 0);
     }
+    /* Optional persistent STA overlay written via Fsys_Write. */
+    {
+        uint32_t sp_i;
+        for (sp_i = 0; sp_i < 3u && WS_STATE->fsys.ready; sp_i++) {
+            const char *sp = (sp_i == 0u) ? "A:/mods/ws_sta.cfg"
+                           : (sp_i == 1u) ? "A:/ws_sta.cfg"
+                                          : "A:/mods/wifisync_sta.cfg";
+            uint32_t j = 0;
+            void *sh = 0;
+            while (sp[j]) { path[j] = sp[j]; j++; }
+            path[j] = 0;
+            if (WS_STATE->fsys.open(path, (uint32_t *)&sh, 1) == 0) {
+                int sn = WS_STATE->fsys.read((int)(uint32_t)sh, buf, (int)sizeof(buf) - 1);
+                WS_STATE->fsys.close((int)(uint32_t)sh);
+                if (sn > 0) {
+                    buf[sn] = 0;
+                    (void)ws_parse_cfg(c, buf);
+                    platform_log("config_sta_sd", (uint32_t)sn);
+                    break;
+                }
+            }
+        }
+    }
     /* The radio file: wifisync.cfg's nvram= when set, else the camera
      * profile's (the body's radio: high/bcm4339_H_14.txt on the ILCE-6400). */
     if (!c->nvram[0] && camera_profile()) {
@@ -2626,12 +4055,34 @@ static void cfg_append_u2(char *out, uint32_t *o, uint32_t cap, uint32_t v) {
 }
 
 static void write_effective_cfg(const ws_config *c) {
-    char out[384];
+    char out[576];
     uint32_t o = 0;
-    cfg_append(out, &o, sizeof(out), "ssid=");
+    cfg_append(out, &o, sizeof(out), "mode=");
+    cfg_append(out, &o, sizeof(out), c->mode == WS_MODE_STA ? "sta" : "ap");
+    cfg_append(out, &o, sizeof(out), "\nssid=");
     cfg_append(out, &o, sizeof(out), c->ssid);
     cfg_append(out, &o, sizeof(out), "\npsk=");
     cfg_append(out, &o, sizeof(out), c->psk);
+    if (c->sta_ssid[0]) {
+        cfg_append(out, &o, sizeof(out), "\nsta_ssid=");
+        cfg_append(out, &o, sizeof(out), c->sta_ssid);
+    }
+    if (c->sta_psk[0]) {
+        cfg_append(out, &o, sizeof(out), "\nsta_psk=");
+        cfg_append(out, &o, sizeof(out), c->sta_psk);
+    }
+    if (c->static_ip[0]) {
+        cfg_append(out, &o, sizeof(out), "\nstatic_ip=");
+        cfg_append(out, &o, sizeof(out), c->static_ip);
+        if (c->static_mask[0]) {
+            cfg_append(out, &o, sizeof(out), "\nstatic_mask=");
+            cfg_append(out, &o, sizeof(out), c->static_mask);
+        }
+        if (c->static_gw[0]) {
+            cfg_append(out, &o, sizeof(out), "\nstatic_gw=");
+            cfg_append(out, &o, sizeof(out), c->static_gw);
+        }
+    }
     cfg_append(out, &o, sizeof(out), "\nchannel=");
     cfg_append_u2(out, &o, sizeof(out), c->channel);
     cfg_append(out, &o, sizeof(out), "\nwidth=");
@@ -2746,6 +4197,7 @@ __attribute__((used)) void ws_on(int on) {
 
     if (!on) {
         ws_clock_ops clk;
+        ble_prov_stop();
         suspend_hook_remove();                 /* im.elf's open/close back to libc */
         WS_STATE->stop_flag = 1;
         clk.ctx = 0;
@@ -2953,6 +4405,11 @@ __attribute__((used)) void ws_on(int on) {
     plat.ctx = 0; plat.now_ms = platform_now_cb; plat.log = platform_log_cb;
     plat.set_power = platform_set_power; plat.should_stop = platform_should_stop;
     plat.yield = platform_yield;
+    plat.save_sta_cfg = platform_save_sta_cfg;
+    plat.apply_net_cfg = platform_apply_net_cfg;
+    plat.isp_status = platform_isp_status;
+    plat.isp_apply = platform_isp_apply;
+    plat.isp_reset = platform_isp_reset;
     ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
     WS_STATE->srv.cat.ctx = 0;
     WS_STATE->srv.cat.list = fsys_cat_list;          /* the card catalog */
@@ -3011,8 +4468,10 @@ __attribute__((used)) void ws_on(int on) {
     WS_STATE->saved_acks = WS_STATE->srv.acks;
 
     WS_STATE->listen_fd = bind_listener(8765);
+    WS_STATE->udp_fd = bind_udp(8766);
     platform_log("listen_fd", (uint32_t)WS_STATE->listen_fd);
     if (WS_STATE->listen_fd < 0) {
+        if (WS_STATE->udp_fd >= 0) { ml_close(WS_STATE->udp_fd); WS_STATE->udp_fd = -1; }
         platform_log("on_refused_listen", 0);
         return;
     }
@@ -3023,6 +4482,7 @@ __attribute__((used)) void ws_on(int on) {
     (void)write_file("/proc/sys/net/ipv4/tcp_wmem", "4096 131072 1048576\n", 20u, 0);
     (void)write_file("/proc/sys/net/ipv4/tcp_rmem", "4096 131072 1048576\n", 20u, 0);
     ws_power_on(&WS_STATE->srv);              /* cold start: GPIO + ap.sh up */
+    ble_prov_start(&cfg);
     if (WS_STATE->srv.power != WS_POWER_ACTIVE) {
         platform_log("on_refused_ap", WS_STATE->srv.ap_rc);
         /* Undo our own partial bring-up, but never when ap.sh refused because
