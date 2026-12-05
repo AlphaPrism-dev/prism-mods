@@ -2138,7 +2138,7 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
     const char *end = body + len;
     const char *p;
     int16_t a0[9];
-    int have_a0 = 0, have_tone = 0;
+    int have_a0 = 0, have_tone = 0, a0_skipped = 0;
     int32_t contrast = 0, highlights = 0, shadows = 0;
     uint32_t i;
     (void)ctx;
@@ -2167,8 +2167,13 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
     if (shadows > 100) shadows = 100;
     if (!have_a0 && !have_tone) return -1;
     /* The matrix goes to the live colour buffers, whose order needs
-     * cc_buf_idx_pa: refused where that address is not trusted. */
-    if (have_a0 && !a.cc_buf_ok) return -3;
+     * cc_buf_idx_pa: skipped where that address is not trusted (the tone
+     * curves do not use it and still go through); refused when it was all. */
+    if (have_a0 && !a.cc_buf_ok) {
+        have_a0 = 0;
+        a0_skipped = 1;
+        if (!have_tone) return -3;
+    }
 
 #ifndef WS_ADAPTER_SHIM
     {
@@ -2218,7 +2223,7 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
         sc3(SYS_close, fd, 0, 0);
     }
 #endif
-    return 0;
+    return a0_skipped;      /* 1: applied without the matrix */
 }
 
 static int platform_isp_reset(void *ctx) {

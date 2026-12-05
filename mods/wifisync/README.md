@@ -663,7 +663,7 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 | `/cfile/<folder>/<name>` | GET | By name: the whole file or a `Range`, with the headers of `/file/<seq>` |
 | `/cinfo/<folder>/<name>` | GET | By name: the size now and the CRC-32 (`?crc=1` computes a missing one) |
 | `/isp/status` | GET | Live ISP tables, ILCE-6400 2.00 only (`{"supported":false}` elsewhere): reads them through `/dev/mem`, writes nothing. `cc_buf` is -1 on 8.2.5.7 (that build's buffer flag address is not trusted, not read) |
-| `/isp/matrix`, `/isp/reset` | POST | Write the live ISP tables through `/dev/mem`, only with `isp_write=1` in `wifisync.cfg`; otherwise 403 `isp_write_off` and nothing is written. On 8.2.5.7 a matrix (`a0`) is refused with 409 `isp_addr_unverified` (it needs the untrusted buffer flag); tone curves are not |
+| `/isp/matrix`, `/isp/reset` | POST | Write the live ISP tables through `/dev/mem`, only with `isp_write=1` in `wifisync.cfg`; otherwise 403 `isp_write_off` and nothing is written. On 8.2.5.7 the matrix (`a0`, it needs the untrusted buffer flag) is skipped and the 200 answer says `"a0":"skipped_addr_unverified"`; the tone curves still go through; a request with only `a0` gets 409 `isp_addr_unverified` |
 
 Seq numbers keep increasing across OFF/ON: OFF saves the highest seq ever
 assigned (`ack=` in `/tmp_bt/wifisync/state.txt`) and the next ON numbers
