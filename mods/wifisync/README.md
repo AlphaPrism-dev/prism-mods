@@ -1196,11 +1196,18 @@ outlived OFF. OFF waits up to 2 s for it (`tx_stop_timeout` when it does not
 end); a sender still running stays named in `/tmp_bt/wifisync/worker`, so the
 next ON is refused until it has ended. Waits on it stop after 15 s without a
 byte sent, or 0.5 s after OFF asked the worker to stop (so OFF's 4 s wait for
-the worker holds). A sender still holding the socket then keeps it: its fd is
-not closed under it (`tx_fd_left_open`), and no `shutdown()` is called on it
-(a sender blocked in `sendto()` holds the socket's lock). Only that socket is
-left open: later connections do not wait for the stuck sender again, send on
-the worker and close their own socket as usual.
+the worker holds). Either way the sender is then marked stuck
+(`tx_flush_timeout`, once), so a connection waits for it at most once: 15 s
+in all, also when the wait that gave up was in the middle of a response. A
+sender still holding the socket then keeps it: its fd is not closed under it
+(`tx_fd_left_open`), and no `shutdown()` is called on it (a sender blocked in
+`sendto()` holds the socket's lock). The worker closes that fd later, once the
+sender holds no buffer any more or has ended (`tx_fd_closed`), never while it
+may still be in a call on it; a sender that never comes back keeps it until
+the camera restarts. Only that socket is left open: later connections do not
+wait for the stuck sender again, send on the worker and close their own socket
+as usual. An error of the sender on the stuck socket belongs to that
+connection only: it is dropped, not reported to the connection being served.
 
 An ON that cannot start its worker after the AP came up (`stack_mmap_failed`,
 `clone_failed`) takes the AP down again and frees port 8765.

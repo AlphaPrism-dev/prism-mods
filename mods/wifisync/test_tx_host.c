@@ -40,6 +40,7 @@ static int ml_clone(void (*fn)(void), uint32_t stack_top);
 static uint32_t platform_now(void);
 static void platform_log(const char *msg, uint32_t value);
 static void delay_ms(uint32_t ms);
+static int ml_close(int fd);
 static void ws_memcpy(void *d, const void *s, uint32_t n) { memcpy(d, s, n); }
 #define WS_DMB() __sync_synchronize()
 #define WS_TX_STACK_LO   4096u
@@ -60,6 +61,7 @@ struct ws_mod_state {
         int32_t  err;
         uint32_t len;
         uint32_t stuck;
+        uint32_t left;
     } tx;
     volatile uint32_t session;
 };
@@ -110,6 +112,8 @@ static void *P(int v) { return (void *)(uintptr_t)(uint32_t)v; }
 struct ts32 { int32_t s, ns; };
 struct ts64 { long s, ns; };
 volatile uint32_t g_shutdowns;
+static int g_closes, g_closed_fd = -1;   /* ml_close() calls of the mod (worker side only) */
+static int ml_close(int fd) { g_closes++; g_closed_fd = fd; return close(fd); }
 volatile int g_block_sendto;      /* 1: sendto on g_block_fd never returns (a sender stuck in the kernel) */
 volatile int g_block_fd = -1;
 
@@ -191,7 +195,11 @@ static void *reader(void *arg) {
 }
 static void pair(void) {
     int sz = 8192;
-    if (sv[0]) { close(sv[0]); close(sv[1]); }
+    if (sv[0] || sv[1]) {
+        if (sv[0] != g_closed_fd) close(sv[0]);   /* the mod may have closed it already */
+        close(sv[1]);
+        g_closed_fd = -1;
+    }
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
     setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
     g_got = g_bad = 0;
@@ -201,12 +209,20 @@ static void session_new(void) {
     g_state.worker_stack = STACK_BASE;
     g_state.session = platform_now() | 1u;
     g_log[0] = 0; g_shutdowns = 0;
+    g_closes = 0;
 }
 static uint8_t g_src[262144];
 static uint32_t stack_used(void) {         /* bytes of the sender's 8 KiB that were written */
     volatile uint8_t *lo = (volatile uint8_t *)(uintptr_t)(STACK_BASE + 4096u);
     uint32_t i = 0; while (i < 8192u && lo[i] == 0xA5) i++;
     return 8192u - i;
+}
+
+static int fd_open(int fd) { struct stat st; return fstat(fd, &st) == 0; }
+static void *release_after(void *arg) {          /* the kernel lets the sender go */
+    delay_ms((uint32_t)(uintptr_t)arg);
+    g_block_sendto = 0;
+    return 0;
 }
 
 static void *off_after_1s(void *arg) {
@@ -341,10 +357,95 @@ static void *driver(void *arg) {
         "rc %d after %u ms", rc, dt);
     t0 = platform_now(); h_tx_stop(); dt = platform_now() - t0;
     chk("t8_off_total_under_4s", dt <= 3000u && g_state.tx.running == 1u, "tx_stop %u ms", dt);
+    chk("t8_held_socket_never_closed_under_the_sender", g_closes == 0 && fd_open(sv[0]) && g_state.tx.left == (uint32_t)sv[0] + 1u,
+        "closes %d, fd open %d, left %u", g_closes, fd_open(sv[0]), g_state.tx.left);
     memset(&g_state, 0, sizeof(g_state));
     g_block_sendto = 0;
     rc = wait_gone(tid, 2000u);
     chk("t8_sender_ends_once_released", rc >= 0 && rc <= 500, "gone after %d ms", rc);
+
+    /* T10: OFF, and a sender only slow (held 700 ms in its call, then back):
+     * the flush gives up at 0.5 s and leaves the socket open; once tx_stop()
+     * has seen the sender end, the socket is closed. */
+    session_new(); pair(); g_drain = 1;
+    h_tx_start(); tid = g_state.tx.tid;
+    g_block_sendto = 1; g_block_fd = sv[0];
+    rc = h_send_async(sv[0], g_src, sizeof(g_src));
+    delay_ms(100);
+    g_state.stop_flag = 1;
+    {
+        pthread_t rel; int a = sv[0];
+        pthread_create(&rel, 0, release_after, (void *)(uintptr_t)700u);
+        t0 = platform_now(); rc = h_tx_flush_fd(a); dt = platform_now() - t0;
+        h_tx_stop();
+        pthread_join(rel, 0);
+        chk("t10_slow_sender_at_off_socket_closed_once_it_ended",
+            rc == h_stuck() && g_state.tx.running == 0u && g_closes == 1 && g_closed_fd == a && g_state.tx.left == 0u &&
+            strstr(g_log, "tx_fd_closed") != 0,
+            "flush rc %d after %u ms, running %u, closes %d (fd %d of %d), log '%s'", rc, dt, g_state.tx.running, g_closes, g_closed_fd, a, g_log);
+    }
+    chk("t10_sender_gone", wait_gone(tid, 1000u) >= 0, "");
+
+    /* T11: a suspend cuts the wait on a stuck sender (0.5 s); after the wake
+     * connection B is served on the worker; then the kernel lets the sender
+     * go and its send on A fails (A's peer is gone). B gets no error of A's,
+     * and A's socket is closed once the sender is idle. */
+    session_new(); pair(); g_drain = 0;
+    h_tx_start(); tid = g_state.tx.tid;
+    g_block_sendto = 1; g_block_fd = sv[0];
+    rc = h_send_async(sv[0], g_src, sizeof(g_src));
+    delay_ms(100);
+    g_state.srv.suspending = 1;
+    rc = h_tx_flush_fd(sv[0]);
+    g_state.srv.suspending = 0;                   /* wake */
+    {
+        int b[2], a = sv[0], rc2, rc3, rc4;
+        static uint8_t got[65536];
+        ssize_t n, total = 0;
+        socketpair(AF_UNIX, SOCK_STREAM, 0, b);
+        for (i = 0; i < 8192u; i++) g_src[i] = (uint8_t)(i * 13u + 1u);
+        rc2 = h_send_async(b[0], g_src, 8192u);   /* on the worker: the sender is stuck */
+        close(sv[1]); sv[1] = -1;                 /* A's peer goes away */
+        g_block_sendto = 0;                       /* the sender's send on A now fails */
+        for (t0 = platform_now(); g_state.tx.busy && platform_now() - t0 < 2000u; ) delay_ms(5);
+        int a_err = g_state.tx.err;
+        rc3 = h_send_async(b[0], g_src, 8192u);   /* handed to the sender again */
+        rc4 = h_tx_flush_fd(b[0]);
+        while ((n = recv(b[1], got + total, sizeof(got) - (size_t)total, MSG_DONTWAIT)) > 0) total += n;
+        chk("t11_other_connection_not_given_the_stuck_connections_error",
+            rc == h_stuck() && rc2 == 0 && a_err == -1 && rc3 == 0 && rc4 == 0 && total == 16384 &&
+            memcmp(got, g_src, 8192u) == 0 && memcmp(got + 8192, g_src, 8192u) == 0,
+            "A flush %d, B sends %d %d, A's error %d, B flush %d, %ld bytes at B", rc, rc2, rc3, a_err, rc4, (long)total);
+        chk("t11_left_socket_closed_once_the_sender_is_idle",
+            g_closes == 1 && g_closed_fd == a && g_state.tx.left == 0u && strstr(g_log, "tx_fd_closed") != 0,
+            "closes %d (fd %d of %d), left %u, log '%s'", g_closes, g_closed_fd, a, g_state.tx.left, g_log);
+        close(b[0]); close(b[1]);
+    }
+    g_state.stop_flag = 1; h_tx_stop();
+    chk("t11_sender_ends", g_state.tx.running == 0u && wait_gone(tid, 1000u) >= 0, "");
+    sv[1] = socket(AF_UNIX, SOCK_STREAM, 0);     /* so pair() can close it */
+
+    /* T12: the sender sticks in the middle of a response: the next buffer's
+     * wait gives up after 15 s and marks it stuck, so the end of that
+     * connection does not wait 15 s more (README: waits stop after 15 s). */
+    session_new(); pair(); g_drain = 0;
+    h_tx_start(); tid = g_state.tx.tid;
+    g_block_sendto = 1; g_block_fd = sv[0];
+    rc = h_send_async(sv[0], g_src, sizeof(g_src));
+    {
+        uint32_t dt2; int rc2;
+        t0 = platform_now(); rc2 = h_send_async(sv[0], g_src, sizeof(g_src)); dt = platform_now() - t0;
+        t0 = platform_now(); rc = h_tx_flush_fd(sv[0]); dt2 = platform_now() - t0;
+        chk("t12_mid_response_stuck_holds_the_worker_15s_not_30",
+            rc2 == -1 && rc == h_stuck() && dt >= 14900u && dt <= 16000u && dt2 < 1000u && g_state.tx.stuck == 1u,
+            "send %d after %u ms, flush %d after %u ms, log '%s'", rc2, dt, rc, dt2, g_log);
+    }
+    g_state.stop_flag = 1; h_tx_stop();
+    chk("t12_held_socket_never_closed_under_the_sender", g_closes == 0 && fd_open(sv[0]) && g_state.tx.running == 1u,
+        "closes %d, fd open %d", g_closes, fd_open(sv[0]));
+    memset(&g_state, 0, sizeof(g_state));
+    g_block_sendto = 0;
+    chk("t12_sender_ends_once_released", wait_gone(tid, 2000u) >= 0, "");
 
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return 0;
