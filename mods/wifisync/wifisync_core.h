@@ -399,6 +399,10 @@ typedef struct ws_server {
     uint32_t    weak_passphrase;     /* 1: the AP passphrase is a public one (ws_psk_is_public) */
     uint32_t    ap_health;           /* bits: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded,
                                       * 8 wpa_supplicant alive, 16 operstate down */
+    uint32_t    sta_fallback;        /* 0, or ap.sh `up`'s code of the STA attempt that failed
+                                      * this ON and brought the AP up instead (ws_sta_fallback) */
+    uint32_t    sta_save_pending;    /* 1: STA settings from POST /config or BLE, saved to the
+                                      * card once the camera has joined (ws_sta_joined) */
     uint32_t    ap_lost_checks;      /* consecutive health checks that found the AP gone */
     uint32_t    ap_attempts;         /* recoveries since the AP was last healthy */
     uint32_t    ap_next_try_ms;      /* earliest platform time of the next recovery */
@@ -776,12 +780,30 @@ int ws_on_gate(uint32_t ready, uint32_t worker_running);
  * Sony's Wi-Fi holds the chip (a `down` would touch Sony's daemons). */
 int ws_on_refused_needs_down(uint32_t ap_rc);
 
+/* ap.sh `up` exit codes of a failed STA attempt: association not completed
+ * within its bound, no address from DHCP within its bound. */
+#define WS_AP_STA_ASSOC     7u
+#define WS_AP_STA_NO_IP     8u
+/* After ap.sh `up` in STA mode: 1 when rc is a STA failure that ap.sh itself
+ * reported (1 setup, 5 wpa_supplicant not running, 7, 8). Then the server
+ * goes to AP mode for this ON (sta_fallback = rc) and the adapter writes its
+ * effective config again and brings the normal AP up. 0 otherwise (success,
+ * Sony's Wi-Fi busy, a refused, stopped or timed-out call). */
+int ws_sta_fallback(ws_server *s, uint32_t rc);
+/* The camera has joined the STA network (ap.sh `up` returned 0 in STA mode):
+ * settings received by POST /config or BLE are saved to the card now, never
+ * before. Returns 1 when saved, 0 when nothing was pending, -1 on failure. */
+int ws_sta_joined(ws_server *s);
+
 /* ---- AP watch: detect a lost AP, pace the recoveries ------------------ */
 #define WS_AP_RECOVER  1u      /* run one recovery now */
 #define WS_AP_LOST     2u      /* the AP was just found gone (log ap_lost) */
 /* One health check (bits as in ws_server.ap_health) while the AP should be
  * up. Gone = wlan0 missing, operstate "down", bcmdhd unloaded or
- * wpa_supplicant dead; "unknown" or "dormant" operstate is not gone. After 2
+ * wpa_supplicant dead; "unknown" or "dormant" operstate is not gone. In STA
+ * mode operstate "down" is the link to the access point lost, which
+ * wpa_supplicant joins again by itself: not gone (no unload, no power-pin
+ * cycle); the driver or wpa_supplicant gone still is. After 2
  * gone checks in a row it asks for a recovery, then waits 5 s, 15 s, 30 s and
  * every 60 s between attempts. woke = 1 (the camera just left sleep) skips the
  * second check and the wait once. A healthy check resets everything. */

@@ -268,12 +268,15 @@ up() {
     } > "$DIR/wpa.conf"
     chmod 600 "$DIR/wpa.conf"
     wpa_supplicant -B -Dnl80211 -i "$IFACE" -c "$DIR/wpa.conf" -P "$DIR/wpa.pid" -f "$DIR/wpa.log"
+    # Bounded so a network that is absent or refuses the passphrase fails
+    # inside the mod's 30 s cap (modules 3 s, association 10 s, DHCP 5 s),
+    # and the mod brings the normal AP up instead (codes 7 and 8).
     if type wpa_cli >/dev/null 2>&1; then
-      retry_ms 15000 300 ap_completed || say sta_not_completed
-    elif retry_ms 15000 300 ap_seen; then
+      retry_ms 10000 300 ap_completed || { say sta_failed association; stop_user; return 7; }
+    elif retry_ms 10000 300 ap_seen; then
       say "no_wpa_cli: sta_connected ($seen)"
     else
-      say "no_wpa_cli: sta_unconfirmed (operstate $op)"
+      say "sta_failed association (no_wpa_cli, operstate $op)"; stop_user; return 7
     fi
     ours "$DIR/wpa.pid" wpa_supplicant || { say wpa_not_running; return 5; }
     if [ -n "$static_ip" ]; then
@@ -302,7 +305,7 @@ up() {
       else
         say udhcpc_missing
       fi
-      retry_ms 6000 200 test -s "$DIR/sta.ip" || say sta_no_ip
+      retry_ms 5000 200 test -s "$DIR/sta.ip" || { say sta_failed no_ip; stop_user; return 8; }
     fi
     sta_ip=
     [ -f "$DIR/sta.ip" ] && read -r sta_ip 2>/dev/null < "$DIR/sta.ip"

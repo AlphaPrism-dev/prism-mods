@@ -1645,11 +1645,11 @@ static int pid_is(uint32_t pid, const char *name) {
  * through the driver, which is what must not happen on a dead chip. Only when
  * the pid is still that daemon: a pidfile left by one that died may name a pid
  * reused since, and kill() on a thread id of im.elf would kill the camera. */
-static void kill_pidfile_now(const char *path, const char *name) {
+static void kill_pidfile_now(const char *path, const char *name, const char *alt) {
     char buf[16];
     uint32_t n = 0, pid = 0;
     if (read_file(path, buf, sizeof(buf), &n) == 0 && ws_parse_u32(buf, &pid) == 0 && pid > 1u) {
-        if (pid_is(pid, name)) (void)sc3(SYS_kill, (int)pid, 9 /*SIGKILL*/, 0);
+        if (pid_is(pid, name) || (alt && pid_is(pid, alt))) (void)sc3(SYS_kill, (int)pid, 9 /*SIGKILL*/, 0);
         else platform_log("pidfile_stale", pid);
     }
     (void)sc3(SYS_unlink, (int)path, 0, 0);
@@ -1657,8 +1657,10 @@ static void kill_pidfile_now(const char *path, const char *name) {
 
 static void kill_daemons_cb(void *ctx) {
     (void)ctx;
-    kill_pidfile_now("/tmp_bt/wifisync/wpa.pid", "wpa_supplicant");
-    kill_pidfile_now("/tmp_bt/wifisync/dhcpd.pid", "dhcpd");
+    kill_pidfile_now("/tmp_bt/wifisync/wpa.pid", "wpa_supplicant", 0);
+    kill_pidfile_now("/tmp_bt/wifisync/dhcpd.pid", "dhcpd", 0);
+    /* STA mode's DHCP client (the BusyBox applet runs as udhcpc or busybox). */
+    kill_pidfile_now("/tmp_bt/wifisync/udhcpc.pid", "udhcpc", "busybox");
 }
 
 static void wlan_ops(ws_wlan_ops *o) {
@@ -1751,6 +1753,7 @@ static int dead_chip_step(void) {
 /* Cold start: reset pulse only when SDIO modules are unloaded, then ap.sh up.
  * Returns ap.sh's code, or 254 when the WLAN chip could not be powered. */
 static void refresh_active_ip(void);
+static void write_effective_cfg(const ws_config *c);
 
 static int ap_cold_start(void) {
     int rc;
@@ -1765,10 +1768,18 @@ static int ap_cold_start(void) {
     if (rc != 0) return 254;
     delay_ms(150);
     rc = run_ap("up");
+    /* STA could not join (ap.sh said why): the normal AP for this ON, so the
+     * phone can still reach the camera and send other settings. */
+    if (rc != 0 && ws_sta_fallback(&WS_STATE->srv, (uint32_t)rc)) {
+        write_effective_cfg(&WS_STATE->srv.cfg);
+        rc = run_ap("up");
+    }
     if (rc == 0) {
         WS_STATE->ap_up = 1;
         kmsg_rebase();
         refresh_active_ip();
+        /* Joined: settings from POST /config or BLE go to the card now. */
+        if (WS_STATE->srv.cfg.mode == WS_MODE_STA) (void)ws_sta_joined(&WS_STATE->srv);
     }
     WS_STATE->srv.ap_up = WS_STATE->ap_up;
     return rc;
