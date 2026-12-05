@@ -621,6 +621,29 @@ static void run_status_checks(void) {
         contains(g_conn.resp, "\"body_code\":38111,\"body_name\":\"ILCE-6400\",\"system_version\":\"\","));
 }
 
+/* BLE provisioning: ble_prov=1 and a pair validated on a real camera, both. */
+static void run_ble_checks(void) {
+    ws_config c;
+    chk("ble_off_by_default", ws_ble_prov_allowed(0u, WS_TRUST_CAMERA) == 0u);
+    chk("ble_on_camera_pair", ws_ble_prov_allowed(1u, WS_TRUST_CAMERA) == 1u);
+    chk("ble_refused_offline_pair", ws_ble_prov_allowed(1u, WS_TRUST_OFFLINE) == 0u);
+    chk("ble_refused_unknown_pair", ws_ble_prov_allowed(1u, WS_TRUST_UNKNOWN) == 0u);
+    chk("ble_refused_odd_value", ws_ble_prov_allowed(2u, WS_TRUST_CAMERA) == 0u);
+    chk("ble_6400_8257_is_the_camera_pair",
+        ws_ble_prov_allowed(1u, ws_trust_lookup(38111u, "8.2.5.7")) == 1u &&
+        ws_ble_prov_allowed(1u, ws_trust_lookup(38111u, "8.2.6.0")) == 0u);
+    /* wifisync.cfg: absent = off; only "1" or "0" changes it. */
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "channel=40\n");
+    chk("cfg_ble_prov_default_off", c.ble_prov == 0u);
+    (void)ws_parse_cfg(&c, "ble_prov=1\n");
+    chk("cfg_ble_prov_set", c.ble_prov == 1u);
+    (void)ws_parse_cfg(&c, "ble_prov=yes\n#ble_prov=0\n");
+    chk("cfg_ble_prov_garbage_keeps_value", c.ble_prov == 1u);
+    (void)ws_parse_cfg(&c, "ble_prov=0\n");
+    chk("cfg_ble_prov_cleared", c.ble_prov == 0u);
+}
+
 int ws_run_trust_checks(void);
 
 int ws_run_trust_checks(void) {
@@ -632,5 +655,6 @@ int ws_run_trust_checks(void) {
     run_decision_checks();
     run_log_checks();
     run_status_checks();
+    run_ble_checks();
     return (int)g_trust_check_fail;
 }

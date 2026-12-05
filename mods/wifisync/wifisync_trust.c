@@ -330,3 +330,7 @@ void ws_trust_log(const ws_identity *id, const ws_trust_decision *d, uint32_t al
         log(ctx, m, resolved);
     }
 }
+
+uint32_t ws_ble_prov_allowed(uint32_t ble_prov, uint32_t trust) {
+    return (ble_prov == 1u && trust == WS_TRUST_CAMERA) ? 1u : 0u;
+}

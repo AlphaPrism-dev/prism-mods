@@ -497,6 +497,7 @@ static void run_protocol_checks(void) {
         chk("http_status_200", rc == 0 && contains(c.resp, "HTTP/1.1 200 OK"));
         chk("http_status_json", contains(c.resp, "\"power_state\":"));
         chk("http_status_identity", contains(c.resp, "a6400001"));
+        chk("http_status_ble_prov_off_by_default", contains(c.resp, "\"ble_prov\":false"));
         chk("http_status_queue_len", contains(c.resp, "\"queue_len\":1"));
         chk("http_status_no_overflow", c.overflow == 0);
         chk("http_status_ap_recovery", contains(c.resp, "\"ap_recoveries\":0,\"last_recover_rc\":0,"));
