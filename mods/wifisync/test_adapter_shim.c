@@ -2561,6 +2561,117 @@ static void pin_none(ws_pin_camera *c) {
 
 
 /* pin_read=off, the time the Backup calls take, and the line before them kept. */
+/* ---- STA attempt then AP fallback in ap_cold_start(), one 30 s cap ---- */
+static int g_fb_forks, g_fb_rc[2], g_fb_polls[2], g_fb_survives;
+static void fb_on_call(int nr, int a) {
+    (void)a;
+    if (nr == 2 && g_fb_forks < 2) {
+        g_sh.next_child.rc = g_fb_rc[g_fb_forks];
+        g_sh.next_child.polls_to_exit = g_fb_polls[g_fb_forks];
+        g_sh.next_child.survives_kill = g_fb_forks == 0 ? g_fb_survives : 0;
+        g_fb_forks++;
+    }
+}
+/* A normal AP ON, then the session switched to STA (as POST /config does),
+ * then one cold start whose STA `up` gives rc1 after polls1 polls of 20 ms
+ * (0: never exits) and whose AP `up` gives rc2 after polls2. */
+static int fb_run(int rc1, int polls1, int rc2, int polls2, uint32_t *elapsed) {
+    uint32_t t0;
+    int rc;
+    fresh();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    WS_STATE->srv.cfg.mode = WS_MODE_STA;
+    snprintf(WS_STATE->srv.cfg.sta_ssid, sizeof(WS_STATE->srv.cfg.sta_ssid), "Home");
+    WS_STATE->srv.sta_save_pending = 1;
+    write_effective_cfg(&WS_STATE->srv.cfg);
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\n");
+    g_fb_forks = 0;
+    g_fb_rc[0] = rc1; g_fb_polls[0] = polls1; g_fb_rc[1] = rc2; g_fb_polls[1] = polls2;
+    g_sh.on_call = fb_on_call;
+    t0 = g_sh.now_ms;
+    rc = ap_cold_start();
+    g_sh.on_call = 0;
+    g_fb_survives = 0;
+    *elapsed = g_sh.now_ms - t0;
+    return rc;
+}
+static int eff_cfg_has(const char *line) {
+    shim_file *f = shim_file_get("/tmp_bt/wifisync/wifisync.cfg");
+    return f && strstr(f->data, line) != 0;
+}
+static void t_sta_fallback(void) {
+    uint32_t ms;
+    int rc;
+
+    /* Association failed (7) at 15 s: the AP by up_ap in the 15 s left. */
+    rc = fb_run(7, 750, 0, 400, &ms);
+    chk("sta7_falls_back_to_ap", rc == 0 && g_fb_forks == 2 && ms <= 30000u && WS_STATE->ap_up &&
+        WS_STATE->srv.cfg.mode == WS_MODE_AP && WS_STATE->srv.sta_fallback == 7u &&
+        !WS_STATE->srv.sta_save_pending && shim_log_has("ap_call_up_ap") && shim_log_has("sta_fallback_ap"));
+    /* The worker did not rewrite the effective config: still the session's last write. */
+    chk("sta_fallback_writes_no_cfg", eff_cfg_has("mode=sta\n"));
+
+    /* STA refused at once (9: no DHCP client, no static_ip): the AP right after. */
+    rc = fb_run(9, 1, 0, 400, &ms);
+    chk("sta9_falls_back_at_once", rc == 0 && g_fb_forks == 2 && ms < 9000u &&
+        WS_STATE->srv.sta_fallback == 9u && WS_STATE->srv.cfg.mode == WS_MODE_AP);
+
+    /* STA `up` that never ends: cut at 20 s (124), then the AP in the 10 s left. */
+    rc = fb_run(0, 0, 0, 400, &ms);
+    chk("sta_timeout_falls_back_within_30s", rc == 0 && g_fb_forks == 2 && ms <= 30000u &&
+        WS_STATE->srv.sta_fallback == 124u && shim_log_has("ap_timeout") && shim_log_has("ap_call_up_ap"));
+
+    /* Cut at 20 s and the AP hangs too: cut at what was left, 30 s in all. */
+    rc = fb_run(0, 0, 0, 0, &ms);
+    chk("sta_timeout_then_ap_hang_capped_at_30s", rc == 124 && g_fb_forks == 2 && ms <= 30300u && ms >= 29000u);
+
+    /* A STA `up` stuck in the kernel (its group survives the kill): the AP
+     * `up` is not spawned on top of it, ON is refused as before. */
+    g_fb_survives = 1;
+    rc = fb_run(0, 0, 0, 400, &ms);
+    chk("sta_stuck_group_no_second_spawn", rc == (int)WS_AP_BUSY && g_fb_forks == 1 && ms <= 30000u);
+
+    /* Association failed just under the STA cap (19.8 s): the AP still gets
+     * its 10 s, and the two together stay under 30 s. */
+    rc = fb_run(7, 990, 0, 450, &ms);
+    chk("sta7_late_ap_gets_the_rest", rc == 0 && g_fb_forks == 2 && ms <= 30000u && !shim_log_has("sta_fallback_no_time"));
+
+    /* Setup failures do not fall back (the AP would fail the same way). */
+    rc = fb_run(5, 10, 0, 1, &ms);
+    chk("sta5_no_fallback", rc == 5 && g_fb_forks == 1 && WS_STATE->srv.cfg.mode == WS_MODE_STA &&
+        WS_STATE->srv.sta_fallback == 0u);
+
+    /* Joined: settings saved (once), no fallback recorded. */
+    rc = fb_run(0, 10, 0, 1, &ms);
+    chk("sta_joined_no_fallback", rc == 0 && g_fb_forks == 1 && WS_STATE->srv.cfg.mode == WS_MODE_STA &&
+        WS_STATE->srv.sta_fallback == 0u && !WS_STATE->srv.sta_save_pending);
+
+    /* After a fallback: a submenu change (ws_cfg) keeps mode=ap in the
+     * effective config although the card says mode=sta, and the next AP
+     * recovery is an up_ap, not a STA attempt. */
+    rc = fb_run(8, 100, 0, 100, &ms);
+    g_ff_file = 1;
+    g_ff_text = "mode=sta\nsta_ssid=Home\nsta_psk=testtest1\n";
+    ws_cfg(1);
+    chk("ws_cfg_keeps_ap_after_fallback", rc == 0 && eff_cfg_has("mode=ap\n") && !eff_cfg_has("mode=sta\n"));
+    g_fb_forks = 0;
+    g_fb_rc[0] = 0; g_fb_polls[0] = 10;
+    g_sh.on_call = fb_on_call;
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\n");
+    rc = ap_cold_start();
+    g_sh.on_call = 0;
+    chk("recovery_after_fallback_is_up_ap", rc == 0 && g_fb_forks == 1 && WS_STATE->srv.cfg.mode == WS_MODE_AP &&
+        WS_STATE->srv.last_ap_action && !strcmp(WS_STATE->srv.last_ap_action, "up_ap"));
+    /* Without a fallback ws_cfg writes the card's mode as before. */
+    fresh();
+    g_ff_file = 1;
+    g_ff_text = "mode=sta\nsta_ssid=Home\n";
+    ws_cfg(1);
+    chk("ws_cfg_card_mode_without_fallback", eff_cfg_has("mode=sta\n"));
+}
+
 static void t_pin_read(void) {
     uni_on("pin_read=off\n");
     chk("pin_read_off_shadow_runs_on_profile_pin", shim_log_has("mod_active") && log_is("pin_read_off", 1) &&
@@ -2857,117 +2968,6 @@ static void t_hardening(void) {
 }
 
 
-/* ---- STA attempt then AP fallback in ap_cold_start(), one 30 s cap ---- */
-static int g_fb_forks, g_fb_rc[2], g_fb_polls[2], g_fb_survives;
-static void fb_on_call(int nr, int a) {
-    (void)a;
-    if (nr == 2 && g_fb_forks < 2) {
-        g_sh.next_child.rc = g_fb_rc[g_fb_forks];
-        g_sh.next_child.polls_to_exit = g_fb_polls[g_fb_forks];
-        g_sh.next_child.survives_kill = g_fb_forks == 0 ? g_fb_survives : 0;
-        g_fb_forks++;
-    }
-}
-/* A normal AP ON, then the session switched to STA (as POST /config does),
- * then one cold start whose STA `up` gives rc1 after polls1 polls of 20 ms
- * (0: never exits) and whose AP `up` gives rc2 after polls2. */
-static int fb_run(int rc1, int polls1, int rc2, int polls2, uint32_t *elapsed) {
-    uint32_t t0;
-    int rc;
-    fresh();
-    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
-    g_sh.next_child.polls_to_exit = 1;
-    ws_on(1);
-    WS_STATE->srv.cfg.mode = WS_MODE_STA;
-    snprintf(WS_STATE->srv.cfg.sta_ssid, sizeof(WS_STATE->srv.cfg.sta_ssid), "Home");
-    WS_STATE->srv.sta_save_pending = 1;
-    write_effective_cfg(&WS_STATE->srv.cfg);
-    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\n");
-    g_fb_forks = 0;
-    g_fb_rc[0] = rc1; g_fb_polls[0] = polls1; g_fb_rc[1] = rc2; g_fb_polls[1] = polls2;
-    g_sh.on_call = fb_on_call;
-    t0 = g_sh.now_ms;
-    rc = ap_cold_start();
-    g_sh.on_call = 0;
-    g_fb_survives = 0;
-    *elapsed = g_sh.now_ms - t0;
-    return rc;
-}
-static int eff_cfg_has(const char *line) {
-    shim_file *f = shim_file_get("/tmp_bt/wifisync/wifisync.cfg");
-    return f && strstr(f->data, line) != 0;
-}
-static void t_sta_fallback(void) {
-    uint32_t ms;
-    int rc;
-
-    /* Association failed (7) at 15 s: the AP by up_ap in the 15 s left. */
-    rc = fb_run(7, 750, 0, 400, &ms);
-    chk("sta7_falls_back_to_ap", rc == 0 && g_fb_forks == 2 && ms <= 30000u && WS_STATE->ap_up &&
-        WS_STATE->srv.cfg.mode == WS_MODE_AP && WS_STATE->srv.sta_fallback == 7u &&
-        !WS_STATE->srv.sta_save_pending && shim_log_has("ap_call_up_ap") && shim_log_has("sta_fallback_ap"));
-    /* The worker did not rewrite the effective config: still the session's last write. */
-    chk("sta_fallback_writes_no_cfg", eff_cfg_has("mode=sta\n"));
-
-    /* STA refused at once (9: no DHCP client, no static_ip): the AP right after. */
-    rc = fb_run(9, 1, 0, 400, &ms);
-    chk("sta9_falls_back_at_once", rc == 0 && g_fb_forks == 2 && ms < 9000u &&
-        WS_STATE->srv.sta_fallback == 9u && WS_STATE->srv.cfg.mode == WS_MODE_AP);
-
-    /* STA `up` that never ends: cut at 20 s (124), then the AP in the 10 s left. */
-    rc = fb_run(0, 0, 0, 400, &ms);
-    chk("sta_timeout_falls_back_within_30s", rc == 0 && g_fb_forks == 2 && ms <= 30000u &&
-        WS_STATE->srv.sta_fallback == 124u && shim_log_has("ap_timeout") && shim_log_has("ap_call_up_ap"));
-
-    /* Cut at 20 s and the AP hangs too: cut at what was left, 30 s in all. */
-    rc = fb_run(0, 0, 0, 0, &ms);
-    chk("sta_timeout_then_ap_hang_capped_at_30s", rc == 124 && g_fb_forks == 2 && ms <= 30300u && ms >= 29000u);
-
-    /* A STA `up` stuck in the kernel (its group survives the kill): the AP
-     * `up` is not spawned on top of it, ON is refused as before. */
-    g_fb_survives = 1;
-    rc = fb_run(0, 0, 0, 400, &ms);
-    chk("sta_stuck_group_no_second_spawn", rc == (int)WS_AP_BUSY && g_fb_forks == 1 && ms <= 30000u);
-
-    /* Association failed just under the STA cap (19.8 s): the AP still gets
-     * its 10 s, and the two together stay under 30 s. */
-    rc = fb_run(7, 990, 0, 450, &ms);
-    chk("sta7_late_ap_gets_the_rest", rc == 0 && g_fb_forks == 2 && ms <= 30000u && !shim_log_has("sta_fallback_no_time"));
-
-    /* Setup failures do not fall back (the AP would fail the same way). */
-    rc = fb_run(5, 10, 0, 1, &ms);
-    chk("sta5_no_fallback", rc == 5 && g_fb_forks == 1 && WS_STATE->srv.cfg.mode == WS_MODE_STA &&
-        WS_STATE->srv.sta_fallback == 0u);
-
-    /* Joined: settings saved (once), no fallback recorded. */
-    rc = fb_run(0, 10, 0, 1, &ms);
-    chk("sta_joined_no_fallback", rc == 0 && g_fb_forks == 1 && WS_STATE->srv.cfg.mode == WS_MODE_STA &&
-        WS_STATE->srv.sta_fallback == 0u && !WS_STATE->srv.sta_save_pending);
-
-    /* After a fallback: a submenu change (ws_cfg) keeps mode=ap in the
-     * effective config although the card says mode=sta, and the next AP
-     * recovery is an up_ap, not a STA attempt. */
-    rc = fb_run(8, 100, 0, 100, &ms);
-    g_ff_file = 1;
-    g_ff_text = "mode=sta\nsta_ssid=Home\nsta_psk=testtest1\n";
-    ws_cfg(1);
-    chk("ws_cfg_keeps_ap_after_fallback", rc == 0 && eff_cfg_has("mode=ap\n") && !eff_cfg_has("mode=sta\n"));
-    g_fb_forks = 0;
-    g_fb_rc[0] = 0; g_fb_polls[0] = 10;
-    g_sh.on_call = fb_on_call;
-    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\n");
-    rc = ap_cold_start();
-    g_sh.on_call = 0;
-    chk("recovery_after_fallback_is_up_ap", rc == 0 && g_fb_forks == 1 && WS_STATE->srv.cfg.mode == WS_MODE_AP &&
-        WS_STATE->srv.last_ap_action && !strcmp(WS_STATE->srv.last_ap_action, "up_ap"));
-    /* Without a fallback ws_cfg writes the card's mode as before. */
-    fresh();
-    g_ff_file = 1;
-    g_ff_text = "mode=sta\nsta_ssid=Home\n";
-    ws_cfg(1);
-    chk("ws_cfg_card_mode_without_fallback", eff_cfg_has("mode=sta\n"));
-}
-
 int shim_run_all(void) {
     t_run_ap();
     t_sock_send();
@@ -3010,13 +3010,13 @@ int shim_run_all(void) {
     t_status_from_profile();
     t_camera_profiles();
     t_wl_reg_on();
+    t_sta_fallback();
     t_catalog();
     t_catalog_fsys_codes();
     t_card_watcher();
     t_universal();
     t_pin_read();
     t_hardening();
-    t_sta_fallback();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }
