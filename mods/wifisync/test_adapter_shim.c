@@ -2967,7 +2967,6 @@ static void t_hardening(void) {
     watcher_off();
 }
 
-
 int shim_run_all(void) {
     t_run_ap();
     t_sock_send();
