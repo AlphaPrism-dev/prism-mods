@@ -224,6 +224,10 @@ struct ws_config {
     char     static_ip[16];
     char     static_mask[16];
     char     static_gw[16];
+    /* 1: isp_write=1, POST /isp/matrix and /isp/reset may write the ISP
+     * tables in RAM (through /dev/mem); 0 (default): both answer 403 and
+     * write nothing. GET /isp/status only reads. Only "1" or "0" changes it. */
+    uint8_t  isp_write;
 };
 
 /* ---- card catalog: GET /catalog, /cpreview, /cfile, /cinfo ----------------

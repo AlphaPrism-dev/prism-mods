@@ -662,6 +662,8 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 | `/cpreview/<folder>/<name>` | GET | By name: the embedded JPEG of an `.ARW` (as `/preview`), or the EXIF thumbnail of a `.JPG` |
 | `/cfile/<folder>/<name>` | GET | By name: the whole file or a `Range`, with the headers of `/file/<seq>` |
 | `/cinfo/<folder>/<name>` | GET | By name: the size now and the CRC-32 (`?crc=1` computes a missing one) |
+| `/isp/status` | GET | Live ISP tables, ILCE-6400 2.00 only (`{"supported":false}` elsewhere): reads them through `/dev/mem`, writes nothing. `cc_buf` is -1 on 8.2.5.7 (that build's buffer flag address is not trusted, not read) |
+| `/isp/matrix`, `/isp/reset` | POST | Write the live ISP tables through `/dev/mem`, only with `isp_write=1` in `wifisync.cfg`; otherwise 403 `isp_write_off` and nothing is written. On 8.2.5.7 a matrix (`a0`) is refused with 409 `isp_addr_unverified` (it needs the untrusted buffer flag); tone curves are not |
 
 Seq numbers keep increasing across OFF/ON: OFF saves the highest seq ever
 assigned (`ack=` in `/tmp_bt/wifisync/state.txt`) and the next ON numbers
@@ -1559,9 +1561,12 @@ python mods/wifisync/test_wifisync_trampoline.py --firmware-dir PATH/fw-cache --
 
 ## Safety
 
-* No `/dev/mem`, no flash access, no SD mount; WL_REG_ON uses the `/dev/gpio`
-  ioctl only.
-* All writes are under `/tmp_bt/wifisync/`; the SD card is only read, through
+* No flash access, no SD mount; WL_REG_ON uses the `/dev/gpio` ioctl only.
+  `/dev/mem` only for the Live ISP routes on the ILCE-6400 2.00: `/isp/status`
+  reads, `/isp/matrix` and `/isp/reset` write only with `isp_write=1`.
+* All writes are under `/tmp_bt/wifisync/`, but the STA settings overlay
+  (`A:/mods/ws_sta.cfg`, else `A:/ws_sta.cfg`) that `POST /config` and BLE
+  provisioning write through Fsys; otherwise the SD card is only read, through
   Fsys: `A:/mods/wifisync.cfg`, `A:/mods/wifisync_ap.sh` and the photos under
   `A:/DCIM`. The catalog routes reach `A:/DCIM/<DCF folder>/<DCF name>` only; a
   request's name is checked before any Fsys call ([Names](#names)).

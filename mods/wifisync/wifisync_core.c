@@ -3505,6 +3505,8 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
         int rc;
         if (!ws_streq(method, "POST"))
             return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
+        if (!s->cfg.isp_write)
+            return send_error(c, 403, "Forbidden", "{\"error\":\"isp_write_off\"}");
         if (!s->plat.isp_apply)
             return send_error(c, 501, "Not Implemented", "{\"error\":\"isp_unsupported\"}");
         content_length = header_value(req, "Content-Length", 14);
@@ -3527,6 +3529,8 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
         rc = s->plat.isp_apply(s->plat.ctx, body, blen);
         if (rc == -2)
             return send_error(c, 501, "Not Implemented", "{\"error\":\"isp_unsupported\"}");
+        if (rc == -3)       /* the write needs an address not verified for this build */
+            return send_error(c, 409, "Conflict", "{\"error\":\"isp_addr_unverified\"}");
         if (rc != 0)
             return send_error(c, 400, "Bad Request", "{\"error\":\"isp_apply\"}");
         return send_json(c, "{\"ok\":true,\"active\":true}", 25);
@@ -3535,6 +3539,8 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
         int rc;
         if (!ws_streq(method, "POST"))
             return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
+        if (!s->cfg.isp_write)
+            return send_error(c, 403, "Forbidden", "{\"error\":\"isp_write_off\"}");
         if (!s->plat.isp_reset)
             return send_error(c, 501, "Not Implemented", "{\"error\":\"isp_unsupported\"}");
         rc = s->plat.isp_reset(s->plat.ctx);
@@ -3780,6 +3786,9 @@ int ws_parse_cfg(ws_config *c, const char *text) {
             }
             else if (ws_streq(key, "static_gw")) {
                 cfg_copy(c->static_gw, sizeof(c->static_gw), v, vn);
+            }
+            else if (ws_streq(key, "isp_write")) {
+                if (vn == 1 && (v[0] == '0' || v[0] == '1')) c->isp_write = (uint8_t)(v[0] - '0');
             }
             else if (ws_streq(key, "ble_prov")) {
                 if (vn == 1 && v[0] == '0') c->ble_prov_off = 1u;
