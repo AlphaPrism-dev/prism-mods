@@ -5,6 +5,16 @@
 #if defined(TARGET_ILCE7M3)
 /* libbackup.so at 0x040b4000 in the 4.04 im.elf reference layout (QEMU run13 maps capture) */
 #define BACKUP_READ_RESUME_VA   0x040b5213
+#elif defined(TARGET_ILCE7RM4A)
+/* ILCE-7RM4A 1.13 (reference_layout_ilce7rm4a.txt: libbackup.so 0x04030000, viewUnified2.so 0x1403a000), E0829:
+ * Backup_read is libbackup.so + 0x1204 as on the ILCE-6400; getMountAdapterType = viewUnified2.so + 0x344bf0
+ * (FeatureManager::TARGET_SETS_val byte +0xc1, the 8.2.5.7 code at +0x2aafe0); the panel-output getter
+ * (model 6, property 0x1200600b, -1 on failure) + 0x35fd74; setCameraDispResolutionEEFrameRateNoAdapter
+ * (.dynsym) + 0x446ab8. */
+#define BACKUP_READ_RESUME_VA   0x04031213
+#define GET_MOUNT_ADAPTER_VA    0x1437ebf1
+#define GET_PANEL_OUT_DEV_VA    0x14399d75
+#define SET_EE_FPS_NO_ADP_VA    0x14480ab9
 #elif defined(TARGET_ILCE6400A)
 #define BACKUP_READ_RESUME_VA   0x0405c213
 #define GET_MOUNT_ADAPTER_VA    0x131f3a0d

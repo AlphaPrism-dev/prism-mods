@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build MenuTouchFull as an SMOD v2 (relocatable) mod for Mod Loader v2.
-# Usage: build_mtf_v2_wsl.sh NEW_OUTPUT_DIR [--target ilce_6400|ilce_6400a]
+# Usage: build_mtf_v2_wsl.sh NEW_OUTPUT_DIR [--target ilce_6400|ilce_6400a|ilce_6400_8257|ilce_7m3|ilce_7rm4a]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 OUT=$1
@@ -34,6 +34,12 @@ elif [[ "$TARGET" == "ilce_7m3" ]]; then
   HOOK_REL=0x068a6dd8
   HOOK_PRS=0x068a6ee4
   LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7m3.txt
+elif [[ "$TARGET" == "ilce_7rm4a" ]]; then
+  # ILCE-7RM4A 1.13: the 8.2.5.7 release/press handlers at libObj.so + 0x625ee8 / + 0x625ff4 (E0829)
+  target_defs=(-DTARGET_ILCE7RM4A=1)
+  HOOK_REL=0x06773ee8
+  HOOK_PRS=0x06773ff4
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7rm4a.txt
 elif [[ "$TARGET" == "ilce_6400" ]]; then
   HOOK_REL=0x06309d48
   HOOK_PRS=0x06309e54

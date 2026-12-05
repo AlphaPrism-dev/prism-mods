@@ -92,6 +92,40 @@
 #define MT_NODE_SEL_INDEX    0x16925c17u
 #define MT_NODE_IDX_CHILD    0x16925bc7u
 #define MT_NODE_SET_SEL_IDX  0x169260dbu
+#elif defined(TARGET_ILCE7RM4A)
+/* ILCE-7RM4A 1.13 in reference_layout_ilce7rm4a.txt (libObj.so 0x0614e000, viewUnified2.so 0x1403a000,
+ * CautionConfig.so 0x14c71000), E0829. libObj: .dynsym names of the 8.2.5.7 functions (getInhibitMode by a
+ * unique 24-byte match), g_pEvtMgr / pViewManager .bss, _Znwj ARM PLT entry. viewUnified2: PAS_MenuListTab
+ * functions instruction-identical to 8.2.5.7 apart from call targets (+0x136bc4..+0x136ca8), the popup functions
+ * +0x1383e0, the ViewSettingMenu apply at the same call site of the same dispatcher, both vtables by RTTI name.
+ * CautionConfig: CmnViewSettingNode .dynsym (vtable = _ZTV18CmnViewSettingNode + 8). */
+#define MT_SYS_GET_INST      0x06772ecdu
+#define MT_GET_POS           0x067731b5u
+#define MT_WGT_LOOKUP        0x0674b38fu
+#define MT_WGT_IS_HIT        0x0676f21du
+#define MT_WGT_INH_MODE      0x067889b5u
+#define MT_VIEW_MGR_SLOT     0x075bf284u
+#define MT_EVMGR_SLOT        0x075bf148u
+#define MT_OP_NEW            0x06257cb0u
+#define MT_EV_CTOR           0x069fac2du
+#define MT_EVMGR_PUSH        0x069fc1d9u
+#define MT_VT_MENU_TAB       0x14a8c470u
+#define MT_VT_VIEW_SETTING   0x14a343a0u
+#define MT_MENU_BINDING      0x1471c031u
+#define MT_MENU_REFRESH      0x1471cdb9u
+#define MT_MENU_MAIN_STATE   0x1471b0f9u
+#define MT_MENU_ENTER_SEL    0x1471ccedu
+#define MT_POPUP_OPEN        0x14721f41u
+#define MT_POPUP_CANCEL      0x1471c4e5u
+#define MT_POPUP_UP          0x1471bf4bu
+#define MT_POPUP_DOWN        0x1471bf75u
+#define MT_POPUP_SET_ROW     0x147232f1u
+#define MT_POPUP_CONFIRM     0x1472276bu
+#define MT_POPUP_APPLY       0x142b78e9u
+#define MT_VT_SETTING_NODE   0x15a59a70u
+#define MT_NODE_SEL_INDEX    0x156a34f9u
+#define MT_NODE_IDX_CHILD    0x156a34a9u
+#define MT_NODE_SET_SEL_IDX  0x156a39bdu
 #elif defined(TARGET_ILCE7M3)
 /* ILCE-7M3 FW 4.04 (reference_layout_ilce7m3.txt). */
 #define MT_SYS_GET_INST      0x068a5dc1u
@@ -334,7 +368,7 @@ static inline uint32_t event_id_1501(uint16_t lo) {
 }
 
 static void push_async_event(uint32_t event_id, uint8_t ev_type) {
-#if defined(TARGET_ILCE6400_8257) || defined(TARGET_ILCE7M3)
+#if defined(TARGET_ILCE6400_8257) || defined(TARGET_ILCE7M3) || defined(TARGET_ILCE7RM4A)
     uint32_t mgr = rd32(MT_EVMGR_SLOT, 0u);
 #else
     uint32_t mgr = rd32(rd32(MT_EVMGR_SLOT, 0u), 0u);
