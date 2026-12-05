@@ -14,6 +14,14 @@
  * Safety: verifies ORIL header (dd8f8d0c...), preflights all sites against stock-or-patched before
  * any write, verifies readback, rolls back on write error, and restores 100% stock on OFF.
  * Log: /tmp_bt/mods/cine422.log
+ *
+ * TARGET_ILCE7M3 (ILCE-7M3 4.04, av-cam.bin e1b0f84e...): same AVC row / create_ch layout and stock
+ * words (rows 0..14 checked against the image), so Video Mode 0, 4K Bitrate, GOP and Debayer port
+ * with new bases and DCV fingerprints. Video Mode 1 is the 1080p 24/25/30p comp=0 uncompressed 4:2:2
+ * path (YC mode pool/comp, VFX formats, AIC enables, SAIC ports, IMOLA chroma + InputBufferWidth x2,
+ * APL0 bypass; see docs/evidence E0822) instead of the a6400 6K->1080 bypass. The A7III YC producer
+ * is 8-bit (E0824): the 4:2:2 is real, the 10 bits are container only. Movie NR is not ported yet
+ * (its CamShadow / Backup addresses are not located on this body) and is compiled out.
  */
 #include <stdint.h>
 
@@ -22,15 +30,25 @@
 #define ORIL_MAGIC_0        0xEA00000Au
 #define ORIL_MAGIC_1        0x4C49524Fu /* "ORIL" */
 #define ORIL_VERSION        0x00000004u
+#if defined(TARGET_ILCE7M3)
+#define ORIL_DATA_VA_EXP    0x64696C80u /* ILCE-7M3 4.04 av-cam.bin e1b0f84e... */
+#define ORIL_DATA_SZ_EXP    0x000BCC34u
+#define CINE_NO_NR          1
+#ifndef CINE_ROW_BASE_PA
+#define CINE_ROW_BASE_PA    0x03E34054u /* config_start_param_avc row 0 */
+#endif
+#define CINE_CH_4K_BASE_PA  0x03E389F4u /* 4K create_ch rows 0..5, stride 0x28 */
+#define CINE_CH_HD_BASE_PA  0x03E38B84u /* HD create_ch rows 10..14, stride 0x28 */
+#else
 #define ORIL_DATA_VA_EXP    0x644F1000u /* camera av-cam.bin dd8f8d0c... */
 #define ORIL_DATA_SZ_EXP    0x000D0798u
-
 #ifndef CINE_ROW_BASE_PA
 #define CINE_ROW_BASE_PA    0x03E36BD0u /* config_start_param_avc row 0 */
 #endif
-#define CINE_ROW_STRIDE     0x64u
 #define CINE_CH_4K_BASE_PA  0x03E3B570u /* 4K create_ch rows 0..5, stride 0x28 */
 #define CINE_CH_HD_BASE_PA  0x03E3B700u /* HD create_ch rows 10..14, stride 0x28 */
+#endif
+#define CINE_ROW_STRIDE     0x64u
 #define CINE_CH_STRIDE      0x28u
 
 #define OFF_MN              0x1Cu
@@ -78,9 +96,21 @@
 /* DCV Soft 50% */
 #define DCV_DATA_OFF        144u
 #define DCV_BUF_SZ          0x5000u
+#if defined(TARGET_ILCE7M3)
+#define DCV_STOCK_FNV_MOV   0x05db01e5u
+#define DCV_STOCK_FNV_4K    0x60f4c3eau
+#define DCV_STOCK_FNV_BAY   0x4c57e1cfu
+#define DCV_CORR_FNV_MOV    0x156f910cu
+#define DCV_CORR_FNV_4K     0x5d72d40eu
+#define DCV_CORR_FNV_BAY    0x37046986u
+#else
+#define DCV_STOCK_FNV_MOV   0xc895f1e0u
+#define DCV_STOCK_FNV_4K    0xf7a5de6eu
+#define DCV_STOCK_FNV_BAY   0x3075f916u
 #define DCV_CORR_FNV_MOV    0x6d9baa01u
 #define DCV_CORR_FNV_4K     0x3c2f6e07u
 #define DCV_CORR_FNV_BAY    0x4ed6a75fu
+#endif
 
 struct cine_bss_state {
     uint32_t magic;
@@ -237,7 +267,37 @@ typedef struct {
     uint8_t  patched[26];
 } hd1080_site_t;
 
-static const hd1080_site_t HD1080_SITES[9] = {
+#if defined(TARGET_ILCE7M3)
+/* 1080p 24/25/30p comp=0 uncompressed 4:2:2 (ILCE-7M3 4.04, E0822): YC mode pool/comp words (runtime
+ * data, checked live), VFX src/dst formats, AIC enables, SAIC port counts, IMOLA input_image_chroma = 1,
+ * InputBufferWidth x2 when compress == 0, APL0 bypass (last entry = the mode-1 marker). */
+#define HD_SITE_N   19u
+#define HD_SITE_IND 18u
+static const hd1080_site_t HD1080_SITES[HD_SITE_N] = {
+    {0x0433a3acu,  4u, {0x95,0x02,0x00,0x00}, {0xd9,0x02,0x00,0x00}}, /* yc_mode_b0_mem */
+    {0x0433a3b0u,  4u, {0x01,0x00,0x00,0x00}, {0x00,0x00,0x00,0x00}}, /* yc_mode_b0_comp */
+    {0x0433a3f4u,  4u, {0x95,0x02,0x00,0x00}, {0xd9,0x02,0x00,0x00}}, /* yc_mode_f8_mem */
+    {0x0433a3f8u,  4u, {0x01,0x00,0x00,0x00}, {0x00,0x00,0x00,0x00}}, /* yc_mode_f8_comp */
+    {0x0433a418u,  4u, {0x95,0x02,0x00,0x00}, {0xd9,0x02,0x00,0x00}}, /* yc_mode_11c_mem */
+    {0x0433a41cu,  4u, {0x01,0x00,0x00,0x00}, {0x00,0x00,0x00,0x00}}, /* yc_mode_11c_comp */
+    {0x03958fa6u,  6u, {0x04,0x22,0x12,0x92,0x03,0x32}, {0x06,0x22,0x12,0x92,0x01,0x32}}, /* vfx_src_fmt */
+    {0x039590c0u,  6u, {0x04,0x22,0x24,0x92,0x03,0x32}, {0x06,0x22,0x24,0x92,0x01,0x32}}, /* vfx_dst_fmt */
+    {0x03957c5eu,  4u, {0x9d,0xf8,0x14,0x31}, {0x00,0x23,0x00,0xbf}}, /* aic_en1_off */
+    {0x03957cd6u,  4u, {0x9d,0xf8,0x15,0x31}, {0x00,0x23,0x00,0xbf}}, /* aic_en2_off */
+    {0x039313fau,  2u, {0x05,0x3b}, {0x01,0x3b}}, /* saic_port0_off */
+    {0x03931422u,  8u, {0x02,0x23,0xcd,0xf8,0x78,0x34,0x01,0x3b}, {0x06,0x23,0xcd,0xf8,0x78,0x34,0x06,0x3b}}, /* saic_port4_off */
+    {0x0393145eu,  8u, {0x04,0x23,0xcd,0xf8,0x78,0x34,0x03,0x3b}, {0x06,0x23,0xcd,0xf8,0x78,0x34,0x06,0x3b}}, /* saic_port9_off */
+    {0x0393149au,  8u, {0x04,0x23,0xcd,0xf8,0x78,0x34,0x03,0x3b}, {0x06,0x23,0xcd,0xf8,0x78,0x34,0x06,0x3b}}, /* saic_portd_off */
+    {0x039314d6u,  8u, {0x02,0x23,0xcd,0xf8,0x78,0x34,0x01,0x3b}, {0x06,0x23,0xcd,0xf8,0x78,0x34,0x06,0x3b}}, /* saic_porta_off */
+    {0x03931512u,  8u, {0x04,0x23,0xcd,0xf8,0x78,0x34,0x03,0x3b}, {0x06,0x23,0xcd,0xf8,0x78,0x34,0x06,0x3b}}, /* saic_portb_off */
+    {0x03689922u,  2u, {0x00,0x23}, {0x01,0x23}}, /* imola_input_chroma */
+    {0x039f1360u, 26u, {0x84,0xf8,0x20,0x60,0x84,0xf8,0x21,0x60,0xe3,0x61,0x02,0x23,0x84,0xf8,0x22,0x60,0x84,0xf8,0x23,0x30,0xd5,0xf8,0xb0,0x77,0x00,0x2f}, {0x26,0x62,0xd5,0xf8,0xb0,0x77,0x00,0x2f,0x08,0xbf,0x5b,0x00,0xe3,0x61,0x02,0x23,0x84,0xf8,0x23,0x30,0x00,0x2f,0x00,0xbf,0x00,0xbf}}, /* imola_ibufwidth_x2 */
+    {0x03934e00u,  8u, {0x01,0x3b,0x04,0x2b,0x18,0xd8,0x67,0x4b}, {0x00,0x2b,0x19,0xd0,0x01,0x23,0x15,0xe0}}, /* apl0_bypass */
+};
+#else
+#define HD_SITE_N   9u
+#define HD_SITE_IND 6u
+static const hd1080_site_t HD1080_SITES[HD_SITE_N] = {
     {0x0434d304u, 4u, {0x95,0x02,0x00,0x00}, {0xd9,0x02,0x00,0x00}},
     {0x0434d308u, 4u, {0x01,0x00,0x00,0x00}, {0x00,0x00,0x00,0x00}},
     {0x0434d34cu, 4u, {0x95,0x02,0x00,0x00}, {0xd9,0x02,0x00,0x00}},
@@ -250,6 +310,7 @@ static const hd1080_site_t HD1080_SITES[9] = {
      {0x84,0xf8,0x20,0x60,0x84,0xf8,0x21,0x60,0xe3,0x61,0x02,0x23,0x84,0xf8,0x22,0x60,0x84,0xf8,0x23,0x30,0xd5,0xf8,0xb0,0x77,0x00,0x2f},
      {0x26,0x62,0xd5,0xf8,0xb0,0x77,0x00,0x2f,0x08,0xbf,0x5b,0x00,0xe3,0x61,0x02,0x23,0x84,0xf8,0x23,0x30,0x00,0x2f,0x00,0xbf,0x00,0xbf}},
 };
+#endif
 
 static uint32_t gop_mn(uint32_t mn_stock, uint32_t n_short, uint8_t gop) {
     if (gop == 2u) return mn_stock;
@@ -317,8 +378,8 @@ static int preflight_video(long fd) {
         if (!ok_b || !ok_g) return -1;
     }
     /* Verify 6K->1080p APL0 bypass sites only when mode == 1 or already patched */
-    if (!preflight_bytes(fd, HD1080_SITES[6].pa, HD1080_SITES[6].stock,
-                         HD1080_SITES[6].patched, HD1080_SITES[6].len)) return -1;
+    if (!preflight_bytes(fd, HD1080_SITES[HD_SITE_IND].pa, HD1080_SITES[HD_SITE_IND].stock,
+                         HD1080_SITES[HD_SITE_IND].patched, HD1080_SITES[HD_SITE_IND].len)) return -1;
     return 0;
 }
 
@@ -329,14 +390,14 @@ static int apply_video(long fd, int on, uint8_t mode, uint8_t tier, uint8_t gop)
     uint8_t use_gop = on ? (gop < 3u ? gop : 0u) : 2u;
 
     /* 1. 6K->1080p APL0 bypass sites (preflight & touch only when entering or leaving mode 1) */
-    int is_6k1080_active = !preflight_bytes(fd, HD1080_SITES[6].pa, HD1080_SITES[6].stock,
-                                            HD1080_SITES[6].stock, HD1080_SITES[6].len);
+    int is_6k1080_active = !preflight_bytes(fd, HD1080_SITES[HD_SITE_IND].pa, HD1080_SITES[HD_SITE_IND].stock,
+                                            HD1080_SITES[HD_SITE_IND].stock, HD1080_SITES[HD_SITE_IND].len);
     if (want_6k1080 || is_6k1080_active) {
-        for (uint32_t i = 0; i < 9u; i++) {
+        for (uint32_t i = 0; i < HD_SITE_N; i++) {
             if (!preflight_bytes(fd, HD1080_SITES[i].pa, HD1080_SITES[i].stock,
                                  HD1080_SITES[i].patched, HD1080_SITES[i].len)) return -1;
         }
-        for (uint32_t i = 0; i < 9u; i++) {
+        for (uint32_t i = 0; i < HD_SITE_N; i++) {
             const uint8_t *want = want_6k1080 ? HD1080_SITES[i].patched : HD1080_SITES[i].stock;
             if (write_bytes_pa(fd, HD1080_SITES[i].pa, want, HD1080_SITES[i].len) < 0) return -1;
         }
@@ -390,7 +451,7 @@ static const char *dcv_src(int i) {
                   : "/tmp_bt/mods/cine422/dcv_psf_table_movie_bayer.bin";
 }
 static uint32_t dcv_sz(int i) { return i == 2 ? 18288u : 10728u; }
-static uint32_t dcv_stk_fnv(int i) { return i == 0 ? 0xc895f1e0u : i == 1 ? 0xf7a5de6eu : 0x3075f916u; }
+static uint32_t dcv_stk_fnv(int i) { return i == 0 ? DCV_STOCK_FNV_MOV : i == 1 ? DCV_STOCK_FNV_4K : DCV_STOCK_FNV_BAY; }
 static uint32_t dcv_cor_fnv(int i) { return i == 0 ? DCV_CORR_FNV_MOV : i == 1 ? DCV_CORR_FNV_4K : DCV_CORR_FNV_BAY; }
 
 static uint32_t fnv1a(const uint8_t *p, uint32_t n) {
@@ -500,6 +561,7 @@ static void apply_dcv(int want_soft, char out[3]) {
     sc3(91, buf, DCV_BUF_SZ, 0);
 }
 
+#ifndef CINE_NO_NR
 /* --- Movie NR block 1 (CAMNRMOV) with CamShadow Backup-redirect guard --- */
 
 static int nr_check_backup_match(long fd, uint32_t work_pa, uint32_t bk_pa) {
@@ -575,6 +637,8 @@ static char apply_nr(long fd, int want_off) {
     }
 }
 
+#endif /* CINE_NO_NR */
+
 /* --- Entrypoints --- */
 
 static void cine_run(int on, int reason) {
@@ -628,7 +692,12 @@ static void cine_run(int on, int reason) {
         return;
     }
 
+#ifdef CINE_NO_NR
+    char nr_c = '-';
+    (void)nr;
+#else
     char nr_c = apply_nr(fd, on && nr == 0u);
+#endif
     sc3(6, fd, 0, 0);
 
     char dcv_c[3];
