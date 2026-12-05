@@ -509,6 +509,7 @@ struct ws_mod_state {
         volatile uint32_t stop;
         volatile uint32_t running;
         uint32_t tid;            /* the sender's thread id while it may run */
+        volatile uint32_t moved; /* bytes sock_send() has sent (wraps): progress */
         int32_t  fd;
         int32_t  err;
         uint32_t len;
@@ -3430,6 +3431,7 @@ static int sock_send(void *ctx, const void *buf, uint32_t len) {
         if (n <= 0) return -1;      /* 0: no progress, never spin on this thread */
         p += n;
         len -= (uint32_t)n;
+        WS_STATE->tx.moved += (uint32_t)n;   /* tx_wait_idle(): a slow send still moves */
     }
     return 0;
 }
@@ -3507,12 +3509,18 @@ static void tx_stop(void) {
     if (WS_STATE->tx.running) platform_log("tx_stop_timeout", WS_STATE->tx.tid);
 }
 
-/* 0 once the sender holds no buffer; -1 when it is gone or still sending
- * after cap_ms (by the clock). */
+/* 0 once the sender holds no buffer; -1 when it is gone or has moved no
+ * byte for cap_ms (by the clock): a slow send that still moves is not cut. */
 static int tx_wait_idle(uint32_t cap_ms) {
-    uint32_t t0 = platform_now();
+    uint32_t t0 = platform_now(), seen = WS_STATE->tx.moved;
     while (WS_STATE->tx.busy) {
-        if (!WS_STATE->tx.running || (uint32_t)(platform_now() - t0) >= cap_ms) return -1;
+        if (!WS_STATE->tx.running) return -1;
+        if (WS_STATE->tx.moved != seen) {
+            seen = WS_STATE->tx.moved;
+            t0 = platform_now();
+        } else if ((uint32_t)(platform_now() - t0) >= cap_ms) {
+            return -1;
+        }
         ws_futex_wait(&WS_STATE->tx.busy, 1u, 50u);
     }
     return 0;
@@ -3526,10 +3534,16 @@ static int tx_wait_idle(uint32_t cap_ms) {
 #define WS_TX_STUCK (-2)
 static int tx_flush_fd(int fd) {
     int err;
-    if (tx_wait_idle(WS_TX_IDLE_MS) != 0 && WS_STATE->tx.busy) {
+    if (tx_wait_idle(WS_TX_IDLE_MS) != 0 && WS_STATE->tx.busy && WS_STATE->tx.running) {
         platform_log("tx_flush_timeout", WS_STATE->tx.tid);
         if (fd >= 0) (void)sc3(293 /*SYS_shutdown*/, fd, 2 /*SHUT_RDWR*/, 0);
-        if (tx_wait_idle(1000u) != 0 && WS_STATE->tx.busy) return WS_TX_STUCK;
+        if (tx_wait_idle(1000u) != 0 && WS_STATE->tx.busy && WS_STATE->tx.running) return WS_TX_STUCK;
+    }
+    if (WS_STATE->tx.busy && !WS_STATE->tx.running) {
+        /* The sender is gone with a buffer taken: it holds nothing any more,
+         * the caller closes the socket. */
+        WS_STATE->tx.busy = 0u;
+        WS_STATE->tx.err = -1;
     }
     WS_DMB();
     err = WS_STATE->tx.err;

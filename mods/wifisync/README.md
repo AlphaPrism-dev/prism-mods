@@ -1189,6 +1189,15 @@ shows it read-write and its lowest word holds the cookie the mod wrote there
 buffers stay off the frame (488 bytes in the ARM build) from which the menu
 thread calls Sony's Fsys.
 
+The sender thread (it writes the large transfer buffers while the worker reads
+the next ones) runs on bytes 4,096 to 12,288 of that same mapping, not in the
+mod state: the loader zeroes the state at each ON, also under a sender that
+outlived OFF. OFF waits up to 2 s for it (`tx_stop_timeout` when it does not
+end); a sender still running stays named in `/tmp_bt/wifisync/worker`, so the
+next ON is refused until it has ended. Waits on it stop after 15 s without a
+byte sent; a sender still holding the socket then has it shut down and its fd
+is not closed under it (`tx_fd_left_open`).
+
 An ON that cannot start its worker after the AP came up (`stack_mmap_failed`,
 `clone_failed`) takes the AP down again and frees port 8765.
 
