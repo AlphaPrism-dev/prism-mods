@@ -4119,18 +4119,6 @@ static void run_isp_checks(void) {
     chk("isp_matrix_200_with_isp_write", contains(g_conn.resp, "HTTP/1.1 200 ") && g_isp_applies == 1u);
     (void)isp_req(reset);
     chk("isp_reset_200_with_isp_write", contains(g_conn.resp, "HTTP/1.1 200 ") && g_isp_resets == 1u);
-    /* An address not verified for the build: 409, said as such. */
-    g_isp_apply_rc = -3;
-    (void)isp_req(matrix);
-    chk("isp_matrix_409_unverified_address", contains(g_conn.resp, "HTTP/1.1 409 ") &&
-                                             contains(g_conn.resp, "isp_addr_unverified"));
-    /* Tone applied, the matrix skipped: 200, and said in the answer. */
-    g_isp_apply_rc = 1;
-    (void)isp_req(matrix);
-    chk("isp_matrix_200_matrix_skipped", contains(g_conn.resp, "HTTP/1.1 200 ") &&
-        contains(g_conn.resp, "{\"ok\":true,\"active\":true,\"a0\":\"skipped_addr_unverified\"}") &&
-        resp_content_length(g_conn.resp) == 56u);
-    g_isp_apply_rc = 0;
 
     /* wifisync.cfg: only "isp_write=1" or "=0" changes it. */
     ws_memset(&c, 0, sizeof(c));

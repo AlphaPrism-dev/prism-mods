@@ -174,8 +174,6 @@ typedef struct ws_platform {
     int (*apply_net_cfg)(void *ctx, const ws_config *cfg);
     /* Optional: live camera ISP table status, matrix/tone apply, and reset. */
     int (*isp_status)(void *ctx, char *json_out, uint32_t cap);
-    /* isp_apply: 0 applied, 1 applied without the matrix (an address not
-     * verified for the build), -2 unsupported, -3 nothing applicable, else -1. */
     int (*isp_apply)(void *ctx, const char *body, uint32_t len);
     int (*isp_reset)(void *ctx);
 } ws_platform;

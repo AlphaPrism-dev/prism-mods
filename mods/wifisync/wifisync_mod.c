@@ -13,9 +13,11 @@
  *
  * Safety boundaries:
  *   - no flash access, no SD mount; /dev/mem only for the Live ISP
- *     endpoints on the ILCE-6400 2.00 (8.2.6.0 / 8.2.5.7): GET /isp/status
- *     reads the tables, POST /isp/matrix and /isp/reset write them only with
- *     isp_write=1 in wifisync.cfg (default 0: 403, nothing written);
+ *     endpoints on the ILCE-6400 2.00 8.2.6.0: GET /isp/status reads the
+ *     tables, POST /isp/matrix and /isp/reset write them only with
+ *     isp_write=1 in wifisync.cfg (default 0: 403, nothing written). Every
+ *     other body and build, 8.2.5.7 included, answers {"supported":false}
+ *     and never opens /dev/mem;
  *   - every written path is under /tmp_bt/wifisync/, but the STA settings
  *     overlay (A:/mods/ws_sta.cfg, else A:/ws_sta.cfg) that POST /config and
  *     BLE provisioning write through Fsys;
@@ -1897,7 +1899,7 @@ static int platform_save_sta_cfg(void *ctx, const char *text, uint32_t len) {
     return 0;
 }
 
-/* ---- Live ISP table control (ILCE-6400 2.00 8.2.5.7 / 8.2.6.0) --------- */
+/* ---- Live ISP table control (ILCE-6400 2.00 8.2.6.0 only) -------------- */
 
 #define WS_ISP_PA_MIN  0x035C6000u
 #define WS_ISP_PA_MAX  0x05000000u
@@ -1914,46 +1916,28 @@ struct ws_isp_addrs {
     uint32_t cc_out0_copy2_pa;
     uint32_t cc_out1_idx_pa;
     uint32_t cc_out1_copy2_pa;
-    /* 1: cc_buf_idx_pa is trusted for this build. 8.2.5.7's breaks the
-     * 0x1C8DC distance to 8.2.6.0 that every other table of that group keeps
-     * (0x1DBFF, an odd address for a byte flag next to halfword tables):
-     * not read there, and the writes that would use it are refused. */
-    uint32_t cc_buf_ok;
 };
 
+/* Only the 8.2.6.0 profile (target "ilce_6400") has addresses. The 8.2.5.7
+ * profile's target is "ilce_6400_8257", so a table for that build here could
+ * never be selected; it was dropped rather than left as code that looks live.
+ * Its cc_buf_idx address also broke the 0x1C8DC distance to 8.2.6.0 that the
+ * rest of its group keeps, so it would need checking on a camera first. */
 static int isp_get_addrs(struct ws_isp_addrs *a) {
     if (!a || !ws_streq(WS_STATE->srv.target, "ilce_6400")) return 0;
-    if (ws_streq(WS_STATE->srv.build, "8.2.6.0")) {
-        a->ec_pa            = 0x03E55330u;
-        a->fc_pa            = 0x03E8F154u;
-        a->a0_pa            = 0x0444A244u;
-        a->a1_pa            = 0x0444A256u;
-        a->b2_pa            = 0x0444B168u;
-        a->cc_pa            = 0x0444A19Eu;
-        a->cc_buf_idx_pa    = 0x044B73D8u;
-        a->cc_out0_idx_pa   = 0x043CB270u;
-        a->cc_out0_copy2_pa = 0x043CB81Au;
-        a->cc_out1_idx_pa   = 0x043CC460u;
-        a->cc_out1_copy2_pa = 0x043CCA0Au;
-        a->cc_buf_ok        = 1u;
-        return 1;
-    }
-    if (ws_streq(WS_STATE->srv.build, "8.2.5.7")) {
-        a->ec_pa            = 0x03E3E6CCu;
-        a->fc_pa            = 0x03E784F0u;
-        a->a0_pa            = 0x0442D968u;
-        a->a1_pa            = 0x0442D97Au;
-        a->b2_pa            = 0x0442E88Cu;
-        a->cc_pa            = 0x0442D8C2u;
-        a->cc_buf_idx_pa    = 0x044997D9u;
-        a->cc_out0_idx_pa   = 0x043AE994u;
-        a->cc_out0_copy2_pa = 0x043AEF3Eu;
-        a->cc_out1_idx_pa   = 0x043AFB84u;
-        a->cc_out1_copy2_pa = 0x043B012Eu;
-        a->cc_buf_ok        = 0u;       /* see cc_buf_ok */
-        return 1;
-    }
-    return 0;
+    if (!ws_streq(WS_STATE->srv.build, "8.2.6.0")) return 0;
+    a->ec_pa            = 0x03E55330u;
+    a->fc_pa            = 0x03E8F154u;
+    a->a0_pa            = 0x0444A244u;
+    a->a1_pa            = 0x0444A256u;
+    a->b2_pa            = 0x0444B168u;
+    a->cc_pa            = 0x0444A19Eu;
+    a->cc_buf_idx_pa    = 0x044B73D8u;
+    a->cc_out0_idx_pa   = 0x043CB270u;
+    a->cc_out0_copy2_pa = 0x043CB81Au;
+    a->cc_out1_idx_pa   = 0x043CC460u;
+    a->cc_out1_copy2_pa = 0x043CCA0Au;
+    return 1;
 }
 
 static void isp_append_i32(char *out, uint32_t *o, uint32_t cap, int32_t v) {
@@ -2085,7 +2069,7 @@ static int platform_isp_status(void *ctx, char *out, uint32_t cap) {
     uint32_t o = 0;
     int16_t cur_a0[9];
     uint16_t cur_cc = 0;
-    uint8_t cc_buf = 0xFFu, cc_idx0 = 0, cc_idx1 = 0;
+    uint8_t cc_buf = 0, cc_idx0 = 0, cc_idx1 = 0;
     uint32_t i;
     (void)ctx;
     if (!isp_get_addrs(&a)) {
@@ -2101,7 +2085,7 @@ static int platform_isp_status(void *ctx, char *out, uint32_t cap) {
             (void)isp_capture_stock(fd, &a);
             (void)isp_rw_pa(fd, a.a0_pa, cur_a0, sizeof(cur_a0), 0);
             (void)isp_rw_pa(fd, a.cc_pa, &cur_cc, sizeof(cur_cc), 0);
-            if (a.cc_buf_ok) (void)isp_rw_pa(fd, a.cc_buf_idx_pa, &cc_buf, 1u, 0);
+            (void)isp_rw_pa(fd, a.cc_buf_idx_pa, &cc_buf, 1u, 0);
             (void)isp_rw_pa(fd, a.cc_out0_idx_pa, &cc_idx0, 1u, 0);
             (void)isp_rw_pa(fd, a.cc_out1_idx_pa, &cc_idx1, 1u, 0);
             sc3(SYS_close, fd, 0, 0);
@@ -2123,7 +2107,7 @@ static int platform_isp_status(void *ctx, char *out, uint32_t cap) {
     cfg_append(out, &o, cap, "],\"cc\":");
     isp_append_i32(out, &o, cap, (int32_t)cur_cc);
     cfg_append(out, &o, cap, ",\"cc_buf\":");
-    isp_append_i32(out, &o, cap, cc_buf == 0xFFu ? -1 : (int32_t)(cc_buf & 1u));   /* -1: not read */
+    isp_append_i32(out, &o, cap, (int32_t)(cc_buf & 1u));
     cfg_append(out, &o, cap, ",\"cc_idx\":[");
     isp_append_i32(out, &o, cap, (int32_t)cc_idx0);
     cfg_append(out, &o, cap, ",");
@@ -2138,7 +2122,7 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
     const char *end = body + len;
     const char *p;
     int16_t a0[9];
-    int have_a0 = 0, have_tone = 0, a0_skipped = 0;
+    int have_a0 = 0, have_tone = 0;
     int32_t contrast = 0, highlights = 0, shadows = 0;
     uint32_t i;
     (void)ctx;
@@ -2166,14 +2150,6 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
     if (shadows < -100) shadows = -100;
     if (shadows > 100) shadows = 100;
     if (!have_a0 && !have_tone) return -1;
-    /* The matrix goes to the live colour buffers, whose order needs
-     * cc_buf_idx_pa: skipped where that address is not trusted (the tone
-     * curves do not use it and still go through); refused when it was all. */
-    if (have_a0 && !a.cc_buf_ok) {
-        have_a0 = 0;
-        a0_skipped = 1;
-        if (!have_tone) return -3;
-    }
 
 #ifndef WS_ADAPTER_SHIM
     {
@@ -2223,7 +2199,7 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
         sc3(SYS_close, fd, 0, 0);
     }
 #endif
-    return a0_skipped;      /* 1: applied without the matrix */
+    return 0;
 }
 
 static int platform_isp_reset(void *ctx) {
@@ -2241,7 +2217,7 @@ static int platform_isp_reset(void *ctx) {
         (void)isp_rw_pa(fd, a.a1_pa, WS_STATE->isp.a1_stock, sizeof(WS_STATE->isp.a1_stock), 1);
         (void)isp_rw_pa(fd, a.b2_pa, WS_STATE->isp.b2_stock, sizeof(WS_STATE->isp.b2_stock), 1);
         (void)isp_rw_pa(fd, a.cc_pa, &WS_STATE->isp.cc_stock, sizeof(WS_STATE->isp.cc_stock), 1);
-        if (a.cc_buf_ok) isp_write_live_cc(fd, &a, WS_STATE->isp.cc0_stock, WS_STATE->isp.cc1_stock);
+        isp_write_live_cc(fd, &a, WS_STATE->isp.cc0_stock, WS_STATE->isp.cc1_stock);
         sc3(SYS_close, fd, 0, 0);
     }
 #endif

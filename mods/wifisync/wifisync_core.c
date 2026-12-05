@@ -3529,12 +3529,8 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
         rc = s->plat.isp_apply(s->plat.ctx, body, blen);
         if (rc == -2)
             return send_error(c, 501, "Not Implemented", "{\"error\":\"isp_unsupported\"}");
-        if (rc == -3)       /* the write needs an address not verified for this build */
-            return send_error(c, 409, "Conflict", "{\"error\":\"isp_addr_unverified\"}");
-        if (rc < 0)
+        if (rc != 0)
             return send_error(c, 400, "Bad Request", "{\"error\":\"isp_apply\"}");
-        if (rc == 1)        /* tone applied, the matrix skipped (address not verified) */
-            return send_json(c, "{\"ok\":true,\"active\":true,\"a0\":\"skipped_addr_unverified\"}", 56);
         return send_json(c, "{\"ok\":true,\"active\":true}", 25);
     }
     if (ws_streq(target, "/isp/reset")) {
