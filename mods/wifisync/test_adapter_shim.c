@@ -613,6 +613,55 @@ static void t_off_wait(void) {
                                  shim_log_has("worker_stop_timeout") && shim_log_has("mod_off"));
 }
 
+/* ---- the sender thread outliving its worker -------------------------- */
+static void t_worker_keeps_sender_named(void) {
+    shim_file *mark;
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 1;
+    g_sh.on_poll = stop_after_polls;
+    /* tx_stop() gave up (tx_stop_timeout): the sender, tid 4321, still runs. */
+    WS_STATE->tx.running = 1u;
+    WS_STATE->tx.tid = 4321u;
+    ws_worker();
+    mark = shim_file_get(WORKER_MARK);
+    chk("worker_names_a_sender_left_running", mark != 0 && mark->len == 5u && !memcmp(mark->data, "4321\n", 5u) &&
+                                              WS_STATE->worker_running == 0u);
+    /* The next ON asks the file: refused while that thread (named "wifisync"
+     * like the worker it was cloned from) is alive, allowed once it is gone. */
+    shim_file_put("/proc/self/task/4321/comm", "wifisync\n");
+    chk("on_refused_while_the_sender_runs", worker_alive() == 4321u);
+    shim_file_del("/proc/self/task/4321/comm");
+    chk("on_allowed_once_the_sender_is_gone", worker_alive() == 0u && shim_file_get(WORKER_MARK) == 0);
+}
+
+/* ---- on_abort frees both ports ---------------------------------------- */
+static void t_abort_closes_udp(void) {
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    WS_STATE->udp_fd = 51;
+    on_abort();
+    chk("abort_closes_the_discovery_port", shim_called_with(6, 51) && WS_STATE->udp_fd == -1 &&
+                                           shim_called_with(6, 50) && WS_STATE->listen_fd == -1);
+}
+
+/* ---- cfg_append leaves a C string ------------------------------------- */
+static void t_cfg_append_terminates(void) {
+    char b[8];
+    uint32_t o = 0;
+    memset(b, 'X', sizeof(b));
+    cfg_append(b, &o, sizeof(b), "ab");
+    chk("cfg_append_terminates", o == 2u && b[2] == 0 && !strcmp(b, "ab"));
+    cfg_append(b, &o, 4u, "cdef");
+    chk("cfg_append_terminates_when_cut", o == 3u && !strcmp(b, "abc"));
+    o = 0;
+    cfg_append(b, &o, 0u, "z");
+    chk("cfg_append_cap_0_writes_nothing", o == 0u && b[0] == 'a');
+}
+
 /* ---- AP health, without a fork --------------------------------------- */
 static void t_health(void) {
     fresh();
@@ -2862,6 +2911,9 @@ int shim_run_all(void) {
     t_worker_pauses();
     t_worker_exit_order();
     t_off_wait();
+    t_worker_keeps_sender_named();
+    t_abort_closes_udp();
+    t_cfg_append_terminates();
     t_health();
     t_on_worker_alive();
     t_on_refused_sony();

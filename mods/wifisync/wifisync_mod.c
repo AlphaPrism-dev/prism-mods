@@ -503,10 +503,12 @@ struct ws_mod_state {
     volatile uint32_t ap_busy;      /* an ap.sh call is being waited for */
     struct {
         uint8_t  buf[262144];
-        uint8_t  stack[8192] __attribute__((aligned(8)));
+        /* Its stack is in the worker stack mapping, not here: Mod Loader v2
+         * zeroes this state at every ON, under a sender that outlived OFF. */
         volatile uint32_t busy;
         volatile uint32_t stop;
         volatile uint32_t running;
+        uint32_t tid;            /* the sender's thread id while it may run */
         int32_t  fd;
         int32_t  err;
         uint32_t len;
@@ -676,6 +678,11 @@ static uint32_t find_lib_base(const char *suffix) {
  * read-write mapping over the whole range, and the cookie is there. */
 #define STACK_FILE       "/tmp_bt/wifisync/stack"
 #define WS_STACK_SIZE    (64u * 1024u)
+/* The sender thread's 8 KiB, at the bottom of the same mapping (above the
+ * cookie's page; the worker grows down from the top, about 10 KiB deep): it
+ * survives the state zeroing at ON like the worker's own stack. */
+#define WS_TX_STACK_LO   4096u
+#define WS_TX_STACK_TOP  (WS_TX_STACK_LO + 8192u)
 #define WS_STACK_COOKIE  0x4B545357u   /* "WSTK", xored with the address */
 
 /* 1 when /proc/self/maps has a readable mapping covering [a, a + len),
@@ -3439,10 +3446,20 @@ static void ws_futex_wake(volatile uint32_t *uaddr) {
     (void)sc6(SYS_futex, (int)uaddr, FUTEX_WAKE_PRIV, 1, 0, 0, 0);
 }
 
+/* Bounds on the sender: OFF and the end of a connection never wait on it
+ * for ever. A send gives up after 5 s without progress (sock_ready) and at
+ * OFF within one 200 ms poll; these caps are wider than that. */
+#define WS_TX_STOP_MS    2000u
+#define WS_TX_IDLE_MS    15000u
+
 static void tx_thread_entry(void) {
+    /* The session it was started in: the loader zeroes the state at the
+     * next ON (session 0), so a sender that outlived OFF ends at its next
+     * look instead of waiting on zeroed flags. */
+    uint32_t session = WS_STATE->session;
     WS_STATE->tx.running = 1u;
     ws_futex_wake(&WS_STATE->tx.running);
-    while (!WS_STATE->tx.stop) {
+    while (!WS_STATE->tx.stop && session && WS_STATE->session == session) {
         if (!WS_STATE->tx.busy) {
             ws_futex_wait(&WS_STATE->tx.busy, 0u, 100u);
             continue;
@@ -3461,13 +3478,18 @@ static void tx_thread_entry(void) {
 }
 
 static void tx_start(void) {
-    uint32_t top = ((uint32_t)&WS_STATE->tx.stack[sizeof(WS_STATE->tx.stack)]) & ~7u;
+    uint32_t top = (WS_STATE->worker_stack + WS_TX_STACK_TOP) & ~7u;
     uint32_t waited = 0;
+    int tid;
     WS_STATE->tx.busy = 0;
     WS_STATE->tx.stop = 0;
     WS_STATE->tx.running = 0;
     WS_STATE->tx.err = 0;
-    if (ml_clone(tx_thread_entry, top) > 0) {
+    WS_STATE->tx.tid = 0;
+    if (!WS_STATE->worker_stack) return;          /* sends stay synchronous */
+    tid = ml_clone(tx_thread_entry, top);
+    if (tid > 0) {
+        WS_STATE->tx.tid = (uint32_t)tid;
         while (!WS_STATE->tx.running && waited < 500u) {
             ws_futex_wait(&WS_STATE->tx.running, 0u, 20u);
             waited += 20u;
@@ -3476,20 +3498,38 @@ static void tx_start(void) {
 }
 
 static void tx_stop(void) {
-    uint32_t waited = 0;
+    uint32_t t0 = platform_now();
     if (!WS_STATE->tx.running) return;
     WS_STATE->tx.stop = 1u;
     ws_futex_wake(&WS_STATE->tx.busy);
-    while (WS_STATE->tx.running && waited < 500u) {
+    while (WS_STATE->tx.running && (uint32_t)(platform_now() - t0) < WS_TX_STOP_MS)
         ws_futex_wait(&WS_STATE->tx.running, 1u, 20u);
-        waited += 20u;
-    }
+    if (WS_STATE->tx.running) platform_log("tx_stop_timeout", WS_STATE->tx.tid);
 }
 
-static int tx_flush(void) {
-    int err;
+/* 0 once the sender holds no buffer; -1 when it is gone or still sending
+ * after cap_ms (by the clock). */
+static int tx_wait_idle(uint32_t cap_ms) {
+    uint32_t t0 = platform_now();
     while (WS_STATE->tx.busy) {
+        if (!WS_STATE->tx.running || (uint32_t)(platform_now() - t0) >= cap_ms) return -1;
         ws_futex_wait(&WS_STATE->tx.busy, 1u, 50u);
+    }
+    return 0;
+}
+
+/* The connection is done: wait (bounded) for the last buffer. A sender
+ * still in a send after the cap gets its socket shut down (the send then
+ * fails at once) and one more second. Returns the sender's error, or
+ * WS_TX_STUCK when it still holds the socket: the caller must not close it
+ * (the fd number would be reused under the sender). */
+#define WS_TX_STUCK (-2)
+static int tx_flush_fd(int fd) {
+    int err;
+    if (tx_wait_idle(WS_TX_IDLE_MS) != 0 && WS_STATE->tx.busy) {
+        platform_log("tx_flush_timeout", WS_STATE->tx.tid);
+        if (fd >= 0) (void)sc3(293 /*SYS_shutdown*/, fd, 2 /*SHUT_RDWR*/, 0);
+        if (tx_wait_idle(1000u) != 0 && WS_STATE->tx.busy) return WS_TX_STUCK;
     }
     WS_DMB();
     err = WS_STATE->tx.err;
@@ -3497,14 +3537,14 @@ static int tx_flush(void) {
     return err;
 }
 
+static int tx_flush(void) { return tx_flush_fd(-1) == 0 ? 0 : -1; }
+
 static int sock_send_async(void *ctx, const void *buf, uint32_t len) {
     if (!WS_STATE->tx.running || len < 4096u || len > sizeof(WS_STATE->tx.buf)) {
         if (tx_flush() != 0) return -1;
         return sock_send(ctx, buf, len);
     }
-    while (WS_STATE->tx.busy) {
-        ws_futex_wait(&WS_STATE->tx.busy, 1u, 50u);
-    }
+    if (tx_wait_idle(WS_TX_IDLE_MS) != 0) return -1;
     WS_DMB();
     if (WS_STATE->tx.err != 0) {
         WS_STATE->tx.err = 0;
@@ -3519,9 +3559,10 @@ static int sock_send_async(void *ctx, const void *buf, uint32_t len) {
     return 0;
 }
 #else
+#define WS_TX_STUCK (-2)
 static void tx_start(void) {}
 static void tx_stop(void) {}
-static int  tx_flush(void) { return 0; }
+static int  tx_flush_fd(int fd) { (void)fd; return 0; }
 static int  sock_send_async(void *ctx, const void *buf, uint32_t len) {
     return sock_send(ctx, buf, len);
 }
@@ -3989,7 +4030,7 @@ static void ws_worker(void) {
     int ufd = WS_STATE->udp_fd;
     uint32_t last_health_ms = 0, last_mono = platform_now(), last_wall = platform_sleep_clock_ms();
     uint32_t last_real = clock_ms(0 /*CLOCK_REALTIME*/, 0);
-    uint32_t session = WS_STATE->session;
+    uint32_t session = WS_STATE->session, tx_left;
     WS_STATE->worker_tid = (uint32_t)sc3(224 /*SYS_gettid*/, 0, 0, 0);
     WS_STATE->worker_running = 1;
     (void)sc3(SYS_prctl, 15 /*PR_SET_NAME*/, (int)"wifisync", 0);   /* this thread only */
@@ -4136,8 +4177,8 @@ static void ws_worker(void) {
                 k.gone = sock_gone;
                 WS_STATE->tx.err = 0;
                 (void)ws_http_serve(&WS_STATE->srv, &k);
-                (void)tx_flush();
-                ml_close(fd);
+                if (tx_flush_fd(fd) != WS_TX_STUCK) ml_close(fd);
+                else platform_log("tx_fd_left_open", (uint32_t)fd);
             }
         }
         maintenance();
@@ -4153,6 +4194,9 @@ static void ws_worker(void) {
     platform_log("worker_stop", 0);
     (void)platform_isp_reset(0);
     tx_stop();
+    /* A sender still running (tx_stop_timeout) keeps its thread named in
+     * the worker file: ON is refused until it has ended (worker_alive()). */
+    tx_left = WS_STATE->tx.running ? WS_STATE->tx.tid : 0u;
     if (lfd >= 0) ml_close(lfd);
     if (ufd >= 0) ml_close(ufd);
     if (WS_STATE->listen_fd == lfd) WS_STATE->listen_fd = -1;
@@ -4160,8 +4204,9 @@ static void ws_worker(void) {
     WS_STATE->worker_running = 0;
     /* Last: ON is refused while this file names a live "wifisync" thread, so
      * once it is gone this thread must not write to the state any more (a
-     * new ON may already have set it up again). */
-    worker_mark(0);
+     * new ON may already have set it up again). The sender inherited the
+     * name: a sender left running stays named here instead. */
+    worker_mark(tx_left);
 }
 
 /* -------------------------------------------------------------- config */
@@ -4266,8 +4311,11 @@ static int load_config(ws_config *c) {
 }
 
 /* Write the effective config for ap.sh (submenu choices win over the SD file). */
+/* Always NUL-terminated (when cap > 0): callers pass the result to
+ * ws_strlen() (BLE status, ble.state) without terminating it themselves. */
 static void cfg_append(char *out, uint32_t *o, uint32_t cap, const char *s) {
     while (*s && *o + 1u < cap) out[(*o)++] = *s++;
+    if (*o < cap) out[*o] = 0;
 }
 
 static void cfg_append_u2(char *out, uint32_t *o, uint32_t cap, uint32_t v) {
@@ -4401,6 +4449,9 @@ static void on_abort(void) {
     WS_STATE->ready = 0;
     ml_close(WS_STATE->listen_fd);
     WS_STATE->listen_fd = -1;
+    /* The discovery port too: no worker will ever close it. */
+    if (WS_STATE->udp_fd >= 0) ml_close(WS_STATE->udp_fd);
+    WS_STATE->udp_fd = -1;
 }
 
 /* ---- the universal mod at ON: resolve, compare, decide ------------------
