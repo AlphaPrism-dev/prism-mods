@@ -27,7 +27,7 @@
 #define WS_LOG_LINES        32u          /* RAM log ring served at /log */
 #define WS_LOG_MSG          24u          /* message bytes kept per line, NUL included */
 #define WS_REQ_DEADLINE_MS  10000u       /* a request's head and /ack body, in all */
-#define WS_STATUS_MAX       2048u        /* /status body buffer (on the worker's stack) */
+#define WS_STATUS_MAX       2560u        /* /status body buffer (on the worker's stack, 64 KiB) */
 #define WS_STATUS_MARGIN    256u         /* room the widest /status must leave for new fields */
 #define WS_CFG_MAX          2048u        /* wifisync.cfg bytes read, NUL included */
 #define WS_CFG_MAX_LINES    2048u        /* lines ws_parse_cfg() looks at, at most */
@@ -42,6 +42,19 @@
 #define WS_SCAN_WALK_MS     50u          /* of that slice, what a walk waiting behind the
                                           * new-capture window always gets (the first sweep, the
                                           * backfill, the listing check): see scan_walk_part() */
+
+/* Card watcher: new photos found without the capture hook (ws_watch_start).
+ * A stem is offered once the sizes of its .ARW and .JPG have not changed for
+ * WS_SETTLE_MS, two scans on the camera (WS_SETTLE_JPG_MS for a .JPG without
+ * an .ARW, whose .ARW may still come). */
+#define WS_SETTLE_SLOTS     32u          /* stems waiting for their sizes to settle */
+#define WS_SETTLE_MS        800u
+#define WS_SETTLE_JPG_MS    2000u
+#define WS_SETTLE_GIVEUP_MS 30000u       /* a name under its minimum size this long is given up */
+#define WS_WATCH_BEHIND_MS  30000u       /* look-behind: the probe_back stems behind the mark */
+#define WS_WATCH_FOLDER_MS  30000u       /* folder check: the newest DCF folder of A:/DCIM */
+#define WS_WATCH_RELIST_MS  5000u        /* a new folder with no photo yet: first wait before listing it again */
+#define WS_WATCH_RELIST_MAX_MS 60000u    /* ... doubled after each listing that does not switch, up to this */
 
 /* GET /preview/<seq>: the embedded JPEG of a queued .ARW. Every bound below is
  * a hard limit; a file outside them gets a 4xx and is not parsed further. */
@@ -78,6 +91,9 @@ enum ws_power {
     WS_POWER_STANDBY = 1,
     WS_POWER_ACTIVE  = 2
 };
+
+#define WS_MODE_AP  0u
+#define WS_MODE_STA 1u
 
 /* One queue record. 40 bytes; the plan budget allows 128 B, so the ring plus
  * the streaming buffer stays inside the 512 KiB envelope. */
@@ -135,6 +151,8 @@ typedef struct ws_conn {
     int (*gone)(void *ctx);
 } ws_conn;
 
+typedef struct ws_config ws_config;
+
 /* Clock, logging and AP control callbacks supplied by the adapter. */
 typedef struct ws_platform {
     void *ctx;
@@ -150,9 +168,17 @@ typedef struct ws_platform {
      * inside every long file loop at least every WS_YIELD_MS of work or
      * WS_YIELD_BYTES read. May be NULL. */
     void (*yield)(void *ctx);
+    /* Optional: persist STA config overlay to SD (0 on success). */
+    int (*save_sta_cfg)(void *ctx, const char *text, uint32_t len);
+    /* Optional: apply updated network config and schedule AP/STA restart. */
+    int (*apply_net_cfg)(void *ctx, const ws_config *cfg);
+    /* Optional: live camera ISP table status, matrix/tone apply, and reset. */
+    int (*isp_status)(void *ctx, char *json_out, uint32_t cap);
+    int (*isp_apply)(void *ctx, const char *body, uint32_t len);
+    int (*isp_reset)(void *ctx);
 } ws_platform;
 
-typedef struct ws_config {
+struct ws_config {
     char     ssid[33];
     char     psk[64];
     char     dcim_dir[WS_PATH_MAX];  /* e.g. "A:/DCIM/100MSDCF" */
@@ -169,7 +195,7 @@ typedef struct ws_config {
     uint8_t  channel;                /* non-DFS 5 GHz channel (36/40/44/48) */
     uint8_t  width;                  /* 80 / 40 / 20 */
     uint8_t  standby_mode;           /* 0 = low-power Wi-Fi, 1 = deep sleep */
-    uint8_t  reserved;
+    uint8_t  capture_hook_off;       /* 1: capture_hook=off, the card watcher finds new photos */
     uint32_t camera_id;              /* stable identity reported by /status */
     /* For ap.sh only (the mod passes them on in its effective cfg): the radio
      * (NVRAM) file under /usr/share/network/nvram, the `wl country` string
@@ -177,8 +203,28 @@ typedef struct ws_config {
     char     nvram[48];
     char     country[8];
     uint8_t  allow_2g;
-    uint8_t  reserved2[3];
-} ws_config;
+    /* 1: a body and build not in the validated list may start, in card
+     * watcher mode only (wifisync_trust.c); 0 (default): a dry run there.
+     * Only "allow_untested=1" or "=0" changes it. */
+    uint8_t  allow_untested;
+    /* 1: resolver=decide, the addresses the mod finds itself in the running
+     * camera are used (the camera profile is only compared); 0 (default):
+     * resolver=shadow, the camera profile decides and the resolver's findings
+     * must equal it. Only "resolver=decide" or "resolver=shadow" changes it. */
+    uint8_t  resolver_decide;
+    /* 1: pin_read=off, the Wi-Fi power pin is not asked of the camera (no
+     * Backup_read_4Byte call): it comes from the camera profile or
+     * wl_reg_on=, else ON is refused. 0 (default): asked once at ON. */
+    uint8_t  pin_read_off;
+    uint8_t  mode;                   /* WS_MODE_AP (0) or WS_MODE_STA (1) */
+    uint8_t  ble_prov_off;           /* 0 = BLE provisioning enabled (default), 1 = disabled */
+    uint8_t  reserved2;
+    char     sta_ssid[33];
+    char     sta_psk[65];
+    char     static_ip[16];
+    char     static_mask[16];
+    char     static_gw[16];
+};
 
 /* ---- card catalog: GET /catalog, /cpreview, /cfile, /cinfo ----------------
  * A read-only view of every photo of the card (A:/DCIM/<DCF folder>/<DCF
@@ -232,8 +278,50 @@ int ws_cat_name_ok(const char *s);
 /* FAT date and time as "YYYY-MM-DDTHH:MM:SS" (camera local time, no zone)
  * into out (20 bytes). 0, or -1 for a value that is not a valid date. */
 int ws_fat_datetime(uint16_t fat_date, uint16_t fat_time, char out[20]);
+/* Body identity and trust, as /status reports them: wifisync_trust.c fills
+ * this at ON (ws_trust_status_fill, after ws_init); empty and 0 on the host.
+ * Every string holds only letters, digits, '.', '_' and '-'. Identity is
+ * never used to pick an address or the Wi-Fi power pin. */
+#define WS_ID_NAME    12u            /* "ILCE-6400A" + NUL */
+#define WS_ID_SYSVER  24u            /* "38111_03.2019052701" + NUL, at most 23 characters */
+#define WS_ID_BUILD   16u            /* "8.2.5.7" + NUL, at most "255.255.255.255" */
+typedef struct ws_trust_status {
+    uint32_t body_code;              /* /version.txt digits before "_", 0 unknown */
+    uint32_t allow_untested;         /* wifisync.cfg allow_untested at ON */
+    char     body_name[WS_ID_NAME];  /* display name of the body code, "" not in the table */
+    char     system_version[WS_ID_SYSVER];   /* /version.txt first line, "" missing or odd */
+    char     os_build[WS_ID_BUILD];  /* Sony CE Linux build, "" unknown */
+    char     trust[8];               /* "camera", "offline" or "unknown" */
+    char     mode[8];                /* "hooks", "watcher", "dry_run" or "refused" */
+    char     mode_reason[16];        /* why ON was refused or degraded, "" none */
+} ws_trust_status;
+
+/* What the mod found by itself at ON (the resolver), as /status reports it;
+ * set by the adapter after ws_init(), empty and 0 on the host. */
+typedef struct ws_resolver_status {
+    char     mode[8];                /* "shadow" or "decide" (wifisync.cfg resolver=) */
+    char     shadow[12];             /* "same", "differs" (ON refused, never seen in /status),
+                                      * "no_profile", "compared" (decide: profile cross-checked) */
+    uint32_t differs;                /* WS_RSV_* bits where the resolver and the profile differ */
+    uint32_t found;                  /* WS_RSV_* bits the resolver found and verified */
+    char     pin[8];                 /* the Wi-Fi power pin in use, "group,bit" ("9,18") */
+    char     pin_source[8];          /* "camera", "cfg" or "profile" */
+} ws_resolver_status;
+#define WS_RSV_FSYS     0x01u        /* the six Fsys entries */
+#define WS_RSV_CAPTURE  0x02u        /* ConPutWriteStill */
+#define WS_RSV_SUSPEND  0x04u        /* the /sys/power/state writer and its GOT words */
+#define WS_RSV_PIN      0x08u        /* the Wi-Fi power pin read from the camera */
 
 #define WS_PEND_MAX 4u               /* process groups of ours tracked until they are gone */
+
+/* A stem the card watcher saw and waits on (see watch_pick in the core). */
+typedef struct ws_settle {
+    uint32_t index;                  /* DCF stem, 0 = free slot */
+    uint32_t names;                  /* 1: the .ARW name exists, 2: the .JPG name exists */
+    uint32_t arw, jpg;               /* their sizes at the last reading */
+    uint32_t since;                  /* clock when these names and sizes were first read */
+    uint32_t seen;                   /* watch_scan of the last reading */
+} ws_settle;
 
 #define WS_LIVE 0x4556494Cu   /* "LIVE": set by ws_init(); 0 once the loader zeroed the state */
 typedef struct ws_server {
@@ -382,6 +470,31 @@ typedef struct ws_server {
         uint32_t crc;
     } ccrc[WS_CRC_CACHE];
     uint32_t    ccrc_next;
+    /* Card watcher (ws_watch_start): no capture hook, the scan alone finds
+     * new photos. */
+    uint32_t    watcher;             /* 1: this ON runs the card watcher */
+    uint32_t    watcher_why;         /* WS_WATCH_*: why the hook is not used */
+    uint32_t    watch_scan;          /* ws_scan calls since ON: one reading per stem per scan */
+    uint32_t    behind_ms;           /* clock of the last look-behind */
+    uint32_t    behind_every;        /* WS_WATCH_BEHIND_MS (the host tests shorten it) */
+    uint32_t    folder_every;        /* WS_WATCH_FOLDER_MS (likewise) */
+    uint32_t    folder_ms;           /* clock of the last folder check */
+    uint32_t    folder_tries;        /* folder checks begun (0: the first is due now) */
+    uint32_t    folder_base;         /* 1 once a check completed: folder_seen is the baseline */
+    uint32_t    folder_list_ms;      /* clock of the last listing of folder_new */
+    uint32_t    folder_fresh;        /* folder_new appeared after the first check: all its photos are new */
+    uint32_t    folder_switches;     /* folders followed this ON */
+    uint32_t    folder_relist_ms;    /* wait before the next listing of folder_new: doubles after
+                                      * each one that does not switch, WS_WATCH_RELIST_MAX_MS at most */
+    uint32_t    watch_grew;          /* watch_scan when a settling stem appeared or grew (0 never) */
+    uint32_t    watch_backoffs;      /* scans that did only the settle pass while the camera wrote */
+    uint32_t    settled;             /* stems offered by the watcher */
+    char        folder_seen[WS_PATH_MAX];   /* newest DCF folder at the last check ("" before the first) */
+    char        folder_new[WS_PATH_MAX];    /* a folder to move to ("" none) */
+    ws_settle   settle[WS_SETTLE_SLOTS];
+    ws_trust_status ident;           /* set by the adapter: body identity, trust, run mode */
+    ws_resolver_status rsv;          /* set by the adapter: what the resolver found and how it was used */
+    char        active_ip[20];
 } ws_server;
 
 /* ---- initialisation ---------------------------------------------------- */
@@ -519,6 +632,36 @@ int ws_preview_find(const uint8_t *head, uint32_t head_len, uint32_t file_size,
  * when no EXIF APP1 segment comes before the image data within the head.
  * ws_preview_find() on that TIFF gives the EXIF thumbnail (IFD1). */
 int ws_jpeg_exif_tiff(const uint8_t *head, uint32_t head_len, uint32_t *tiff_off, uint32_t *tiff_len);
+
+/* ---- card watcher ------------------------------------------------------
+ * Without the capture hook (MprMonCtrl::ConPutWriteStill), ws_scan alone
+ * finds new photos: a stem above the listing of ON is offered only once its
+ * sizes have settled (WS_SETTLE_MS, WS_SETTLE_JPG_MS), the stems behind the
+ * mark are looked at again every WS_WATCH_BEHIND_MS, and without folder=
+ * the adapter calls ws_watch_folder to follow the camera into a new folder. */
+#define WS_WATCH_CFG        1u       /* capture_hook=off in wifisync.cfg */
+#define WS_WATCH_NO_SITE    2u       /* the camera profile has no capture site the hook can use */
+#define WS_WATCH_UNTESTED   3u       /* a body not in the validated list, started with allow_untested=1 */
+#define WS_WATCH_NOT_FOUND  4u       /* resolver=decide: ConPutWriteStill not found or not verified */
+/* Turn the card watcher on for this ON (after ws_init, before the first scan). */
+void ws_watch_start(ws_server *s, uint32_t why);
+/* Stems waiting for their sizes to settle. */
+uint32_t ws_watch_settling(const ws_server *s);
+#define WS_FOLDER_SAME      0        /* nothing to do (or not yet time to look) */
+#define WS_FOLDER_SWITCHED  1        /* now in a new folder: the delivered record was cleared,
+                                      * the adapter loads the new folder's record if it has one */
+#define WS_FOLDER_WAITING   2        /* a new folder waits: photos of the folder in use are still
+                                      * to fetch, or it holds no photo yet */
+#define WS_FOLDER_CUT       3        /* a walk was cut: nothing changed, tried again later */
+/* Without folder=, at most every WS_WATCH_FOLDER_MS: look for a DCF folder
+ * newer than the one seen at the first call (ops->newest_folder, one walk of
+ * A:/DCIM) and move to it, once no photo of the folder in use is left to
+ * fetch (a queued record is served from the folder in use) and once it holds
+ * a photo (listed with ops->list). A folder that appeared after the first
+ * call holds new photos only: all of them are offered. One that was already
+ * the newest at the first call (ON's own listing was cut): only the photos
+ * above its highest number then. *files gets the photos its listing found. */
+int ws_watch_folder(ws_server *s, const ws_dir_ops *ops, uint32_t *files);
 
 /* ---- capture hook and scanning ---------------------------------------- */
 /* Called from the ConPutWriteStill interposition: O(1), no I/O, no locks. */
@@ -735,5 +878,9 @@ int      ws_build_path(const ws_config *cfg, uint32_t index, uint8_t ext, char *
 /* Build "DSC0<index>.<EXT>" into out (WS_NAME_MAX). */
 int      ws_build_name(uint32_t index, uint8_t ext, char *out);
 const char *ws_ext_name(uint8_t ext);
+int      ws_sta_creds_ok(const char *ssid, const char *psk);
+int      ws_format_sta_cfg(const ws_config *c, char *out, uint32_t cap);
+int      ws_apply_config_json(ws_server *s, const char *body, uint32_t blen,
+                              char *err_out, uint32_t err_cap);
 
 #endif /* WIFISYNC_CORE_H */

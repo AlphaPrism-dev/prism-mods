@@ -10,7 +10,7 @@
 #define SHIM_FILES     48u
 #define SHIM_FDS       32u
 #define SHIM_CHILDREN  8u
-#define SHIM_CALLS     4096u
+#define SHIM_CALLS     8192u
 
 enum { SHIM_FD_FILE = 1, SHIM_FD_SOCK = 2, SHIM_FD_DEV = 3 };
 enum { SHIM_POLL_READY = 0, SHIM_POLL_TIMEOUT = 1, SHIM_POLL_ERR = 2 };
@@ -18,7 +18,7 @@ enum { SHIM_POLL_READY = 0, SHIM_POLL_TIMEOUT = 1, SHIM_POLL_ERR = 2 };
 typedef struct shim_file {
     int      used;
     char     path[64];
-    char     data[8192];
+    char     data[16384];
     uint32_t len;
 } shim_file;
 
@@ -73,6 +73,11 @@ typedef struct shim_state {
     uint32_t   recv_len, recv_pos, recvs;
     int        recv_flags;
     int        mprotect_rc;      /* what mprotect returns (0, or -errno) */
+    int        getaff_fail;      /* 1: sched_getaffinity fails */
+    uint32_t   setaff_fail_mask; /* sched_setaffinity fails for a single CPU of this mask */
+    uint32_t   last_aff;         /* the last mask sched_setaffinity was given */
+    uint32_t   sleep_cut_ms;     /* the next nanosleep sleeps only this long (once), 0 off */
+    uint32_t   seek_end_extra;   /* added to what lseek(SEEK_END) returns (a log file nearly full) */
     int        mmap_prot;
     void      *mmap_area;
     uint32_t   clones, dmbs;

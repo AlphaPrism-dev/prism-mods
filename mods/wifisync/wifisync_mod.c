@@ -26,11 +26,28 @@
  *   - the WL_REG_ON GPIO pin is the profile's; a profile without one gets
  *     no ON (on_refused_wl_reg_on);
  *   - any failed check leaves the mod OFF (fail-closed).
+ *
+ * The universal mod (the universal-mod study, stages 3 to 7), on top:
+ *   - at ON the resolver (wifisync_resolver.c) also finds every address
+ *     itself in the running camera, by name in the mapped libraries and
+ *     im.elf, each checked against a masked signature or its own structure;
+ *     the Wi-Fi power pin is read the way Sony reads it (wifisync_pin.c);
+ *   - resolver=shadow (default): the camera profile decides as before, and
+ *     any difference between it and the resolver refuses ON; resolver=decide:
+ *     the resolver's addresses are used (the capture hook through the
+ *     generic trampoline, wifisync_trampoline.c), the profile only compared;
+ *   - the body identity and the validated list (wifisync_trust.c) say how
+ *     far ON may go: hooks, card watcher, a dry run that writes nothing, or
+ *     refused.
  */
 #include <stdint.h>
 
 #include "wifisync_core.h"
 #include "wifisync_camera_profiles.h"
+#include "wifisync_resolver.h"      /* before the trampoline: its adapter to the resolver */
+#include "wifisync_trampoline.h"
+#include "wifisync_trust.h"
+#include "wifisync_pin_rs.h"
 
 /* ------------------------------------------------------------ camera profiles */
 
@@ -108,6 +125,9 @@ static const uint8_t ws_jump_head[8] = { 0xdf, 0xf8, 0x04, 0xf0, 0x00, 0xbf, 0x0
 #define SYS_mprotect    125
 #define SYS_sched_setaffinity 241
 #define SYS_sched_getaffinity 242
+#define SYS_futex       240
+#define FUTEX_WAIT_PRIV 128
+#define FUTEX_WAKE_PRIV 129
 #define ARM_cacheflush  0x0F0002
 
 #define O_RDONLY        0
@@ -116,6 +136,7 @@ static const uint8_t ws_jump_head[8] = { 0xdf, 0xf8, 0x04, 0xf0, 0x00, 0xbf, 0x0
 
 #define AF_INET         2
 #define SOCK_STREAM     1
+#define SOCK_DGRAM      2
 #define SOL_SOCKET      1
 #define SO_REUSEADDR    2
 #define POLLIN          1
@@ -331,7 +352,9 @@ static void log_ring_push(const char *msg, uint32_t value);   /* after WS_STATE 
 #define WS_LOG_FILE_STOP (WS_LOG_FILE_MAX - 128u)
 static uint32_t *log_full_said(void);   /* in the mod state, defined below it */
 
-static void platform_log_raw(const char *msg, uint32_t value) {
+/* `force`: the line goes to the file even past WS_LOG_FILE_STOP (never past
+ * WS_LOG_FILE_MAX): the one just before a call that may not return. */
+static void platform_log_line(const char *msg, uint32_t value, int force) {
     char line[96];
     uint32_t i = 0, v = value;
     char digits[10];
@@ -348,7 +371,7 @@ static void platform_log_raw(const char *msg, uint32_t value) {
     if (fd < 0) return;
     {
         int size = sc3(SYS_lseek, fd, 0, 2 /* SEEK_END */);
-        if (size >= 0 && (uint32_t)size >= WS_LOG_FILE_STOP) {
+        if (size >= 0 && (uint32_t)size >= WS_LOG_FILE_STOP && !(force && (uint32_t)size + i <= WS_LOG_FILE_MAX)) {
             if (!*log_full_said()) (void)ml_write_all(fd, "log_full 0\n", 11u);
             *log_full_said() = 1;
         } else {
@@ -359,6 +382,7 @@ static void platform_log_raw(const char *msg, uint32_t value) {
     ml_close(fd);
 }
 
+static void platform_log_raw(const char *msg, uint32_t value) { platform_log_line(msg, value, 0); }
 static void platform_log(const char *msg, uint32_t value) { platform_log_raw(msg, value); }
 static void platform_log_cb(void *ctx, const char *msg, uint32_t value) {
     (void)ctx;
@@ -373,6 +397,7 @@ typedef int  (*fsys_close_t)(int handle);
 typedef int  (*fsys_stat_t)(const char *path, void *statbuf);
 typedef int  (*fsys_findfirst_t)(const char *pattern, uint32_t attr_mask, void *find_info);
 typedef int  (*fsys_findnext_t)(void *find_info);
+typedef int  (*fsys_write_t)(int handle, const void *buf, int32_t len);
 
 /* Every writable byte lives in the SMOD v2 bss region mapped after the code,
  * so the mod file stays small and the loader's --bss budget is explicit.
@@ -382,6 +407,13 @@ typedef int  (*fsys_findnext_t)(void *find_info);
  * byte by byte, and a word shared with another thread (a pgid, a stamp)
  * could be seen half written. */
 extern uint32_t __smod_bss[] __attribute__((visibility("hidden")));
+
+/* The images the resolver reads at ON (struct ws_found). */
+#define WS_IMG_MPR     0u
+#define WS_IMG_FSYS    1u
+#define WS_IMG_IM      2u
+#define WS_IMG_BACKUP  3u
+#define WS_IMG_COUNT   4u
 
 struct ws_mod_state {
     uint32_t   magic;
@@ -395,9 +427,55 @@ struct ws_mod_state {
         fsys_stat_t      stat;
         fsys_findfirst_t find_first;
         fsys_findnext_t  find_next;
+        fsys_write_t     write;
         uint32_t         ready;
     } fsys;
     int32_t    listen_fd;
+    int32_t    udp_fd;
+    uint32_t   net_reconfig;
+    struct {
+        void     *bsa_ble_cb;
+        void    (*prev_se_cback)(int, void *);
+        int     (*se_reg_init)(void *);
+        int     (*se_reg)(void *);
+        int     (*se_dereg_init)(void *);
+        int     (*se_dereg)(void *);
+        int     (*se_create_init)(void *);
+        int     (*se_create)(void *);
+        int     (*se_addchar_init)(void *);
+        int     (*se_addchar)(void *);
+        int     (*se_start_init)(void *);
+        int     (*se_start)(void *);
+        int     (*se_sendrsp_init)(void *);
+        int     (*se_sendrsp)(void *);
+        int     (*se_sendind_init)(void *);
+        int     (*se_sendind)(void *);
+        uint8_t   registered;
+        uint8_t   server_if;
+        uint8_t   notify_after_reconfig;
+        volatile uint8_t connected;
+        volatile uint8_t notify_enabled;
+        volatile uint8_t creating;
+        volatile uint8_t evt_create;
+        volatile uint8_t evt_addchar;
+        volatile uint8_t evt_start;
+        volatile uint8_t has_pending;
+        uint8_t   rx_active;
+        uint8_t   rx_seq;
+        uint16_t  rx_len;
+        uint16_t  service_id;
+        uint16_t  prov_attr;
+        uint16_t  stat_attr;
+        uint16_t  cccd_attr;
+        uint16_t  conn_id;
+        volatile uint16_t last_attr;
+        volatile uint32_t cback_hits;
+        volatile uint32_t last_evt;
+        volatile uint32_t last_sif;
+        char      rx_buf[257];
+        char      pending_json[257];
+        char      last_status[160];
+    } ble;
     uint32_t   worker_stack;
     uint32_t   stop_flag;
     uint32_t   worker_running;
@@ -417,11 +495,22 @@ struct ws_mod_state {
                                     * that saw no sleep (without the hook; see off_sleep_why) */
     uint32_t   disc_max_idx;
     uint32_t   last_cap_seen;
+    uint32_t   yield_cnt;
     uint32_t   last_cap_event_ms;
     uint32_t   rediscover_pending;
     uint32_t   worker_tid;
     uint32_t   kmsg_seen;           /* newest kernel SDIO failure stamp already handled */
     volatile uint32_t ap_busy;      /* an ap.sh call is being waited for */
+    struct {
+        uint8_t  buf[262144];
+        uint8_t  stack[8192] __attribute__((aligned(8)));
+        volatile uint32_t busy;
+        volatile uint32_t stop;
+        volatile uint32_t running;
+        int32_t  fd;
+        int32_t  err;
+        uint32_t len;
+    } tx;
     volatile uint32_t resumed;      /* susp_gen of the suspend im.elf just ended (it closed
                                      * /sys/power/state), 0 none */
     volatile uint32_t susp_gen;     /* pre-suspend teardowns begun, counted on im.elf's thread */
@@ -433,9 +522,61 @@ struct ws_mod_state {
     uint32_t   cam_profile;         /* 1 + index of the camera profile chosen at ON, 0 none */
     uint32_t   mpr_base;            /* libmpr.so load base, set with the Fsys entry points */
     uint32_t   capture_hook;        /* 1: our jump is at ConPutWriteStill (this ON wrote or found it) */
+    uint32_t   capture_written;     /* this ON wrote at the site but did not read its jump back:
+                                     * OFF writes the original bytes back */
+    uint32_t   no_capture_site;     /* 1: the profile has no capture site the hook can use: the
+                                     * card watcher, the site is never read again nor written */
+    uint32_t   capture_plan;        /* the capture hook ON decided: 0 none (card watcher),
+                                     * 1 the profile's trampoline, 2 the generic one; written
+                                     * last, once everything else of ON went through */
+    /* The universal mod: what ON found and decided (zeroed with the rest). */
+    uint32_t   site_jump;           /* our jump found at the capture site at ON: 0 none,
+                                     * 1 the profile's trampoline, 2 the generic one */
+    ws_tramp_plan tplan;            /* resolver=decide: the generic trampoline's site and words
+                                     * (tplan.site 0: not prepared) */
+    uint32_t   susp_path;           /* the suspend writer in use: its "/sys/power/state", */
+    uint32_t   susp_open_got;       /* im.elf's GOT words of open and close (0: no suspend hook) */
+    uint32_t   susp_close_got;
+    uint32_t   susp_from_profile;   /* 1: those came from the camera profile (resolver=shadow) */
+    uint32_t   pin_group, pin_bit;  /* WL_REG_ON in use; 0, 0: none, gpio_mode() refuses */
+    char       fw_line[24];         /* the first line of /proc/version as read at ON (/status fw) */
+    ws_pin_value pin_cfg;           /* wl_reg_on= of wifisync.cfg */
+    ws_pin_camera pin_cam;          /* the pin as the camera gave it */
+    ws_pin_decision pin;            /* the pin decided at ON */
+    ws_identity ident;              /* /version.txt and /proc/version */
+    ws_trust_decision trust;
+    ws_resolver_status rsv;         /* copied into srv.rsv after ws_init */
+    struct ws_found {               /* the resolver at ON (kept here, off the menu thread's stack) */
+        rs_image   img[WS_IMG_COUNT];   /* WS_IMG_*: libmpr.so, libInfraFsys.so, im.elf, libbackup.so */
+        uint32_t   open_rc[WS_IMG_COUNT];   /* RS_OK, or why that image could not be read */
+        uint32_t   libc_lo, libc_hi;   /* libc's executable mapping (bound GOT words point there) */
+        uint32_t   pthread_lo, pthread_hi;   /* libpthread's: its cancellable open and close too */
+        rs_fsys    fsys;
+        uint32_t   fsys_rc;
+        uint32_t   fsys_fn[6];      /* camera addresses of the six entries, as called */
+        rs_conput  conput;
+        uint32_t   conput_rc;
+        uint32_t   site;            /* camera address of ConPutWriteStill */
+        rs_suspend susp;
+        uint32_t   susp_rc;
+        uint32_t   susp_ours;       /* both GOT words already hold our hooks (an ON whose OFF did not run) */
+        uint32_t   susp_mixed;      /* only one of them does: not ours to repair */
+    } found;
     /* Set by ON once it may start. Mod Loader v2 zeroes this whole state at
      * every ON (load_code), also under a worker that outlived the last OFF:
      * that worker sees session 0 and ends at its next stop check. */
+    struct {
+        uint8_t  stock_saved;
+        uint8_t  active;
+        uint16_t cc_stock;
+        uint32_t ec_stock[96];
+        uint16_t fc_stock[96];
+        int16_t  a0_stock[9];
+        int16_t  a1_stock[9];
+        int16_t  b2_stock[9];
+        int16_t  cc0_stock[9];
+        int16_t  cc1_stock[9];
+    } isp;
     volatile uint32_t session;
 };
 
@@ -708,6 +849,135 @@ static __attribute__((noipa, used)) uint32_t camera_code_check(const ws_camera_p
  * resolve the Fsys entry points from it. -2: no profile has these libraries
  * (their fingerprint is logged for a new one, docs/WIFISYNC_PORTING.md);
  * -1: a profile matched but its code checks failed; 0 ready. */
+/* Resolve optional Fsys_Write from /usr/lib/libInfraFsys.so .dynsym.
+ * Fail-closed: if not found or outside mapped code, leave fsys.write NULL. */
+static uint32_t resolve_so_sym(const char *elf_path, uint32_t base,
+                               const char *sym_name, int is_data) {
+#ifdef WS_ADAPTER_SHIM
+    (void)elf_path; (void)base; (void)sym_name; (void)is_data;
+    return 0;
+#else
+    int fd = ml_open(elf_path, O_RDONLY);
+    uint8_t eh[52];
+    uint32_t shoff, shent, shnum, i;
+    uint32_t sym_off = 0, sym_sz = 0, str_off = 0, str_sz = 0;
+    uint32_t sym_link = 0;
+    uint32_t want_len = ws_strlen(sym_name);
+    if (fd < 0 || !base || want_len == 0 || want_len >= 48u) {
+        if (fd >= 0) ml_close(fd);
+        return 0;
+    }
+    if (ml_read(fd, eh, sizeof(eh)) != (int)sizeof(eh) ||
+        eh[0] != 0x7Fu || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F') {
+        ml_close(fd);
+        return 0;
+    }
+    shoff = (uint32_t)eh[32] | ((uint32_t)eh[33] << 8) | ((uint32_t)eh[34] << 16) | ((uint32_t)eh[35] << 24);
+    shent = (uint32_t)eh[46] | ((uint32_t)eh[47] << 8);
+    shnum = (uint32_t)eh[48] | ((uint32_t)eh[49] << 8);
+    if (shent < 40u || shent > 64u || shnum > 64u) { ml_close(fd); return 0; }
+    for (i = 0; i < shnum; i++) {
+        uint8_t sh[64];
+        uint32_t stype;
+        if (sc3(SYS_lseek, fd, (int)(shoff + i * shent), 0) < 0) break;
+        if (ml_read(fd, sh, shent) != (int)shent) break;
+        stype = (uint32_t)sh[4] | ((uint32_t)sh[5] << 8) | ((uint32_t)sh[6] << 16) | ((uint32_t)sh[7] << 24);
+        if (stype == 11u /* SHT_DYNSYM */) {
+            sym_off = (uint32_t)sh[16] | ((uint32_t)sh[17] << 8) | ((uint32_t)sh[18] << 16) | ((uint32_t)sh[19] << 24);
+            sym_sz  = (uint32_t)sh[20] | ((uint32_t)sh[21] << 8) | ((uint32_t)sh[22] << 16) | ((uint32_t)sh[23] << 24);
+            sym_link = (uint32_t)sh[24] | ((uint32_t)sh[25] << 8) | ((uint32_t)sh[26] << 16) | ((uint32_t)sh[27] << 24);
+            break;
+        }
+    }
+    if (!sym_off || !sym_sz || sym_link >= shnum) { ml_close(fd); return 0; }
+    {
+        uint8_t sh[64];
+        if (sc3(SYS_lseek, fd, (int)(shoff + sym_link * shent), 0) < 0 ||
+            ml_read(fd, sh, shent) != (int)shent) {
+            ml_close(fd);
+            return 0;
+        }
+        str_off = (uint32_t)sh[16] | ((uint32_t)sh[17] << 8) | ((uint32_t)sh[18] << 16) | ((uint32_t)sh[19] << 24);
+        str_sz  = (uint32_t)sh[20] | ((uint32_t)sh[21] << 8) | ((uint32_t)sh[22] << 16) | ((uint32_t)sh[23] << 24);
+    }
+    for (i = 0; i + 16u <= sym_sz; i += 16u) {
+        uint8_t sym[16];
+        uint32_t st_name, st_value;
+        char name[48];
+        if (sc3(SYS_lseek, fd, (int)(sym_off + i), 0) < 0 || ml_read(fd, sym, 16) != 16) break;
+        st_name  = (uint32_t)sym[0] | ((uint32_t)sym[1] << 8) | ((uint32_t)sym[2] << 16) | ((uint32_t)sym[3] << 24);
+        st_value = (uint32_t)sym[4] | ((uint32_t)sym[5] << 8) | ((uint32_t)sym[6] << 16) | ((uint32_t)sym[7] << 24);
+        if (!st_value || st_name + want_len + 1u > str_sz) continue;
+        if (sc3(SYS_lseek, fd, (int)(str_off + st_name), 0) < 0 ||
+            ml_read(fd, name, want_len + 1u) < (int)(want_len + 1u)) continue;
+        if (name[want_len] != 0) continue;
+        if (ws_streq(name, sym_name)) {
+            uint32_t addr = base + st_value;
+            ml_close(fd);
+            if (!maps_covers(addr & ~1u, is_data ? 4u : 16u, is_data)) return 0;
+            return addr;
+        }
+    }
+    ml_close(fd);
+    return 0;
+#endif
+}
+
+static fsys_write_t resolve_fsys_write(uint32_t fsys_base) {
+    uint32_t addr = resolve_so_sym(LIBFSYS_PATH, fsys_base, "Fsys_Write", 0);
+    return addr ? (fsys_write_t)(addr | 1u) : (fsys_write_t)0;
+}
+
+#ifndef WS_ADAPTER_SHIM
+static int find_so_base(const char *so_name, uint32_t *base_out, char *path_out, uint32_t path_cap) {
+    int fd = ml_open("/proc/self/maps", O_RDONLY);
+    char buf[512], line[256];
+    uint32_t lp = 0;
+    int n, i, found = 0;
+    if (fd < 0) return 0;
+    while (!found && (n = ml_read(fd, buf, sizeof(buf))) > 0) {
+        for (i = 0; i < n && !found; i++) {
+            if (buf[i] != '\n') {
+                if (lp + 1u < sizeof(line)) line[lp++] = buf[i];
+                continue;
+            }
+            line[lp] = 0;
+            lp = 0;
+            {
+                uint32_t adv = 0, lo, off;
+                const char *q = line;
+                const char *p;
+                lo = parse_hex_u32(q, &adv);
+                if (!adv || q[adv] != '-') continue;
+                q += adv + 1u;
+                (void)parse_hex_u32(q, &adv);
+                if (!adv || q[adv] != ' ') continue;
+                q += adv + 1u;
+                if (q[0] != 'r' || q[2] != 'x') continue;
+                q += 5u;
+                off = parse_hex_u32(q, &adv);
+                if (!adv || off != 0) continue;
+                p = line;
+                while (*p && *p != '/') p++;
+                if (*p == '/') {
+                    uint32_t plen = ws_strlen(p);
+                    uint32_t slen = ws_strlen(so_name);
+                    if (plen >= slen && ws_streq(p + plen - slen, so_name)) {
+                        uint32_t k = 0;
+                        *base_out = lo;
+                        while (p[k] && k + 1u < path_cap) { path_out[k] = p[k]; k++; }
+                        path_out[k] = 0;
+                        found = 1;
+                    }
+                }
+            }
+        }
+    }
+    ml_close(fd);
+    return found;
+}
+#endif
+
 static int fsys_resolve(void) {
     const ws_camera_profile *p;
     uint32_t base, mpr_base, why;
@@ -740,11 +1010,27 @@ static int fsys_resolve(void) {
         platform_log("fsys_prologue_refused", 0);
         return -1;
     }
-    if (why > 2u) {
-        platform_log("mpr_hook_refused", why);
+    if (why == 3u && capture_site_state(mpr_base + p->capture.off, ws_tramp_entry_addr()) == 1) {
+        /* The generic trampoline's jump (resolver=decide, an ON whose OFF did
+         * not run): ours. Only resolver=decide may go on over it. */
+        platform_log("mpr_hook_installed", 2);
+        WS_STATE->site_jump = 2;
+        why = 0u;
+    }
+    if (why == 4u) {
+        /* The profile names no capture site the trampolines can replay (the
+         * Fsys entries passed, they are checked first): ON goes on with the
+         * card watcher, and the site is left alone. */
+        platform_log("capture_site_unusable", why);
+        WS_STATE->no_capture_site = 1;
+    } else if (why > 2u) {
+        platform_log("mpr_hook_refused", why);  /* other bytes at the site: fail closed */
         return -1;
     }
-    if (why == 1u) platform_log("mpr_hook_installed", 0);
+    if (why == 1u) {
+        platform_log("mpr_hook_installed", 0);
+        WS_STATE->site_jump = 1;
+    }
     WS_STATE->mpr_base = mpr_base;
     WS_STATE->fsys.open       = (fsys_open_t)((base + p->fsys_fn[WS_FSYS_OPEN].off) | 1u);
     WS_STATE->fsys.read       = (fsys_read_t)((base + p->fsys_fn[WS_FSYS_READ].off) | 1u);
@@ -752,6 +1038,7 @@ static int fsys_resolve(void) {
     WS_STATE->fsys.stat       = (fsys_stat_t)((base + p->fsys_fn[WS_FSYS_STAT].off) | 1u);
     WS_STATE->fsys.find_first = (fsys_findfirst_t)((base + p->fsys_fn[WS_FSYS_FINDFIRST].off) | 1u);
     WS_STATE->fsys.find_next  = (fsys_findnext_t)((base + p->fsys_fn[WS_FSYS_FINDNEXT].off) | 1u);
+    WS_STATE->fsys.write      = resolve_fsys_write(base);
     WS_STATE->fsys.ready = 1;
     return 0;
 }
@@ -769,16 +1056,23 @@ static int fsys_resolve(void) {
  * its hooks byte by byte): see site_change(). */
 
 /* cacheflush maintains only the calling CPU on this kernel (4x Cortex-A5,
- * 3.0.27): flush on each, as tools/native_camera/mlv2/mlv2_sys.h does. */
-static void flush_all_cpus(uint32_t beg, uint32_t end) {
-    uint32_t old = 0, mask, cpu;
-    (void)sc3(SYS_sched_getaffinity, 0, 4, (int)&old);
+ * 3.0.27): flush on each, as tools/native_camera/mlv2/mlv2_sys.h does.
+ * Returns the CPUs it flushed on (bit k = CPU k). The thread's affinity is
+ * put back as it was, or on all four CPUs when it could not be read: the
+ * menu thread is never left pinned to the last one. */
+#define WS_ALL_CPUS 0xFu
+static uint32_t flush_all_cpus(uint32_t beg, uint32_t end) {
+    uint32_t old = 0, mask, cpu, done = 0;
+    int got = sc3(SYS_sched_getaffinity, 0, 4, (int)&old) > 0 && old;
     for (cpu = 0; cpu < 4u; cpu++) {
         mask = 1u << cpu;
-        if (sc3(SYS_sched_setaffinity, 0, 4, (int)&mask) == 0)
-            (void)sc3(ARM_cacheflush, (int)beg, (int)end, 0);
+        if (sc3(SYS_sched_setaffinity, 0, 4, (int)&mask) == 0 &&
+            sc3(ARM_cacheflush, (int)beg, (int)end, 0) == 0)
+            done |= mask;
     }
-    if (old) (void)sc3(SYS_sched_setaffinity, 0, 4, (int)&old);
+    mask = got ? old : WS_ALL_CPUS;
+    (void)sc3(SYS_sched_setaffinity, 0, 4, (int)&mask);
+    return done;
 }
 
 static void delay_ms(uint32_t ms);
@@ -801,11 +1095,25 @@ static uint32_t le32(const uint8_t *b) {
 /* One step: the words of `w` that `mask` names (bit k = bytes 4k..4k+3), each
  * as one aligned 32-bit store, a barrier, then every CPU's caches. */
 static void site_step(uint32_t site, const uint32_t *w, uint32_t mask) {
-    uint32_t k;
+    uint32_t k, done;
     for (k = 0; k < 3u; k++)
         if (mask & (1u << k)) ((volatile uint32_t *)site)[k] = w[k];
     WS_DMB();
-    flush_all_cpus(site, site + WS_CAPTURE_LEN);
+    done = flush_all_cpus(site, site + WS_CAPTURE_LEN);
+    /* A CPU it could not run on (offline, or refused): said, the write goes
+     * on (an offline CPU runs nothing; the next step flushes again). */
+    if (done != WS_ALL_CPUS) platform_log("site_flush_missed_cpus", WS_ALL_CPUS & ~done);
+}
+
+/* At least `ms` by the monotonic clock: a nanosleep may return early. Ten
+ * tries at most, so a clock that does not move cannot hold the thread. */
+static void pause_at_least_ms(uint32_t ms) {
+    uint32_t t0 = platform_now(), spent, k;
+    for (k = 0; k < 10u; k++) {
+        spent = platform_now() - t0;
+        if (spent >= ms) return;
+        delay_ms(ms - spent);
+    }
 }
 
 /* The 12 bytes at `site` (4-aligned) become `to`, in three steps, so that a
@@ -830,7 +1138,10 @@ static int site_change(uint32_t site, const uint8_t *to) {
     w[0] = le32(to); w[1] = le32(to + 4); w[2] = le32(to + 8);
     stub[0] = WS_STUB_WORD; stub[1] = stub[2] = 0;
     site_step(site, stub, 1u);
-    delay_ms(WS_PATCH_GRACE_MS);
+    /* Not done: waiting until no thread's PC is inside the 12 bytes. Linux
+     * 3.0 (fs/proc/array.c) reports another task's PC in /proc/<pid>/task/
+     * <tid>/stat only while it dumps core, so the mod cannot see them. */
+    pause_at_least_ms(WS_PATCH_GRACE_MS);
     site_step(site, w, 6u);
     site_step(site, w, 1u);
     return 0;
@@ -840,7 +1151,7 @@ static int site_change(uint32_t site, const uint8_t *to) {
  * of its trampoline; 0 before fsys_resolve() has checked them. */
 static uint32_t capture_site(uint32_t *tramp) {
     const ws_camera_profile *p = camera_profile();
-    if (!p || !WS_STATE->mpr_base) return 0;
+    if (!p || !WS_STATE->mpr_base || WS_STATE->no_capture_site) return 0;
     *tramp = WS_CAPTURE_HOOK_ADDR(WS_STATE->cam_profile - 1u);
     return WS_STATE->mpr_base + p->capture.off;
 }
@@ -869,6 +1180,7 @@ static int capture_hook_install(void) {
         return -1;
     }
     if (capture_site_state(site, tramp) != 1) {
+        WS_STATE->capture_written = 1;          /* OFF writes the original bytes back */
         platform_log("capture_hook_refused", 3);
         return -1;
     }
@@ -877,22 +1189,99 @@ static int capture_hook_install(void) {
     return 0;
 }
 
+/* resolver=decide: the site the resolver found and verified, and the
+ * generic trampoline's two words for it (in the mod's own memory), so that
+ * OFF can take back a jump of ours found there. Writes no camera byte. */
+static int capture_generic_prepare(void) {
+    uint32_t rc;
+    if (WS_STATE->found.conput_rc != RS_OK) return -1;
+    rc = ws_tramp_prepare(WS_STATE->found.site, ws_con_put_orig, &WS_STATE->tplan);
+    if (rc != WS_TRAMP_OK) {
+        WS_STATE->tplan.site = 0;
+        platform_log("capture_generic_refused", rc);
+        return -1;
+    }
+    return 0;
+}
+
+/* resolver=decide: the generic trampoline's jump at the resolved site (the
+ * same three-step write as the profile's). 0 in place, -1 refused. */
+static __attribute__((noinline)) int capture_generic_install(void) {
+    uint32_t rc;
+    if (!WS_STATE->tplan.site && capture_generic_prepare() != 0) {
+        platform_log("capture_hook_refused", 4);
+        return -1;
+    }
+    rc = ws_tramp_install(&WS_STATE->tplan, (volatile uint8_t *)WS_STATE->tplan.site, site_change);
+    _Static_assert(WS_TRAMP_OK == 0u && WS_TRAMP_KEPT == 1u && WS_TRAMP_E_WRITE == WS_TRAMP_E_SITE + 1u &&
+                   WS_TRAMP_E_READBACK == WS_TRAMP_E_SITE + 2u, "the log values below");
+    if (rc <= WS_TRAMP_KEPT) {
+        WS_STATE->capture_hook = 1;
+        platform_log("capture_generic", 1);
+        platform_log("capture_hook", rc + 1u);        /* 1 written, 2 already ours (as the profile's) */
+        return 0;
+    }
+    /* As the profile's: 1 other bytes, 2 the write failed, 3 not read back as
+     * written; 10 + the trampoline's code otherwise. (Arithmetic, not a chain
+     * of tests: GCC would make a TBB jump table of that.) A write not read
+     * back: OFF writes the original bytes back. */
+    if (rc == WS_TRAMP_E_READBACK) WS_STATE->capture_written = 1;
+    platform_log("capture_hook_refused", (rc >= WS_TRAMP_E_SITE && rc <= WS_TRAMP_E_READBACK)
+                                         ? rc - WS_TRAMP_E_SITE + 1u : 10u + rc);
+    return -1;
+}
+
 /* OFF: the original bytes back, only over our own jump. */
 static void capture_hook_remove(void) {
-    uint32_t tramp = 0, site = capture_site(&tramp);
+    uint32_t tramp = 0, site, rc;
     int st;
+    if (WS_STATE->tplan.site) {
+        /* resolver=decide: the generic trampoline's jump; its words are left
+         * as they are (a thread may still be inside it). */
+        site = WS_STATE->tplan.site;
+        if (!maps_covers(site, WS_CAPTURE_LEN, 0)) {    /* libmpr.so no longer there */
+            platform_log("capture_site_unmapped", 0);
+            WS_STATE->capture_hook = WS_STATE->capture_written = 0;
+            return;
+        }
+        rc = ws_tramp_restore(&WS_STATE->tplan, (volatile uint8_t *)site, site_change);
+        if (rc == WS_TRAMP_E_SITE && WS_STATE->capture_written) {
+            /* This ON's own write that did not read back: the original bytes. */
+            rc = site_change(site, WS_STATE->tplan.orig) != 0 ? WS_TRAMP_E_WRITE
+               : ws_tramp_site_state(&WS_STATE->tplan, (volatile uint8_t *)site) != WS_TRAMP_SITE_ORIGINAL
+                 ? WS_TRAMP_E_READBACK : WS_TRAMP_OK;
+            if (rc == WS_TRAMP_OK) platform_log("capture_hook_removed", 3);
+        } else if (rc == WS_TRAMP_OK) {
+            platform_log("capture_hook_removed", 0);
+        }
+        if (rc == WS_TRAMP_E_SITE) {
+            if (WS_STATE->capture_hook) platform_log("capture_hook_lost", 0);
+        } else if (rc != WS_TRAMP_KEPT && rc != WS_TRAMP_OK) {
+            platform_log("capture_hook_restore_failed", rc);
+            return;
+        }
+        WS_STATE->capture_hook = WS_STATE->capture_written = 0;
+        return;
+    }
+    site = capture_site(&tramp);
     if (!site) return;
+    if (!maps_covers(site, WS_CAPTURE_LEN, 0)) {        /* libmpr.so no longer there */
+        platform_log("capture_site_unmapped", 0);
+        WS_STATE->capture_hook = WS_STATE->capture_written = 0;
+        return;
+    }
     st = capture_site_state(site, tramp);
-    if (st == 1) {
+    if (st == 1 || (st == 2 && WS_STATE->capture_written)) {
+        /* Our jump, or this ON's own write that did not read back (3). */
         if (site_change(site, ws_con_put_orig) != 0 || capture_site_state(site, tramp) != 0) {
             platform_log("capture_hook_restore_failed", 0);
             return;
         }
-        platform_log("capture_hook_removed", 0);
+        platform_log("capture_hook_removed", st == 1 ? 0u : 3u);
     } else if (st == 2 && WS_STATE->capture_hook) {
         platform_log("capture_hook_lost", 0);   /* not ours any more: left as it is */
     }
-    WS_STATE->capture_hook = 0;
+    WS_STATE->capture_hook = WS_STATE->capture_written = 0;
 }
 
 /* Each Fsys entry point is read once: Mod Loader v2 zeroes this state at
@@ -935,12 +1324,13 @@ static int wfs_close(void *ctx, void *handle) {
 }
 
 /* ---- GPIO (WL_REG_ON) --------------------------------------------------- */
-/* /dev/gpio ioctl 0xC0104702 (GPIO_CMD_SET_MODE) on the chosen profile's
- * WL_REG_ON pin (group 9 bit 18 on the ILCE-6400, group 7 bit 5 on the
- * ILCE-7C: Sony's initializePort_bcm4339 reads them from Backup
- * 0x00F905ED/0x00F905EE): mode 9 = output high, 17 = output low. Same
- * contract as the physically verified custom_os/launcher/wlan_gpio.c helper;
- * no /dev/mem. */
+/* /dev/gpio ioctl 0xC0104702 (GPIO_CMD_SET_MODE) on the WL_REG_ON pin decided
+ * at ON (wifisync_pin.c: read from the camera the way Sony's
+ * initializePort_bcm4339 does, from Backup 0x00F905ED/0x00F905EE, compared
+ * with the camera profile's; group 9 bit 18 on the ILCE-6400): mode 9 =
+ * output high, 17 = output low. Same contract as the physically verified
+ * custom_os/launcher/wlan_gpio.c helper; no /dev/mem. With no pin decided
+ * (0, 0) nothing is driven. */
 struct sony_gpio_req {
     uint32_t reserved0;
     uint8_t group;
@@ -964,10 +1354,10 @@ static int wl_reg_pin(const ws_camera_profile *p, uint32_t *group, uint32_t *bit
 }
 
 static int gpio_mode(uint32_t mode) {
+    uint32_t group = WS_STATE->pin_group, bit = WS_STATE->pin_bit;
     struct sony_gpio_req req;
-    uint32_t group, bit;
     int fd, rc;
-    if (!wl_reg_pin(camera_profile(), &group, &bit)) return -1;
+    if ((!group && !bit) || group > WS_WL_REG_GROUP_MAX || bit > WS_WL_REG_BIT_MAX) return -1;   /* no pin decided at ON */
     fd = sc3(SYS_open, (int)"/dev/gpio", 2 /*O_RDWR*/, 0);
     if (fd < 0) return -1;
     req.reserved0 = 0;
@@ -999,7 +1389,16 @@ static void platform_yield(void *ctx) {
      * the worker (see off_sleep_why): OFF in the middle of a long send is
      * not a stalled worker. */
     if (WS_STATE->hook_unavail && !clocks_jumped()) alive_stamp();
+#ifdef WS_ADAPTER_SHIM
     delay_ms(2);
+#else
+    WS_STATE->yield_cnt++;
+    if ((WS_STATE->yield_cnt & 7u) == 0u) {
+        delay_ms(2);
+    } else {
+        (void)sc3(158 /*SYS_sched_yield*/, 0, 0, 0);
+    }
+#endif
 }
 
 /* ---- AP script -----------------------------------------------------------
@@ -1351,6 +1750,8 @@ static int dead_chip_step(void) {
 
 /* Cold start: reset pulse only when SDIO modules are unloaded, then ap.sh up.
  * Returns ap.sh's code, or 254 when the WLAN chip could not be powered. */
+static void refresh_active_ip(void);
+
 static int ap_cold_start(void) {
     int rc;
     if (wlan_mods_loaded()) {
@@ -1367,9 +1768,1054 @@ static int ap_cold_start(void) {
     if (rc == 0) {
         WS_STATE->ap_up = 1;
         kmsg_rebase();
+        refresh_active_ip();
     }
     WS_STATE->srv.ap_up = WS_STATE->ap_up;
     return rc;
+}
+
+static void cfg_append(char *out, uint32_t *o, uint32_t cap, const char *s);
+static void ble_refresh_status(void);
+
+static void refresh_active_ip(void) {
+    char buf[160];
+    uint32_t len = 0, i = 0;
+    if (WS_STATE->srv.cfg.mode != WS_MODE_STA) {
+        ws_memcpy(WS_STATE->srv.active_ip, "192.168.122.1", 14u);
+        ble_refresh_status();
+        return;
+    }
+    WS_STATE->srv.active_ip[0] = 0;
+    if (read_file("/tmp_bt/wifisync/ap.state", buf, sizeof(buf) - 1u, &len) == 0 && len > 0) {
+        buf[len] = 0;
+        while (i + 3u < len) {
+            if (ws_strneq(buf + i, "ip=", 3u) && (i == 0 || buf[i - 1] == ' ' || buf[i - 1] == '\n')) {
+                const char *v = buf + i + 3u;
+                uint32_t o = 0;
+                while (v[o] && v[o] != ' ' && v[o] != '\n' && v[o] != '\r' &&
+                       o + 1u < sizeof(WS_STATE->srv.active_ip)) {
+                    WS_STATE->srv.active_ip[o] = v[o];
+                    o++;
+                }
+                WS_STATE->srv.active_ip[o] = 0;
+                if (ws_streq(WS_STATE->srv.active_ip, "none")) WS_STATE->srv.active_ip[0] = 0;
+                ble_refresh_status();
+                return;
+            }
+            i++;
+        }
+    }
+    if (read_file("/tmp_bt/wifisync/sta.ip", buf, sizeof(buf) - 1u, &len) == 0 && len > 0) {
+        uint32_t o = 0;
+        while (o < len && buf[o] != '\n' && buf[o] != '\r' && buf[o] != ' ' &&
+               o + 1u < sizeof(WS_STATE->srv.active_ip)) {
+            WS_STATE->srv.active_ip[o] = buf[o];
+            o++;
+        }
+        WS_STATE->srv.active_ip[o] = 0;
+    }
+    ble_refresh_status();
+}
+
+static void sta_save_diag(const char *msg) {
+#ifdef WS_ADAPTER_SHIM
+    (void)msg;
+#else
+    int fd = ml_open("/tmp_bt/wifisync/sta_save.log", O_WR_TRUNC);
+    if (fd >= 0) {
+        (void)ml_write(fd, msg, ws_strlen(msg));
+        (void)ml_write(fd, "\n", 1u);
+        ml_close(fd);
+    }
+#endif
+}
+
+static int platform_save_sta_cfg(void *ctx, const char *text, uint32_t len) {
+    fsys_open_t  fo = WS_ONCE(WS_STATE->fsys.open);
+    fsys_write_t fw = WS_ONCE(WS_STATE->fsys.write);
+    fsys_close_t fc = WS_ONCE(WS_STATE->fsys.close);
+    char path[WS_PATH_MAX];
+    void *h = 0;
+    int wr = -1, opened = 0, last_rc = 0;
+    const char *pstr;
+    uint32_t pi, fi;
+    (void)ctx;
+    if (!WS_STATE->fsys.ready || !fo || !fw || !fc || !text || !len) {
+        sta_save_diag("fail_not_ready");
+        return -1;
+    }
+    for (pi = 0; pi < 2u && !opened; pi++) {
+        uint32_t k = 0;
+        pstr = (pi == 0u) ? "A:/mods/ws_sta.cfg" : "A:/ws_sta.cfg";
+        while (pstr[k]) { path[k] = pstr[k]; k++; }
+        path[k] = 0;
+        for (fi = 0; fi < 2u; fi++) {
+            int rc;
+            h = 0;
+            rc = fo(path, (uint32_t *)&h, (fi == 0u) ? 0x06u : 0x0Eu);
+            if (rc == 0) {
+                opened = 1;
+                break;
+            }
+            last_rc = rc;
+        }
+    }
+    if (!opened) {
+        char diag[48];
+        uint32_t o = 0, v = (uint32_t)last_rc;
+        int sh;
+        cfg_append(diag, &o, sizeof(diag), "fail_open 0x");
+        for (sh = 28; sh >= 0 && o + 1u < sizeof(diag); sh -= 4) {
+            uint32_t d = (v >> (uint32_t)sh) & 0xFu;
+            diag[o++] = (char)(d < 10u ? ('0' + d) : ('a' + (d - 10u)));
+        }
+        diag[o] = 0;
+        sta_save_diag(diag);
+        platform_log("sta_cfg_open_fail", (uint32_t)last_rc);
+        return -1;
+    }
+    wr = fw((int)(uint32_t)h, text, (int32_t)len);
+    (void)fc((int)(uint32_t)h);
+    if (wr < 0) {
+        sta_save_diag("fail_write");
+        platform_log("sta_cfg_write_fail", (uint32_t)wr);
+        return -1;
+    }
+    {
+        char diag[64];
+        uint32_t o = 0;
+        cfg_append(diag, &o, sizeof(diag), "ok ");
+        cfg_append(diag, &o, sizeof(diag), path);
+        sta_save_diag(diag);
+    }
+    platform_log("sta_cfg_saved", len);
+    return 0;
+}
+
+/* ---- Live ISP table control (ILCE-6400 2.00 8.2.5.7 / 8.2.6.0) --------- */
+
+#define WS_ISP_PA_MIN  0x035C6000u
+#define WS_ISP_PA_MAX  0x05000000u
+
+struct ws_isp_addrs {
+    uint32_t ec_pa;
+    uint32_t fc_pa;
+    uint32_t a0_pa;
+    uint32_t a1_pa;
+    uint32_t b2_pa;
+    uint32_t cc_pa;
+    uint32_t cc_buf_idx_pa;
+    uint32_t cc_out0_idx_pa;
+    uint32_t cc_out0_copy2_pa;
+    uint32_t cc_out1_idx_pa;
+    uint32_t cc_out1_copy2_pa;
+};
+
+static int isp_get_addrs(struct ws_isp_addrs *a) {
+    if (!a || !ws_streq(WS_STATE->srv.target, "ilce_6400")) return 0;
+    if (ws_streq(WS_STATE->srv.build, "8.2.6.0")) {
+        a->ec_pa            = 0x03E55330u;
+        a->fc_pa            = 0x03E8F154u;
+        a->a0_pa            = 0x0444A244u;
+        a->a1_pa            = 0x0444A256u;
+        a->b2_pa            = 0x0444B168u;
+        a->cc_pa            = 0x0444A19Eu;
+        a->cc_buf_idx_pa    = 0x044B73D8u;
+        a->cc_out0_idx_pa   = 0x043CB270u;
+        a->cc_out0_copy2_pa = 0x043CB81Au;
+        a->cc_out1_idx_pa   = 0x043CC460u;
+        a->cc_out1_copy2_pa = 0x043CCA0Au;
+        return 1;
+    }
+    if (ws_streq(WS_STATE->srv.build, "8.2.5.7")) {
+        a->ec_pa            = 0x03E3E6CCu;
+        a->fc_pa            = 0x03E784F0u;
+        a->a0_pa            = 0x0442D968u;
+        a->a1_pa            = 0x0442D97Au;
+        a->b2_pa            = 0x0442E88Cu;
+        a->cc_pa            = 0x0442D8C2u;
+        a->cc_buf_idx_pa    = 0x044997D9u;
+        a->cc_out0_idx_pa   = 0x043AE994u;
+        a->cc_out0_copy2_pa = 0x043AEF3Eu;
+        a->cc_out1_idx_pa   = 0x043AFB84u;
+        a->cc_out1_copy2_pa = 0x043B012Eu;
+        return 1;
+    }
+    return 0;
+}
+
+static void isp_append_i32(char *out, uint32_t *o, uint32_t cap, int32_t v) {
+    char tmp[12];
+    uint32_t n = 0;
+    uint32_t uv;
+    if (v < 0) {
+        if (*o + 1u < cap) out[(*o)++] = '-';
+        uv = (uint32_t)(-v);
+    } else {
+        uv = (uint32_t)v;
+    }
+    if (uv == 0u) {
+        if (*o + 1u < cap) out[(*o)++] = '0';
+    } else {
+        while (uv && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (uv % 10u));
+            uv /= 10u;
+        }
+        while (n) {
+            if (*o + 1u < cap) out[(*o)++] = tmp[--n];
+            else break;
+        }
+    }
+    if (*o < cap) out[*o] = 0;
+}
+
+#ifndef WS_ADAPTER_SHIM
+static int isp_rw_pa(int fd, uint32_t pa, void *buf, uint32_t len, int write) {
+    uint8_t *p = (uint8_t *)buf;
+    if (fd < 0 || !buf || len == 0u) return -1;
+    if (pa < WS_ISP_PA_MIN || pa >= WS_ISP_PA_MAX || len > WS_ISP_PA_MAX - pa) return -1;
+    while (len > 0u) {
+        uint32_t page = pa >> 12;
+        uint32_t off = pa & 0xFFFu;
+        uint32_t chunk = 4096u - off;
+        long addr;
+        if (chunk > len) chunk = len;
+        addr = sc6(192 /*SYS_mmap2*/, 0, 4096, write ? 3 : 1, 1 /*MAP_SHARED*/, fd, (int)page);
+        if (addr < 0 && addr > -4096) return -1;
+        {
+            volatile uint8_t *m = (volatile uint8_t *)(uint32_t)addr + off;
+            uint32_t i;
+            if (write) {
+                for (i = 0; i < chunk; i++) m[i] = p[i];
+            } else {
+                for (i = 0; i < chunk; i++) p[i] = m[i];
+            }
+        }
+        (void)sc3(91 /*SYS_munmap*/, (int)addr, 4096, 0);
+        pa += chunk;
+        p += chunk;
+        len -= chunk;
+    }
+    return 0;
+}
+
+static int isp_capture_stock(int fd, const struct ws_isp_addrs *a) {
+    if (WS_STATE->isp.stock_saved) return 0;
+    if (isp_rw_pa(fd, a->ec_pa, WS_STATE->isp.ec_stock, sizeof(WS_STATE->isp.ec_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->fc_pa, WS_STATE->isp.fc_stock, sizeof(WS_STATE->isp.fc_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->a0_pa, WS_STATE->isp.a0_stock, sizeof(WS_STATE->isp.a0_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->a1_pa, WS_STATE->isp.a1_stock, sizeof(WS_STATE->isp.a1_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->b2_pa, WS_STATE->isp.b2_stock, sizeof(WS_STATE->isp.b2_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->cc_pa, &WS_STATE->isp.cc_stock, sizeof(WS_STATE->isp.cc_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->cc_out0_idx_pa + 0x50u, WS_STATE->isp.cc0_stock, sizeof(WS_STATE->isp.cc0_stock), 0) != 0) return -1;
+    if (isp_rw_pa(fd, a->cc_out1_idx_pa + 0x50u, WS_STATE->isp.cc1_stock, sizeof(WS_STATE->isp.cc1_stock), 0) != 0) return -1;
+    WS_STATE->isp.stock_saved = 1u;
+    return 0;
+}
+
+static void isp_write_cc_buf(int fd, uint32_t idx_pa, uint32_t copy2_pa, const int16_t *mat) {
+    (void)isp_rw_pa(fd, idx_pa + 0x50u, (void *)mat, 18u, 1);
+    (void)isp_rw_pa(fd, copy2_pa, (void *)mat, 18u, 1);
+}
+
+static void isp_write_live_cc(int fd, const struct ws_isp_addrs *a,
+                              const int16_t *mat0, const int16_t *mat1) {
+    uint8_t active_buf = 0;
+    uint32_t a_idx, a_cp2, i_idx, i_cp2;
+    const int16_t *a_mat, *i_mat;
+    if (isp_rw_pa(fd, a->cc_buf_idx_pa, &active_buf, 1u, 0) != 0) active_buf = 0;
+    active_buf &= 1u;
+    a_idx = active_buf ? a->cc_out1_idx_pa : a->cc_out0_idx_pa;
+    a_cp2 = active_buf ? a->cc_out1_copy2_pa : a->cc_out0_copy2_pa;
+    i_idx = active_buf ? a->cc_out0_idx_pa : a->cc_out1_idx_pa;
+    i_cp2 = active_buf ? a->cc_out0_copy2_pa : a->cc_out1_copy2_pa;
+    a_mat = active_buf ? mat1 : mat0;
+    i_mat = active_buf ? mat0 : mat1;
+    if (i_mat) isp_write_cc_buf(fd, i_idx, i_cp2, i_mat);
+    if (a_mat) isp_write_cc_buf(fd, a_idx, a_cp2, a_mat);
+    if (i_mat) isp_write_cc_buf(fd, i_idx, i_cp2, i_mat);
+}
+#endif
+
+static const char *isp_find_key(const char *body, uint32_t len, const char *key) {
+    uint32_t klen = ws_strlen(key);
+    uint32_t i;
+    for (i = 0; i + klen + 2u < len; i++) {
+        if (body[i] == '"' && ws_strneq(body + i + 1u, key, klen) && body[i + 1u + klen] == '"') {
+            const char *p = body + i + 2u + klen;
+            while (p < body + len && (*p == ' ' || *p == '\t' || *p == ':')) p++;
+            return p;
+        }
+    }
+    return 0;
+}
+
+static int isp_parse_i32(const char **pp, const char *end, int32_t *out) {
+    const char *p = *pp;
+    int neg = 0;
+    int32_t v = 0;
+    int any = 0;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == ',' || *p == '[')) p++;
+    if (p < end && *p == '-') { neg = 1; p++; }
+    while (p < end && *p >= '0' && *p <= '9') {
+        if (v < 100000) v = v * 10 + (*p - '0');
+        any = 1;
+        p++;
+    }
+    if (!any) return -1;
+    *out = neg ? -v : v;
+    *pp = p;
+    return 0;
+}
+
+static int platform_isp_status(void *ctx, char *out, uint32_t cap) {
+    struct ws_isp_addrs a;
+    uint32_t o = 0;
+    int16_t cur_a0[9];
+    uint16_t cur_cc = 0;
+    uint8_t cc_buf = 0, cc_idx0 = 0, cc_idx1 = 0;
+    uint32_t i;
+    (void)ctx;
+    if (!isp_get_addrs(&a)) {
+        cfg_append(out, &o, cap, "{\"supported\":false}");
+        if (cap) out[(o < cap) ? o : (cap - 1u)] = 0;
+        return 0;
+    }
+    ws_memset(cur_a0, 0, sizeof(cur_a0));
+#ifndef WS_ADAPTER_SHIM
+    {
+        int fd = sc3(SYS_open, (int)"/dev/mem", 0x101000 /*O_RDONLY|O_SYNC*/, 0);
+        if (fd >= 0) {
+            (void)isp_capture_stock(fd, &a);
+            (void)isp_rw_pa(fd, a.a0_pa, cur_a0, sizeof(cur_a0), 0);
+            (void)isp_rw_pa(fd, a.cc_pa, &cur_cc, sizeof(cur_cc), 0);
+            (void)isp_rw_pa(fd, a.cc_buf_idx_pa, &cc_buf, 1u, 0);
+            (void)isp_rw_pa(fd, a.cc_out0_idx_pa, &cc_idx0, 1u, 0);
+            (void)isp_rw_pa(fd, a.cc_out1_idx_pa, &cc_idx1, 1u, 0);
+            sc3(SYS_close, fd, 0, 0);
+        }
+    }
+#endif
+    cfg_append(out, &o, cap, "{\"supported\":true,\"active\":");
+    cfg_append(out, &o, cap, WS_STATE->isp.active ? "true" : "false");
+    cfg_append(out, &o, cap, ",\"a0\":[");
+    for (i = 0; i < 9u; i++) {
+        if (i) cfg_append(out, &o, cap, ",");
+        isp_append_i32(out, &o, cap, cur_a0[i]);
+    }
+    cfg_append(out, &o, cap, "],\"stock_a0\":[");
+    for (i = 0; i < 9u; i++) {
+        if (i) cfg_append(out, &o, cap, ",");
+        isp_append_i32(out, &o, cap, WS_STATE->isp.a0_stock[i]);
+    }
+    cfg_append(out, &o, cap, "],\"cc\":");
+    isp_append_i32(out, &o, cap, (int32_t)cur_cc);
+    cfg_append(out, &o, cap, ",\"cc_buf\":");
+    isp_append_i32(out, &o, cap, (int32_t)(cc_buf & 1u));
+    cfg_append(out, &o, cap, ",\"cc_idx\":[");
+    isp_append_i32(out, &o, cap, (int32_t)cc_idx0);
+    cfg_append(out, &o, cap, ",");
+    isp_append_i32(out, &o, cap, (int32_t)cc_idx1);
+    cfg_append(out, &o, cap, "]}");
+    if (cap) out[(o < cap) ? o : (cap - 1u)] = 0;
+    return 0;
+}
+
+static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
+    struct ws_isp_addrs a;
+    const char *end = body + len;
+    const char *p;
+    int16_t a0[9];
+    int have_a0 = 0, have_tone = 0;
+    int32_t contrast = 0, highlights = 0, shadows = 0;
+    uint32_t i;
+    (void)ctx;
+    if (!isp_get_addrs(&a)) return -2;
+    if (!body || !len) return -1;
+    p = isp_find_key(body, len, "a0");
+    if (p && *p == '[') {
+        p++;
+        for (i = 0; i < 9u; i++) {
+            int32_t v = 0;
+            if (isp_parse_i32(&p, end, &v) != 0) return -1;
+            if (v < -4096) v = -4096;
+            if (v > 4096) v = 4096;
+            a0[i] = (int16_t)v;
+        }
+        have_a0 = 1;
+    }
+    if ((p = isp_find_key(body, len, "contrast")) != 0 && isp_parse_i32(&p, end, &contrast) == 0) have_tone = 1;
+    if ((p = isp_find_key(body, len, "highlights")) != 0 && isp_parse_i32(&p, end, &highlights) == 0) have_tone = 1;
+    if ((p = isp_find_key(body, len, "shadows")) != 0 && isp_parse_i32(&p, end, &shadows) == 0) have_tone = 1;
+    if (contrast < -100) contrast = -100;
+    if (contrast > 100) contrast = 100;
+    if (highlights < -100) highlights = -100;
+    if (highlights > 100) highlights = 100;
+    if (shadows < -100) shadows = -100;
+    if (shadows > 100) shadows = 100;
+    if (!have_a0 && !have_tone) return -1;
+
+#ifndef WS_ADAPTER_SHIM
+    {
+        int fd = sc3(SYS_open, (int)"/dev/mem", 0x101002 /*O_RDWR|O_SYNC*/, 0);
+        if (fd < 0) return -1;
+        if (isp_capture_stock(fd, &a) != 0) {
+            sc3(SYS_close, fd, 0, 0);
+            return -1;
+        }
+        if (have_a0) {
+            (void)isp_rw_pa(fd, a.a0_pa, a0, sizeof(a0), 1);
+            (void)isp_rw_pa(fd, a.a1_pa, a0, sizeof(a0), 1);
+            (void)isp_rw_pa(fd, a.b2_pa, a0, sizeof(a0), 1);
+            isp_write_live_cc(fd, &a, a0, a0);
+        }
+        if (have_tone) {
+            uint32_t ec_new[96];
+            uint16_t fc_new[96];
+            uint32_t ec_max = WS_STATE->isp.ec_stock[95];
+            uint16_t fc_max = WS_STATE->isp.fc_stock[95];
+            for (i = 0; i < 96u; i++) {
+                int32_t x = (int32_t)i; /* 0..95 */
+                int32_t d_hi = (x > 48) ? ((highlights * (x - 48)) / 47) : 0;
+                int32_t d_sh = (x < 48) ? ((shadows * (48 - x)) / 48) : 0;
+                int32_t d_ct = (contrast * (x - 48)) / 48;
+                int32_t scale = 1024 + d_hi * 4 + d_sh * 4 + d_ct * 3;
+                int64_t ev;
+                int32_t fv;
+                if (scale < 384) scale = 384;
+                if (scale > 2048) scale = 2048;
+                ev = ((int64_t)WS_STATE->isp.ec_stock[i] * (int64_t)scale) >> 10;
+                if (ev < 0) ev = 0;
+                if ((uint32_t)ev > ec_max) ev = (int64_t)ec_max;
+                if (i > 0u && (uint32_t)ev < ec_new[i - 1u]) ev = (int64_t)ec_new[i - 1u];
+                ec_new[i] = (uint32_t)ev;
+
+                fv = (int32_t)(((int64_t)WS_STATE->isp.fc_stock[i] * (int64_t)scale) >> 10);
+                if (fv < 0) fv = 0;
+                if ((uint16_t)fv > fc_max) fv = (int32_t)fc_max;
+                if (i > 0u && (uint16_t)fv < fc_new[i - 1u]) fv = (int32_t)fc_new[i - 1u];
+                fc_new[i] = (uint16_t)fv;
+            }
+            (void)isp_rw_pa(fd, a.ec_pa, ec_new, sizeof(ec_new), 1);
+            (void)isp_rw_pa(fd, a.fc_pa, fc_new, sizeof(fc_new), 1);
+        }
+        WS_STATE->isp.active = 1u;
+        sc3(SYS_close, fd, 0, 0);
+    }
+#endif
+    return 0;
+}
+
+static int platform_isp_reset(void *ctx) {
+    struct ws_isp_addrs a;
+    (void)ctx;
+    if (!WS_STATE->isp.stock_saved || !WS_STATE->isp.active) return 0;
+    if (!isp_get_addrs(&a)) return 0;
+#ifndef WS_ADAPTER_SHIM
+    {
+        int fd = sc3(SYS_open, (int)"/dev/mem", 0x101002 /*O_RDWR|O_SYNC*/, 0);
+        if (fd < 0) return -1;
+        (void)isp_rw_pa(fd, a.ec_pa, WS_STATE->isp.ec_stock, sizeof(WS_STATE->isp.ec_stock), 1);
+        (void)isp_rw_pa(fd, a.fc_pa, WS_STATE->isp.fc_stock, sizeof(WS_STATE->isp.fc_stock), 1);
+        (void)isp_rw_pa(fd, a.a0_pa, WS_STATE->isp.a0_stock, sizeof(WS_STATE->isp.a0_stock), 1);
+        (void)isp_rw_pa(fd, a.a1_pa, WS_STATE->isp.a1_stock, sizeof(WS_STATE->isp.a1_stock), 1);
+        (void)isp_rw_pa(fd, a.b2_pa, WS_STATE->isp.b2_stock, sizeof(WS_STATE->isp.b2_stock), 1);
+        (void)isp_rw_pa(fd, a.cc_pa, &WS_STATE->isp.cc_stock, sizeof(WS_STATE->isp.cc_stock), 1);
+        isp_write_live_cc(fd, &a, WS_STATE->isp.cc0_stock, WS_STATE->isp.cc1_stock);
+        sc3(SYS_close, fd, 0, 0);
+    }
+#endif
+    WS_STATE->isp.active = 0u;
+    return 0;
+}
+
+static void write_effective_cfg(const ws_config *c);
+
+static int platform_apply_net_cfg(void *ctx, const ws_config *cfg) {
+    (void)ctx;
+    write_effective_cfg(cfg);
+    WS_STATE->net_reconfig = 1u;
+    return 0;
+}
+
+static void ble_refresh_status(void) {
+    char *dst = WS_STATE->ble.last_status;
+    uint32_t o = 0, cap = sizeof(WS_STATE->ble.last_status);
+    const char *mode_s = (WS_STATE->srv.cfg.mode == WS_MODE_STA) ? "sta" : "ap";
+    const char *ip_s = WS_STATE->srv.active_ip;
+    const char *ssid_s = (WS_STATE->srv.cfg.mode == WS_MODE_STA)
+                             ? WS_STATE->srv.cfg.sta_ssid
+                             : WS_STATE->srv.cfg.ssid;
+    const char *st_s = WS_STATE->ap_up ? "ACTIVE" : "STARTING";
+    cfg_append(dst, &o, cap, mode_s);
+    cfg_append(dst, &o, cap, "|");
+    cfg_append(dst, &o, cap, ip_s);
+    cfg_append(dst, &o, cap, "|8765|");
+    cfg_append(dst, &o, cap, ssid_s);
+    cfg_append(dst, &o, cap, "|");
+    cfg_append(dst, &o, cap, st_s);
+}
+
+#ifndef WS_ADAPTER_SHIM
+#define BSA_BLE_SE_DEREG_EVT      13
+#define BSA_BLE_SE_CREATE_EVT     14
+#define BSA_BLE_SE_ADDCHAR_EVT    15
+#define BSA_BLE_SE_START_EVT      16
+#define BSA_BLE_SE_WRITE_EVT      17
+#define BSA_BLE_SE_READ_EVT       18
+#define BSA_BLE_SE_EXEC_WRITE_EVT 19
+#define BSA_BLE_SE_OPEN_EVT       20
+#define BSA_BLE_SE_CLOSE_EVT      21
+
+#define BSA_GATT_PERM_READ      0x01u
+#define BSA_GATT_PERM_WRITE     0x10u
+#define BSA_GATT_PROP_READ      0x02u
+#define BSA_GATT_PROP_WR_NR     0x04u
+#define BSA_GATT_PROP_WRITE     0x08u
+#define BSA_GATT_PROP_NOTIFY    0x10u
+
+typedef struct __attribute__((packed)) {
+    uint16_t len;
+    uint16_t pad;
+    uint8_t  uu[16];
+} ws_bsa_uuid_t;
+
+typedef struct __attribute__((packed)) {
+    ws_bsa_uuid_t uuid;
+    uint8_t       server_if;
+    uint8_t       pad[3];
+    void         *p_cback;
+} ws_bsa_se_reg_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t       server_if;
+    uint8_t       pad0[3];
+    ws_bsa_uuid_t service_uuid;
+    uint8_t       inst;
+    uint8_t       pad1;
+    uint16_t      num_handle;
+    uint8_t       is_primary;
+    uint8_t       pad2[3];
+} ws_bsa_se_create_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t       is_descr;
+    uint8_t       pad;
+    uint16_t      service_id;
+    ws_bsa_uuid_t char_uuid;
+    uint16_t      perm;
+    uint8_t       property;
+    uint8_t       pad2;
+} ws_bsa_se_addchar_t;
+
+typedef struct __attribute__((packed)) {
+    uint16_t service_id;
+    uint8_t  sup_transport;
+    uint8_t  pad;
+} ws_bsa_se_start_t;
+
+typedef struct __attribute__((packed)) {
+    uint16_t conn_id;
+    uint16_t trans_id;
+    uint8_t  status;
+    uint8_t  pad0;
+    uint16_t handle;
+    uint16_t offset;
+    uint16_t len;
+    uint8_t  auth_req;
+    uint8_t  value[600];
+    uint8_t  pad1;
+} ws_bsa_se_sendrsp_t;
+
+typedef struct __attribute__((packed)) {
+    uint16_t conn_id;
+    uint16_t attr_id;
+    uint16_t len;
+    uint8_t  value[600];
+    uint8_t  need_confirm;
+    uint8_t  pad;
+} ws_bsa_se_sendind_t;
+
+typedef union __attribute__((packed)) {
+    struct __attribute__((packed)) {
+        uint8_t  server_if;
+        uint8_t  remote_bda[6];
+        uint8_t  pad;
+        uint16_t conn_id;
+        uint16_t reason;
+    } open_close;
+    struct __attribute__((packed)) {
+        uint8_t  server_if;
+        uint8_t  pad;
+        uint16_t service_id;
+        uint16_t attr_id;
+        uint16_t status;
+    } create_add;
+    struct __attribute__((packed)) {
+        uint8_t  remote_bda[6];
+        uint8_t  pad[2];
+        uint32_t trans_id;
+        uint16_t conn_id;
+        uint16_t handle;
+        uint16_t offset;
+        uint16_t len;
+        uint8_t  value[600];
+        uint8_t  need_rsp;
+        uint8_t  is_prep;
+        uint16_t status;
+    } rw;
+} ws_bsa_ble_msg_t;
+
+static void ws_make_uuid128(ws_bsa_uuid_t *u, uint32_t top32) {
+    static const uint8_t base_le[16] = {
+        0x79, 0x53, 0x69, 0x46, 0x69, 0x57, 0x12, 0x8f,
+        0x53, 0x4a, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00
+    };
+    ws_memset(u, 0, sizeof(*u));
+    u->len = 16;
+    ws_memcpy(u->uu, base_le, 16u);
+    u->uu[12] = (uint8_t)(top32 & 0xFFu);
+    u->uu[13] = (uint8_t)((top32 >> 8) & 0xFFu);
+    u->uu[14] = (uint8_t)((top32 >> 16) & 0xFFu);
+    u->uu[15] = (uint8_t)((top32 >> 24) & 0xFFu);
+}
+
+static void ws_make_uuid16(ws_bsa_uuid_t *u, uint16_t uuid16) {
+    ws_memset(u, 0, sizeof(*u));
+    u->len = 2;
+    u->uu[0] = (uint8_t)(uuid16 & 0xFFu);
+    u->uu[1] = (uint8_t)((uuid16 >> 8) & 0xFFu);
+}
+
+static void ble_send_rsp(uint16_t conn_id, uint32_t trans_id, uint16_t handle,
+                         const uint8_t *data, uint16_t len) {
+    ws_bsa_se_sendrsp_t rsp;
+    if (!WS_STATE->ble.se_sendrsp_init || !WS_STATE->ble.se_sendrsp) return;
+    WS_STATE->ble.se_sendrsp_init(&rsp);
+    rsp.conn_id = conn_id;
+    rsp.trans_id = (uint16_t)trans_id;
+    rsp.status = 0;
+    rsp.handle = handle;
+    rsp.offset = 0;
+    if (len > sizeof(rsp.value)) len = (uint16_t)sizeof(rsp.value);
+    rsp.len = len;
+    rsp.auth_req = 1u;
+    if (data && len) ws_memcpy(rsp.value, data, len);
+    (void)WS_STATE->ble.se_sendrsp(&rsp);
+}
+
+static void ble_handle_write_chunk(const uint8_t *data, uint16_t len) {
+    uint8_t flags, seq;
+    uint16_t pay_len;
+    if (!data || len < 3u) return;
+    flags = data[0];
+    seq = data[1];
+    pay_len = (uint16_t)(len - 2u);
+    if (flags & 1u) {
+        WS_STATE->ble.rx_len = 0;
+        WS_STATE->ble.rx_seq = 0;
+        WS_STATE->ble.rx_active = 1u;
+    }
+    if (!WS_STATE->ble.rx_active || seq != WS_STATE->ble.rx_seq) {
+        WS_STATE->ble.rx_active = 0;
+        return;
+    }
+    if ((uint32_t)WS_STATE->ble.rx_len + pay_len >= sizeof(WS_STATE->ble.rx_buf)) {
+        WS_STATE->ble.rx_active = 0;
+        return;
+    }
+    ws_memcpy(WS_STATE->ble.rx_buf + WS_STATE->ble.rx_len, data + 2, pay_len);
+    WS_STATE->ble.rx_len = (uint16_t)(WS_STATE->ble.rx_len + pay_len);
+    WS_STATE->ble.rx_seq++;
+    if (flags & 2u) {
+        WS_STATE->ble.rx_active = 0;
+        ws_memcpy(WS_STATE->ble.pending_json, WS_STATE->ble.rx_buf, WS_STATE->ble.rx_len);
+        WS_STATE->ble.pending_json[WS_STATE->ble.rx_len] = 0;
+        WS_STATE->ble.has_pending = 1u;
+    }
+}
+
+static void ws_ble_se_cback(int event, void *raw_msg) {
+    ws_bsa_ble_msg_t *m = (ws_bsa_ble_msg_t *)raw_msg;
+    int ours = 0;
+    WS_STATE->ble.cback_hits++;
+    WS_STATE->ble.last_evt = (uint32_t)event;
+    if (m) WS_STATE->ble.last_sif = m->create_add.server_if;
+    if (!m) {
+        if (WS_STATE->ble.prev_se_cback) WS_STATE->ble.prev_se_cback(event, raw_msg);
+        return;
+    }
+    if (event == BSA_BLE_SE_CREATE_EVT && WS_STATE->ble.creating &&
+        m->create_add.server_if == WS_STATE->ble.server_if) {
+        WS_STATE->ble.service_id = m->create_add.service_id;
+        WS_STATE->ble.evt_create = 1u;
+        ours = 1;
+    } else if (event == BSA_BLE_SE_ADDCHAR_EVT && WS_STATE->ble.creating &&
+               m->create_add.server_if == WS_STATE->ble.server_if) {
+        WS_STATE->ble.last_attr = m->create_add.attr_id;
+        WS_STATE->ble.evt_addchar = 1u;
+        ours = 1;
+    } else if (event == BSA_BLE_SE_START_EVT && WS_STATE->ble.creating &&
+               m->create_add.server_if == WS_STATE->ble.server_if) {
+        WS_STATE->ble.evt_start = 1u;
+        ours = 1;
+    } else if (event == BSA_BLE_SE_OPEN_EVT) {
+        if (m->open_close.server_if == WS_STATE->ble.server_if) {
+            WS_STATE->ble.conn_id = m->open_close.conn_id;
+            WS_STATE->ble.connected = 1u;
+        }
+    } else if (event == BSA_BLE_SE_CLOSE_EVT) {
+        if (m->open_close.server_if == WS_STATE->ble.server_if &&
+            m->open_close.conn_id == WS_STATE->ble.conn_id) {
+            WS_STATE->ble.connected = 0;
+            WS_STATE->ble.notify_enabled = 0;
+            WS_STATE->ble.rx_active = 0;
+        }
+    } else if (event == BSA_BLE_SE_READ_EVT && m->rw.handle != 0 &&
+               (m->rw.handle == WS_STATE->ble.stat_attr ||
+                m->rw.handle == WS_STATE->ble.cccd_attr ||
+                m->rw.handle == WS_STATE->ble.prov_attr)) {
+        if (m->rw.handle == WS_STATE->ble.stat_attr) {
+            ble_send_rsp(m->rw.conn_id, m->rw.trans_id, m->rw.handle,
+                         (const uint8_t *)WS_STATE->ble.last_status,
+                         (uint16_t)ws_strlen(WS_STATE->ble.last_status));
+        } else {
+            uint8_t cccd[2];
+            cccd[0] = (uint8_t)(WS_STATE->ble.notify_enabled ? 1 : 0);
+            cccd[1] = 0;
+            ble_send_rsp(m->rw.conn_id, m->rw.trans_id, m->rw.handle, cccd, 2u);
+        }
+        ours = 1;
+    } else if (event == BSA_BLE_SE_WRITE_EVT && m->rw.handle != 0 &&
+               (m->rw.handle == WS_STATE->ble.prov_attr ||
+                m->rw.handle == WS_STATE->ble.cccd_attr ||
+                m->rw.handle == WS_STATE->ble.stat_attr)) {
+        if (m->rw.handle == WS_STATE->ble.cccd_attr && m->rw.len >= 2u) {
+            WS_STATE->ble.notify_enabled = (m->rw.value[0] & 1u) ? 1u : 0;
+        } else if (m->rw.handle == WS_STATE->ble.prov_attr) {
+            ble_handle_write_chunk(m->rw.value, m->rw.len);
+        }
+        if (m->rw.need_rsp) {
+            ble_send_rsp(m->rw.conn_id, m->rw.trans_id, m->rw.handle, 0, 0);
+        }
+        ours = 1;
+    }
+    if (!ours && WS_STATE->ble.prev_se_cback) {
+        WS_STATE->ble.prev_se_cback(event, raw_msg);
+    }
+}
+
+static int ble_wait_flag(volatile uint8_t *flag, uint32_t timeout_ms) {
+    uint32_t waited = 0;
+    while (!*flag && waited < timeout_ms) {
+        delay_ms(20);
+        waited += 20;
+    }
+    return *flag ? 0 : -1;
+}
+#endif
+
+static void ble_append_u32(char *out, uint32_t *o, uint32_t cap, uint32_t v) {
+    char tmp[12];
+    uint32_t n = 0;
+    if (v == 0) { cfg_append(out, o, cap, "0"); return; }
+    while (v > 0 && n < sizeof(tmp)) { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; }
+    while (n > 0 && *o + 1u < cap) out[(*o)++] = tmp[--n];
+    if (*o < cap) out[*o] = 0;
+}
+
+static void ble_write_state(const char *s) {
+#ifdef WS_ADAPTER_SHIM
+    (void)s;
+#else
+    int fd = ml_open("/tmp_bt/wifisync/ble.state", O_WR_TRUNC);
+    if (fd >= 0) {
+        (void)ml_write(fd, s, ws_strlen(s));
+        (void)ml_write(fd, "\n", 1u);
+        ml_close(fd);
+    }
+#endif
+}
+
+static void ble_send_status_notify(void) {
+#ifndef WS_ADAPTER_SHIM
+    if (WS_STATE->ble.connected && WS_STATE->ble.notify_enabled &&
+        WS_STATE->ble.stat_attr && WS_STATE->ble.se_sendind_init && WS_STATE->ble.se_sendind) {
+        ws_bsa_se_sendind_t ind;
+        uint16_t slen = (uint16_t)ws_strlen(WS_STATE->ble.last_status);
+        if (slen > sizeof(ind.value)) slen = (uint16_t)sizeof(ind.value);
+        WS_STATE->ble.se_sendind_init(&ind);
+        ind.conn_id = WS_STATE->ble.conn_id;
+        ind.attr_id = WS_STATE->ble.stat_attr;
+        ind.len = slen;
+        ws_memcpy(ind.value, WS_STATE->ble.last_status, slen);
+        ind.need_confirm = 0;
+        (void)WS_STATE->ble.se_sendind(&ind);
+    }
+#endif
+}
+
+static void ble_prov_stop(void) {
+#ifndef WS_ADAPTER_SHIM
+    if (WS_STATE->ble.registered && WS_STATE->ble.se_dereg_init && WS_STATE->ble.se_dereg) {
+        uint8_t dereg[4];
+        WS_STATE->ble.se_dereg_init(dereg);
+        dereg[0] = WS_STATE->ble.server_if;
+        (void)WS_STATE->ble.se_dereg(dereg);
+    }
+    if (WS_STATE->ble.bsa_ble_cb) {
+        void (**slot)(int, void *) = (void (**)(int, void *))WS_STATE->ble.bsa_ble_cb;
+        if (slot[1] == ws_ble_se_cback) {
+            slot[1] = WS_STATE->ble.prev_se_cback;
+        }
+    }
+    if (WS_STATE->ble.registered) {
+        delay_ms(20);
+        platform_log("ble_prov_stop", WS_STATE->ble.server_if);
+    }
+    ws_memset(&WS_STATE->ble, 0, sizeof(WS_STATE->ble));
+#endif
+}
+
+static void ble_prov_start(const ws_config *cfg) {
+#ifdef WS_ADAPTER_SHIM
+    (void)cfg;
+#else
+    char bt_path[128];
+    uint32_t bt_base = 0;
+    int fd_sock, rc;
+    ws_bsa_se_reg_t reg;
+    ws_bsa_se_create_t cr;
+    ws_bsa_se_addchar_t ac;
+    ws_bsa_se_start_t ss;
+    void (**slot)(int, void *);
+
+    if (cfg->ble_prov_off || WS_STATE->ble.registered) return;
+    fd_sock = sc3(33 /*SYS_access*/, (int)"/tmp_bt/bt-daemon-socket", 0, 0);
+    if (fd_sock != 0) {
+        ble_write_state("no_sock");
+        return;
+    }
+    if (!find_so_base("libInfraBluetoothCore.so", &bt_base, bt_path, sizeof(bt_path))) {
+        ble_write_state("no_so");
+        return;
+    }
+
+    WS_STATE->ble.bsa_ble_cb     = (void *)resolve_so_sym(bt_path, bt_base, "bsa_ble_cb", 1);
+    WS_STATE->ble.se_reg_init    = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeAppRegisterInit", 0);
+    WS_STATE->ble.se_reg         = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeAppRegister", 0);
+    WS_STATE->ble.se_dereg_init  = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeAppDeregisterInit", 0);
+    WS_STATE->ble.se_dereg       = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeAppDeregister", 0);
+    WS_STATE->ble.se_create_init = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeCreateServiceInit", 0);
+    WS_STATE->ble.se_create      = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeCreateService", 0);
+    WS_STATE->ble.se_addchar_init= (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeAddCharInit", 0);
+    WS_STATE->ble.se_addchar     = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeAddChar", 0);
+    WS_STATE->ble.se_start_init  = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeStartServiceInit", 0);
+    WS_STATE->ble.se_start       = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeStartService", 0);
+    WS_STATE->ble.se_sendrsp_init= (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeSendRspInit", 0);
+    WS_STATE->ble.se_sendrsp     = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeSendRsp", 0);
+    WS_STATE->ble.se_sendind_init= (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeSendIndInit", 0);
+    WS_STATE->ble.se_sendind     = (int (*)(void *))resolve_so_sym(bt_path, bt_base, "BSA_BleSeSendInd", 0);
+
+    if (!WS_STATE->ble.bsa_ble_cb || !WS_STATE->ble.se_reg_init || !WS_STATE->ble.se_reg ||
+        !WS_STATE->ble.se_dereg_init || !WS_STATE->ble.se_dereg ||
+        !WS_STATE->ble.se_create_init || !WS_STATE->ble.se_create ||
+        !WS_STATE->ble.se_addchar_init || !WS_STATE->ble.se_addchar ||
+        !WS_STATE->ble.se_start_init || !WS_STATE->ble.se_start ||
+        !WS_STATE->ble.se_sendrsp_init || !WS_STATE->ble.se_sendrsp) {
+        ble_write_state("sym_miss");
+        platform_log("ble_sym_miss", 0);
+        return;
+    }
+
+    slot = (void (**)(int, void *))WS_STATE->ble.bsa_ble_cb;
+    WS_STATE->ble.prev_se_cback = slot[1];
+
+    WS_STATE->ble.se_reg_init(&reg);
+    ws_make_uuid128(&reg.uuid, 0xb10c0000u);
+    reg.p_cback = (void *)ws_ble_se_cback;
+    rc = WS_STATE->ble.se_reg(&reg);
+    if (rc != 0) {
+        slot[1] = WS_STATE->ble.prev_se_cback;
+        ble_write_state("reg_fail");
+        platform_log("ble_reg_fail", (uint32_t)rc);
+        return;
+    }
+    WS_STATE->ble.server_if = reg.server_if;
+    WS_STATE->ble.registered = 1u;
+    WS_STATE->ble.creating = 1u;
+
+    WS_STATE->ble.evt_create = 0;
+    WS_STATE->ble.se_create_init(&cr);
+    cr.server_if = WS_STATE->ble.server_if;
+    ws_make_uuid128(&cr.service_uuid, 0xb10c0001u);
+    cr.num_handle = 8u;
+    cr.inst = 0;
+    cr.is_primary = 1u;
+    {
+        int cr_rc = WS_STATE->ble.se_create(&cr);
+        if (cr_rc != 0 || ble_wait_flag(&WS_STATE->ble.evt_create, 3000u) != 0) {
+            char st[96];
+            uint32_t o = 0;
+            WS_STATE->ble.creating = 0;
+            cfg_append(st, &o, sizeof(st), "create_fail rc=");
+            ble_append_u32(st, &o, sizeof(st), (uint32_t)cr_rc);
+            cfg_append(st, &o, sizeof(st), " sif=");
+            ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.server_if);
+            cfg_append(st, &o, sizeof(st), " hits=");
+            ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.cback_hits);
+            cfg_append(st, &o, sizeof(st), " evt=");
+            ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.last_evt);
+            cfg_append(st, &o, sizeof(st), " esif=");
+            ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.last_sif);
+            ble_write_state(st);
+            platform_log("ble_create_fail", (uint32_t)cr_rc);
+            ble_prov_stop();
+            return;
+        }
+    }
+
+    WS_STATE->ble.evt_addchar = 0;
+    WS_STATE->ble.se_addchar_init(&ac);
+    ac.service_id = WS_STATE->ble.service_id;
+    ws_make_uuid128(&ac.char_uuid, 0xb10c0002u);
+    ac.perm = BSA_GATT_PERM_WRITE;
+    ac.property = BSA_GATT_PROP_WRITE | BSA_GATT_PROP_WR_NR;
+    ac.is_descr = 0;
+    if (WS_STATE->ble.se_addchar(&ac) == 0 && ble_wait_flag(&WS_STATE->ble.evt_addchar, 3000u) == 0) {
+        WS_STATE->ble.prov_attr = WS_STATE->ble.last_attr;
+    }
+
+    WS_STATE->ble.evt_addchar = 0;
+    WS_STATE->ble.se_addchar_init(&ac);
+    ac.service_id = WS_STATE->ble.service_id;
+    ws_make_uuid128(&ac.char_uuid, 0xb10c0003u);
+    ac.perm = BSA_GATT_PERM_READ;
+    ac.property = BSA_GATT_PROP_READ | BSA_GATT_PROP_NOTIFY;
+    ac.is_descr = 0;
+    if (WS_STATE->ble.se_addchar(&ac) == 0 && ble_wait_flag(&WS_STATE->ble.evt_addchar, 3000u) == 0) {
+        WS_STATE->ble.stat_attr = WS_STATE->ble.last_attr;
+    }
+
+    WS_STATE->ble.evt_addchar = 0;
+    WS_STATE->ble.se_addchar_init(&ac);
+    ac.service_id = WS_STATE->ble.service_id;
+    ws_make_uuid16(&ac.char_uuid, 0x2902u);
+    ac.perm = BSA_GATT_PERM_READ | BSA_GATT_PERM_WRITE;
+    ac.property = 0;
+    ac.is_descr = 1u;
+    if (WS_STATE->ble.se_addchar(&ac) == 0 && ble_wait_flag(&WS_STATE->ble.evt_addchar, 3000u) == 0) {
+        WS_STATE->ble.cccd_attr = WS_STATE->ble.last_attr;
+    }
+
+    WS_STATE->ble.evt_start = 0;
+    WS_STATE->ble.se_start_init(&ss);
+    ss.service_id = WS_STATE->ble.service_id;
+    ss.sup_transport = 2u; /* LE */
+    if (WS_STATE->ble.se_start(&ss) == 0) (void)ble_wait_flag(&WS_STATE->ble.evt_start, 3000u);
+    WS_STATE->ble.creating = 0;
+
+    ble_refresh_status();
+    {
+        char st[96];
+        uint32_t o = 0;
+        cfg_append(st, &o, sizeof(st), "ready sid=");
+        ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.service_id);
+        cfg_append(st, &o, sizeof(st), " p=");
+        ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.prov_attr);
+        cfg_append(st, &o, sizeof(st), " s=");
+        ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.stat_attr);
+        cfg_append(st, &o, sizeof(st), " c=");
+        ble_append_u32(st, &o, sizeof(st), WS_STATE->ble.cccd_attr);
+        ble_write_state(st);
+    }
+    platform_log("ble_prov_ready", WS_STATE->ble.service_id);
+#endif
+}
+
+static void ble_prov_poll(ws_server *srv) {
+#ifdef WS_ADAPTER_SHIM
+    (void)srv;
+#else
+    char json_copy[257];
+    char err_code[32];
+    int rc;
+    if (!WS_STATE->ble.registered || !WS_STATE->ble.has_pending) return;
+    ws_memcpy(json_copy, WS_STATE->ble.pending_json, sizeof(json_copy));
+    WS_STATE->ble.has_pending = 0;
+    json_copy[256] = 0;
+    rc = ws_apply_config_json(srv, json_copy, ws_strlen(json_copy), err_code, sizeof(err_code));
+    if (rc < 0) {
+        uint32_t o = 0;
+        cfg_append(WS_STATE->ble.last_status, &o, sizeof(WS_STATE->ble.last_status), "err||8765||");
+        cfg_append(WS_STATE->ble.last_status, &o, sizeof(WS_STATE->ble.last_status),
+                   err_code[0] ? err_code : "CONFIG_FAILED");
+        ble_send_status_notify();
+    } else {
+        ble_refresh_status();
+        WS_STATE->ble.notify_after_reconfig = 1u;
+    }
+#endif
+}
+
+static int bind_udp(uint16_t port) {
+#ifdef WS_ADAPTER_SHIM
+    (void)port;
+    return -1;
+#else
+    int fd, one = 1;
+    struct sockaddr_in addr;
+    fd = sc3(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    (void)sc6(SYS_setsockopt, fd, SOL_SOCKET, SO_REUSEADDR, (int)&one, 4, 0);
+    (void)sc6(SYS_setsockopt, fd, SOL_SOCKET, 6 /*SO_BROADCAST*/, (int)&one, 4, 0);
+    ws_memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = (uint16_t)((port >> 8) | (port << 8));
+    addr.sin_addr = 0;
+    if (sc3(SYS_bind, fd, (int)&addr, sizeof(addr)) != 0) { ml_close(fd); return -1; }
+    return fd;
+#endif
+}
+
+static void udp_poll_step(int ufd) {
+#ifdef WS_ADAPTER_SHIM
+    (void)ufd;
+#else
+    char req[64];
+    struct sockaddr_in peer;
+    uint32_t plen = sizeof(peer);
+    int n;
+    if (ufd < 0) return;
+    ws_memset(&peer, 0, sizeof(peer));
+    n = sc6(SYS_recvfrom, ufd, (int)req, sizeof(req) - 1u, MSG_DONTWAIT, (int)&peer, (int)&plen);
+    if (n <= 0) return;
+    req[n] = 0;
+    if (ws_strneq(req, "WIFISYNC_DISCOVER", 17u)) {
+        char resp[192];
+        uint32_t o = 0;
+        const char *ip = WS_STATE->srv.active_ip[0]
+            ? WS_STATE->srv.active_ip
+            : (WS_STATE->srv.cfg.mode == WS_MODE_STA ? "" : "192.168.122.1");
+        const char *ssid = (WS_STATE->srv.cfg.mode == WS_MODE_STA)
+            ? WS_STATE->srv.cfg.sta_ssid
+            : WS_STATE->srv.cfg.ssid;
+        const char *hx = "0123456789abcdef";
+        int b;
+        cfg_append(resp, &o, sizeof(resp), "WIFISYNC_HERE {\"ip\":\"");
+        cfg_append(resp, &o, sizeof(resp), ip);
+        cfg_append(resp, &o, sizeof(resp), "\",\"port\":8765,\"mode\":\"");
+        cfg_append(resp, &o, sizeof(resp), WS_STATE->srv.cfg.mode == WS_MODE_STA ? "sta" : "ap");
+        cfg_append(resp, &o, sizeof(resp), "\",\"ssid\":\"");
+        cfg_append(resp, &o, sizeof(resp), ssid);
+        cfg_append(resp, &o, sizeof(resp), "\",\"camera_id\":\"");
+        for (b = 28; b >= 0; b -= 4) {
+            if (o + 1u < sizeof(resp)) resp[o++] = hx[(WS_STATE->srv.cfg.camera_id >> b) & 0xFu];
+        }
+        cfg_append(resp, &o, sizeof(resp), "\"}");
+        (void)sc6(SYS_sendto, ufd, (int)resp, (int)o, 0, (int)&peer, (int)plen);
+    }
+#endif
 }
 
 static int platform_set_power(void *ctx, uint32_t state) {
@@ -1819,6 +3265,30 @@ static void relist_folder(void) {
     platform_log("folder_files", files);
 }
 
+/* Card watcher without folder=: follow the camera into a new DCF folder, as
+ * the hook's capture-driven rediscovery does (ws_watch_folder: one walk of
+ * A:/DCIM every 30 s, then a listing of the new folder). On the worker,
+ * bounded like relist_folder by the worker's listing budget. folder= keeps
+ * its one folder (its delivered record is keyed by it). */
+static void watch_folder(void) {
+    ws_dir_ops dops;
+    uint32_t files = 0, n = 0, deadline = platform_now() + WS_LIST_WORKER_MS;
+    char msg[48];
+    int rc;
+    dops.ctx = &deadline;
+    dops.list = fsys_list_dir;
+    dops.newest_folder = fsys_newest_folder;
+    rc = ws_watch_folder(&WS_STATE->srv, &dops, &files);
+    if (rc == WS_FOLDER_CUT) platform_log("dcim_listing_abandoned", 3);   /* tried again later */
+    if (rc != WS_FOLDER_SWITCHED) return;
+    /* The delivered record of the folder now in use, if one was saved for it
+     * (between two requests: the streaming buffer is free). */
+    if (read_file("/tmp_bt/wifisync/delivered.bin", (char *)WS_STATE->io, WS_DELIVERED_REC + 2u, &n) == 0)
+        (void)ws_delivered_load(&WS_STATE->srv, WS_STATE->io, n);
+    folder_msg(msg, sizeof(msg), "watch_folder", WS_STATE->srv.cfg.dcim_dir);
+    platform_log(msg, files);
+}
+
 /* Without the suspend hook nothing tears the AP down before a sleep, and the
  * chip may lose power under our driver. The worker stamps the clocks at each
  * look that saw no sleep; a sleep is seen when the clocks that keep counting
@@ -1871,7 +3341,9 @@ static void maintenance(void) {
         WS_STATE->rediscover_pending = 1;
     }
     if ((uint32_t)(now - WS_STATE->srv.last_scan_ms) >= 1000u) {
-        int added = ws_scan(&WS_STATE->srv);
+        int added;
+        if (WS_STATE->srv.watcher && !WS_STATE->custom_folder) watch_folder();
+        added = ws_scan(&WS_STATE->srv);
         if (added > 0) {
             WS_STATE->rediscover_pending = 0;
         } else if (WS_STATE->rediscover_pending && !WS_STATE->custom_folder &&
@@ -1941,15 +3413,119 @@ static int sock_send(void *ctx, const void *buf, uint32_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     while (len) {
         int n;
-        if (sock_ready(fd, POLLOUT) != 0) return -1;
+        if (platform_should_stop(0)) return -1;
         n = sc6(SYS_sendto, fd, (int)p, (int)len, MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0);
-        if (n == -11 /*EAGAIN*/ || n == -4 /*EINTR*/) { delay_ms(10); continue; }
+        if (n == -4 /*EINTR*/) continue;
+        if (n == -11 /*EAGAIN*/) {
+            if (sock_ready(fd, POLLOUT) != 0) return -1;
+            continue;
+        }
         if (n <= 0) return -1;      /* 0: no progress, never spin on this thread */
         p += n;
         len -= (uint32_t)n;
     }
     return 0;
 }
+
+#ifndef WS_ADAPTER_SHIM
+static void ws_futex_wait(volatile uint32_t *uaddr, uint32_t val, uint32_t ms) {
+    struct timespec_ ts;
+    ts.tv_sec = (int32_t)(ms / 1000u);
+    ts.tv_nsec = (int32_t)((ms % 1000u) * 1000000u);
+    (void)sc6(SYS_futex, (int)uaddr, FUTEX_WAIT_PRIV, (int)val, (int)&ts, 0, 0);
+}
+
+static void ws_futex_wake(volatile uint32_t *uaddr) {
+    (void)sc6(SYS_futex, (int)uaddr, FUTEX_WAKE_PRIV, 1, 0, 0, 0);
+}
+
+static void tx_thread_entry(void) {
+    WS_STATE->tx.running = 1u;
+    ws_futex_wake(&WS_STATE->tx.running);
+    while (!WS_STATE->tx.stop) {
+        if (!WS_STATE->tx.busy) {
+            ws_futex_wait(&WS_STATE->tx.busy, 0u, 100u);
+            continue;
+        }
+        WS_DMB();
+        if (sock_send((void *)(uint32_t)WS_STATE->tx.fd,
+                      WS_STATE->tx.buf, WS_STATE->tx.len) != 0) {
+            WS_STATE->tx.err = -1;
+        }
+        WS_DMB();
+        WS_STATE->tx.busy = 0u;
+        ws_futex_wake(&WS_STATE->tx.busy);
+    }
+    WS_STATE->tx.running = 0u;
+    ws_futex_wake(&WS_STATE->tx.running);
+}
+
+static void tx_start(void) {
+    uint32_t top = ((uint32_t)&WS_STATE->tx.stack[sizeof(WS_STATE->tx.stack)]) & ~7u;
+    uint32_t waited = 0;
+    WS_STATE->tx.busy = 0;
+    WS_STATE->tx.stop = 0;
+    WS_STATE->tx.running = 0;
+    WS_STATE->tx.err = 0;
+    if (ml_clone(tx_thread_entry, top) > 0) {
+        while (!WS_STATE->tx.running && waited < 500u) {
+            ws_futex_wait(&WS_STATE->tx.running, 0u, 20u);
+            waited += 20u;
+        }
+    }
+}
+
+static void tx_stop(void) {
+    uint32_t waited = 0;
+    if (!WS_STATE->tx.running) return;
+    WS_STATE->tx.stop = 1u;
+    ws_futex_wake(&WS_STATE->tx.busy);
+    while (WS_STATE->tx.running && waited < 500u) {
+        ws_futex_wait(&WS_STATE->tx.running, 1u, 20u);
+        waited += 20u;
+    }
+}
+
+static int tx_flush(void) {
+    int err;
+    while (WS_STATE->tx.busy) {
+        ws_futex_wait(&WS_STATE->tx.busy, 1u, 50u);
+    }
+    WS_DMB();
+    err = WS_STATE->tx.err;
+    WS_STATE->tx.err = 0;
+    return err;
+}
+
+static int sock_send_async(void *ctx, const void *buf, uint32_t len) {
+    if (!WS_STATE->tx.running || len < 4096u || len > sizeof(WS_STATE->tx.buf)) {
+        if (tx_flush() != 0) return -1;
+        return sock_send(ctx, buf, len);
+    }
+    while (WS_STATE->tx.busy) {
+        ws_futex_wait(&WS_STATE->tx.busy, 1u, 50u);
+    }
+    WS_DMB();
+    if (WS_STATE->tx.err != 0) {
+        WS_STATE->tx.err = 0;
+        return -1;
+    }
+    ws_memcpy(WS_STATE->tx.buf, buf, len);
+    WS_STATE->tx.fd = (int32_t)(uint32_t)ctx;
+    WS_STATE->tx.len = len;
+    WS_DMB();
+    WS_STATE->tx.busy = 1u;
+    ws_futex_wake(&WS_STATE->tx.busy);
+    return 0;
+}
+#else
+static void tx_start(void) {}
+static void tx_stop(void) {}
+static int  tx_flush(void) { return 0; }
+static int  sock_send_async(void *ctx, const void *buf, uint32_t len) {
+    return sock_send(ctx, buf, len);
+}
+#endif
 
 /* ws_conn.gone: the client hung up (a poll that does not wait). */
 static int sock_gone(void *ctx) {
@@ -2124,9 +3700,11 @@ static const ws_hook_profile *hook_profile_in_use(void) {
         ? &WS_CAMERA_PROFILES[i - 1u].suspend : 0;
 }
 
+/* The suspend writer's string chosen at ON (the camera profile's, or the
+ * resolver's with resolver=decide); 0 before ON chose it. */
 __attribute__((used)) static int im_open_hook(const char *path, int flags, int mode) {
-    const ws_hook_profile *p = hook_profile_in_use();
-    int susp = p && path == (const char *)p->range[WS_HOOK_PATH].addr;
+    uint32_t sp = WS_STATE->susp_path;
+    int susp = sp && (uint32_t)path == sp;
     int fd;
     if (susp) presuspend();             /* before the write: the chip is still alive */
     fd = sc3(SYS_open, (int)path, flags, mode);
@@ -2204,20 +3782,42 @@ static __attribute__((noinline)) uint32_t suspend_hook_check(void) {
     return 0u;
 }
 
+/* The suspend writer ON chose (susp_*): with resolver=shadow the camera
+ * profile's section, checked again here as before; with resolver=decide the
+ * GOT words the resolver found by name, 2 when only one of them is ours. */
+static uint32_t suspend_writer_check(void) {
+    volatile uint32_t *go = (volatile uint32_t *)WS_STATE->susp_open_got;
+    volatile uint32_t *gc = (volatile uint32_t *)WS_STATE->susp_close_got;
+    if (WS_STATE->susp_from_profile) {
+        uint32_t why = suspend_hook_check();
+        const ws_hook_profile *p = hook_profile_in_use();
+        if (why) return why;
+        if (!p || p->open_got != WS_STATE->susp_open_got || p->close_got != WS_STATE->susp_close_got ||
+            p->range[WS_HOOK_PATH].addr != WS_STATE->susp_path) return 1u;
+        return 0u;
+    }
+    if (!WS_STATE->susp_path || !go || !gc) return 1u;
+    if ((*go == (uint32_t)im_open_hook) != (*gc == (uint32_t)im_close_hook)) return 2u;
+    return 0u;
+}
+
 /* Returns 1 when the hook is in place (suspend_hook 1), 0 when refused. */
 static int suspend_hook_install(void) {
-    const ws_hook_profile *p;
     volatile uint32_t *go, *gc;
     uint32_t ho = (uint32_t)im_open_hook, hc = (uint32_t)im_close_hook;
-    uint32_t why = suspend_hook_check();
+    uint32_t why = suspend_writer_check();
     if (why) {
         platform_log("suspend_hook_refused", why);
         return 0;
     }
-    p = hook_profile_in_use();
-    go = (volatile uint32_t *)p->open_got;
-    gc = (volatile uint32_t *)p->close_got;
-    platform_log("hook_profile", p->id_lo | p->id_hi << 16);
+    go = (volatile uint32_t *)WS_STATE->susp_open_got;
+    gc = (volatile uint32_t *)WS_STATE->susp_close_got;
+    if (WS_STATE->susp_from_profile) {
+        const ws_hook_profile *p = hook_profile_in_use();
+        platform_log("hook_profile", p->id_lo | p->id_hi << 16);
+    } else {
+        platform_log("suspend_writer_resolved", WS_STATE->susp_path);
+    }
     if (*go == ho && *gc == hc) {           /* still ours from an ON without OFF */
         WS_STATE->srv.suspend_hook = 1;
         platform_log("suspend_hook", 2);
@@ -2254,10 +3854,9 @@ static int suspend_hook_install(void) {
 }
 
 static void suspend_hook_remove(void) {
-    const ws_hook_profile *p = hook_profile_in_use();
-    if (p) {
-        volatile uint32_t *go = (volatile uint32_t *)p->open_got;
-        volatile uint32_t *gc = (volatile uint32_t *)p->close_got;
+    if (WS_STATE->susp_open_got && WS_STATE->susp_close_got) {
+        volatile uint32_t *go = (volatile uint32_t *)WS_STATE->susp_open_got;
+        volatile uint32_t *gc = (volatile uint32_t *)WS_STATE->susp_close_got;
         if (*go == (uint32_t)im_open_hook && WS_STATE->got_open_orig) *go = WS_STATE->got_open_orig;
         WS_DMB();
         if (*gc == (uint32_t)im_close_hook && WS_STATE->got_close_orig) *gc = WS_STATE->got_close_orig;
@@ -2274,10 +3873,12 @@ static void presuspend(void) {
     uint32_t t0 = platform_now();
     int rc = 0;
     if (!WS_STATE->ready) return;
+    (void)platform_isp_reset(0);
     WS_STATE->susp_gen++;                   /* first: the worker compares it after its wake pass */
     WS_DMB();
     WS_STATE->srv.suspending = 1;           /* the worker stops and starts nothing */
     WS_STATE->resumed = 0;                  /* a wake not handled yet is superseded by this suspend */
+    ble_prov_stop();
     platform_log("presuspend", WS_STATE->srv.presuspends + 1u);
     clk.ctx = 0;
     clk.now_ms = platform_now_cb;
@@ -2385,6 +3986,7 @@ static void ws_worker(void) {
     /* The listener this thread was started with: it polls, accepts on and
      * closes this one, whatever WS_STATE->listen_fd holds later. */
     int lfd = WS_STATE->listen_fd;
+    int ufd = WS_STATE->udp_fd;
     uint32_t last_health_ms = 0, last_mono = platform_now(), last_wall = platform_sleep_clock_ms();
     uint32_t last_real = clock_ms(0 /*CLOCK_REALTIME*/, 0);
     uint32_t session = WS_STATE->session;
@@ -2412,6 +4014,7 @@ static void ws_worker(void) {
         WS_STATE->srv.worker_policy = (uint32_t)sc3(SYS_sched_getscheduler, 0, 0, 0);
         platform_log("worker_sched_now", WS_STATE->srv.worker_policy);
     }
+    tx_start();
     while (!WS_STATE->stop_flag && session && WS_STATE->session == session) {
         uint32_t beat = platform_now(), wall = platform_sleep_clock_ms(), wake_gen;
         uint32_t real = clock_ms(0, 0);
@@ -2480,6 +4083,24 @@ static void ws_worker(void) {
                 if ((act & WS_AP_RECOVER) && !WS_STATE->stop_flag) ap_recover();
             }
         }
+        if (WS_STATE->net_reconfig && !WS_STATE->stop_flag && !WS_STATE->srv.suspending) {
+            WS_STATE->net_reconfig = 0;
+            platform_log("net_reconfig", WS_STATE->srv.cfg.mode);
+            (void)run_ap("down");
+            WS_STATE->ap_up = 0;
+            WS_STATE->srv.ap_up = 0;
+            if (ap_cold_start() == 0) {
+                WS_STATE->srv.power = WS_POWER_ACTIVE;
+                WS_STATE->srv.last_activity_ms = platform_now();
+            }
+            refresh_active_ip();
+            if (WS_STATE->ble.notify_after_reconfig) {
+                WS_STATE->ble.notify_after_reconfig = 0;
+                ble_send_status_notify();
+            }
+        }
+        udp_poll_step(ufd);
+        ble_prov_poll(&WS_STATE->srv);
         struct pollfd_ p;
         p.fd = lfd;
         p.events = POLLIN;
@@ -2509,11 +4130,13 @@ static void ws_worker(void) {
                 (void)sc6(SYS_setsockopt, fd, 6 /*IPPROTO_TCP*/, 1 /*TCP_NODELAY*/, (int)&nodelay, 4, 0);
                 k.ctx = (void *)(uint32_t)fd;
                 k.recv = sock_recv;
-                k.send = sock_send;
+                k.send = sock_send_async;
                 k.wait = sock_wait;
                 k.idle = sock_idle;
                 k.gone = sock_gone;
+                WS_STATE->tx.err = 0;
                 (void)ws_http_serve(&WS_STATE->srv, &k);
+                (void)tx_flush();
                 ml_close(fd);
             }
         }
@@ -2528,8 +4151,12 @@ static void ws_worker(void) {
         }
     }
     platform_log("worker_stop", 0);
+    (void)platform_isp_reset(0);
+    tx_stop();
     if (lfd >= 0) ml_close(lfd);
+    if (ufd >= 0) ml_close(ufd);
     if (WS_STATE->listen_fd == lfd) WS_STATE->listen_fd = -1;
+    if (WS_STATE->udp_fd == ufd) WS_STATE->udp_fd = -1;
     WS_STATE->worker_running = 0;
     /* Last: ON is refused while this file names a live "wifisync" thread, so
      * once it is gone this thread must not write to the state any more (a
@@ -2584,23 +4211,49 @@ static void copy_val(char *dst, uint32_t cap, const char *v, uint32_t n) {
 static int load_config(ws_config *c) {
     char path[WS_PATH_MAX];
     void *h = 0;
-    char buf[WS_CFG_MAX];         /* the whole file: the shipped one is 1,342 bytes */
+    char buf[WS_CFG_MAX];         /* the whole file (WS_CFG_MAX - 1 bytes read) */
     const char *pre = "A:/mods/wifisync.cfg";
     uint32_t i = 0;
     int folder = 0;
     cfg_defaults(c);
     while (pre[i]) { path[i] = pre[i]; i++; }
     path[i] = 0;
+    WS_STATE->pin_cfg.why = WS_PIN_E_CFG_ABSENT;
     if (WS_STATE->fsys.ready && WS_STATE->fsys.open(path, (uint32_t *)&h, 1) == 0) {
         int n = WS_STATE->fsys.read((int)(uint32_t)h, buf, (int)sizeof(buf) - 1);
         WS_STATE->fsys.close((int)(uint32_t)h);
         if (n > 0) {
             buf[n] = 0;
             folder = ws_parse_cfg(c, buf);
+            /* wl_reg_on=: the Wi-Fi power pin of this unit, if the owner wrote it. */
+            (void)ws_pin_cfg_scan(buf, (uint32_t)n, &WS_STATE->pin_cfg);
             platform_log("config_sd", (uint32_t)n);
         }
     } else {
         platform_log("config_default", 0);
+    }
+    /* Optional persistent STA overlay written via Fsys_Write. */
+    {
+        uint32_t sp_i;
+        for (sp_i = 0; sp_i < 3u && WS_STATE->fsys.ready; sp_i++) {
+            const char *sp = (sp_i == 0u) ? "A:/mods/ws_sta.cfg"
+                           : (sp_i == 1u) ? "A:/ws_sta.cfg"
+                                          : "A:/mods/wifisync_sta.cfg";
+            uint32_t j = 0;
+            void *sh = 0;
+            while (sp[j]) { path[j] = sp[j]; j++; }
+            path[j] = 0;
+            if (WS_STATE->fsys.open(path, (uint32_t *)&sh, 1) == 0) {
+                int sn = WS_STATE->fsys.read((int)(uint32_t)sh, buf, (int)sizeof(buf) - 1);
+                WS_STATE->fsys.close((int)(uint32_t)sh);
+                if (sn > 0) {
+                    buf[sn] = 0;
+                    (void)ws_parse_cfg(c, buf);
+                    platform_log("config_sta_sd", (uint32_t)sn);
+                    break;
+                }
+            }
+        }
     }
     /* The radio file: wifisync.cfg's nvram= when set, else the camera
      * profile's (the body's radio: high/bcm4339_H_14.txt on the ILCE-6400). */
@@ -2626,12 +4279,34 @@ static void cfg_append_u2(char *out, uint32_t *o, uint32_t cap, uint32_t v) {
 }
 
 static void write_effective_cfg(const ws_config *c) {
-    char out[384];
+    char out[576];
     uint32_t o = 0;
-    cfg_append(out, &o, sizeof(out), "ssid=");
+    cfg_append(out, &o, sizeof(out), "mode=");
+    cfg_append(out, &o, sizeof(out), c->mode == WS_MODE_STA ? "sta" : "ap");
+    cfg_append(out, &o, sizeof(out), "\nssid=");
     cfg_append(out, &o, sizeof(out), c->ssid);
     cfg_append(out, &o, sizeof(out), "\npsk=");
     cfg_append(out, &o, sizeof(out), c->psk);
+    if (c->sta_ssid[0]) {
+        cfg_append(out, &o, sizeof(out), "\nsta_ssid=");
+        cfg_append(out, &o, sizeof(out), c->sta_ssid);
+    }
+    if (c->sta_psk[0]) {
+        cfg_append(out, &o, sizeof(out), "\nsta_psk=");
+        cfg_append(out, &o, sizeof(out), c->sta_psk);
+    }
+    if (c->static_ip[0]) {
+        cfg_append(out, &o, sizeof(out), "\nstatic_ip=");
+        cfg_append(out, &o, sizeof(out), c->static_ip);
+        if (c->static_mask[0]) {
+            cfg_append(out, &o, sizeof(out), "\nstatic_mask=");
+            cfg_append(out, &o, sizeof(out), c->static_mask);
+        }
+        if (c->static_gw[0]) {
+            cfg_append(out, &o, sizeof(out), "\nstatic_gw=");
+            cfg_append(out, &o, sizeof(out), c->static_gw);
+        }
+    }
     cfg_append(out, &o, sizeof(out), "\nchannel=");
     cfg_append_u2(out, &o, sizeof(out), c->channel);
     cfg_append(out, &o, sizeof(out), "\nwidth=");
@@ -2728,9 +4403,505 @@ static void on_abort(void) {
     WS_STATE->listen_fd = -1;
 }
 
+/* ---- the universal mod at ON: resolve, compare, decide ------------------
+ * Everything here reads; nothing of the camera is written before on_prepare()
+ * has decided (the capture hook, at the very end of ON, is the first write). */
+
+#define WS_IM_PATH_MAX 64u
+
+static const char ws_sys_power_state[] = "/sys/power/state";   /* NUL included, as the resolver */
+
+static int bytes_end_with(const char *p, uint32_t n, const char *suffix) {
+    uint32_t k = ws_strlen(suffix), i;
+    if (n < k) return 0;
+    for (i = 0; i < k; i++)
+        if (p[n - k + i] != suffix[i]) return 0;
+    return 1;
+}
+
+static int bytes_start_with(const char *p, uint32_t n, const char *prefix) {
+    uint32_t i;
+    for (i = 0; prefix[i]; i++)
+        if (i >= n || p[i] != prefix[i]) return 0;
+    return 1;
+}
+
+/* The path of a /proc/self/maps line (after its five fields), 0 when none. */
+static const char *maps_line_path(const char *line, uint32_t n, uint32_t *plen) {
+    uint32_t i = 0, f;
+    for (f = 0; f < 5u; f++) {
+        while (i < n && line[i] != ' ') i++;
+        while (i < n && line[i] == ' ') i++;
+    }
+    if (i >= n || line[i] != '/') return 0;
+    *plen = n - i;
+    return line + i;
+}
+
+/* The pin unit's log lines. "pin_read_start", written just before Sony's
+ * backup call (no timeout), goes to the file even when the log is full: if
+ * that call never returns, it is the last line there. */
+static void pin_log_cb(void *ctx, const char *msg, uint32_t value) {
+    (void)ctx;
+    platform_log_line(msg, value, ws_streq(msg, "pin_read_start"));
+}
+
+#ifndef WS_FOUND_STUB
+/* One maps line into the images; the first path ending in /im.elf names
+ * im.elf; libc's executable mapping (/lib/libc-*.so) bounds a bound GOT word. */
+static void maps_feed(struct ws_found *f, const char *line, uint32_t n, char *im, uint32_t *im_len) {
+    const char *path;
+    uint32_t pl = 0, rc, k, adv = 0;
+    path = maps_line_path(line, n, &pl);
+    if (!path) return;
+    if (!*im_len && pl < WS_IM_PATH_MAX && bytes_end_with(path, pl, "/im.elf")) {
+        for (k = 0; k < pl; k++) im[k] = path[k];
+        im[pl] = 0;
+        *im_len = pl;
+    }
+    rc = rs_maps_line(&f->img[WS_IMG_MPR], line, n, LIBMPR_PATH);
+    if (rc && !f->open_rc[WS_IMG_MPR]) f->open_rc[WS_IMG_MPR] = rc;
+    rc = rs_maps_line(&f->img[WS_IMG_FSYS], line, n, LIBFSYS_PATH);
+    if (rc && !f->open_rc[WS_IMG_FSYS]) f->open_rc[WS_IMG_FSYS] = rc;
+    rc = rs_maps_line(&f->img[WS_IMG_BACKUP], line, n, WS_PIN_LIB_PATH);
+    if (rc && !f->open_rc[WS_IMG_BACKUP]) f->open_rc[WS_IMG_BACKUP] = rc;
+    if (*im_len) {
+        rc = rs_maps_line(&f->img[WS_IMG_IM], line, n, im);
+        if (rc && !f->open_rc[WS_IMG_IM]) f->open_rc[WS_IMG_IM] = rc;
+    }
+    if (bytes_end_with(path, pl, ".so") &&
+        (bytes_start_with(path, pl, "/lib/libc-") || bytes_start_with(path, pl, "/lib/libpthread-"))) {
+        uint32_t lo = parse_hex_u32(line, &adv), hi;
+        const char *q = line + adv;
+        int libc = path[8] == 'c';               /* "/lib/libc-" or "/lib/libpthread-" */
+        if (adv && q < line + n && *q == '-') {
+            hi = parse_hex_u32(q + 1, &adv);
+            q += 1u + adv;
+            if (adv && q + 4 < line + n && q[1] == 'r' && q[3] == 'x' && hi > lo) {
+                if (libc && !f->libc_lo) { f->libc_lo = lo; f->libc_hi = hi; }
+                if (!libc && !f->pthread_lo) { f->pthread_lo = lo; f->pthread_hi = hi; }
+            }
+        }
+    }
+}
+
+/* /proc/self/maps, read once: the images, then their ELF headers. */
+static __attribute__((noinline)) void found_images(struct ws_found *f) {
+    int fd = ml_open("/proc/self/maps", O_RDONLY);
+    char buf[512], line[256], im[WS_IM_PATH_MAX];
+    uint32_t lp = 0, im_len = 0, k;
+    int n, i;
+    for (k = 0; k < WS_IMG_COUNT; k++) rs_image_init(&f->img[k]);
+    if (fd < 0) {
+        for (k = 0; k < WS_IMG_COUNT; k++) f->open_rc[k] = RS_E_NO_BASE;
+        return;
+    }
+    while ((n = ml_read(fd, buf, sizeof(buf))) > 0) {
+        for (i = 0; i < n; i++) {
+            if (buf[i] == '\n') {
+                line[lp] = 0;
+                maps_feed(f, line, lp, im, &im_len);
+                lp = 0;
+            } else if (lp + 1u < sizeof(line)) {
+                line[lp++] = buf[i];
+            }
+        }
+    }
+    ml_close(fd);
+    for (k = 0; k < WS_IMG_COUNT; k++)
+        if (!f->open_rc[k]) f->open_rc[k] = rs_elf_open(&f->img[k], k == WS_IMG_IM ? RS_ET_EXEC : RS_ET_DYN);
+}
+
+static __attribute__((noinline)) void found_fsys(struct ws_found *f) {
+    uint32_t k;
+    const rs_image *img = &f->img[WS_IMG_FSYS];
+    f->fsys_rc = f->open_rc[WS_IMG_FSYS] ? f->open_rc[WS_IMG_FSYS] : rs_fsys_resolve(img, &f->fsys);
+    for (k = 0; k < WS_FSYS_FNS; k++)
+        f->fsys_fn[k] = f->fsys_rc == RS_OK ? (img->bias + f->fsys.addr[k]) | 1u : 0u;
+}
+
+/* ConPutWriteStill, with `jump` (the trampoline this ON would use) accepted
+ * as ours at the site. */
+static __attribute__((noinline)) void found_conput(struct ws_found *f, const uint8_t *jump) {
+    const rs_image *img = &f->img[WS_IMG_MPR];
+    f->conput_rc = f->open_rc[WS_IMG_MPR] ? f->open_rc[WS_IMG_MPR]
+                                          : rs_conput_resolve(img, ws_con_put_orig, jump, &f->conput);
+    f->site = f->conput_rc == RS_OK ? img->bias + f->conput.site : 0u;
+}
+
+/* A GOT word bound into libc's or libpthread's executable mapping. */
+static int got_word_bound(const rs_image *img, uint32_t slot, const struct ws_found *f) {
+    uint32_t w, st;
+    return rs_got_word(img, slot, f->libc_lo, f->libc_hi, &w, &st) == RS_OK ||
+           (f->pthread_lo && rs_got_word(img, slot, f->pthread_lo, f->pthread_hi, &w, &st) == RS_OK);
+}
+
+/* The /sys/power/state writer of im.elf. The resolver takes a GOT word that
+ * is the lazy stub or an address in libc; two more forms are taken here, and
+ * then the string and its load are looked up the same way:
+ *   - both words already hold our two hooks (an ON whose OFF did not run):
+ *     susp_ours; only one of them: susp_mixed, not ours to repair;
+ *   - libpthread's cancellable open and close: glibc 2.11's libpthread
+ *     exports them, and im.elf's GOT binds them there when libpthread is
+ *     loaded before libc (as in the reference layout).
+ * Any other word (another mod's hook, for one) stays a refusal (RS_E_GOT_WORD). */
+static __attribute__((noinline)) void found_suspend(struct ws_found *f) {
+    const rs_image *img = &f->img[WS_IMG_IM];
+    rs_suspend *u = &f->susp;
+    uint32_t rc;
+    f->susp_ours = f->susp_mixed = 0;
+    if (f->open_rc[WS_IMG_IM]) {
+        f->susp_rc = f->open_rc[WS_IMG_IM];
+        return;
+    }
+    rc = rs_suspend_resolve(img, f->libc_lo, f->libc_hi, u);
+    if (rc == RS_E_GOT_WORD && u->step == 2u) {
+        uint32_t wo = *(volatile uint32_t *)(img->bias + u->open_slot);
+        uint32_t wc = *(volatile uint32_t *)(img->bias + u->close_slot);
+        int oo = wo == (uint32_t)im_open_hook, oc = wc == (uint32_t)im_close_hook;
+        if (oo != oc) {
+            f->susp_mixed = 1;
+        } else if (oo || (got_word_bound(img, u->open_slot, f) && got_word_bound(img, u->close_slot, f))) {
+            f->susp_ours = (uint32_t)oo;
+            u->step = 3;
+            rc = rs_find_string(img, (const uint8_t *)ws_sys_power_state,
+                                (uint32_t)sizeof(ws_sys_power_state), &u->path);
+            if (!rc) {
+                u->step = 4;
+                rc = rs_find_code_ref(img, img->bias + u->path, &u->literal, &u->ldr);
+            }
+            if (!rc) u->step = 0;
+        }
+    }
+    f->susp_rc = rc;
+}
+
+/* The Wi-Fi power pin from libbackup.so: two calls of Backup_read_4Byte, on
+ * this (the menu) thread, once per ON. */
+static __attribute__((noinline)) void found_pin(struct ws_found *f, ws_pin_camera *cam) {
+    (void)ws_pin_rs_read(&f->img[WS_IMG_BACKUP], f->open_rc[WS_IMG_BACKUP], cam, pin_log_cb, 0);
+}
+#endif /* WS_FOUND_STUB */
+
+#ifndef WS_FOUND_IMAGES                 /* the host shim stands in for the running camera */
+#define WS_FOUND_IMAGES(f)     found_images(f)
+#define WS_FOUND_FSYS(f)       found_fsys(f)
+#define WS_FOUND_CONPUT(f, j)  found_conput(f, j)
+#define WS_FOUND_SUSPEND(f)    found_suspend(f)
+#define WS_FOUND_PIN(f, cam)   found_pin(f, cam)
+#endif
+
+/* /version.txt and /proc/version, read once at ON. */
+static __attribute__((noinline)) void identity_read(void) {
+    char sys[WS_ID_SYS_READ + 1u], kv[WS_ID_KVER_READ + 1u];
+    uint32_t sn = 0, kn = 0, i = 0;
+    int so = read_file(VERSION_PATH, sys, sizeof(sys), &sn) == 0;
+    int ko = read_file("/proc/version", kv, sizeof(kv), &kn) == 0;
+    ws_identity_parse(&WS_STATE->ident, so ? sys : 0, sn, ko ? kv : 0, kn);
+    if (ko && kn > 8u)
+        while (i + 1u < sizeof(WS_STATE->fw_line) && kv[i] && kv[i] != '\n') { WS_STATE->fw_line[i] = kv[i]; i++; }
+    WS_STATE->fw_line[i] = 0;
+}
+
+/* 1 when the radio settings file ap.sh will load exists: nvram= (the card's or
+ * the camera profile's), else the first of the two names Sony's firmwares use. */
+static int radio_file(const char *name) {
+    char path[96];
+    const char *pre = "/usr/share/network/nvram/";
+    uint32_t i = 0, k = 0;
+    int fd;
+    while (pre[k]) path[i++] = pre[k++];
+    for (k = 0; name[k] && i + 1u < sizeof(path); k++) path[i++] = name[k];
+    path[i] = 0;
+    if (name[k]) return 0;
+    fd = ml_open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ml_close(fd);
+    return 1;
+}
+
+static __attribute__((noinline)) int radio_found(const ws_config *c) {
+    if (c->nvram[0]) return radio_file(c->nvram);
+    return radio_file("high/bcm4339_H_14.txt") || radio_file("2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt");
+}
+
+static void str_set(char *dst, uint32_t cap, const char *src) {
+    uint32_t i = 0;
+    while (src[i] && i + 1u < cap) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
+}
+
+static uint32_t put_dec(char *out, uint32_t v) {
+    char d[10];
+    uint32_t n = 0, i = 0;
+    do { d[n++] = (char)('0' + v % 10u); v /= 10u; } while (v && n < sizeof(d));
+    while (n) out[i++] = d[--n];
+    return i;
+}
+
+/* The Fsys entries in use (profile or resolver) as called: a Thumb address.
+ * The six pointers of WS_STATE->fsys are in WS_FSYS_* order (a switch here
+ * became a TBB jump table, which the packaging forbids). */
+_Static_assert(WS_FSYS_OPEN == 0u && WS_FSYS_READ == 1u && WS_FSYS_CLOSE == 2u && WS_FSYS_STAT == 3u &&
+               WS_FSYS_FINDFIRST == 4u && WS_FSYS_FINDNEXT == 5u, "fsys_entry reads the pointers in this order");
+static uint32_t fsys_entry(uint32_t k) {
+    return (uint32_t)((const volatile uintptr_t *)(const void *)&WS_STATE->fsys)[k];
+}
+
+/* What the resolver found (logged once per ON, the .dynamic form included:
+ * study 2.3, the form Sony's loader leaves in memory). */
+static __attribute__((noinline)) void found_log(const struct ws_found *f) {
+    platform_log("rs_lib_mpr", f->open_rc[WS_IMG_MPR]);
+    platform_log("rs_lib_fsys", f->open_rc[WS_IMG_FSYS]);
+    platform_log("rs_im_elf", f->open_rc[WS_IMG_IM]);
+    platform_log("rs_lib_backup", f->open_rc[WS_IMG_BACKUP]);
+    platform_log("dyn_form_mpr", f->img[WS_IMG_MPR].dyn_form);
+    platform_log("dyn_form_fsys", f->img[WS_IMG_FSYS].dyn_form);
+    platform_log("dyn_form_im", f->img[WS_IMG_IM].dyn_form);
+    platform_log("dyn_form_backup", f->img[WS_IMG_BACKUP].dyn_form);
+    platform_log("rs_libc", f->libc_lo ? 1u : 0u);
+    platform_log("rs_libpthread", f->pthread_lo ? 1u : 0u);
+    platform_log("rs_fsys", f->fsys_rc);
+    if (f->fsys_rc != RS_OK && !f->open_rc[WS_IMG_FSYS]) {
+        platform_log("rs_fsys_fn", f->fsys.fn);
+        platform_log("rs_fsys_why", f->fsys.why);
+    }
+}
+
+/* Decide this ON. Returns 0: go on, *cfg read, the capture hook planned when
+ * one is used (*watch_why: why the card watcher runs instead, 0 when it does
+ * not), the suspend writer and the Wi-Fi pin chosen; -1: refused and logged,
+ * nothing of the camera written. */
+static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_why) {
+    struct ws_found *f = &WS_STATE->found;
+    const ws_camera_profile *p;
+    uint8_t jump[WS_CAPTURE_LEN];
+    uint32_t differs = 0, found = 0, resolved = 0, k, n;
+    int prc, shadow, p_site, p_susp, r_susp, listed;
+
+    identity_read();
+    listed = ws_trust_lookup(WS_STATE->ident.body_code, WS_STATE->ident.build) != WS_TRUST_UNKNOWN;
+    /* The camera profile of this body and build (-2: none; -1: it matched,
+     * and its own checks refused, as before). */
+    prc = fsys_resolve();
+    if (prc == -1) {
+        platform_log("on_refused_fsys", 0);
+        return -1;
+    }
+    p = prc == 0 ? camera_profile() : 0;
+
+    /* The resolver: the four images and the six Fsys entries. */
+    WS_FOUND_IMAGES(f);
+    WS_FOUND_FSYS(f);
+    found_log(f);
+    if (f->fsys_rc == RS_OK) found |= WS_RSV_FSYS;
+
+    /* Fsys reads wifisync.cfg before the mode is known: only entries both
+     * sources agree on (the resolver's alone when no profile matched). */
+    if (p) {
+        for (k = 0; k < WS_FSYS_FNS && f->fsys_rc == RS_OK; k++)
+            if (f->fsys_fn[k] != fsys_entry(k)) break;
+        if (f->fsys_rc != RS_OK || k < WS_FSYS_FNS) {
+            differs |= WS_RSV_FSYS;
+            WS_STATE->fsys.ready = 0;            /* not called: the config stays the default */
+        }
+    } else if (f->fsys_rc == RS_OK) {
+        WS_STATE->fsys.open       = (fsys_open_t)f->fsys_fn[WS_FSYS_OPEN];
+        WS_STATE->fsys.read       = (fsys_read_t)f->fsys_fn[WS_FSYS_READ];
+        WS_STATE->fsys.close      = (fsys_close_t)f->fsys_fn[WS_FSYS_CLOSE];
+        WS_STATE->fsys.stat       = (fsys_stat_t)f->fsys_fn[WS_FSYS_STAT];
+        WS_STATE->fsys.find_first = (fsys_findfirst_t)f->fsys_fn[WS_FSYS_FINDFIRST];
+        WS_STATE->fsys.find_next  = (fsys_findnext_t)f->fsys_fn[WS_FSYS_FINDNEXT];
+        WS_STATE->fsys.ready = 1;
+    }
+    if (WS_STATE->fsys.ready) resolved |= WS_RES_FSYS;
+    WS_STATE->custom_folder = (uint32_t)load_config(cfg);
+    /* resolver=shadow: the profile decides and the resolver must agree. With
+     * no profile there is nothing to shadow: the resolver's values are the
+     * only ones (and the trust table below limits what they may do). */
+    shadow = p && !cfg->resolver_decide;
+    platform_log("resolver_decide", cfg->resolver_decide);
+
+    /* ConPutWriteStill: our jump there must be the one this mode uses. */
+    if ((shadow && WS_STATE->site_jump == 2u) || (!shadow && WS_STATE->site_jump == 1u)) {
+        platform_log("capture_hook_other_mode", WS_STATE->site_jump);
+        platform_log("on_refused_capture_hook", 0);
+        return -1;
+    }
+    if (shadow) {
+        uint32_t tramp = 0;
+        (void)capture_site(&tramp);
+        for (k = 0; k < 8u; k++) jump[k] = ws_jump_head[k];
+        for (k = 0; k < 4u; k++) jump[8u + k] = (uint8_t)(tramp >> (k * 8u));
+    } else {
+        ws_tramp_jump(jump);
+    }
+    WS_FOUND_CONPUT(f, jump);
+    platform_log("rs_capture", f->conput_rc);
+    if (f->conput_rc == RS_OK) {
+        found |= WS_RSV_CAPTURE;
+        platform_log("rs_capture_off", f->conput.site);
+        platform_log("rs_literal_form", f->conput.literal_form);
+    }
+    p_site = p && !WS_STATE->no_capture_site && WS_STATE->mpr_base;
+    if (p) {
+        uint32_t tramp = 0, ps = p_site ? capture_site(&tramp) : 0u;
+        if ((f->conput_rc == RS_OK) != (p_site != 0) || (p_site && f->site != ps)) differs |= WS_RSV_CAPTURE;
+    }
+    if (shadow ? p_site : f->conput_rc == RS_OK) resolved |= WS_RES_CAPTURE;
+
+    /* The /sys/power/state writer and its GOT words. A word that is neither
+     * the lazy stub, nor in libc or libpthread, nor our own hook (another
+     * mod's hook, for one) is not found: with a profile, a difference. */
+    p_susp = p ? (int)suspend_hook_check() : 1;
+    WS_FOUND_SUSPEND(f);
+    r_susp = f->susp_rc == RS_OK;
+    platform_log("rs_suspend", f->susp_rc);
+    if (!r_susp) platform_log("rs_suspend_step", f->susp.step);
+    if (p_susp == 2 || f->susp_mixed) {
+        platform_log("on_refused_hook", 2);      /* one GOT word ours, not the other */
+        return -1;
+    }
+    if (r_susp) found |= WS_RSV_SUSPEND;
+    if (p) {
+        const ws_hook_profile *hp = p_susp == 0 ? hook_profile_in_use() : 0;
+        if ((hp != 0) != (r_susp != 0)) {
+            differs |= WS_RSV_SUSPEND;
+        } else if (hp) {
+            const ws_hook_range *fn = &hp->range[WS_HOOK_FN];
+            uint32_t b = f->img[WS_IMG_IM].bias, ldr = b + f->susp.ldr;
+            if (b + f->susp.path != hp->range[WS_HOOK_PATH].addr || b + f->susp.open_slot != hp->open_got ||
+                b + f->susp.close_slot != hp->close_got || ldr < fn->addr || ldr - fn->addr >= fn->len)
+                differs |= WS_RSV_SUSPEND;
+        }
+    }
+    if (shadow ? p_susp == 0 : r_susp) resolved |= WS_RES_SUSPEND;
+
+    if (radio_found(cfg)) resolved |= WS_RES_RADIO;
+    platform_log("radio_file", (resolved & WS_RES_RADIO) ? 1u : 0u);
+
+    if (shadow && differs) {
+        /* Before the pin: no call into Sony's backup service for an ON that
+         * is refused anyway. */
+        platform_log("shadow_differs", differs);
+        platform_log("on_refused_shadow", differs);
+        return -1;
+    }
+    /* resolver=decide on a body and build of the validated list: its profile
+     * was proven there, so a capture site or suspend writer the resolver puts
+     * elsewhere refuses ON (nothing written) rather than being hooked. */
+    if (!shadow && p && listed && (differs & (WS_RSV_CAPTURE | WS_RSV_SUSPEND))) {
+        platform_log("decide_differs", differs);
+        platform_log("on_refused_decide", differs & (WS_RSV_CAPTURE | WS_RSV_SUSPEND));
+        return -1;
+    }
+
+    /* The Wi-Fi power pin, last of the reads: one synchronous message to
+     * Sony's backup service, which has no timeout (pin_read_start is logged
+     * just before it). */
+    {
+        /* The profile's pin (camera_profiles/, wl_reg_on) only for a body and
+         * build of the validated list: never a guess on another body (the
+         * ILCE-7C's 7,5 comes from factory presets, the ZV-E10's is not known),
+         * whose pin comes only from the camera or wl_reg_on=. */
+        ws_pin_value prof;
+        uint32_t pg = 0, pb = 0;
+        int prof_pin = p && listed && wl_reg_pin(p, &pg, &pb);
+        prof.group = pg;
+        prof.bit = pb;
+        prof.why = prof_pin ? WS_PIN_OK : WS_PIN_E_NONE;
+        if (cfg->pin_read_off) {
+            /* pin_read=off: Sony's backup service is not called (a body where
+             * that call blocks can still run): the profile's pin or wl_reg_on=. */
+            ws_pin_camera_init(&WS_STATE->pin_cam);
+            platform_log("pin_read_off", 1);
+        } else {
+            uint32_t t0 = platform_now();
+            WS_FOUND_PIN(f, &WS_STATE->pin_cam);
+            platform_log("pin_read_ms", platform_now() - t0);
+        }
+        (void)ws_pin_decide(shadow && prof_pin ? WS_PIN_MODE_SHADOW : WS_PIN_MODE_CAMERA, &WS_STATE->pin_cam,
+                            &WS_STATE->pin_cfg, &prof, &WS_STATE->pin);
+        ws_pin_log(&WS_STATE->pin_cam, &WS_STATE->pin_cfg, &prof, &WS_STATE->pin, platform_log_cb, 0);
+        if (prof_pin && WS_STATE->pin.shadow == WS_PIN_SHADOW_DIFFERS) differs |= WS_RSV_PIN;
+    }
+    if (WS_STATE->pin_cam.v.why == WS_PIN_OK) found |= WS_RSV_PIN;
+    if (WS_STATE->pin.why == WS_PIN_OK) resolved |= WS_RES_PIN;
+    if (shadow && differs) {
+        platform_log("shadow_differs", differs);
+        platform_log("on_refused_shadow", differs);
+        return -1;
+    }
+    if (p) platform_log(shadow ? "shadow_same" : "decide_differs", differs);
+    else platform_log("shadow_no_profile", 0);
+
+    /* How far this body and build may go (wifisync_trust.c). */
+    ws_trust_decide(&WS_STATE->trust, &WS_STATE->ident, cfg->allow_untested, resolved);
+    ws_trust_log(&WS_STATE->ident, &WS_STATE->trust, cfg->allow_untested, resolved, platform_log_cb, 0);
+    if (!WS_STATE->trust.on_allowed) {
+        char msg[32];
+        const char *pre = "on_refused_", *why = WS_STATE->trust.mode == WS_MODE_DRY_RUN ? "dry_run"
+                                                    : ws_reason_name(WS_STATE->trust.reason);
+        uint32_t i = 0;
+        while (*pre) msg[i++] = *pre++;
+        while (*why && i + 1u < sizeof(msg)) msg[i++] = *why++;
+        msg[i] = 0;
+        platform_log(msg, resolved);
+        return -1;
+    }
+
+    /* What /status reports of the resolver (copied into srv after ws_init). */
+    str_set(WS_STATE->rsv.mode, sizeof(WS_STATE->rsv.mode), cfg->resolver_decide ? "decide" : "shadow");
+    str_set(WS_STATE->rsv.shadow, sizeof(WS_STATE->rsv.shadow), !p ? "no_profile" : shadow ? "same" : "compared");
+    WS_STATE->rsv.differs = differs;
+    WS_STATE->rsv.found = found;
+    n = put_dec(WS_STATE->rsv.pin, WS_STATE->pin.group);
+    WS_STATE->rsv.pin[n++] = ',';
+    n += put_dec(WS_STATE->rsv.pin + n, WS_STATE->pin.bit);
+    WS_STATE->rsv.pin[n] = 0;
+    str_set(WS_STATE->rsv.pin_source, sizeof(WS_STATE->rsv.pin_source),
+            WS_STATE->pin.source == WS_PIN_SRC_CAMERA ? "camera" : WS_STATE->pin.source == WS_PIN_SRC_CFG ? "cfg"
+                                                                                                      : "profile");
+    WS_STATE->pin_group = WS_STATE->pin.group;
+    WS_STATE->pin_bit = WS_STATE->pin.bit;
+
+    /* The suspend writer this ON uses, when the trust allows the hook. */
+    WS_STATE->hook_unavail = WS_STATE->trust.suspend_hook ? 0u : 1u;
+    WS_STATE->susp_path = WS_STATE->susp_open_got = WS_STATE->susp_close_got = 0;
+    WS_STATE->susp_from_profile = 0;
+    if (!WS_STATE->hook_unavail) {
+        if (shadow) {
+            const ws_hook_profile *hp = hook_profile_in_use();
+            WS_STATE->susp_path = hp->range[WS_HOOK_PATH].addr;
+            WS_STATE->susp_open_got = hp->open_got;
+            WS_STATE->susp_close_got = hp->close_got;
+            WS_STATE->susp_from_profile = 1;
+        } else {
+            uint32_t b = f->img[WS_IMG_IM].bias;
+            WS_STATE->susp_path = b + f->susp.path;
+            WS_STATE->susp_open_got = b + f->susp.open_slot;
+            WS_STATE->susp_close_got = b + f->susp.close_slot;
+        }
+    }
+
+    /* The capture path. The hook itself is written last of ON (ws_on), so
+     * that an ON refused on the way never leaves it written. */
+    if (!shadow) (void)capture_generic_prepare();   /* OFF takes back a jump of ours found there */
+    WS_STATE->capture_plan = 0;
+    if (cfg->capture_hook_off) {
+        *watch_why = WS_WATCH_CFG;
+    } else if (!WS_STATE->trust.capture_hook) {
+        *watch_why = WS_STATE->trust.trust == WS_TRUST_UNKNOWN ? WS_WATCH_UNTESTED
+                   : (shadow && WS_STATE->no_capture_site) ? WS_WATCH_NO_SITE : WS_WATCH_NOT_FOUND;
+    } else {
+        WS_STATE->capture_plan = shadow ? 1u : 2u;
+    }
+    return 0;
+}
+
 __attribute__((used)) void ws_on(int on) {
     ws_config cfg;
-    uint32_t standby_cfg, listing_cut = 0;
+    uint32_t standby_cfg, listing_cut = 0, watch_why = 0;
     ws_fs_ops fs;
     ws_platform plat;
     int saved_ack;
@@ -2746,6 +4917,7 @@ __attribute__((used)) void ws_on(int on) {
 
     if (!on) {
         ws_clock_ops clk;
+        ble_prov_stop();
         suspend_hook_remove();                 /* im.elf's open/close back to libc */
         WS_STATE->stop_flag = 1;
         clk.ctx = 0;
@@ -2849,60 +5021,17 @@ __attribute__((used)) void ws_on(int on) {
      * never 0: a worker of an earlier ON that the checks above could not see
      * (its file unwritten or unreadable) must not take this state for its own. */
     WS_STATE->session = platform_now() | 1u;
-    {
-        /* The camera profile of this body and build, its Fsys entry points and
-         * capture site checked. No profile: this package does not know this
-         * firmware, nothing of it is used. */
-        int rc = fsys_resolve();
-        if (rc == -2) {
-            platform_log("on_refused_profile", 0);
-            return;
-        }
-        if (rc != 0) {
-            platform_log("on_refused_fsys", 0);
-            return;
-        }
-    }
-    {
-        /* The Wi-Fi chip's power pin is the body's own (camera_profiles/,
-         * wl_reg_on); a profile that does not know it gets no ON, before
-         * any GPIO, module or hook write: another body's pin may drive
-         * something else. Its Fsys entries are not used either: fsys.ready
-         * back to 0, so a later submenu change (ws_cfg) does not read
+    /* Everything ON needs, read and checked before anything is written: the
+     * body, the camera profile, the resolver's findings, wifisync.cfg, the
+     * Wi-Fi power pin; then the trust table says how far ON may go
+     * (on_prepare, above). The suspend hook is written last, below. */
+    if (on_prepare(&cfg, &watch_why) != 0) {
+        /* Refused, nothing of the camera written. The Fsys entries it chose
+         * are not used either: a later submenu change (ws_cfg) reads no
          * wifisync.cfg through them. */
-        uint32_t group, bit;
-        if (!wl_reg_pin(camera_profile(), &group, &bit)) {
-            WS_STATE->fsys.ready = 0;
-            platform_log("on_refused_wl_reg_on", 0);
-            return;
-        }
-        platform_log("wl_reg_on", group << 8 | bit);
-    }
-    {
-        /* The suspend hook needs an im.elf one of its hook profiles matches
-         * (camera_profiles/, docs/WIFISYNC_PORTING.md; every profile
-         * has one). With another im.elf this ON runs without it:
-         * a camera sleep is then seen at wake (the sleep clock
-         * ran ahead, or the kernel log shows SDIO failures) and handled as
-         * a dead chip: our daemons get SIGKILL by pidfile, no ioctl, no
-         * unload, restart_needed, Wi-Fi off until the camera restarts.
-         * Build ac57a84f, without hook, came through real sleeps; the crash
-         * came from wl and ifconfig on the dead chip, which that gate
-         * forbids. Read after fsys_resolve(): im.elf's text is read only on
-         * a build this package was made for. Refused: one GOT word ours and
-         * not the other, a state not ours to repair. */
-        uint32_t why = suspend_hook_check();
-        if (why > 1u) {
-            platform_log("on_refused_hook", why);
-            return;
-        }
-        WS_STATE->hook_unavail = why;
-    }
-    if (capture_hook_install() != 0) {
-        platform_log("on_refused_capture_hook", 0);
+        WS_STATE->fsys.ready = 0;
         return;
     }
-    WS_STATE->custom_folder = (uint32_t)load_config(&cfg);
     WS_STATE->relist_left = 0;
     standby_cfg = cfg.standby_mode;           /* standby= from wifisync.cfg */
     apply_submenu(&cfg);                      /* the submenu value overrides it */
@@ -2919,7 +5048,8 @@ __attribute__((used)) void ws_on(int on) {
         WS_STATE->disc_max_idx = 0;
     }
     if (WS_STATE->custom_folder) cfg.scan_budget = 32u;   /* throttle Fsys in the first sweep */
-    cfg.camera_id = camera_profile()->camera_id_lo | camera_profile()->camera_id_hi << 16;   /* /status camera_id */
+    if (camera_profile())                     /* /status camera_id: the profile's (else wifisync.cfg's) */
+        cfg.camera_id = camera_profile()->camera_id_lo | camera_profile()->camera_id_hi << 16;
     write_effective_cfg(&cfg);
 
     /* Optional SD override of the AP script (read-only), else the embedded one. */
@@ -2953,22 +5083,38 @@ __attribute__((used)) void ws_on(int on) {
     plat.ctx = 0; plat.now_ms = platform_now_cb; plat.log = platform_log_cb;
     plat.set_power = platform_set_power; plat.should_stop = platform_should_stop;
     plat.yield = platform_yield;
+    plat.save_sta_cfg = platform_save_sta_cfg;
+    plat.apply_net_cfg = platform_apply_net_cfg;
+    plat.isp_status = platform_isp_status;
+    plat.isp_apply = platform_isp_apply;
+    plat.isp_reset = platform_isp_reset;
     ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
     WS_STATE->srv.cat.ctx = 0;
     WS_STATE->srv.cat.list = fsys_cat_list;          /* the card catalog */
     WS_STATE->srv.cat.stat = fsys_cat_stat;
+    if (watch_why) ws_watch_start(&WS_STATE->srv, watch_why);   /* logs card_watcher <why> */
     WS_STATE->srv.standby_deep = WS_STATE->standby_deep;
     {
         /* What /status reports of the camera: the chosen profile's. ON runs
          * only once its libraries (size and first 4 KiB hash) were found, so
          * "build" is checked on the body; "model" and "firmware" (the menu
-         * version) are the profile's, not read from the camera. */
+         * version) are the profile's, not read from the camera. Without a
+         * profile: the build and body name read at ON. */
         const ws_camera_profile *cp = camera_profile();
-        copy_val(WS_STATE->srv.target, sizeof(WS_STATE->srv.target), cp->target, sizeof(cp->target));
-        copy_val(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), cp->build, sizeof(cp->build));
-        copy_val(WS_STATE->srv.model, sizeof(WS_STATE->srv.model), cp->model, sizeof(cp->model));
-        copy_val(WS_STATE->srv.firmware, sizeof(WS_STATE->srv.firmware), cp->firmware, sizeof(cp->firmware));
-        copy_val(WS_STATE->srv.profile, sizeof(WS_STATE->srv.profile), cp->id, sizeof(cp->id));
+        if (cp) {
+            copy_val(WS_STATE->srv.target, sizeof(WS_STATE->srv.target), cp->target, sizeof(cp->target));
+            copy_val(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), cp->build, sizeof(cp->build));
+            copy_val(WS_STATE->srv.model, sizeof(WS_STATE->srv.model), cp->model, sizeof(cp->model));
+            copy_val(WS_STATE->srv.firmware, sizeof(WS_STATE->srv.firmware), cp->firmware, sizeof(cp->firmware));
+            copy_val(WS_STATE->srv.profile, sizeof(WS_STATE->srv.profile), cp->id, sizeof(cp->id));
+        } else {
+            copy_val(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), WS_STATE->ident.build,
+                     sizeof(WS_STATE->ident.build));
+            copy_val(WS_STATE->srv.model, sizeof(WS_STATE->srv.model), WS_STATE->ident.name,
+                     sizeof(WS_STATE->ident.name));
+        }
+        ws_trust_status_fill(&WS_STATE->srv.ident, &WS_STATE->ident, &WS_STATE->trust, cfg.allow_untested);
+        ws_memcpy(&WS_STATE->srv.rsv, &WS_STATE->rsv, sizeof(WS_STATE->rsv));
     }
     WS_STATE->srv.suspend_unavail = WS_STATE->hook_unavail;
     WS_STATE->srv.listing_abandoned = listing_cut;
@@ -2979,18 +5125,10 @@ __attribute__((used)) void ws_on(int on) {
     /* Not refused (the owner's setup may use it), but said: anyone nearby
      * who knows a published passphrase can join, fetch and acknowledge. */
     if (WS_STATE->srv.weak_passphrase) platform_log("weak_passphrase", 1);
-    {
-        char kv[64];
-        uint32_t n = 0;
-        if (read_file("/proc/version", kv, sizeof(kv), &n) == 0 && n > 8) {
-            uint32_t i = 0;
-            while (i + 1u < sizeof(WS_STATE->srv.fw) && kv[i] && kv[i] != '\n') { WS_STATE->srv.fw[i] = kv[i]; i++; }
-            WS_STATE->srv.fw[i] = 0;
-        } else {
-            copy_val(WS_STATE->srv.fw, sizeof(WS_STATE->srv.fw), camera_profile()->model,
-                     sizeof(camera_profile()->model));
-        }
-    }
+    if (WS_STATE->fw_line[0])                 /* /proc/version's first line, as read at ON */
+        copy_val(WS_STATE->srv.fw, sizeof(WS_STATE->srv.fw), WS_STATE->fw_line, sizeof(WS_STATE->fw_line));
+    else
+        copy_val(WS_STATE->srv.fw, sizeof(WS_STATE->srv.fw), WS_STATE->srv.model, sizeof(WS_STATE->srv.model));
     /* Before the restore: the delivered record is keyed by the folder in use. */
     if (WS_STATE->custom_folder) plan_folder();
     {
@@ -3011,8 +5149,10 @@ __attribute__((used)) void ws_on(int on) {
     WS_STATE->saved_acks = WS_STATE->srv.acks;
 
     WS_STATE->listen_fd = bind_listener(8765);
+    WS_STATE->udp_fd = bind_udp(8766);
     platform_log("listen_fd", (uint32_t)WS_STATE->listen_fd);
     if (WS_STATE->listen_fd < 0) {
+        if (WS_STATE->udp_fd >= 0) { ml_close(WS_STATE->udp_fd); WS_STATE->udp_fd = -1; }
         platform_log("on_refused_listen", 0);
         return;
     }
@@ -3023,6 +5163,7 @@ __attribute__((used)) void ws_on(int on) {
     (void)write_file("/proc/sys/net/ipv4/tcp_wmem", "4096 131072 1048576\n", 20u, 0);
     (void)write_file("/proc/sys/net/ipv4/tcp_rmem", "4096 131072 1048576\n", 20u, 0);
     ws_power_on(&WS_STATE->srv);              /* cold start: GPIO + ap.sh up */
+    ble_prov_start(&cfg);
     if (WS_STATE->srv.power != WS_POWER_ACTIVE) {
         platform_log("on_refused_ap", WS_STATE->srv.ap_rc);
         /* Undo our own partial bring-up, but never when ap.sh refused because
@@ -3048,6 +5189,15 @@ __attribute__((used)) void ws_on(int on) {
         platform_log("clone_failed", 0);
         WS_STATE->worker_running = 0;
         on_abort();
+        return;
+    }
+    /* The capture hook, last but the suspend hook: everything else of ON
+     * went through. Refused: undo this ON the way OFF does, which also puts
+     * back the original bytes of a write that did not read back. */
+    if (WS_STATE->capture_plan &&
+        (WS_STATE->capture_plan == 1u ? capture_hook_install() : capture_generic_install()) != 0) {
+        platform_log("on_refused_capture_hook", 0);
+        ws_on(0);
         return;
     }
     if (!WS_STATE->hook_unavail && !suspend_hook_install()) {
