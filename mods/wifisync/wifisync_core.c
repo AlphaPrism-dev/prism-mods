@@ -1439,6 +1439,14 @@ static uint64_t pow10_u64(uint32_t k) {
 
 /* Decimal of a 64-bit value by repeated subtraction: the core links no
  * division helper (__aeabi_uldivmod), and pending bytes can pass 4 GiB. */
+static void buf_puts_json(ws_buf *b, const char *s) {
+    while (s && *s) {
+        uint8_t ch = (uint8_t)*s++;
+        if (ch == '"' || ch == '\\') { buf_putc(b, '\\'); buf_putc(b, (char)ch); }
+        else if (ch >= 0x20u && ch != 0x7Fu) buf_putc(b, (char)ch);
+    }
+}
+
 static void buf_putu64(ws_buf *b, uint64_t v) {
     uint32_t k = 0, d;
     uint64_t p;
@@ -1629,6 +1637,14 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->standby_deep);
     buf_puts(w, ",\"weak_passphrase\":");
     buf_putu(w, s->weak_passphrase);
+    buf_puts(w, ",\"mode\":\"");
+    buf_puts(w, s->cfg.mode == WS_MODE_STA ? "sta" : "ap");
+    buf_puts(w, "\",\"ssid\":\"");
+    buf_puts_json(w, s->cfg.mode == WS_MODE_STA ? s->cfg.sta_ssid : s->cfg.ssid);
+    buf_puts(w, "\",\"ip\":\"");
+    buf_puts_json(w, s->active_ip[0] ? s->active_ip : (s->cfg.mode == WS_MODE_STA ? "" : "192.168.122.1"));
+    buf_puts(w, "\",\"ble_prov\":");
+    buf_puts(w, s->cfg.ble_prov_off ? "false" : "true");
     buf_puts(w, ",\"ap_health\":");
     buf_putu(w, s->ap_health);
     buf_puts(w, ",\"last_ap_action\":\"");
@@ -1874,6 +1890,8 @@ static int stream_file(ws_server *s, ws_conn *c, ws_sfile *f, uint32_t *served,
     int n;
 
     f->crc_done = 0;
+    power_apply(s, WS_POWER_ACTIVE);
+    s->last_activity_ms = cb_now(s);
     total = f->size;
     start = 0;
     end = total;
@@ -3169,6 +3187,7 @@ static void log_req(ws_server *s, const char *target, uint32_t range_start) {
     else if (ws_strneq(target, "/ack/", 5)) { route = "ack"; (void)ws_parse_u32(target + 5, &seq); }
     else if (ws_strneq(target, "/preview/", 9)) { route = "preview"; (void)ws_parse_u32(target + 9, &seq); }
     else if (ws_strneq(target, "/status", 7)) route = "status";
+    else if (ws_strneq(target, "/config", 7)) route = "config";
     else if (ws_strneq(target, "/events", 7)) route = "events";
     else if (ws_strneq(target, "/manifest", 9)) route = "manifest";
     else if (ws_strneq(target, "/log", 4)) route = "log";
@@ -3201,6 +3220,165 @@ int ws_http_serve(ws_server *s, ws_conn *c) {
     int rc = http_serve_one(s, c);
     log_req_end(s, rc, cb_now(s) - t0);
     return rc;
+}
+
+/* Extract a JSON string value for key `k1` or `k2` inside [body, body+blen).
+ * Supports simple \" and \\ escapes. Returns 1 if found, 0 otherwise. */
+static int json_get_str(const char *body, uint32_t blen, const char *k1, const char *k2,
+                        char *out, uint32_t cap) {
+    const char *keys[2];
+    int ki;
+    if (!body || !out || cap == 0u) return 0;
+    keys[0] = k1;
+    keys[1] = k2;
+    for (ki = 0; ki < 2; ki++) {
+        const char *k = keys[ki];
+        uint32_t kl, i = 0;
+        if (!k) continue;
+        kl = ws_strlen(k);
+        while (i + kl + 2u < blen) {
+            if (body[i] == '"' && ws_memcmp(body + i + 1u, k, kl) == 0 && body[i + 1u + kl] == '"') {
+                uint32_t j = i + kl + 2u;
+                while (j < blen && (body[j] == ' ' || body[j] == '\t' || body[j] == ':')) j++;
+                if (j < blen && body[j] == '"') {
+                    uint32_t o = 0;
+                    j++;
+                    while (j < blen && body[j] != '"') {
+                        char ch = body[j++];
+                        if (ch == '\\' && j < blen) ch = body[j++];
+                        if (o + 1u < cap) out[o++] = ch;
+                    }
+                    out[o] = 0;
+                    return 1;
+                }
+            }
+            i++;
+        }
+    }
+    return 0;
+}
+
+static int cfg_clean_line_str(const char *s, uint32_t min_len, uint32_t max_len) {
+    uint32_t n = 0;
+    if (!s) return 0;
+    while (s[n]) {
+        uint8_t ch = (uint8_t)s[n];
+        if (ch < 0x20u || ch == 0x7Fu || ch == '"' || ch == '\\') return 0;
+        n++;
+        if (n > max_len) return 0;
+    }
+    return n >= min_len;
+}
+
+int ws_sta_creds_ok(const char *ssid, const char *psk) {
+    if (!cfg_clean_line_str(ssid, 1u, 32u)) return 0;
+    if (psk && psk[0]) {
+        if (!cfg_clean_line_str(psk, 8u, 63u)) return 0;
+    }
+    return 1;
+}
+
+int ws_format_sta_cfg(const ws_config *c, char *out, uint32_t cap) {
+    ws_buf b;
+    if (!c || !out || cap == 0u) return -1;
+    buf_init(&b, out, cap);
+    if (c->mode == WS_MODE_STA) {
+        if (!ws_sta_creds_ok(c->sta_ssid, c->sta_psk)) return -1;
+        buf_puts(&b, "mode=sta\nsta_ssid=");
+        buf_puts(&b, c->sta_ssid);
+        buf_puts(&b, "\nsta_psk=");
+        buf_puts(&b, c->sta_psk);
+        buf_puts(&b, "\n");
+    } else {
+        buf_puts(&b, "mode=ap\n");
+    }
+    if (b.over) return -1;
+    return (int)b.len;
+}
+
+int ws_apply_config_json(ws_server *s, const char *body, uint32_t blen,
+                         char *err_out, uint32_t err_cap) {
+    char mode_s[16], ssid[33], psk[65], cfg_txt[256];
+    int have_mode, have_ssid, have_psk;
+    int saved_sd = 0, cfg_len;
+    int (*save_fn)(void *, const char *, uint32_t) = WS_ONCE(s->plat.save_sta_cfg);
+    int (*apply_fn)(void *, const ws_config *) = WS_ONCE(s->plat.apply_net_cfg);
+    ws_buf eb;
+
+    if (err_out && err_cap) err_out[0] = 0;
+    if (!s || !body) {
+        if (err_out && err_cap) { buf_init(&eb, err_out, err_cap); buf_puts(&eb, "missing_fields"); }
+        return -1;
+    }
+
+    mode_s[0] = 0; ssid[0] = 0; psk[0] = 0;
+    have_mode = json_get_str(body, blen, "mode", "m", mode_s, sizeof(mode_s));
+    have_ssid = json_get_str(body, blen, "ssid", "s", ssid, sizeof(ssid));
+    have_psk  = json_get_str(body, blen, "psk", "p", psk, sizeof(psk));
+
+    if (!have_mode && !have_ssid) {
+        if (err_out && err_cap) { buf_init(&eb, err_out, err_cap); buf_puts(&eb, "missing_fields"); }
+        return -1;
+    }
+
+    if (!have_mode || ws_streq(mode_s, "sta")) {
+        if (!have_ssid) {
+            if (!s->cfg.sta_ssid[0]) {
+                if (err_out && err_cap) { buf_init(&eb, err_out, err_cap); buf_puts(&eb, "missing_ssid"); }
+                return -1;
+            }
+            ws_memcpy(ssid, s->cfg.sta_ssid, sizeof(ssid));
+            if (!have_psk) ws_memcpy(psk, s->cfg.sta_psk, sizeof(psk));
+        }
+        if (!ws_sta_creds_ok(ssid, psk)) {
+            if (err_out && err_cap) { buf_init(&eb, err_out, err_cap); buf_puts(&eb, "bad_credentials"); }
+            return -1;
+        }
+        s->cfg.mode = WS_MODE_STA;
+        ws_memcpy(s->cfg.sta_ssid, ssid, sizeof(s->cfg.sta_ssid));
+        ws_memcpy(s->cfg.sta_psk, psk, sizeof(s->cfg.sta_psk));
+        s->active_ip[0] = 0;
+    } else if (ws_streq(mode_s, "ap")) {
+        s->cfg.mode = WS_MODE_AP;
+        ws_memcpy(s->active_ip, "192.168.122.1", 14u);
+    } else {
+        if (err_out && err_cap) { buf_init(&eb, err_out, err_cap); buf_puts(&eb, "bad_mode"); }
+        return -1;
+    }
+
+    cfg_len = ws_format_sta_cfg(&s->cfg, cfg_txt, sizeof(cfg_txt));
+    if (cfg_len > 0 && save_fn) {
+        if (save_fn(s->plat.ctx, cfg_txt, (uint32_t)cfg_len) == 0) saved_sd = 1;
+    }
+    if (apply_fn) (void)apply_fn(s->plat.ctx, &s->cfg);
+    cb_log(s, "cfg_mode", s->cfg.mode);
+    return saved_sd;
+}
+
+static int handle_config(ws_server *s, ws_conn *c, const char *body, uint32_t blen) {
+    char err_code[32], resp[256];
+    int saved_sd;
+    ws_buf rb;
+
+    saved_sd = ws_apply_config_json(s, body, blen, err_code, sizeof(err_code));
+    if (saved_sd < 0) {
+        buf_init(&rb, resp, sizeof(resp));
+        buf_puts(&rb, "{\"error\":\"");
+        buf_puts_json(&rb, err_code[0] ? err_code : "bad_request");
+        buf_puts(&rb, "\"}");
+        return send_error(c, 400, "Bad Request", resp);
+    }
+
+    buf_init(&rb, resp, sizeof(resp));
+    buf_puts(&rb, "{\"ok\":true,\"saved_sd\":");
+    buf_puts(&rb, saved_sd ? "true" : "false");
+    buf_puts(&rb, ",\"mode\":\"");
+    buf_puts(&rb, s->cfg.mode == WS_MODE_STA ? "sta" : "ap");
+    buf_puts(&rb, "\",\"ssid\":\"");
+    buf_puts_json(&rb, s->cfg.mode == WS_MODE_STA ? s->cfg.sta_ssid : s->cfg.ssid);
+    buf_puts(&rb, "\"}");
+    if (rb.over) return send_error(c, 500, "Internal Server Error", "{\"error\":\"overflow\"}");
+    return send_error(c, 200, "OK", resp);
 }
 
 static int http_serve_one(ws_server *s, ws_conn *c) {
@@ -3307,6 +3485,86 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
         if (ws_parse_u32(target + 9, &seq) != 0)
             return send_error(c, 400, "Bad Request", "{\"error\":\"seq\"}");
         return serve_preview(s, c, seq);
+    }
+    if (ws_streq(target, "/isp/status")) {
+        char json[512];
+        int rc;
+        json[0] = 0;
+        if (!ws_streq(method, "GET"))
+            return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
+        if (!s->plat.isp_status)
+            return send_json(c, "{\"supported\":false}", 19);
+        rc = s->plat.isp_status(s->plat.ctx, json, sizeof(json));
+        if (rc < 0)
+            return send_error(c, 500, "Internal Server Error", "{\"error\":\"isp_status\"}");
+        return send_json(c, json, ws_strlen(json));
+    }
+    if (ws_streq(target, "/isp/matrix")) {
+        char body[1024];
+        uint32_t blen = 0;
+        int rc;
+        if (!ws_streq(method, "POST"))
+            return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
+        if (!s->plat.isp_apply)
+            return send_error(c, 501, "Not Implemented", "{\"error\":\"isp_unsupported\"}");
+        content_length = header_value(req, "Content-Length", 14);
+        if (content_length) {
+            uint32_t want = 0;
+            if (ws_parse_u32(content_length, &want) == 0) {
+                uint32_t take;
+                if (want > sizeof(body) - 1u) want = (uint32_t)(sizeof(body) - 1u);
+                take = (prebody_len < want) ? prebody_len : want;
+                if (take) { ws_memcpy(body, prebody, take); blen = take; }
+                while (blen < want) {
+                    if (must_stop(s, 0) || (uint32_t)(now_ms(s) - t0) >= WS_REQ_DEADLINE_MS) break;
+                    n = c->recv(c->ctx, body + blen, want - blen);
+                    if (n <= 0) break;
+                    blen += (uint32_t)n;
+                }
+            }
+        }
+        body[blen] = 0;
+        rc = s->plat.isp_apply(s->plat.ctx, body, blen);
+        if (rc == -2)
+            return send_error(c, 501, "Not Implemented", "{\"error\":\"isp_unsupported\"}");
+        if (rc != 0)
+            return send_error(c, 400, "Bad Request", "{\"error\":\"isp_apply\"}");
+        return send_json(c, "{\"ok\":true,\"active\":true}", 25);
+    }
+    if (ws_streq(target, "/isp/reset")) {
+        int rc;
+        if (!ws_streq(method, "POST"))
+            return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
+        if (!s->plat.isp_reset)
+            return send_error(c, 501, "Not Implemented", "{\"error\":\"isp_unsupported\"}");
+        rc = s->plat.isp_reset(s->plat.ctx);
+        if (rc != 0)
+            return send_error(c, 500, "Internal Server Error", "{\"error\":\"isp_reset\"}");
+        return send_json(c, "{\"ok\":true,\"active\":false}", 26);
+    }
+    if (ws_streq(target, "/config")) {
+        char body[256];
+        uint32_t blen = 0;
+        if (!ws_streq(method, "POST"))
+            return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
+        content_length = header_value(req, "Content-Length", 14);
+        if (content_length) {
+            uint32_t want = 0;
+            if (ws_parse_u32(content_length, &want) == 0) {
+                uint32_t take;
+                if (want > sizeof(body) - 1u) want = (uint32_t)(sizeof(body) - 1u);
+                take = (prebody_len < want) ? prebody_len : want;
+                if (take) { ws_memcpy(body, prebody, take); blen = take; }
+                while (blen < want) {
+                    if (must_stop(s, 0) || (uint32_t)(now_ms(s) - t0) >= WS_REQ_DEADLINE_MS) break;
+                    n = c->recv(c->ctx, body + blen, want - blen);
+                    if (n <= 0) break;
+                    blen += (uint32_t)n;
+                }
+                body[blen] = 0;
+            }
+        }
+        return handle_config(s, c, body, blen);
     }
     if (ws_strneq(target, "/ack/", 5)) {
         char body[256];
@@ -3504,6 +3762,28 @@ int ws_parse_cfg(ws_config *c, const char *text) {
                 /* Exactly "1" or "0"; anything else ("yes", " 1", "1 # x")
                  * leaves the value as it was: the dry run by default. */
                 if (vn == 1 && (v[0] == '0' || v[0] == '1')) c->allow_untested = (uint8_t)(v[0] - '0');
+            }
+            else if (ws_streq(key, "mode")) {
+                c->mode = (vn == 3 && v[0] == 's' && v[1] == 't' && v[2] == 'a') ? WS_MODE_STA : WS_MODE_AP;
+            }
+            else if (ws_streq(key, "sta_ssid")) {
+                cfg_copy(c->sta_ssid, sizeof(c->sta_ssid), v, vn);
+            }
+            else if (ws_streq(key, "sta_psk")) {
+                cfg_copy(c->sta_psk, sizeof(c->sta_psk), v, vn);
+            }
+            else if (ws_streq(key, "static_ip")) {
+                cfg_copy(c->static_ip, sizeof(c->static_ip), v, vn);
+            }
+            else if (ws_streq(key, "static_mask")) {
+                cfg_copy(c->static_mask, sizeof(c->static_mask), v, vn);
+            }
+            else if (ws_streq(key, "static_gw")) {
+                cfg_copy(c->static_gw, sizeof(c->static_gw), v, vn);
+            }
+            else if (ws_streq(key, "ble_prov")) {
+                if (vn == 1 && v[0] == '0') c->ble_prov_off = 1u;
+                else if (vn == 1 && v[0] == '1') c->ble_prov_off = 0u;
             }
             else if (ws_streq(key, "camera_id")) {
                 uint32_t x = 0, i;
@@ -3844,6 +4124,7 @@ void ws_init(ws_server *s, const ws_config *cfg, const ws_fs_ops *fs,
     s->last_activity_ms = s->start_ms;
     s->fw[0] = 0;
     s->weak_passphrase = (uint32_t)ws_psk_is_public(s->cfg.psk);
+    if (s->cfg.mode == WS_MODE_AP) ws_memcpy(s->active_ip, "192.168.122.1", 14u);
     ws_crc_init(s);
 }
 

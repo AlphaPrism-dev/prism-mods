@@ -92,6 +92,9 @@ enum ws_power {
     WS_POWER_ACTIVE  = 2
 };
 
+#define WS_MODE_AP  0u
+#define WS_MODE_STA 1u
+
 /* One queue record. 40 bytes; the plan budget allows 128 B, so the ring plus
  * the streaming buffer stays inside the 512 KiB envelope. */
 typedef struct ws_entry {
@@ -148,6 +151,8 @@ typedef struct ws_conn {
     int (*gone)(void *ctx);
 } ws_conn;
 
+typedef struct ws_config ws_config;
+
 /* Clock, logging and AP control callbacks supplied by the adapter. */
 typedef struct ws_platform {
     void *ctx;
@@ -163,9 +168,17 @@ typedef struct ws_platform {
      * inside every long file loop at least every WS_YIELD_MS of work or
      * WS_YIELD_BYTES read. May be NULL. */
     void (*yield)(void *ctx);
+    /* Optional: persist STA config overlay to SD (0 on success). */
+    int (*save_sta_cfg)(void *ctx, const char *text, uint32_t len);
+    /* Optional: apply updated network config and schedule AP/STA restart. */
+    int (*apply_net_cfg)(void *ctx, const ws_config *cfg);
+    /* Optional: live camera ISP table status, matrix/tone apply, and reset. */
+    int (*isp_status)(void *ctx, char *json_out, uint32_t cap);
+    int (*isp_apply)(void *ctx, const char *body, uint32_t len);
+    int (*isp_reset)(void *ctx);
 } ws_platform;
 
-typedef struct ws_config {
+struct ws_config {
     char     ssid[33];
     char     psk[64];
     char     dcim_dir[WS_PATH_MAX];  /* e.g. "A:/DCIM/100MSDCF" */
@@ -203,6 +216,14 @@ typedef struct ws_config {
      * Backup_read_4Byte call): it comes from the camera profile or
      * wl_reg_on=, else ON is refused. 0 (default): asked once at ON. */
     uint8_t  pin_read_off;
+    uint8_t  mode;                   /* WS_MODE_AP (0) or WS_MODE_STA (1) */
+    uint8_t  ble_prov_off;           /* 0 = BLE provisioning enabled (default), 1 = disabled */
+    uint8_t  reserved2;
+    char     sta_ssid[33];
+    char     sta_psk[65];
+    char     static_ip[16];
+    char     static_mask[16];
+    char     static_gw[16];
 } ws_config;
 
 /* ---- card catalog: GET /catalog, /cpreview, /cfile, /cinfo ----------------
@@ -449,6 +470,7 @@ typedef struct ws_server {
         uint32_t crc;
     } ccrc[WS_CRC_CACHE];
     uint32_t    ccrc_next;
+    ws_trust_status ident;           /* set by the adapter: body identity, trust, run mode */
     /* Card watcher (ws_watch_start): no capture hook, the scan alone finds
      * new photos. */
     uint32_t    watcher;             /* 1: this ON runs the card watcher */
@@ -473,6 +495,7 @@ typedef struct ws_server {
     ws_settle   settle[WS_SETTLE_SLOTS];
     ws_trust_status ident;           /* set by the adapter: body identity, trust, run mode */
     ws_resolver_status rsv;          /* set by the adapter: what the resolver found and how it was used */
+    char        active_ip[20];
 } ws_server;
 
 /* ---- initialisation ---------------------------------------------------- */
@@ -856,5 +879,9 @@ int      ws_build_path(const ws_config *cfg, uint32_t index, uint8_t ext, char *
 /* Build "DSC0<index>.<EXT>" into out (WS_NAME_MAX). */
 int      ws_build_name(uint32_t index, uint8_t ext, char *out);
 const char *ws_ext_name(uint8_t ext);
+int      ws_sta_creds_ok(const char *ssid, const char *psk);
+int      ws_format_sta_cfg(const ws_config *c, char *out, uint32_t cap);
+int      ws_apply_config_json(ws_server *s, const char *body, uint32_t blen,
+                              char *err_out, uint32_t err_cap);
 
 #endif /* WIFISYNC_CORE_H */

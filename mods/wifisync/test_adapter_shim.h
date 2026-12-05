@@ -18,7 +18,7 @@ enum { SHIM_POLL_READY = 0, SHIM_POLL_TIMEOUT = 1, SHIM_POLL_ERR = 2 };
 typedef struct shim_file {
     int      used;
     char     path[64];
-    char     data[8192];
+    char     data[16384];
     uint32_t len;
 } shim_file;
 
