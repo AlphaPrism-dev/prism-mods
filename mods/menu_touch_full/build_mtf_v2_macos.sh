@@ -45,6 +45,11 @@ elif [[ "$TARGET" == "ilce_6400_8257" ]]; then
   HOOK_REL=0x06309dc0
   HOOK_PRS=0x06309ecc
   LAYOUT=tools/native_camera/mlv2/reference_layout_ilce6400.txt
+elif [[ "$TARGET" == "ilce_7c_203" || "$TARGET" == "a7c_203" ]]; then
+  target_defs=(-DTARGET_A7C_203=1)
+  HOOK_REL=0x06330040
+  HOOK_PRS=0x0633014c
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7c_203.txt
 elif [[ "$TARGET" == "ilce_6400" ]]; then
   HOOK_REL=0x06309d48
   HOOK_PRS=0x06309e54
@@ -66,7 +71,11 @@ if "$OBJDUMP" -d "$OUT/mtf.elf" | grep -qE "<(memcpy|memset|__aeabi_.*)>"; then
 fi
 "$OBJDUMP" -d "$OUT/mtf.elf" > "$OUT/mtf.dis"
 "$READELF" -sW "$OUT/mtf.elf" | awk '/[0-9a-f]{8}/ {print $2, $4, $8}' > "$OUT/mtf.sym"
-python3 -m tools.research.pack_mod_v2 --elf "$OUT/mtf.elf" --name "Menu Touch Full" \
+PY=python3
+if [[ -x "./venv/bin/python" ]]; then
+  PY="./venv/bin/python"
+fi
+"$PY" -m tools.research.pack_mod_v2 --elf "$OUT/mtf.elf" --name "Menu Touch Full" \
   --on mt_life --off mt_life --bss 632 \
   --hook "${HOOK_REL}:2de9f04788b04ff014080122:mt_full_release" \
   --hook "${HOOK_PRS}:2de9f04788b04ff014090122:mt_full_press" \

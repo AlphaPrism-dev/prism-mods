@@ -121,6 +121,35 @@
 #define MT_NODE_SEL_INDEX    0x1547c995u
 #define MT_NODE_IDX_CHILD    0x1547c939u
 #define MT_NODE_SET_SEL_IDX  0x1547ce59u
+#elif defined(TARGET_A7C_203)
+/* ILCE-7C FW 2.03 (Sony CE Linux 8.2.7.6, reference_layout_ilce7c_203.txt). */
+#define MT_SYS_GET_INST      0x0632f025u
+#define MT_GET_POS           0x0632f30du
+#define MT_WGT_LOOKUP        0x063085efu
+#define MT_WGT_IS_HIT        0x0632b375u
+#define MT_WGT_INH_MODE      0x0632bc11u
+#define MT_VIEW_MGR_SLOT     0x071a534cu
+#define MT_EVMGR_SLOT        0x071a5210u
+#define MT_OP_NEW            0x05e20c44u
+#define MT_EV_CTOR           0x065b82e9u
+#define MT_EVMGR_PUSH        0x065b9895u
+#define MT_VT_MENU_TAB       0x16158548u
+#define MT_VT_VIEW_SETTING   0x160fb578u
+#define MT_MENU_BINDING      0x15de690du
+#define MT_MENU_REFRESH      0x15de7689u
+#define MT_MENU_MAIN_STATE   0x15de59d5u
+#define MT_MENU_ENTER_SEL    0x15de75bdu
+#define MT_POPUP_OPEN        0x15dcefc1u
+#define MT_POPUP_CANCEL      0x15de6db9u
+#define MT_POPUP_UP          0x15de6827u
+#define MT_POPUP_DOWN        0x15de6851u
+#define MT_POPUP_SET_ROW     0x15dd0371u
+#define MT_POPUP_CONFIRM     0x15dcf7ebu
+#define MT_POPUP_APPLY       0x158d1c21u
+#define MT_VT_SETTING_NODE   0x172a8fd8u
+#define MT_NODE_SEL_INDEX    0x16ec7529u
+#define MT_NODE_IDX_CHILD    0x16ec74cdu
+#define MT_NODE_SET_SEL_IDX  0x16ec79edu
 #else
 #define MT_SYS_GET_INST      0x06308d31u
 #define MT_GET_POS           0x06309019u
@@ -334,7 +363,7 @@ static inline uint32_t event_id_1501(uint16_t lo) {
 }
 
 static void push_async_event(uint32_t event_id, uint8_t ev_type) {
-#if defined(TARGET_ILCE6400_8257) || defined(TARGET_ILCE7M3)
+#if defined(TARGET_ILCE6400_8257) || defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
     uint32_t mgr = rd32(MT_EVMGR_SLOT, 0u);
 #else
     uint32_t mgr = rd32(rd32(MT_EVMGR_SLOT, 0u), 0u);
