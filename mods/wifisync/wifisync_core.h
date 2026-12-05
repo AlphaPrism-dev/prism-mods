@@ -224,7 +224,7 @@ struct ws_config {
     char     static_ip[16];
     char     static_mask[16];
     char     static_gw[16];
-} ws_config;
+};
 
 /* ---- card catalog: GET /catalog, /cpreview, /cfile, /cinfo ----------------
  * A read-only view of every photo of the card (A:/DCIM/<DCF folder>/<DCF
@@ -470,7 +470,6 @@ typedef struct ws_server {
         uint32_t crc;
     } ccrc[WS_CRC_CACHE];
     uint32_t    ccrc_next;
-    ws_trust_status ident;           /* set by the adapter: body identity, trust, run mode */
     /* Card watcher (ws_watch_start): no capture hook, the scan alone finds
      * new photos. */
     uint32_t    watcher;             /* 1: this ON runs the card watcher */
