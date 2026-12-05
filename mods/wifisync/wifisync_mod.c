@@ -1389,14 +1389,16 @@ static void platform_yield(void *ctx) {
      * the worker (see off_sleep_why): OFF in the middle of a long send is
      * not a stalled worker. */
     if (WS_STATE->hook_unavail && !clocks_jumped()) alive_stamp();
+#ifdef WS_ADAPTER_SHIM
+    delay_ms(2);
+#else
     WS_STATE->yield_cnt++;
     if ((WS_STATE->yield_cnt & 7u) == 0u) {
         delay_ms(2);
     } else {
-#ifndef WS_ADAPTER_SHIM
         (void)sc3(158 /*SYS_sched_yield*/, 0, 0, 0);
-#endif
     }
+#endif
 }
 
 /* ---- AP script -----------------------------------------------------------
@@ -3410,7 +3412,9 @@ static int sock_send(void *ctx, const void *buf, uint32_t len) {
     int fd = (int)(uint32_t)ctx;
     const uint8_t *p = (const uint8_t *)buf;
     while (len) {
-        int n = sc6(SYS_sendto, fd, (int)p, (int)len, MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0);
+        int n;
+        if (platform_should_stop(0)) return -1;
+        n = sc6(SYS_sendto, fd, (int)p, (int)len, MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0);
         if (n == -4 /*EINTR*/) continue;
         if (n == -11 /*EAGAIN*/) {
             if (sock_ready(fd, POLLOUT) != 0) return -1;
@@ -4079,24 +4083,6 @@ static void ws_worker(void) {
                 if ((act & WS_AP_RECOVER) && !WS_STATE->stop_flag) ap_recover();
             }
         }
-        if (WS_STATE->net_reconfig && !WS_STATE->stop_flag && !WS_STATE->srv.suspending) {
-            WS_STATE->net_reconfig = 0;
-            platform_log("net_reconfig", WS_STATE->srv.cfg.mode);
-            (void)run_ap("down");
-            WS_STATE->ap_up = 0;
-            WS_STATE->srv.ap_up = 0;
-            if (ap_cold_start() == 0) {
-                WS_STATE->srv.power = WS_POWER_ACTIVE;
-                WS_STATE->srv.last_activity_ms = platform_now();
-            }
-            refresh_active_ip();
-            if (WS_STATE->ble.notify_after_reconfig) {
-                WS_STATE->ble.notify_after_reconfig = 0;
-                ble_send_status_notify();
-            }
-        }
-        udp_poll_step(ufd);
-        ble_prov_poll(&WS_STATE->srv);
         if (WS_STATE->net_reconfig && !WS_STATE->stop_flag && !WS_STATE->srv.suspending) {
             WS_STATE->net_reconfig = 0;
             platform_log("net_reconfig", WS_STATE->srv.cfg.mode);

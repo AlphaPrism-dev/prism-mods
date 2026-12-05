@@ -10,7 +10,7 @@
 #define SHIM_FILES     48u
 #define SHIM_FDS       32u
 #define SHIM_CHILDREN  8u
-#define SHIM_CALLS     4096u
+#define SHIM_CALLS     8192u
 
 enum { SHIM_FD_FILE = 1, SHIM_FD_SOCK = 2, SHIM_FD_DEV = 3 };
 enum { SHIM_POLL_READY = 0, SHIM_POLL_TIMEOUT = 1, SHIM_POLL_ERR = 2 };

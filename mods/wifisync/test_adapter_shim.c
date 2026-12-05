@@ -841,8 +841,7 @@ static void t_old_worker_survives_next_on(void) {
     g_sh.recv_len = (uint32_t)snprintf(g_sh.recv_data, sizeof(g_sh.recv_data), "GET /file/1 HTTP/1.1\r\n\r\n");
     g_sh.poll_script[0] = SHIM_POLL_READY;       /* the listener */
     g_sh.poll_script[1] = SHIM_POLL_READY;       /* the request head */
-    g_sh.poll_script[2] = SHIM_POLL_READY;       /* room for the answer's head */
-    g_sh.poll_script_n = 3;
+    g_sh.poll_script_n = 2;
     g_sh.poll_default = SHIM_POLL_TIMEOUT;       /* the client has not hung up */
     ws_worker();
     chk("old_worker_in_a_transfer_survives_next_on",
@@ -924,7 +923,9 @@ static void t_sock_stop(void) {
     fresh();
     g_sh.poll_default = SHIM_POLL_TIMEOUT;
     g_sh.on_poll = stop_after_3_polls;
-    chk("sock_send_stops_at_off", sock_send((void *)(uintptr_t)7u, "abc", 3u) == -1 && g_sh.sends == 0u &&
+    g_sh.send_script[0] = -11;
+    g_sh.send_script_n = 1;
+    chk("sock_send_stops_at_off", sock_send((void *)(uintptr_t)7u, "abc", 3u) == -1 && g_sh.sends == 1u &&
                                   g_sh.polls == 3u);
     fresh();
     g_sh.poll_default = SHIM_POLL_TIMEOUT;
@@ -985,8 +986,7 @@ static void t_zeroed_without_restore(void) {
     g_sh.recv_len = (uint32_t)snprintf(g_sh.recv_data, sizeof(g_sh.recv_data), "GET /file/1 HTTP/1.1\r\n\r\n");
     g_sh.poll_script[0] = SHIM_POLL_READY;       /* the listener */
     g_sh.poll_script[1] = SHIM_POLL_READY;       /* the request head */
-    g_sh.poll_script[2] = SHIM_POLL_READY;       /* room for the answer's head */
-    g_sh.poll_script_n = 3;
+    g_sh.poll_script_n = 2;
     g_sh.poll_default = SHIM_POLL_TIMEOUT;
     ws_worker();
     chk("zeroed_under_worker_no_restore_survives", g_sh.accepts == 1u && shim_called_with(6, 60) &&
