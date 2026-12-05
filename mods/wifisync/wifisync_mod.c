@@ -513,6 +513,7 @@ struct ws_mod_state {
         int32_t  fd;
         int32_t  err;
         uint32_t len;
+        uint32_t stuck;          /* 1: a flush gave up on the sender holding tx.fd */
     } tx;
     volatile uint32_t resumed;      /* susp_gen of the suspend im.elf just ended (it closed
                                      * /sys/power/state), 0 none */
@@ -3453,6 +3454,7 @@ static void ws_futex_wake(volatile uint32_t *uaddr) {
  * OFF within one 200 ms poll; these caps are wider than that. */
 #define WS_TX_STOP_MS    2000u
 #define WS_TX_IDLE_MS    15000u
+#define WS_TX_OFF_MS     500u       /* once OFF asks: more than the sender's 200 ms poll */
 
 static void tx_thread_entry(void) {
     /* The session it was started in: the loader zeroes the state at the
@@ -3509,35 +3511,49 @@ static void tx_stop(void) {
     if (WS_STATE->tx.running) platform_log("tx_stop_timeout", WS_STATE->tx.tid);
 }
 
-/* 0 once the sender holds no buffer; -1 when it is gone or has moved no
- * byte for cap_ms (by the clock): a slow send that still moves is not cut. */
+/* 0 once the sender holds no buffer; -1 when it is gone, has moved no byte
+ * for cap_ms (by the clock: a slow send that still moves is not cut), or
+ * WS_TX_OFF_MS after OFF (or a suspend) asked the worker to stop, so that
+ * OFF's 4 s wait for the worker holds even with a sender stuck in a call. */
 static int tx_wait_idle(uint32_t cap_ms) {
-    uint32_t t0 = platform_now(), seen = WS_STATE->tx.moved;
+    uint32_t t0 = platform_now(), seen = WS_STATE->tx.moved, stop_t0 = 0;
+    int stopping = 0;
     while (WS_STATE->tx.busy) {
+        uint32_t now = platform_now();
         if (!WS_STATE->tx.running) return -1;
+        if (!stopping && platform_should_stop(0)) {
+            stopping = 1;
+            stop_t0 = now;
+        }
+        if (stopping && (uint32_t)(now - stop_t0) >= WS_TX_OFF_MS) return -1;
         if (WS_STATE->tx.moved != seen) {
             seen = WS_STATE->tx.moved;
-            t0 = platform_now();
-        } else if ((uint32_t)(platform_now() - t0) >= cap_ms) {
+            t0 = now;
+        } else if ((uint32_t)(now - t0) >= cap_ms) {
             return -1;
         }
         ws_futex_wait(&WS_STATE->tx.busy, 1u, 50u);
     }
+    WS_STATE->tx.stuck = 0u;
     return 0;
 }
 
-/* The connection is done: wait (bounded) for the last buffer. A sender
- * still in a send after the cap gets its socket shut down (the send then
- * fails at once) and one more second. Returns the sender's error, or
- * WS_TX_STUCK when it still holds the socket: the caller must not close it
- * (the fd number would be reused under the sender). */
+/* The connection is done: wait (bounded) for the last buffer. Returns the
+ * sender's error, -1 for a socket the sender does not hold, or WS_TX_STUCK
+ * when the sender still holds this socket: the caller must not close it
+ * (the fd number would be reused under the sender). No shutdown(): a sender
+ * that makes no progress for that long is blocked in sendto() holding the
+ * socket lock, and shutdown() would block the worker on that same lock.
+ * Once a sender is known stuck, later connections do not wait for it again
+ * (cap 0) and their socket is closed as usual. */
 #define WS_TX_STUCK (-2)
 static int tx_flush_fd(int fd) {
     int err;
-    if (tx_wait_idle(WS_TX_IDLE_MS) != 0 && WS_STATE->tx.busy && WS_STATE->tx.running) {
-        platform_log("tx_flush_timeout", WS_STATE->tx.tid);
-        if (fd >= 0) (void)sc3(293 /*SYS_shutdown*/, fd, 2 /*SHUT_RDWR*/, 0);
-        if (tx_wait_idle(1000u) != 0 && WS_STATE->tx.busy && WS_STATE->tx.running) return WS_TX_STUCK;
+    if (tx_wait_idle(WS_STATE->tx.stuck ? 0u : WS_TX_IDLE_MS) != 0 && WS_STATE->tx.busy && WS_STATE->tx.running) {
+        if (!WS_STATE->tx.stuck) platform_log("tx_flush_timeout", WS_STATE->tx.tid);
+        WS_STATE->tx.stuck = 1u;
+        if (fd >= 0 && fd != WS_STATE->tx.fd) return -1;
+        return WS_TX_STUCK;
     }
     if (WS_STATE->tx.busy && !WS_STATE->tx.running) {
         /* The sender is gone with a buffer taken: it holds nothing any more,
@@ -3554,6 +3570,11 @@ static int tx_flush_fd(int fd) {
 static int tx_flush(void) { return tx_flush_fd(-1) == 0 ? 0 : -1; }
 
 static int sock_send_async(void *ctx, const void *buf, uint32_t len) {
+    /* The sender is stuck on an earlier connection's socket with its buffer:
+     * this connection sends on the worker, as without a sender. */
+    if (WS_STATE->tx.stuck && WS_STATE->tx.busy && WS_STATE->tx.running &&
+        WS_STATE->tx.fd != (int32_t)(uint32_t)ctx)
+        return sock_send(ctx, buf, len);
     if (!WS_STATE->tx.running || len < 4096u || len > sizeof(WS_STATE->tx.buf)) {
         if (tx_flush() != 0) return -1;
         return sock_send(ctx, buf, len);
