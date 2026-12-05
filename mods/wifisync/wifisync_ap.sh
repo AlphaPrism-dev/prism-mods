@@ -9,6 +9,8 @@ LOG=$DIR/ap.log
 STATE=$DIR/ap.state
 PROC=/proc
 SYS=/sys
+KMOD=/usr/kmod
+NVRAM=/usr/share/network/nvram
 IP=192.168.122.1
 say() { echo "[wifisync] $*" >> "$LOG"; }
 val() {
@@ -21,7 +23,32 @@ val() {
 loaded() { grep -q "^$1 " /proc/modules 2>/dev/null; }
 ins_if() {
   loaded "$1" && return 0
+  [ -f "$2" ] || { say "module_missing $1"; return 1; }
   insmod "$2" $3 2>>"$LOG"
+}
+# compat and cfg80211 only where their file exists: the ILCE-6700 has neither
+# (its kernel has cfg80211 built in). Every other module is required.
+ins_opt() {
+  if [ ! -f "$2" ] && ! loaded "$1"; then
+    say "module_absent $1"
+    return 0
+  fi
+  ins_if "$@"
+}
+# The radio settings file: nvram= when set (it must exist), else the first of
+# the two names Sony ships with the same settings: high/ on the ILCE-6400,
+# 6100, 6400A and 7RM3A, 2_4GHz_high_5GHz_high/ on the 7C, ZV-E10 and 6700.
+pick_nvram() {
+  if [ -n "$nvram" ]; then
+    [ -f "$NVRAM/$nvram" ] && return 0
+    say "nvram_missing $nvram"
+    return 1
+  fi
+  for f in high/bcm4339_H_14.txt 2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt; do
+    [ -f "$NVRAM/$f" ] && { nvram=$f; return 0; }
+  done
+  say nvram_none
+  return 1
 }
 # The pid in our pidfile, only while it is still that daemon ($2): a daemon
 # that died on its own leaves its pidfile, and the pid may be reused.
@@ -151,7 +178,7 @@ up() {
   psk=$(val psk) || psk=a6400-wifisync
   chan=$(val channel) || chan=36
   width=$(val width) || width=80
-  nvram=$(val nvram) || nvram=high/bcm4339_H_14.txt
+  nvram=$(val nvram) || nvram=
   country=$(val country) || country=
   allow_2g=$(val allow_2g) || allow_2g=0
   case "$chan" in 36|40|44|48) ;; *) say "bad_channel $chan"; return 1 ;; esac
@@ -160,14 +187,19 @@ up() {
     say "busy Sony WiFi ON"
     return 3
   fi
+  # No radio file, no driver: refused before anything is loaded or owned.
+  if ! wlan_present; then
+    pick_nvram || return 6
+    say "nvram $nvram"
+  fi
   : > "$DIR/owned"
-  if [ ! -d "$SYS/class/net/$IFACE" ]; then
-    ins_if wlanIrq /usr/kmod/wlanIrq.ko "" || return 1
-    ins_if compat /usr/kmod/compat.ko "" || return 1
-    ins_if cfg80211 /usr/kmod/cfg80211.ko "" || return 1
-    ins_if mmc_core /usr/kmod/mmc_core.ko "" || return 1
-    ins_if mmcioWrapper /usr/kmod/mmcioWrapper.ko "" || return 1
-    ins_if bcmdhd /usr/kmod/bcmdhd.ko "firmware_path=/usr/wlan/bcm/bcm4339.bin nvram_path=/usr/share/network/nvram/$nvram op_mode=2" || return 1
+  if ! wlan_present; then
+    ins_if wlanIrq "$KMOD/wlanIrq.ko" "" || return 1
+    ins_opt compat "$KMOD/compat.ko" "" || return 1
+    ins_opt cfg80211 "$KMOD/cfg80211.ko" "" || return 1
+    ins_if mmc_core "$KMOD/mmc_core.ko" "" || return 1
+    ins_if mmcioWrapper "$KMOD/mmcioWrapper.ko" "" || return 1
+    ins_if bcmdhd "$KMOD/bcmdhd.ko" "firmware_path=/usr/wlan/bcm/bcm4339.bin nvram_path=$NVRAM/$nvram op_mode=2" || return 1
     retry_ms 3000 100 wlan_present || { say wlan0_missing; return 1; }
   fi
   stop_user

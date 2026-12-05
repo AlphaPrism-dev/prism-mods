@@ -26,11 +26,28 @@
  *   - the WL_REG_ON GPIO pin is the profile's; a profile without one gets
  *     no ON (on_refused_wl_reg_on);
  *   - any failed check leaves the mod OFF (fail-closed).
+ *
+ * The universal mod (the universal-mod study, stages 3 to 7), on top:
+ *   - at ON the resolver (wifisync_resolver.c) also finds every address
+ *     itself in the running camera, by name in the mapped libraries and
+ *     im.elf, each checked against a masked signature or its own structure;
+ *     the Wi-Fi power pin is read the way Sony reads it (wifisync_pin.c);
+ *   - resolver=shadow (default): the camera profile decides as before, and
+ *     any difference between it and the resolver refuses ON; resolver=decide:
+ *     the resolver's addresses are used (the capture hook through the
+ *     generic trampoline, wifisync_trampoline.c), the profile only compared;
+ *   - the body identity and the validated list (wifisync_trust.c) say how
+ *     far ON may go: hooks, card watcher, a dry run that writes nothing, or
+ *     refused.
  */
 #include <stdint.h>
 
 #include "wifisync_core.h"
 #include "wifisync_camera_profiles.h"
+#include "wifisync_resolver.h"      /* before the trampoline: its adapter to the resolver */
+#include "wifisync_trampoline.h"
+#include "wifisync_trust.h"
+#include "wifisync_pin_rs.h"
 
 /* ------------------------------------------------------------ camera profiles */
 
@@ -331,7 +348,9 @@ static void log_ring_push(const char *msg, uint32_t value);   /* after WS_STATE 
 #define WS_LOG_FILE_STOP (WS_LOG_FILE_MAX - 128u)
 static uint32_t *log_full_said(void);   /* in the mod state, defined below it */
 
-static void platform_log_raw(const char *msg, uint32_t value) {
+/* `force`: the line goes to the file even past WS_LOG_FILE_STOP (never past
+ * WS_LOG_FILE_MAX): the one just before a call that may not return. */
+static void platform_log_line(const char *msg, uint32_t value, int force) {
     char line[96];
     uint32_t i = 0, v = value;
     char digits[10];
@@ -348,7 +367,7 @@ static void platform_log_raw(const char *msg, uint32_t value) {
     if (fd < 0) return;
     {
         int size = sc3(SYS_lseek, fd, 0, 2 /* SEEK_END */);
-        if (size >= 0 && (uint32_t)size >= WS_LOG_FILE_STOP) {
+        if (size >= 0 && (uint32_t)size >= WS_LOG_FILE_STOP && !(force && (uint32_t)size + i <= WS_LOG_FILE_MAX)) {
             if (!*log_full_said()) (void)ml_write_all(fd, "log_full 0\n", 11u);
             *log_full_said() = 1;
         } else {
@@ -359,6 +378,7 @@ static void platform_log_raw(const char *msg, uint32_t value) {
     ml_close(fd);
 }
 
+static void platform_log_raw(const char *msg, uint32_t value) { platform_log_line(msg, value, 0); }
 static void platform_log(const char *msg, uint32_t value) { platform_log_raw(msg, value); }
 static void platform_log_cb(void *ctx, const char *msg, uint32_t value) {
     (void)ctx;
@@ -382,6 +402,13 @@ typedef int  (*fsys_findnext_t)(void *find_info);
  * byte by byte, and a word shared with another thread (a pgid, a stamp)
  * could be seen half written. */
 extern uint32_t __smod_bss[] __attribute__((visibility("hidden")));
+
+/* The images the resolver reads at ON (struct ws_found). */
+#define WS_IMG_MPR     0u
+#define WS_IMG_FSYS    1u
+#define WS_IMG_IM      2u
+#define WS_IMG_BACKUP  3u
+#define WS_IMG_COUNT   4u
 
 struct ws_mod_state {
     uint32_t   magic;
@@ -433,6 +460,46 @@ struct ws_mod_state {
     uint32_t   cam_profile;         /* 1 + index of the camera profile chosen at ON, 0 none */
     uint32_t   mpr_base;            /* libmpr.so load base, set with the Fsys entry points */
     uint32_t   capture_hook;        /* 1: our jump is at ConPutWriteStill (this ON wrote or found it) */
+    uint32_t   capture_written;     /* this ON wrote at the site but did not read its jump back:
+                                     * OFF writes the original bytes back */
+    uint32_t   no_capture_site;     /* 1: the profile has no capture site the hook can use: the
+                                     * card watcher, the site is never read again nor written */
+    uint32_t   capture_plan;        /* the capture hook ON decided: 0 none (card watcher),
+                                     * 1 the profile's trampoline, 2 the generic one; written
+                                     * last, once everything else of ON went through */
+    /* The universal mod: what ON found and decided (zeroed with the rest). */
+    uint32_t   site_jump;           /* our jump found at the capture site at ON: 0 none,
+                                     * 1 the profile's trampoline, 2 the generic one */
+    ws_tramp_plan tplan;            /* resolver=decide: the generic trampoline's site and words
+                                     * (tplan.site 0: not prepared) */
+    uint32_t   susp_path;           /* the suspend writer in use: its "/sys/power/state", */
+    uint32_t   susp_open_got;       /* im.elf's GOT words of open and close (0: no suspend hook) */
+    uint32_t   susp_close_got;
+    uint32_t   susp_from_profile;   /* 1: those came from the camera profile (resolver=shadow) */
+    uint32_t   pin_group, pin_bit;  /* WL_REG_ON in use; 0, 0: none, gpio_mode() refuses */
+    char       fw_line[24];         /* the first line of /proc/version as read at ON (/status fw) */
+    ws_pin_value pin_cfg;           /* wl_reg_on= of wifisync.cfg */
+    ws_pin_camera pin_cam;          /* the pin as the camera gave it */
+    ws_pin_decision pin;            /* the pin decided at ON */
+    ws_identity ident;              /* /version.txt and /proc/version */
+    ws_trust_decision trust;
+    ws_resolver_status rsv;         /* copied into srv.rsv after ws_init */
+    struct ws_found {               /* the resolver at ON (kept here, off the menu thread's stack) */
+        rs_image   img[WS_IMG_COUNT];   /* WS_IMG_*: libmpr.so, libInfraFsys.so, im.elf, libbackup.so */
+        uint32_t   open_rc[WS_IMG_COUNT];   /* RS_OK, or why that image could not be read */
+        uint32_t   libc_lo, libc_hi;   /* libc's executable mapping (bound GOT words point there) */
+        uint32_t   pthread_lo, pthread_hi;   /* libpthread's: its cancellable open and close too */
+        rs_fsys    fsys;
+        uint32_t   fsys_rc;
+        uint32_t   fsys_fn[6];      /* camera addresses of the six entries, as called */
+        rs_conput  conput;
+        uint32_t   conput_rc;
+        uint32_t   site;            /* camera address of ConPutWriteStill */
+        rs_suspend susp;
+        uint32_t   susp_rc;
+        uint32_t   susp_ours;       /* both GOT words already hold our hooks (an ON whose OFF did not run) */
+        uint32_t   susp_mixed;      /* only one of them does: not ours to repair */
+    } found;
     /* Set by ON once it may start. Mod Loader v2 zeroes this whole state at
      * every ON (load_code), also under a worker that outlived the last OFF:
      * that worker sees session 0 and ends at its next stop check. */
@@ -740,11 +807,27 @@ static int fsys_resolve(void) {
         platform_log("fsys_prologue_refused", 0);
         return -1;
     }
-    if (why > 2u) {
-        platform_log("mpr_hook_refused", why);
+    if (why == 3u && capture_site_state(mpr_base + p->capture.off, ws_tramp_entry_addr()) == 1) {
+        /* The generic trampoline's jump (resolver=decide, an ON whose OFF did
+         * not run): ours. Only resolver=decide may go on over it. */
+        platform_log("mpr_hook_installed", 2);
+        WS_STATE->site_jump = 2;
+        why = 0u;
+    }
+    if (why == 4u) {
+        /* The profile names no capture site the trampolines can replay (the
+         * Fsys entries passed, they are checked first): ON goes on with the
+         * card watcher, and the site is left alone. */
+        platform_log("capture_site_unusable", why);
+        WS_STATE->no_capture_site = 1;
+    } else if (why > 2u) {
+        platform_log("mpr_hook_refused", why);  /* other bytes at the site: fail closed */
         return -1;
     }
-    if (why == 1u) platform_log("mpr_hook_installed", 0);
+    if (why == 1u) {
+        platform_log("mpr_hook_installed", 0);
+        WS_STATE->site_jump = 1;
+    }
     WS_STATE->mpr_base = mpr_base;
     WS_STATE->fsys.open       = (fsys_open_t)((base + p->fsys_fn[WS_FSYS_OPEN].off) | 1u);
     WS_STATE->fsys.read       = (fsys_read_t)((base + p->fsys_fn[WS_FSYS_READ].off) | 1u);
@@ -769,16 +852,23 @@ static int fsys_resolve(void) {
  * its hooks byte by byte): see site_change(). */
 
 /* cacheflush maintains only the calling CPU on this kernel (4x Cortex-A5,
- * 3.0.27): flush on each, as tools/native_camera/mlv2/mlv2_sys.h does. */
-static void flush_all_cpus(uint32_t beg, uint32_t end) {
-    uint32_t old = 0, mask, cpu;
-    (void)sc3(SYS_sched_getaffinity, 0, 4, (int)&old);
+ * 3.0.27): flush on each, as tools/native_camera/mlv2/mlv2_sys.h does.
+ * Returns the CPUs it flushed on (bit k = CPU k). The thread's affinity is
+ * put back as it was, or on all four CPUs when it could not be read: the
+ * menu thread is never left pinned to the last one. */
+#define WS_ALL_CPUS 0xFu
+static uint32_t flush_all_cpus(uint32_t beg, uint32_t end) {
+    uint32_t old = 0, mask, cpu, done = 0;
+    int got = sc3(SYS_sched_getaffinity, 0, 4, (int)&old) > 0 && old;
     for (cpu = 0; cpu < 4u; cpu++) {
         mask = 1u << cpu;
-        if (sc3(SYS_sched_setaffinity, 0, 4, (int)&mask) == 0)
-            (void)sc3(ARM_cacheflush, (int)beg, (int)end, 0);
+        if (sc3(SYS_sched_setaffinity, 0, 4, (int)&mask) == 0 &&
+            sc3(ARM_cacheflush, (int)beg, (int)end, 0) == 0)
+            done |= mask;
     }
-    if (old) (void)sc3(SYS_sched_setaffinity, 0, 4, (int)&old);
+    mask = got ? old : WS_ALL_CPUS;
+    (void)sc3(SYS_sched_setaffinity, 0, 4, (int)&mask);
+    return done;
 }
 
 static void delay_ms(uint32_t ms);
@@ -801,11 +891,25 @@ static uint32_t le32(const uint8_t *b) {
 /* One step: the words of `w` that `mask` names (bit k = bytes 4k..4k+3), each
  * as one aligned 32-bit store, a barrier, then every CPU's caches. */
 static void site_step(uint32_t site, const uint32_t *w, uint32_t mask) {
-    uint32_t k;
+    uint32_t k, done;
     for (k = 0; k < 3u; k++)
         if (mask & (1u << k)) ((volatile uint32_t *)site)[k] = w[k];
     WS_DMB();
-    flush_all_cpus(site, site + WS_CAPTURE_LEN);
+    done = flush_all_cpus(site, site + WS_CAPTURE_LEN);
+    /* A CPU it could not run on (offline, or refused): said, the write goes
+     * on (an offline CPU runs nothing; the next step flushes again). */
+    if (done != WS_ALL_CPUS) platform_log("site_flush_missed_cpus", WS_ALL_CPUS & ~done);
+}
+
+/* At least `ms` by the monotonic clock: a nanosleep may return early. Ten
+ * tries at most, so a clock that does not move cannot hold the thread. */
+static void pause_at_least_ms(uint32_t ms) {
+    uint32_t t0 = platform_now(), spent, k;
+    for (k = 0; k < 10u; k++) {
+        spent = platform_now() - t0;
+        if (spent >= ms) return;
+        delay_ms(ms - spent);
+    }
 }
 
 /* The 12 bytes at `site` (4-aligned) become `to`, in three steps, so that a
@@ -830,7 +934,10 @@ static int site_change(uint32_t site, const uint8_t *to) {
     w[0] = le32(to); w[1] = le32(to + 4); w[2] = le32(to + 8);
     stub[0] = WS_STUB_WORD; stub[1] = stub[2] = 0;
     site_step(site, stub, 1u);
-    delay_ms(WS_PATCH_GRACE_MS);
+    /* Not done: waiting until no thread's PC is inside the 12 bytes. Linux
+     * 3.0 (fs/proc/array.c) reports another task's PC in /proc/<pid>/task/
+     * <tid>/stat only while it dumps core, so the mod cannot see them. */
+    pause_at_least_ms(WS_PATCH_GRACE_MS);
     site_step(site, w, 6u);
     site_step(site, w, 1u);
     return 0;
@@ -840,7 +947,7 @@ static int site_change(uint32_t site, const uint8_t *to) {
  * of its trampoline; 0 before fsys_resolve() has checked them. */
 static uint32_t capture_site(uint32_t *tramp) {
     const ws_camera_profile *p = camera_profile();
-    if (!p || !WS_STATE->mpr_base) return 0;
+    if (!p || !WS_STATE->mpr_base || WS_STATE->no_capture_site) return 0;
     *tramp = WS_CAPTURE_HOOK_ADDR(WS_STATE->cam_profile - 1u);
     return WS_STATE->mpr_base + p->capture.off;
 }
@@ -869,6 +976,7 @@ static int capture_hook_install(void) {
         return -1;
     }
     if (capture_site_state(site, tramp) != 1) {
+        WS_STATE->capture_written = 1;          /* OFF writes the original bytes back */
         platform_log("capture_hook_refused", 3);
         return -1;
     }
@@ -877,22 +985,99 @@ static int capture_hook_install(void) {
     return 0;
 }
 
+/* resolver=decide: the site the resolver found and verified, and the
+ * generic trampoline's two words for it (in the mod's own memory), so that
+ * OFF can take back a jump of ours found there. Writes no camera byte. */
+static int capture_generic_prepare(void) {
+    uint32_t rc;
+    if (WS_STATE->found.conput_rc != RS_OK) return -1;
+    rc = ws_tramp_prepare(WS_STATE->found.site, ws_con_put_orig, &WS_STATE->tplan);
+    if (rc != WS_TRAMP_OK) {
+        WS_STATE->tplan.site = 0;
+        platform_log("capture_generic_refused", rc);
+        return -1;
+    }
+    return 0;
+}
+
+/* resolver=decide: the generic trampoline's jump at the resolved site (the
+ * same three-step write as the profile's). 0 in place, -1 refused. */
+static __attribute__((noinline)) int capture_generic_install(void) {
+    uint32_t rc;
+    if (!WS_STATE->tplan.site && capture_generic_prepare() != 0) {
+        platform_log("capture_hook_refused", 4);
+        return -1;
+    }
+    rc = ws_tramp_install(&WS_STATE->tplan, (volatile uint8_t *)WS_STATE->tplan.site, site_change);
+    _Static_assert(WS_TRAMP_OK == 0u && WS_TRAMP_KEPT == 1u && WS_TRAMP_E_WRITE == WS_TRAMP_E_SITE + 1u &&
+                   WS_TRAMP_E_READBACK == WS_TRAMP_E_SITE + 2u, "the log values below");
+    if (rc <= WS_TRAMP_KEPT) {
+        WS_STATE->capture_hook = 1;
+        platform_log("capture_generic", 1);
+        platform_log("capture_hook", rc + 1u);        /* 1 written, 2 already ours (as the profile's) */
+        return 0;
+    }
+    /* As the profile's: 1 other bytes, 2 the write failed, 3 not read back as
+     * written; 10 + the trampoline's code otherwise. (Arithmetic, not a chain
+     * of tests: GCC would make a TBB jump table of that.) A write not read
+     * back: OFF writes the original bytes back. */
+    if (rc == WS_TRAMP_E_READBACK) WS_STATE->capture_written = 1;
+    platform_log("capture_hook_refused", (rc >= WS_TRAMP_E_SITE && rc <= WS_TRAMP_E_READBACK)
+                                         ? rc - WS_TRAMP_E_SITE + 1u : 10u + rc);
+    return -1;
+}
+
 /* OFF: the original bytes back, only over our own jump. */
 static void capture_hook_remove(void) {
-    uint32_t tramp = 0, site = capture_site(&tramp);
+    uint32_t tramp = 0, site, rc;
     int st;
+    if (WS_STATE->tplan.site) {
+        /* resolver=decide: the generic trampoline's jump; its words are left
+         * as they are (a thread may still be inside it). */
+        site = WS_STATE->tplan.site;
+        if (!maps_covers(site, WS_CAPTURE_LEN, 0)) {    /* libmpr.so no longer there */
+            platform_log("capture_site_unmapped", 0);
+            WS_STATE->capture_hook = WS_STATE->capture_written = 0;
+            return;
+        }
+        rc = ws_tramp_restore(&WS_STATE->tplan, (volatile uint8_t *)site, site_change);
+        if (rc == WS_TRAMP_E_SITE && WS_STATE->capture_written) {
+            /* This ON's own write that did not read back: the original bytes. */
+            rc = site_change(site, WS_STATE->tplan.orig) != 0 ? WS_TRAMP_E_WRITE
+               : ws_tramp_site_state(&WS_STATE->tplan, (volatile uint8_t *)site) != WS_TRAMP_SITE_ORIGINAL
+                 ? WS_TRAMP_E_READBACK : WS_TRAMP_OK;
+            if (rc == WS_TRAMP_OK) platform_log("capture_hook_removed", 3);
+        } else if (rc == WS_TRAMP_OK) {
+            platform_log("capture_hook_removed", 0);
+        }
+        if (rc == WS_TRAMP_E_SITE) {
+            if (WS_STATE->capture_hook) platform_log("capture_hook_lost", 0);
+        } else if (rc != WS_TRAMP_KEPT && rc != WS_TRAMP_OK) {
+            platform_log("capture_hook_restore_failed", rc);
+            return;
+        }
+        WS_STATE->capture_hook = WS_STATE->capture_written = 0;
+        return;
+    }
+    site = capture_site(&tramp);
     if (!site) return;
+    if (!maps_covers(site, WS_CAPTURE_LEN, 0)) {        /* libmpr.so no longer there */
+        platform_log("capture_site_unmapped", 0);
+        WS_STATE->capture_hook = WS_STATE->capture_written = 0;
+        return;
+    }
     st = capture_site_state(site, tramp);
-    if (st == 1) {
+    if (st == 1 || (st == 2 && WS_STATE->capture_written)) {
+        /* Our jump, or this ON's own write that did not read back (3). */
         if (site_change(site, ws_con_put_orig) != 0 || capture_site_state(site, tramp) != 0) {
             platform_log("capture_hook_restore_failed", 0);
             return;
         }
-        platform_log("capture_hook_removed", 0);
+        platform_log("capture_hook_removed", st == 1 ? 0u : 3u);
     } else if (st == 2 && WS_STATE->capture_hook) {
         platform_log("capture_hook_lost", 0);   /* not ours any more: left as it is */
     }
-    WS_STATE->capture_hook = 0;
+    WS_STATE->capture_hook = WS_STATE->capture_written = 0;
 }
 
 /* Each Fsys entry point is read once: Mod Loader v2 zeroes this state at
@@ -935,12 +1120,13 @@ static int wfs_close(void *ctx, void *handle) {
 }
 
 /* ---- GPIO (WL_REG_ON) --------------------------------------------------- */
-/* /dev/gpio ioctl 0xC0104702 (GPIO_CMD_SET_MODE) on the chosen profile's
- * WL_REG_ON pin (group 9 bit 18 on the ILCE-6400, group 7 bit 5 on the
- * ILCE-7C: Sony's initializePort_bcm4339 reads them from Backup
- * 0x00F905ED/0x00F905EE): mode 9 = output high, 17 = output low. Same
- * contract as the physically verified custom_os/launcher/wlan_gpio.c helper;
- * no /dev/mem. */
+/* /dev/gpio ioctl 0xC0104702 (GPIO_CMD_SET_MODE) on the WL_REG_ON pin decided
+ * at ON (wifisync_pin.c: read from the camera the way Sony's
+ * initializePort_bcm4339 does, from Backup 0x00F905ED/0x00F905EE, compared
+ * with the camera profile's; group 9 bit 18 on the ILCE-6400): mode 9 =
+ * output high, 17 = output low. Same contract as the physically verified
+ * custom_os/launcher/wlan_gpio.c helper; no /dev/mem. With no pin decided
+ * (0, 0) nothing is driven. */
 struct sony_gpio_req {
     uint32_t reserved0;
     uint8_t group;
@@ -964,10 +1150,10 @@ static int wl_reg_pin(const ws_camera_profile *p, uint32_t *group, uint32_t *bit
 }
 
 static int gpio_mode(uint32_t mode) {
+    uint32_t group = WS_STATE->pin_group, bit = WS_STATE->pin_bit;
     struct sony_gpio_req req;
-    uint32_t group, bit;
     int fd, rc;
-    if (!wl_reg_pin(camera_profile(), &group, &bit)) return -1;
+    if ((!group && !bit) || group > WS_WL_REG_GROUP_MAX || bit > WS_WL_REG_BIT_MAX) return -1;   /* no pin decided at ON */
     fd = sc3(SYS_open, (int)"/dev/gpio", 2 /*O_RDWR*/, 0);
     if (fd < 0) return -1;
     req.reserved0 = 0;
@@ -1819,6 +2005,30 @@ static void relist_folder(void) {
     platform_log("folder_files", files);
 }
 
+/* Card watcher without folder=: follow the camera into a new DCF folder, as
+ * the hook's capture-driven rediscovery does (ws_watch_folder: one walk of
+ * A:/DCIM every 30 s, then a listing of the new folder). On the worker,
+ * bounded like relist_folder by the worker's listing budget. folder= keeps
+ * its one folder (its delivered record is keyed by it). */
+static void watch_folder(void) {
+    ws_dir_ops dops;
+    uint32_t files = 0, n = 0, deadline = platform_now() + WS_LIST_WORKER_MS;
+    char msg[48];
+    int rc;
+    dops.ctx = &deadline;
+    dops.list = fsys_list_dir;
+    dops.newest_folder = fsys_newest_folder;
+    rc = ws_watch_folder(&WS_STATE->srv, &dops, &files);
+    if (rc == WS_FOLDER_CUT) platform_log("dcim_listing_abandoned", 3);   /* tried again later */
+    if (rc != WS_FOLDER_SWITCHED) return;
+    /* The delivered record of the folder now in use, if one was saved for it
+     * (between two requests: the streaming buffer is free). */
+    if (read_file("/tmp_bt/wifisync/delivered.bin", (char *)WS_STATE->io, WS_DELIVERED_REC + 2u, &n) == 0)
+        (void)ws_delivered_load(&WS_STATE->srv, WS_STATE->io, n);
+    folder_msg(msg, sizeof(msg), "watch_folder", WS_STATE->srv.cfg.dcim_dir);
+    platform_log(msg, files);
+}
+
 /* Without the suspend hook nothing tears the AP down before a sleep, and the
  * chip may lose power under our driver. The worker stamps the clocks at each
  * look that saw no sleep; a sleep is seen when the clocks that keep counting
@@ -1871,7 +2081,9 @@ static void maintenance(void) {
         WS_STATE->rediscover_pending = 1;
     }
     if ((uint32_t)(now - WS_STATE->srv.last_scan_ms) >= 1000u) {
-        int added = ws_scan(&WS_STATE->srv);
+        int added;
+        if (WS_STATE->srv.watcher && !WS_STATE->custom_folder) watch_folder();
+        added = ws_scan(&WS_STATE->srv);
         if (added > 0) {
             WS_STATE->rediscover_pending = 0;
         } else if (WS_STATE->rediscover_pending && !WS_STATE->custom_folder &&
@@ -2124,9 +2336,11 @@ static const ws_hook_profile *hook_profile_in_use(void) {
         ? &WS_CAMERA_PROFILES[i - 1u].suspend : 0;
 }
 
+/* The suspend writer's string chosen at ON (the camera profile's, or the
+ * resolver's with resolver=decide); 0 before ON chose it. */
 __attribute__((used)) static int im_open_hook(const char *path, int flags, int mode) {
-    const ws_hook_profile *p = hook_profile_in_use();
-    int susp = p && path == (const char *)p->range[WS_HOOK_PATH].addr;
+    uint32_t sp = WS_STATE->susp_path;
+    int susp = sp && (uint32_t)path == sp;
     int fd;
     if (susp) presuspend();             /* before the write: the chip is still alive */
     fd = sc3(SYS_open, (int)path, flags, mode);
@@ -2204,20 +2418,42 @@ static __attribute__((noinline)) uint32_t suspend_hook_check(void) {
     return 0u;
 }
 
+/* The suspend writer ON chose (susp_*): with resolver=shadow the camera
+ * profile's section, checked again here as before; with resolver=decide the
+ * GOT words the resolver found by name, 2 when only one of them is ours. */
+static uint32_t suspend_writer_check(void) {
+    volatile uint32_t *go = (volatile uint32_t *)WS_STATE->susp_open_got;
+    volatile uint32_t *gc = (volatile uint32_t *)WS_STATE->susp_close_got;
+    if (WS_STATE->susp_from_profile) {
+        uint32_t why = suspend_hook_check();
+        const ws_hook_profile *p = hook_profile_in_use();
+        if (why) return why;
+        if (!p || p->open_got != WS_STATE->susp_open_got || p->close_got != WS_STATE->susp_close_got ||
+            p->range[WS_HOOK_PATH].addr != WS_STATE->susp_path) return 1u;
+        return 0u;
+    }
+    if (!WS_STATE->susp_path || !go || !gc) return 1u;
+    if ((*go == (uint32_t)im_open_hook) != (*gc == (uint32_t)im_close_hook)) return 2u;
+    return 0u;
+}
+
 /* Returns 1 when the hook is in place (suspend_hook 1), 0 when refused. */
 static int suspend_hook_install(void) {
-    const ws_hook_profile *p;
     volatile uint32_t *go, *gc;
     uint32_t ho = (uint32_t)im_open_hook, hc = (uint32_t)im_close_hook;
-    uint32_t why = suspend_hook_check();
+    uint32_t why = suspend_writer_check();
     if (why) {
         platform_log("suspend_hook_refused", why);
         return 0;
     }
-    p = hook_profile_in_use();
-    go = (volatile uint32_t *)p->open_got;
-    gc = (volatile uint32_t *)p->close_got;
-    platform_log("hook_profile", p->id_lo | p->id_hi << 16);
+    go = (volatile uint32_t *)WS_STATE->susp_open_got;
+    gc = (volatile uint32_t *)WS_STATE->susp_close_got;
+    if (WS_STATE->susp_from_profile) {
+        const ws_hook_profile *p = hook_profile_in_use();
+        platform_log("hook_profile", p->id_lo | p->id_hi << 16);
+    } else {
+        platform_log("suspend_writer_resolved", WS_STATE->susp_path);
+    }
     if (*go == ho && *gc == hc) {           /* still ours from an ON without OFF */
         WS_STATE->srv.suspend_hook = 1;
         platform_log("suspend_hook", 2);
@@ -2254,10 +2490,9 @@ static int suspend_hook_install(void) {
 }
 
 static void suspend_hook_remove(void) {
-    const ws_hook_profile *p = hook_profile_in_use();
-    if (p) {
-        volatile uint32_t *go = (volatile uint32_t *)p->open_got;
-        volatile uint32_t *gc = (volatile uint32_t *)p->close_got;
+    if (WS_STATE->susp_open_got && WS_STATE->susp_close_got) {
+        volatile uint32_t *go = (volatile uint32_t *)WS_STATE->susp_open_got;
+        volatile uint32_t *gc = (volatile uint32_t *)WS_STATE->susp_close_got;
         if (*go == (uint32_t)im_open_hook && WS_STATE->got_open_orig) *go = WS_STATE->got_open_orig;
         WS_DMB();
         if (*gc == (uint32_t)im_close_hook && WS_STATE->got_close_orig) *gc = WS_STATE->got_close_orig;
@@ -2584,19 +2819,22 @@ static void copy_val(char *dst, uint32_t cap, const char *v, uint32_t n) {
 static int load_config(ws_config *c) {
     char path[WS_PATH_MAX];
     void *h = 0;
-    char buf[WS_CFG_MAX];         /* the whole file: the shipped one is 1,342 bytes */
+    char buf[WS_CFG_MAX];         /* the whole file (WS_CFG_MAX - 1 bytes read) */
     const char *pre = "A:/mods/wifisync.cfg";
     uint32_t i = 0;
     int folder = 0;
     cfg_defaults(c);
     while (pre[i]) { path[i] = pre[i]; i++; }
     path[i] = 0;
+    WS_STATE->pin_cfg.why = WS_PIN_E_CFG_ABSENT;
     if (WS_STATE->fsys.ready && WS_STATE->fsys.open(path, (uint32_t *)&h, 1) == 0) {
         int n = WS_STATE->fsys.read((int)(uint32_t)h, buf, (int)sizeof(buf) - 1);
         WS_STATE->fsys.close((int)(uint32_t)h);
         if (n > 0) {
             buf[n] = 0;
             folder = ws_parse_cfg(c, buf);
+            /* wl_reg_on=: the Wi-Fi power pin of this unit, if the owner wrote it. */
+            (void)ws_pin_cfg_scan(buf, (uint32_t)n, &WS_STATE->pin_cfg);
             platform_log("config_sd", (uint32_t)n);
         }
     } else {
@@ -2728,9 +2966,505 @@ static void on_abort(void) {
     WS_STATE->listen_fd = -1;
 }
 
+/* ---- the universal mod at ON: resolve, compare, decide ------------------
+ * Everything here reads; nothing of the camera is written before on_prepare()
+ * has decided (the capture hook, at the very end of ON, is the first write). */
+
+#define WS_IM_PATH_MAX 64u
+
+static const char ws_sys_power_state[] = "/sys/power/state";   /* NUL included, as the resolver */
+
+static int bytes_end_with(const char *p, uint32_t n, const char *suffix) {
+    uint32_t k = ws_strlen(suffix), i;
+    if (n < k) return 0;
+    for (i = 0; i < k; i++)
+        if (p[n - k + i] != suffix[i]) return 0;
+    return 1;
+}
+
+static int bytes_start_with(const char *p, uint32_t n, const char *prefix) {
+    uint32_t i;
+    for (i = 0; prefix[i]; i++)
+        if (i >= n || p[i] != prefix[i]) return 0;
+    return 1;
+}
+
+/* The path of a /proc/self/maps line (after its five fields), 0 when none. */
+static const char *maps_line_path(const char *line, uint32_t n, uint32_t *plen) {
+    uint32_t i = 0, f;
+    for (f = 0; f < 5u; f++) {
+        while (i < n && line[i] != ' ') i++;
+        while (i < n && line[i] == ' ') i++;
+    }
+    if (i >= n || line[i] != '/') return 0;
+    *plen = n - i;
+    return line + i;
+}
+
+/* The pin unit's log lines. "pin_read_start", written just before Sony's
+ * backup call (no timeout), goes to the file even when the log is full: if
+ * that call never returns, it is the last line there. */
+static void pin_log_cb(void *ctx, const char *msg, uint32_t value) {
+    (void)ctx;
+    platform_log_line(msg, value, ws_streq(msg, "pin_read_start"));
+}
+
+#ifndef WS_FOUND_STUB
+/* One maps line into the images; the first path ending in /im.elf names
+ * im.elf; libc's executable mapping (/lib/libc-*.so) bounds a bound GOT word. */
+static void maps_feed(struct ws_found *f, const char *line, uint32_t n, char *im, uint32_t *im_len) {
+    const char *path;
+    uint32_t pl = 0, rc, k, adv = 0;
+    path = maps_line_path(line, n, &pl);
+    if (!path) return;
+    if (!*im_len && pl < WS_IM_PATH_MAX && bytes_end_with(path, pl, "/im.elf")) {
+        for (k = 0; k < pl; k++) im[k] = path[k];
+        im[pl] = 0;
+        *im_len = pl;
+    }
+    rc = rs_maps_line(&f->img[WS_IMG_MPR], line, n, LIBMPR_PATH);
+    if (rc && !f->open_rc[WS_IMG_MPR]) f->open_rc[WS_IMG_MPR] = rc;
+    rc = rs_maps_line(&f->img[WS_IMG_FSYS], line, n, LIBFSYS_PATH);
+    if (rc && !f->open_rc[WS_IMG_FSYS]) f->open_rc[WS_IMG_FSYS] = rc;
+    rc = rs_maps_line(&f->img[WS_IMG_BACKUP], line, n, WS_PIN_LIB_PATH);
+    if (rc && !f->open_rc[WS_IMG_BACKUP]) f->open_rc[WS_IMG_BACKUP] = rc;
+    if (*im_len) {
+        rc = rs_maps_line(&f->img[WS_IMG_IM], line, n, im);
+        if (rc && !f->open_rc[WS_IMG_IM]) f->open_rc[WS_IMG_IM] = rc;
+    }
+    if (bytes_end_with(path, pl, ".so") &&
+        (bytes_start_with(path, pl, "/lib/libc-") || bytes_start_with(path, pl, "/lib/libpthread-"))) {
+        uint32_t lo = parse_hex_u32(line, &adv), hi;
+        const char *q = line + adv;
+        int libc = path[8] == 'c';               /* "/lib/libc-" or "/lib/libpthread-" */
+        if (adv && q < line + n && *q == '-') {
+            hi = parse_hex_u32(q + 1, &adv);
+            q += 1u + adv;
+            if (adv && q + 4 < line + n && q[1] == 'r' && q[3] == 'x' && hi > lo) {
+                if (libc && !f->libc_lo) { f->libc_lo = lo; f->libc_hi = hi; }
+                if (!libc && !f->pthread_lo) { f->pthread_lo = lo; f->pthread_hi = hi; }
+            }
+        }
+    }
+}
+
+/* /proc/self/maps, read once: the images, then their ELF headers. */
+static __attribute__((noinline)) void found_images(struct ws_found *f) {
+    int fd = ml_open("/proc/self/maps", O_RDONLY);
+    char buf[512], line[256], im[WS_IM_PATH_MAX];
+    uint32_t lp = 0, im_len = 0, k;
+    int n, i;
+    for (k = 0; k < WS_IMG_COUNT; k++) rs_image_init(&f->img[k]);
+    if (fd < 0) {
+        for (k = 0; k < WS_IMG_COUNT; k++) f->open_rc[k] = RS_E_NO_BASE;
+        return;
+    }
+    while ((n = ml_read(fd, buf, sizeof(buf))) > 0) {
+        for (i = 0; i < n; i++) {
+            if (buf[i] == '\n') {
+                line[lp] = 0;
+                maps_feed(f, line, lp, im, &im_len);
+                lp = 0;
+            } else if (lp + 1u < sizeof(line)) {
+                line[lp++] = buf[i];
+            }
+        }
+    }
+    ml_close(fd);
+    for (k = 0; k < WS_IMG_COUNT; k++)
+        if (!f->open_rc[k]) f->open_rc[k] = rs_elf_open(&f->img[k], k == WS_IMG_IM ? RS_ET_EXEC : RS_ET_DYN);
+}
+
+static __attribute__((noinline)) void found_fsys(struct ws_found *f) {
+    uint32_t k;
+    const rs_image *img = &f->img[WS_IMG_FSYS];
+    f->fsys_rc = f->open_rc[WS_IMG_FSYS] ? f->open_rc[WS_IMG_FSYS] : rs_fsys_resolve(img, &f->fsys);
+    for (k = 0; k < WS_FSYS_FNS; k++)
+        f->fsys_fn[k] = f->fsys_rc == RS_OK ? (img->bias + f->fsys.addr[k]) | 1u : 0u;
+}
+
+/* ConPutWriteStill, with `jump` (the trampoline this ON would use) accepted
+ * as ours at the site. */
+static __attribute__((noinline)) void found_conput(struct ws_found *f, const uint8_t *jump) {
+    const rs_image *img = &f->img[WS_IMG_MPR];
+    f->conput_rc = f->open_rc[WS_IMG_MPR] ? f->open_rc[WS_IMG_MPR]
+                                          : rs_conput_resolve(img, ws_con_put_orig, jump, &f->conput);
+    f->site = f->conput_rc == RS_OK ? img->bias + f->conput.site : 0u;
+}
+
+/* A GOT word bound into libc's or libpthread's executable mapping. */
+static int got_word_bound(const rs_image *img, uint32_t slot, const struct ws_found *f) {
+    uint32_t w, st;
+    return rs_got_word(img, slot, f->libc_lo, f->libc_hi, &w, &st) == RS_OK ||
+           (f->pthread_lo && rs_got_word(img, slot, f->pthread_lo, f->pthread_hi, &w, &st) == RS_OK);
+}
+
+/* The /sys/power/state writer of im.elf. The resolver takes a GOT word that
+ * is the lazy stub or an address in libc; two more forms are taken here, and
+ * then the string and its load are looked up the same way:
+ *   - both words already hold our two hooks (an ON whose OFF did not run):
+ *     susp_ours; only one of them: susp_mixed, not ours to repair;
+ *   - libpthread's cancellable open and close: glibc 2.11's libpthread
+ *     exports them, and im.elf's GOT binds them there when libpthread is
+ *     loaded before libc (as in the reference layout).
+ * Any other word (another mod's hook, for one) stays a refusal (RS_E_GOT_WORD). */
+static __attribute__((noinline)) void found_suspend(struct ws_found *f) {
+    const rs_image *img = &f->img[WS_IMG_IM];
+    rs_suspend *u = &f->susp;
+    uint32_t rc;
+    f->susp_ours = f->susp_mixed = 0;
+    if (f->open_rc[WS_IMG_IM]) {
+        f->susp_rc = f->open_rc[WS_IMG_IM];
+        return;
+    }
+    rc = rs_suspend_resolve(img, f->libc_lo, f->libc_hi, u);
+    if (rc == RS_E_GOT_WORD && u->step == 2u) {
+        uint32_t wo = *(volatile uint32_t *)(img->bias + u->open_slot);
+        uint32_t wc = *(volatile uint32_t *)(img->bias + u->close_slot);
+        int oo = wo == (uint32_t)im_open_hook, oc = wc == (uint32_t)im_close_hook;
+        if (oo != oc) {
+            f->susp_mixed = 1;
+        } else if (oo || (got_word_bound(img, u->open_slot, f) && got_word_bound(img, u->close_slot, f))) {
+            f->susp_ours = (uint32_t)oo;
+            u->step = 3;
+            rc = rs_find_string(img, (const uint8_t *)ws_sys_power_state,
+                                (uint32_t)sizeof(ws_sys_power_state), &u->path);
+            if (!rc) {
+                u->step = 4;
+                rc = rs_find_code_ref(img, img->bias + u->path, &u->literal, &u->ldr);
+            }
+            if (!rc) u->step = 0;
+        }
+    }
+    f->susp_rc = rc;
+}
+
+/* The Wi-Fi power pin from libbackup.so: two calls of Backup_read_4Byte, on
+ * this (the menu) thread, once per ON. */
+static __attribute__((noinline)) void found_pin(struct ws_found *f, ws_pin_camera *cam) {
+    (void)ws_pin_rs_read(&f->img[WS_IMG_BACKUP], f->open_rc[WS_IMG_BACKUP], cam, pin_log_cb, 0);
+}
+#endif /* WS_FOUND_STUB */
+
+#ifndef WS_FOUND_IMAGES                 /* the host shim stands in for the running camera */
+#define WS_FOUND_IMAGES(f)     found_images(f)
+#define WS_FOUND_FSYS(f)       found_fsys(f)
+#define WS_FOUND_CONPUT(f, j)  found_conput(f, j)
+#define WS_FOUND_SUSPEND(f)    found_suspend(f)
+#define WS_FOUND_PIN(f, cam)   found_pin(f, cam)
+#endif
+
+/* /version.txt and /proc/version, read once at ON. */
+static __attribute__((noinline)) void identity_read(void) {
+    char sys[WS_ID_SYS_READ + 1u], kv[WS_ID_KVER_READ + 1u];
+    uint32_t sn = 0, kn = 0, i = 0;
+    int so = read_file(VERSION_PATH, sys, sizeof(sys), &sn) == 0;
+    int ko = read_file("/proc/version", kv, sizeof(kv), &kn) == 0;
+    ws_identity_parse(&WS_STATE->ident, so ? sys : 0, sn, ko ? kv : 0, kn);
+    if (ko && kn > 8u)
+        while (i + 1u < sizeof(WS_STATE->fw_line) && kv[i] && kv[i] != '\n') { WS_STATE->fw_line[i] = kv[i]; i++; }
+    WS_STATE->fw_line[i] = 0;
+}
+
+/* 1 when the radio settings file ap.sh will load exists: nvram= (the card's or
+ * the camera profile's), else the first of the two names Sony's firmwares use. */
+static int radio_file(const char *name) {
+    char path[96];
+    const char *pre = "/usr/share/network/nvram/";
+    uint32_t i = 0, k = 0;
+    int fd;
+    while (pre[k]) path[i++] = pre[k++];
+    for (k = 0; name[k] && i + 1u < sizeof(path); k++) path[i++] = name[k];
+    path[i] = 0;
+    if (name[k]) return 0;
+    fd = ml_open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ml_close(fd);
+    return 1;
+}
+
+static __attribute__((noinline)) int radio_found(const ws_config *c) {
+    if (c->nvram[0]) return radio_file(c->nvram);
+    return radio_file("high/bcm4339_H_14.txt") || radio_file("2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt");
+}
+
+static void str_set(char *dst, uint32_t cap, const char *src) {
+    uint32_t i = 0;
+    while (src[i] && i + 1u < cap) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
+}
+
+static uint32_t put_dec(char *out, uint32_t v) {
+    char d[10];
+    uint32_t n = 0, i = 0;
+    do { d[n++] = (char)('0' + v % 10u); v /= 10u; } while (v && n < sizeof(d));
+    while (n) out[i++] = d[--n];
+    return i;
+}
+
+/* The Fsys entries in use (profile or resolver) as called: a Thumb address.
+ * The six pointers of WS_STATE->fsys are in WS_FSYS_* order (a switch here
+ * became a TBB jump table, which the packaging forbids). */
+_Static_assert(WS_FSYS_OPEN == 0u && WS_FSYS_READ == 1u && WS_FSYS_CLOSE == 2u && WS_FSYS_STAT == 3u &&
+               WS_FSYS_FINDFIRST == 4u && WS_FSYS_FINDNEXT == 5u, "fsys_entry reads the pointers in this order");
+static uint32_t fsys_entry(uint32_t k) {
+    return (uint32_t)((const volatile uintptr_t *)(const void *)&WS_STATE->fsys)[k];
+}
+
+/* What the resolver found (logged once per ON, the .dynamic form included:
+ * study 2.3, the form Sony's loader leaves in memory). */
+static __attribute__((noinline)) void found_log(const struct ws_found *f) {
+    platform_log("rs_lib_mpr", f->open_rc[WS_IMG_MPR]);
+    platform_log("rs_lib_fsys", f->open_rc[WS_IMG_FSYS]);
+    platform_log("rs_im_elf", f->open_rc[WS_IMG_IM]);
+    platform_log("rs_lib_backup", f->open_rc[WS_IMG_BACKUP]);
+    platform_log("dyn_form_mpr", f->img[WS_IMG_MPR].dyn_form);
+    platform_log("dyn_form_fsys", f->img[WS_IMG_FSYS].dyn_form);
+    platform_log("dyn_form_im", f->img[WS_IMG_IM].dyn_form);
+    platform_log("dyn_form_backup", f->img[WS_IMG_BACKUP].dyn_form);
+    platform_log("rs_libc", f->libc_lo ? 1u : 0u);
+    platform_log("rs_libpthread", f->pthread_lo ? 1u : 0u);
+    platform_log("rs_fsys", f->fsys_rc);
+    if (f->fsys_rc != RS_OK && !f->open_rc[WS_IMG_FSYS]) {
+        platform_log("rs_fsys_fn", f->fsys.fn);
+        platform_log("rs_fsys_why", f->fsys.why);
+    }
+}
+
+/* Decide this ON. Returns 0: go on, *cfg read, the capture hook planned when
+ * one is used (*watch_why: why the card watcher runs instead, 0 when it does
+ * not), the suspend writer and the Wi-Fi pin chosen; -1: refused and logged,
+ * nothing of the camera written. */
+static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_why) {
+    struct ws_found *f = &WS_STATE->found;
+    const ws_camera_profile *p;
+    uint8_t jump[WS_CAPTURE_LEN];
+    uint32_t differs = 0, found = 0, resolved = 0, k, n;
+    int prc, shadow, p_site, p_susp, r_susp, listed;
+
+    identity_read();
+    listed = ws_trust_lookup(WS_STATE->ident.body_code, WS_STATE->ident.build) != WS_TRUST_UNKNOWN;
+    /* The camera profile of this body and build (-2: none; -1: it matched,
+     * and its own checks refused, as before). */
+    prc = fsys_resolve();
+    if (prc == -1) {
+        platform_log("on_refused_fsys", 0);
+        return -1;
+    }
+    p = prc == 0 ? camera_profile() : 0;
+
+    /* The resolver: the four images and the six Fsys entries. */
+    WS_FOUND_IMAGES(f);
+    WS_FOUND_FSYS(f);
+    found_log(f);
+    if (f->fsys_rc == RS_OK) found |= WS_RSV_FSYS;
+
+    /* Fsys reads wifisync.cfg before the mode is known: only entries both
+     * sources agree on (the resolver's alone when no profile matched). */
+    if (p) {
+        for (k = 0; k < WS_FSYS_FNS && f->fsys_rc == RS_OK; k++)
+            if (f->fsys_fn[k] != fsys_entry(k)) break;
+        if (f->fsys_rc != RS_OK || k < WS_FSYS_FNS) {
+            differs |= WS_RSV_FSYS;
+            WS_STATE->fsys.ready = 0;            /* not called: the config stays the default */
+        }
+    } else if (f->fsys_rc == RS_OK) {
+        WS_STATE->fsys.open       = (fsys_open_t)f->fsys_fn[WS_FSYS_OPEN];
+        WS_STATE->fsys.read       = (fsys_read_t)f->fsys_fn[WS_FSYS_READ];
+        WS_STATE->fsys.close      = (fsys_close_t)f->fsys_fn[WS_FSYS_CLOSE];
+        WS_STATE->fsys.stat       = (fsys_stat_t)f->fsys_fn[WS_FSYS_STAT];
+        WS_STATE->fsys.find_first = (fsys_findfirst_t)f->fsys_fn[WS_FSYS_FINDFIRST];
+        WS_STATE->fsys.find_next  = (fsys_findnext_t)f->fsys_fn[WS_FSYS_FINDNEXT];
+        WS_STATE->fsys.ready = 1;
+    }
+    if (WS_STATE->fsys.ready) resolved |= WS_RES_FSYS;
+    WS_STATE->custom_folder = (uint32_t)load_config(cfg);
+    /* resolver=shadow: the profile decides and the resolver must agree. With
+     * no profile there is nothing to shadow: the resolver's values are the
+     * only ones (and the trust table below limits what they may do). */
+    shadow = p && !cfg->resolver_decide;
+    platform_log("resolver_decide", cfg->resolver_decide);
+
+    /* ConPutWriteStill: our jump there must be the one this mode uses. */
+    if ((shadow && WS_STATE->site_jump == 2u) || (!shadow && WS_STATE->site_jump == 1u)) {
+        platform_log("capture_hook_other_mode", WS_STATE->site_jump);
+        platform_log("on_refused_capture_hook", 0);
+        return -1;
+    }
+    if (shadow) {
+        uint32_t tramp = 0;
+        (void)capture_site(&tramp);
+        for (k = 0; k < 8u; k++) jump[k] = ws_jump_head[k];
+        for (k = 0; k < 4u; k++) jump[8u + k] = (uint8_t)(tramp >> (k * 8u));
+    } else {
+        ws_tramp_jump(jump);
+    }
+    WS_FOUND_CONPUT(f, jump);
+    platform_log("rs_capture", f->conput_rc);
+    if (f->conput_rc == RS_OK) {
+        found |= WS_RSV_CAPTURE;
+        platform_log("rs_capture_off", f->conput.site);
+        platform_log("rs_literal_form", f->conput.literal_form);
+    }
+    p_site = p && !WS_STATE->no_capture_site && WS_STATE->mpr_base;
+    if (p) {
+        uint32_t tramp = 0, ps = p_site ? capture_site(&tramp) : 0u;
+        if ((f->conput_rc == RS_OK) != (p_site != 0) || (p_site && f->site != ps)) differs |= WS_RSV_CAPTURE;
+    }
+    if (shadow ? p_site : f->conput_rc == RS_OK) resolved |= WS_RES_CAPTURE;
+
+    /* The /sys/power/state writer and its GOT words. A word that is neither
+     * the lazy stub, nor in libc or libpthread, nor our own hook (another
+     * mod's hook, for one) is not found: with a profile, a difference. */
+    p_susp = p ? (int)suspend_hook_check() : 1;
+    WS_FOUND_SUSPEND(f);
+    r_susp = f->susp_rc == RS_OK;
+    platform_log("rs_suspend", f->susp_rc);
+    if (!r_susp) platform_log("rs_suspend_step", f->susp.step);
+    if (p_susp == 2 || f->susp_mixed) {
+        platform_log("on_refused_hook", 2);      /* one GOT word ours, not the other */
+        return -1;
+    }
+    if (r_susp) found |= WS_RSV_SUSPEND;
+    if (p) {
+        const ws_hook_profile *hp = p_susp == 0 ? hook_profile_in_use() : 0;
+        if ((hp != 0) != (r_susp != 0)) {
+            differs |= WS_RSV_SUSPEND;
+        } else if (hp) {
+            const ws_hook_range *fn = &hp->range[WS_HOOK_FN];
+            uint32_t b = f->img[WS_IMG_IM].bias, ldr = b + f->susp.ldr;
+            if (b + f->susp.path != hp->range[WS_HOOK_PATH].addr || b + f->susp.open_slot != hp->open_got ||
+                b + f->susp.close_slot != hp->close_got || ldr < fn->addr || ldr - fn->addr >= fn->len)
+                differs |= WS_RSV_SUSPEND;
+        }
+    }
+    if (shadow ? p_susp == 0 : r_susp) resolved |= WS_RES_SUSPEND;
+
+    if (radio_found(cfg)) resolved |= WS_RES_RADIO;
+    platform_log("radio_file", (resolved & WS_RES_RADIO) ? 1u : 0u);
+
+    if (shadow && differs) {
+        /* Before the pin: no call into Sony's backup service for an ON that
+         * is refused anyway. */
+        platform_log("shadow_differs", differs);
+        platform_log("on_refused_shadow", differs);
+        return -1;
+    }
+    /* resolver=decide on a body and build of the validated list: its profile
+     * was proven there, so a capture site or suspend writer the resolver puts
+     * elsewhere refuses ON (nothing written) rather than being hooked. */
+    if (!shadow && p && listed && (differs & (WS_RSV_CAPTURE | WS_RSV_SUSPEND))) {
+        platform_log("decide_differs", differs);
+        platform_log("on_refused_decide", differs & (WS_RSV_CAPTURE | WS_RSV_SUSPEND));
+        return -1;
+    }
+
+    /* The Wi-Fi power pin, last of the reads: one synchronous message to
+     * Sony's backup service, which has no timeout (pin_read_start is logged
+     * just before it). */
+    {
+        /* The profile's pin (camera_profiles/, wl_reg_on) only for a body and
+         * build of the validated list: never a guess on another body (the
+         * ILCE-7C's 7,5 comes from factory presets, the ZV-E10's is not known),
+         * whose pin comes only from the camera or wl_reg_on=. */
+        ws_pin_value prof;
+        uint32_t pg = 0, pb = 0;
+        int prof_pin = p && listed && wl_reg_pin(p, &pg, &pb);
+        prof.group = pg;
+        prof.bit = pb;
+        prof.why = prof_pin ? WS_PIN_OK : WS_PIN_E_NONE;
+        if (cfg->pin_read_off) {
+            /* pin_read=off: Sony's backup service is not called (a body where
+             * that call blocks can still run): the profile's pin or wl_reg_on=. */
+            ws_pin_camera_init(&WS_STATE->pin_cam);
+            platform_log("pin_read_off", 1);
+        } else {
+            uint32_t t0 = platform_now();
+            WS_FOUND_PIN(f, &WS_STATE->pin_cam);
+            platform_log("pin_read_ms", platform_now() - t0);
+        }
+        (void)ws_pin_decide(shadow && prof_pin ? WS_PIN_MODE_SHADOW : WS_PIN_MODE_CAMERA, &WS_STATE->pin_cam,
+                            &WS_STATE->pin_cfg, &prof, &WS_STATE->pin);
+        ws_pin_log(&WS_STATE->pin_cam, &WS_STATE->pin_cfg, &prof, &WS_STATE->pin, platform_log_cb, 0);
+        if (prof_pin && WS_STATE->pin.shadow == WS_PIN_SHADOW_DIFFERS) differs |= WS_RSV_PIN;
+    }
+    if (WS_STATE->pin_cam.v.why == WS_PIN_OK) found |= WS_RSV_PIN;
+    if (WS_STATE->pin.why == WS_PIN_OK) resolved |= WS_RES_PIN;
+    if (shadow && differs) {
+        platform_log("shadow_differs", differs);
+        platform_log("on_refused_shadow", differs);
+        return -1;
+    }
+    if (p) platform_log(shadow ? "shadow_same" : "decide_differs", differs);
+    else platform_log("shadow_no_profile", 0);
+
+    /* How far this body and build may go (wifisync_trust.c). */
+    ws_trust_decide(&WS_STATE->trust, &WS_STATE->ident, cfg->allow_untested, resolved);
+    ws_trust_log(&WS_STATE->ident, &WS_STATE->trust, cfg->allow_untested, resolved, platform_log_cb, 0);
+    if (!WS_STATE->trust.on_allowed) {
+        char msg[32];
+        const char *pre = "on_refused_", *why = WS_STATE->trust.mode == WS_MODE_DRY_RUN ? "dry_run"
+                                                    : ws_reason_name(WS_STATE->trust.reason);
+        uint32_t i = 0;
+        while (*pre) msg[i++] = *pre++;
+        while (*why && i + 1u < sizeof(msg)) msg[i++] = *why++;
+        msg[i] = 0;
+        platform_log(msg, resolved);
+        return -1;
+    }
+
+    /* What /status reports of the resolver (copied into srv after ws_init). */
+    str_set(WS_STATE->rsv.mode, sizeof(WS_STATE->rsv.mode), cfg->resolver_decide ? "decide" : "shadow");
+    str_set(WS_STATE->rsv.shadow, sizeof(WS_STATE->rsv.shadow), !p ? "no_profile" : shadow ? "same" : "compared");
+    WS_STATE->rsv.differs = differs;
+    WS_STATE->rsv.found = found;
+    n = put_dec(WS_STATE->rsv.pin, WS_STATE->pin.group);
+    WS_STATE->rsv.pin[n++] = ',';
+    n += put_dec(WS_STATE->rsv.pin + n, WS_STATE->pin.bit);
+    WS_STATE->rsv.pin[n] = 0;
+    str_set(WS_STATE->rsv.pin_source, sizeof(WS_STATE->rsv.pin_source),
+            WS_STATE->pin.source == WS_PIN_SRC_CAMERA ? "camera" : WS_STATE->pin.source == WS_PIN_SRC_CFG ? "cfg"
+                                                                                                      : "profile");
+    WS_STATE->pin_group = WS_STATE->pin.group;
+    WS_STATE->pin_bit = WS_STATE->pin.bit;
+
+    /* The suspend writer this ON uses, when the trust allows the hook. */
+    WS_STATE->hook_unavail = WS_STATE->trust.suspend_hook ? 0u : 1u;
+    WS_STATE->susp_path = WS_STATE->susp_open_got = WS_STATE->susp_close_got = 0;
+    WS_STATE->susp_from_profile = 0;
+    if (!WS_STATE->hook_unavail) {
+        if (shadow) {
+            const ws_hook_profile *hp = hook_profile_in_use();
+            WS_STATE->susp_path = hp->range[WS_HOOK_PATH].addr;
+            WS_STATE->susp_open_got = hp->open_got;
+            WS_STATE->susp_close_got = hp->close_got;
+            WS_STATE->susp_from_profile = 1;
+        } else {
+            uint32_t b = f->img[WS_IMG_IM].bias;
+            WS_STATE->susp_path = b + f->susp.path;
+            WS_STATE->susp_open_got = b + f->susp.open_slot;
+            WS_STATE->susp_close_got = b + f->susp.close_slot;
+        }
+    }
+
+    /* The capture path. The hook itself is written last of ON (ws_on), so
+     * that an ON refused on the way never leaves it written. */
+    if (!shadow) (void)capture_generic_prepare();   /* OFF takes back a jump of ours found there */
+    WS_STATE->capture_plan = 0;
+    if (cfg->capture_hook_off) {
+        *watch_why = WS_WATCH_CFG;
+    } else if (!WS_STATE->trust.capture_hook) {
+        *watch_why = WS_STATE->trust.trust == WS_TRUST_UNKNOWN ? WS_WATCH_UNTESTED
+                   : (shadow && WS_STATE->no_capture_site) ? WS_WATCH_NO_SITE : WS_WATCH_NOT_FOUND;
+    } else {
+        WS_STATE->capture_plan = shadow ? 1u : 2u;
+    }
+    return 0;
+}
+
 __attribute__((used)) void ws_on(int on) {
     ws_config cfg;
-    uint32_t standby_cfg, listing_cut = 0;
+    uint32_t standby_cfg, listing_cut = 0, watch_why = 0;
     ws_fs_ops fs;
     ws_platform plat;
     int saved_ack;
@@ -2849,60 +3583,17 @@ __attribute__((used)) void ws_on(int on) {
      * never 0: a worker of an earlier ON that the checks above could not see
      * (its file unwritten or unreadable) must not take this state for its own. */
     WS_STATE->session = platform_now() | 1u;
-    {
-        /* The camera profile of this body and build, its Fsys entry points and
-         * capture site checked. No profile: this package does not know this
-         * firmware, nothing of it is used. */
-        int rc = fsys_resolve();
-        if (rc == -2) {
-            platform_log("on_refused_profile", 0);
-            return;
-        }
-        if (rc != 0) {
-            platform_log("on_refused_fsys", 0);
-            return;
-        }
-    }
-    {
-        /* The Wi-Fi chip's power pin is the body's own (camera_profiles/,
-         * wl_reg_on); a profile that does not know it gets no ON, before
-         * any GPIO, module or hook write: another body's pin may drive
-         * something else. Its Fsys entries are not used either: fsys.ready
-         * back to 0, so a later submenu change (ws_cfg) does not read
+    /* Everything ON needs, read and checked before anything is written: the
+     * body, the camera profile, the resolver's findings, wifisync.cfg, the
+     * Wi-Fi power pin; then the trust table says how far ON may go
+     * (on_prepare, above). The suspend hook is written last, below. */
+    if (on_prepare(&cfg, &watch_why) != 0) {
+        /* Refused, nothing of the camera written. The Fsys entries it chose
+         * are not used either: a later submenu change (ws_cfg) reads no
          * wifisync.cfg through them. */
-        uint32_t group, bit;
-        if (!wl_reg_pin(camera_profile(), &group, &bit)) {
-            WS_STATE->fsys.ready = 0;
-            platform_log("on_refused_wl_reg_on", 0);
-            return;
-        }
-        platform_log("wl_reg_on", group << 8 | bit);
-    }
-    {
-        /* The suspend hook needs an im.elf one of its hook profiles matches
-         * (camera_profiles/, docs/WIFISYNC_PORTING.md; every profile
-         * has one). With another im.elf this ON runs without it:
-         * a camera sleep is then seen at wake (the sleep clock
-         * ran ahead, or the kernel log shows SDIO failures) and handled as
-         * a dead chip: our daemons get SIGKILL by pidfile, no ioctl, no
-         * unload, restart_needed, Wi-Fi off until the camera restarts.
-         * Build ac57a84f, without hook, came through real sleeps; the crash
-         * came from wl and ifconfig on the dead chip, which that gate
-         * forbids. Read after fsys_resolve(): im.elf's text is read only on
-         * a build this package was made for. Refused: one GOT word ours and
-         * not the other, a state not ours to repair. */
-        uint32_t why = suspend_hook_check();
-        if (why > 1u) {
-            platform_log("on_refused_hook", why);
-            return;
-        }
-        WS_STATE->hook_unavail = why;
-    }
-    if (capture_hook_install() != 0) {
-        platform_log("on_refused_capture_hook", 0);
+        WS_STATE->fsys.ready = 0;
         return;
     }
-    WS_STATE->custom_folder = (uint32_t)load_config(&cfg);
     WS_STATE->relist_left = 0;
     standby_cfg = cfg.standby_mode;           /* standby= from wifisync.cfg */
     apply_submenu(&cfg);                      /* the submenu value overrides it */
@@ -2919,7 +3610,8 @@ __attribute__((used)) void ws_on(int on) {
         WS_STATE->disc_max_idx = 0;
     }
     if (WS_STATE->custom_folder) cfg.scan_budget = 32u;   /* throttle Fsys in the first sweep */
-    cfg.camera_id = camera_profile()->camera_id_lo | camera_profile()->camera_id_hi << 16;   /* /status camera_id */
+    if (camera_profile())                     /* /status camera_id: the profile's (else wifisync.cfg's) */
+        cfg.camera_id = camera_profile()->camera_id_lo | camera_profile()->camera_id_hi << 16;
     write_effective_cfg(&cfg);
 
     /* Optional SD override of the AP script (read-only), else the embedded one. */
@@ -2957,18 +3649,29 @@ __attribute__((used)) void ws_on(int on) {
     WS_STATE->srv.cat.ctx = 0;
     WS_STATE->srv.cat.list = fsys_cat_list;          /* the card catalog */
     WS_STATE->srv.cat.stat = fsys_cat_stat;
+    if (watch_why) ws_watch_start(&WS_STATE->srv, watch_why);   /* logs card_watcher <why> */
     WS_STATE->srv.standby_deep = WS_STATE->standby_deep;
     {
         /* What /status reports of the camera: the chosen profile's. ON runs
          * only once its libraries (size and first 4 KiB hash) were found, so
          * "build" is checked on the body; "model" and "firmware" (the menu
-         * version) are the profile's, not read from the camera. */
+         * version) are the profile's, not read from the camera. Without a
+         * profile: the build and body name read at ON. */
         const ws_camera_profile *cp = camera_profile();
-        copy_val(WS_STATE->srv.target, sizeof(WS_STATE->srv.target), cp->target, sizeof(cp->target));
-        copy_val(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), cp->build, sizeof(cp->build));
-        copy_val(WS_STATE->srv.model, sizeof(WS_STATE->srv.model), cp->model, sizeof(cp->model));
-        copy_val(WS_STATE->srv.firmware, sizeof(WS_STATE->srv.firmware), cp->firmware, sizeof(cp->firmware));
-        copy_val(WS_STATE->srv.profile, sizeof(WS_STATE->srv.profile), cp->id, sizeof(cp->id));
+        if (cp) {
+            copy_val(WS_STATE->srv.target, sizeof(WS_STATE->srv.target), cp->target, sizeof(cp->target));
+            copy_val(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), cp->build, sizeof(cp->build));
+            copy_val(WS_STATE->srv.model, sizeof(WS_STATE->srv.model), cp->model, sizeof(cp->model));
+            copy_val(WS_STATE->srv.firmware, sizeof(WS_STATE->srv.firmware), cp->firmware, sizeof(cp->firmware));
+            copy_val(WS_STATE->srv.profile, sizeof(WS_STATE->srv.profile), cp->id, sizeof(cp->id));
+        } else {
+            copy_val(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), WS_STATE->ident.build,
+                     sizeof(WS_STATE->ident.build));
+            copy_val(WS_STATE->srv.model, sizeof(WS_STATE->srv.model), WS_STATE->ident.name,
+                     sizeof(WS_STATE->ident.name));
+        }
+        ws_trust_status_fill(&WS_STATE->srv.ident, &WS_STATE->ident, &WS_STATE->trust, cfg.allow_untested);
+        ws_memcpy(&WS_STATE->srv.rsv, &WS_STATE->rsv, sizeof(WS_STATE->rsv));
     }
     WS_STATE->srv.suspend_unavail = WS_STATE->hook_unavail;
     WS_STATE->srv.listing_abandoned = listing_cut;
@@ -2979,18 +3682,10 @@ __attribute__((used)) void ws_on(int on) {
     /* Not refused (the owner's setup may use it), but said: anyone nearby
      * who knows a published passphrase can join, fetch and acknowledge. */
     if (WS_STATE->srv.weak_passphrase) platform_log("weak_passphrase", 1);
-    {
-        char kv[64];
-        uint32_t n = 0;
-        if (read_file("/proc/version", kv, sizeof(kv), &n) == 0 && n > 8) {
-            uint32_t i = 0;
-            while (i + 1u < sizeof(WS_STATE->srv.fw) && kv[i] && kv[i] != '\n') { WS_STATE->srv.fw[i] = kv[i]; i++; }
-            WS_STATE->srv.fw[i] = 0;
-        } else {
-            copy_val(WS_STATE->srv.fw, sizeof(WS_STATE->srv.fw), camera_profile()->model,
-                     sizeof(camera_profile()->model));
-        }
-    }
+    if (WS_STATE->fw_line[0])                 /* /proc/version's first line, as read at ON */
+        copy_val(WS_STATE->srv.fw, sizeof(WS_STATE->srv.fw), WS_STATE->fw_line, sizeof(WS_STATE->fw_line));
+    else
+        copy_val(WS_STATE->srv.fw, sizeof(WS_STATE->srv.fw), WS_STATE->srv.model, sizeof(WS_STATE->srv.model));
     /* Before the restore: the delivered record is keyed by the folder in use. */
     if (WS_STATE->custom_folder) plan_folder();
     {
@@ -3048,6 +3743,15 @@ __attribute__((used)) void ws_on(int on) {
         platform_log("clone_failed", 0);
         WS_STATE->worker_running = 0;
         on_abort();
+        return;
+    }
+    /* The capture hook, last but the suspend hook: everything else of ON
+     * went through. Refused: undo this ON the way OFF does, which also puts
+     * back the original bytes of a write that did not read back. */
+    if (WS_STATE->capture_plan &&
+        (WS_STATE->capture_plan == 1u ? capture_hook_install() : capture_generic_install()) != 0) {
+        platform_log("on_refused_capture_hook", 0);
+        ws_on(0);
         return;
     }
     if (!WS_STATE->hook_unavail && !suspend_hook_install()) {

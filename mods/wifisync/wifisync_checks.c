@@ -18,7 +18,7 @@ typedef struct ws_check_result {
     uint32_t pass;
 } ws_check_result;
 
-#define WS_MAX_CHECKS 512u
+#define WS_MAX_CHECKS 640u
 
 ws_check_result g_checks[WS_MAX_CHECKS];
 uint32_t g_check_count;
@@ -59,6 +59,10 @@ typedef struct fake_fs {
     uint32_t  pace_read_ms;          /* clock advance per fs_read (worker pacing checks) */
     uint32_t  pace_stat_ms;          /* clock advance per fs_stat */
     uint32_t  yields;                /* ws_platform.yield calls */
+    uint32_t  miss_ms, hit_ms;       /* card watcher model: a lookup of a missing name, of an
+                                      * existing one (fs_stat; fs_open costs a hit too) */
+    uint32_t  opens;                 /* fs_open calls */
+    uint32_t  stop;                  /* should_stop() says 1 (a camera suspend) */
 } fake_fs;
 
 static fake_fs g_fs;
@@ -99,9 +103,76 @@ static uint32_t g_range_lo, g_range_hi;
 static uint32_t g_range_arw;         /* 1: every range stem also has a .ARW (RAW+JPG) */
 static fake_file g_range_file;
 
+/* A burst the camera writes, as a function of the fake clock (card watcher
+ * checks). Shot k is stem lo + k, taken at t0 + k * period; the card writes
+ * the shots one after the other, the two files of a shot one after the
+ * other (order: 0 .ARW then .JPG, 1 .JPG then .ARW, 2 .JPG only, 3 .ARW
+ * only), gap_ms apart, at `speed` bytes a ms. A file being written shows
+ * its size so far (grow 0) or 0 bytes until it is closed (grow 1, as a FAT
+ * directory entry may). Only in `folder` when set (and the range then only
+ * in range_folder). Sizes are speed * ms: no division (the Cortex-A5 build
+ * links no helper). */
+typedef struct fake_burst {
+    uint32_t lo, n, t0, period, order, gap_ms, grow;
+    uint32_t arw_ms, jpg_ms, speed;
+    uint32_t arw_late_ms;            /* order 1: the .ARW starts this much later still (0 = gap_ms) */
+    const char *folder;
+} fake_burst;
+static fake_burst g_burst;
+static fake_file g_burst_file;
+static const char *g_range_folder;
+static const char *g_lookup_path;    /* the path fs_stat / fs_open is looking up */
+
+static uint32_t burst_dur(void) {
+    if (g_burst.order == 2u) return g_burst.jpg_ms;
+    if (g_burst.order == 3u) return g_burst.arw_ms;
+    return g_burst.arw_ms + g_burst.gap_ms + g_burst.jpg_ms + g_burst.arw_late_ms;
+}
+
+/* When the card starts writing shot k, and when its last byte is written. */
+static void burst_times(uint32_t k, uint32_t *start, uint32_t *end) {
+    uint32_t i, s = 0, e = 0;
+    for (i = 0; i <= k; i++) {
+        uint32_t shot = g_burst.t0 + i * g_burst.period;
+        s = (i == 0u || shot > e) ? shot : e;
+        e = s + burst_dur();
+    }
+    *start = s;
+    *end = e;
+}
+
+static int in_folder(const char *want) {
+    uint32_t n;
+    if (!want) return 1;
+    if (!g_lookup_path) return 0;
+    n = ws_strlen(want);
+    return ws_strneq(g_lookup_path, want, n) && g_lookup_path[n] == '/';
+}
+
+/* Shot k's file `ext` at the fake clock: 0 when it does not exist (yet). */
+static fake_file *burst_lookup(uint32_t k, uint8_t ext) {
+    uint32_t s, e, from, ms, arw_first = (g_burst.order == 0u || g_burst.order == 3u);
+    burst_times(k, &s, &e);
+    if ((ext == WS_EXT_ARW && g_burst.order == 2u) || (ext == WS_EXT_JPG && g_burst.order == 3u)) return 0;
+    ms = (ext == WS_EXT_ARW) ? g_burst.arw_ms : g_burst.jpg_ms;
+    if ((ext == WS_EXT_ARW) == (arw_first != 0u)) from = s;                   /* the shot's first file */
+    else if (ext == WS_EXT_ARW) from = s + g_burst.jpg_ms + g_burst.gap_ms + g_burst.arw_late_ms;
+    else from = s + g_burst.arw_ms + g_burst.gap_ms;
+    if ((int32_t)(g_fs.now - from) < 0) return 0;
+    g_burst_file.used = 1;
+    g_burst_file.index = g_burst.lo + k;
+    g_burst_file.ext = ext;
+    g_burst_file.data = 0;
+    if (g_fs.now - from >= ms) g_burst_file.size = g_burst.speed * ms;
+    else g_burst_file.size = g_burst.grow ? 0u : g_burst.speed * (g_fs.now - from);
+    return &g_burst_file;
+}
+
 static fake_file *fake_lookup(uint32_t index, uint8_t ext) {
     uint32_t i;
-    if (g_range_hi && index >= g_range_lo && index <= g_range_hi &&
+    if (g_burst.n && index >= g_burst.lo && index < g_burst.lo + g_burst.n && in_folder(g_burst.folder))
+        return burst_lookup(index - g_burst.lo, ext);
+    if (g_range_hi && index >= g_range_lo && index <= g_range_hi && in_folder(g_range_folder) &&
         (ext == WS_EXT_JPG || (ext == WS_EXT_ARW && g_range_arw))) {
         g_range_file.used = 1;
         g_range_file.index = index;
@@ -146,7 +217,10 @@ static int fs_stat(void *ctx, const char *path, uint32_t *size, uint32_t *mtime)
     g_last_stat_path[i] = 0;
     g_fs.now += g_fs.pace_stat_ms;
     if (fake_parse(path, &index, &ext) != 0) return -1;
+    g_lookup_path = path;
     f = fake_lookup(index, ext);
+    g_lookup_path = 0;
+    g_fs.now += f ? g_fs.hit_ms : g_fs.miss_ms;
     if (!f) return -1;
     *size = f->size;
     *mtime = 0x20260000u + index + (f->gen << 16);
@@ -158,8 +232,12 @@ static int fs_open(void *ctx, const char *path, void **handle) {
     uint8_t ext;
     fake_file *f;
     (void)ctx;
+    g_fs.opens++;
+    g_fs.now += g_fs.hit_ms;
     if (fake_parse(path, &index, &ext) != 0) return -1;
+    g_lookup_path = path;
     f = fake_lookup(index, ext);
+    g_lookup_path = 0;
     if (!f) return -2;
     f->pos = 0;
     *handle = f;
@@ -259,6 +337,7 @@ static int fc_gone(void *ctx) {
 
 static int fake_should_stop(void *ctx) {
     (void)ctx;
+    if (g_fs.stop) return 1;
     return (g_stop_at_read && g_fs.reads >= g_stop_at_read) ? 1 : 0;
 }
 
@@ -368,6 +447,8 @@ static void reset_all(void) {
     ws_fs_ops fs;
     ws_platform plat;
     ws_memset(&g_fs, 0, sizeof(g_fs));
+    ws_memset(&g_burst, 0, sizeof(g_burst));
+    g_range_folder = 0;
     ws_memset(&cfg, 0, sizeof(cfg));
     /* deterministic defaults */
     cfg.ssid[0] = 'A'; cfg.ssid[1] = '6'; cfg.ssid[2] = '4';   /* "A64" */
@@ -1127,6 +1208,7 @@ static void run_cfg_checks(void) {
     {
         static const char *bad[] = { "nvram=/etc/passwd\n", "nvram=../../etc/x\n", "nvram=a b.txt\n",
                                      "nvram=$(reboot)\n", "nvram=x;y\n", "nvram=\n",
+                                     "nvram=-n\n", "nvram=-e/high/x.txt\n",   /* ap.sh echoes it */
                                      "nvram=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt\n" };
         uint32_t k, kept = 0;
         for (k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
@@ -1143,6 +1225,89 @@ static void run_cfg_checks(void) {
     (void)ws_parse_cfg(&c, "country=US\ncountry=\n");
     chk("cfg_country_empty_leaves_sony", c.country[0] == 0);
 
+    /* allow_untested: only "1" or "0" on a line of its own changes it; a
+     * comment, a blank or anything else leaves the dry run (0). */
+    ws_memset(&c, 0, sizeof(c));
+    chk("cfg_allow_untested_set", ws_parse_cfg(&c, "# untested body\n\nallow_untested=1\r\n") == 0 &&
+                                  c.allow_untested == 1u);
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "\t  allow_untested=1\nchannel=40\n");
+    chk("cfg_allow_untested_indented", c.allow_untested == 1u && c.channel == 40u);
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "# allow_untested=1\n#allow_untested=1\n   # allow_untested=1\r\n");
+    chk("cfg_allow_untested_commented_out", c.allow_untested == 0u);
+    {
+        static const char *bad[] = { "allow_untested=yes\n", "allow_untested= 1\n", "allow_untested=1 # on\n",
+                                     "allow_untested=11\n", "allow_untested=\n", "allow_untested=-1\n",
+                                     "allow_untested=2\n", "ALLOW_UNTESTED=1\n", "allow_untested =1\n",
+                                     "allow_untested\n", "allow_untested=\x01\n", "allow_untestedX=1\n",
+                                     "allow_untested=1x\n", "xallow_untested=1\n" };
+        uint32_t k, kept = 0;
+        for (k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
+            ws_memset(&c, 0, sizeof(c));
+            (void)ws_parse_cfg(&c, bad[k]);
+            kept += c.allow_untested == 0u;
+        }
+        chk("cfg_allow_untested_garbage_ignored", kept == sizeof(bad) / sizeof(bad[0]));
+    }
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "allow_untested=1\nallow_untested=0\n");
+    chk("cfg_allow_untested_last_wins", c.allow_untested == 0u);
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "allow_untested=1\nallow_untested=on\n");
+    chk("cfg_allow_untested_garbage_keeps_value", c.allow_untested == 1u);
+    {
+        /* Past many comment lines and up to the last byte the mod reads. */
+        static char big[WS_CFG_MAX];
+        const char *tail = "allow_untested=1";
+        uint32_t i = 0, k;
+        while (i + 3u < sizeof(big) - 17u) { big[i++] = '#'; big[i++] = 'x'; big[i++] = '\n'; }
+        for (k = 0; tail[k]; k++) big[i++] = tail[k];
+        big[i] = 0;
+        ws_memset(&c, 0, sizeof(c));
+        (void)ws_parse_cfg(&c, big);
+        chk("cfg_allow_untested_after_many_comments", c.allow_untested == 1u && i + 1u <= WS_CFG_MAX);
+    }
+
+    /* resolver: shadow by default; "decide" or "shadow" alone on the line
+     * changes it, anything else leaves it as it was. */
+    ws_memset(&c, 0, sizeof(c));
+    chk("cfg_resolver_default_shadow", ws_parse_cfg(&c, "channel=40\n") == 0 && c.resolver_decide == 0u);
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "# universal\r\nresolver=decide\r\n");
+    chk("cfg_resolver_decide", c.resolver_decide == 1u);
+    (void)ws_parse_cfg(&c, "resolver=shadow\n");
+    chk("cfg_resolver_shadow_back", c.resolver_decide == 0u);
+    (void)ws_parse_cfg(&c, "resolver=DECIDE\n");
+    chk("cfg_resolver_any_case", c.resolver_decide == 1u);   /* as capture_hook=OFF */
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "#resolver=decide\n   # resolver=decide\n");
+    chk("cfg_resolver_commented_out", c.resolver_decide == 0u);
+    {
+        static const char *bad[] = { "resolver=decide # yes\n", "resolver= decide\n",
+                                     "resolver=1\n", "resolver=on\n", "resolver=\n", "RESOLVER=decide\n",
+                                     "resolver =decide\n", "resolverX=decide\n", "resolver=decidex\n" };
+        uint32_t k, kept = 0;
+        for (k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
+            ws_memset(&c, 0, sizeof(c));
+            (void)ws_parse_cfg(&c, bad[k]);
+            kept += c.resolver_decide == 0u;
+        }
+        chk("cfg_resolver_garbage_ignored", kept == sizeof(bad) / sizeof(bad[0]));
+    }
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "resolver=decide\nresolver=maybe\n");
+    chk("cfg_resolver_garbage_keeps_value", c.resolver_decide == 1u);
+
+    /* pin_read: on by default; off/0 or on/1 alone on the line. */
+    ws_memset(&c, 0, sizeof(c));
+    chk("cfg_pin_read_default_on", ws_parse_cfg(&c, "channel=40\n") == 0 && c.pin_read_off == 0u);
+    (void)ws_parse_cfg(&c, "# fallback\r\npin_read=off\r\n");
+    chk("cfg_pin_read_off", c.pin_read_off == 1u);
+    (void)ws_parse_cfg(&c, "pin_read=maybe\npin_read= on\n");
+    chk("cfg_pin_read_garbage_keeps_value", c.pin_read_off == 1u);
+    (void)ws_parse_cfg(&c, "pin_read=1\n");
+    chk("cfg_pin_read_on_again", c.pin_read_off == 0u);
 }
 
 /* /status progress fields: a late .ARW leaves its superseded .JPG in the
@@ -2371,11 +2536,27 @@ static void run_status_widest_checks(void) {
     for (i = 0; i + 1u < sizeof(g_srv.model); i++) g_srv.model[i] = 'M';
     for (i = 0; i + 1u < sizeof(g_srv.firmware); i++) g_srv.firmware[i] = 'V';
     for (i = 0; i + 1u < sizeof(g_srv.profile); i++) g_srv.profile[i] = 'P';
+    g_srv.ident.body_code = g_srv.ident.allow_untested = 0xFFFFFFFFu;
+    for (i = 0; i + 1u < sizeof(g_srv.ident.body_name); i++) g_srv.ident.body_name[i] = 'N';
+    for (i = 0; i + 1u < sizeof(g_srv.ident.system_version); i++) g_srv.ident.system_version[i] = 'S';
+    for (i = 0; i + 1u < sizeof(g_srv.ident.os_build); i++) g_srv.ident.os_build[i] = 'O';
+    for (i = 0; i + 1u < sizeof(g_srv.ident.trust); i++) g_srv.ident.trust[i] = 'R';
+    for (i = 0; i + 1u < sizeof(g_srv.ident.mode); i++) g_srv.ident.mode[i] = 'W';
+    for (i = 0; i + 1u < sizeof(g_srv.ident.mode_reason); i++) g_srv.ident.mode_reason[i] = 'Y';
+    for (i = 0; i + 1u < sizeof(g_srv.rsv.mode); i++) g_srv.rsv.mode[i] = 'K';
+    for (i = 0; i + 1u < sizeof(g_srv.rsv.shadow); i++) g_srv.rsv.shadow[i] = 'H';
+    for (i = 0; i + 1u < sizeof(g_srv.rsv.pin); i++) g_srv.rsv.pin[i] = 'G';
+    for (i = 0; i + 1u < sizeof(g_srv.rsv.pin_source); i++) g_srv.rsv.pin_source[i] = 'U';
+    g_srv.rsv.differs = g_srv.rsv.found = 0xFFFFFFFFu;
     g_srv.suspend_hook = 0;                              /* the longest suspend_protection */
     g_srv.suspend_unavail = 1;
     g_srv.listing_abandoned = 0xFFFFFFFFu;
     g_srv.cat.list = cat_list;
     g_srv.catalog_pages = g_srv.catalog_cut = g_srv.cfiles_served = g_srv.cpreviews_served = 0xFFFFFFFFu;
+    g_srv.watcher = 1;                                   /* the longest capture_reason */
+    g_srv.watcher_why = WS_WATCH_NO_SITE;
+    g_srv.folder_switches = 0xFFFFFFFFu;
+    for (i = 0; i < WS_SETTLE_SLOTS; i++) g_srv.settle[i].index = 100u + i;
     conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
     k = conn_ops(&g_conn);
     body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;
@@ -2386,7 +2567,16 @@ static void run_status_widest_checks(void) {
     chk("status_widest_has_identity", contains(g_conn.resp, "\"target\":\"TTTTTTTTTTTTTTT\",") &&
                                       contains(g_conn.resp, "\"firmware\":\"VVVVVVV\",") &&
                                       contains(g_conn.resp, "\"camera_profile\":\"PPPPPPPPPPPPPPPPPPPPPPP\",") &&
-                                      contains(g_conn.resp, "\"suspend_protection\":\"unavailable for this firmware build\""));
+                                      contains(g_conn.resp, "\"suspend_protection\":\"unavailable for this firmware build\"") &&
+                                      contains(g_conn.resp, "\"settling\":32,\"folder_switches\":4294967295,"));
+    chk("status_widest_has_trust", contains(g_conn.resp, "\"body_code\":4294967295,\"body_name\":\"NNNNNNNNNNN\",") &&
+                                   contains(g_conn.resp, "\"system_version\":\"SSSSSSSSSSSSSSSSSSSSSSS\",") &&
+                                   contains(g_conn.resp, "\"os_build\":\"OOOOOOOOOOOOOOO\",\"trust\":\"RRRRRRR\",") &&
+                                   contains(g_conn.resp, "\"mode\":\"WWWWWWW\",\"mode_reason\":\"YYYYYYYYYYYYYYY\",") &&
+                                   contains(g_conn.resp, "\"allow_untested\":4294967295,\"resolver_mode\":"));
+    chk("status_widest_has_resolver", contains(g_conn.resp, "\"resolver_mode\":\"KKKKKKK\",\"resolver_shadow\":\"HHHHHHHHHHH\",") &&
+                                      contains(g_conn.resp, "\"resolver_differs\":4294967295,\"resolver_found\":4294967295,") &&
+                                      contains(g_conn.resp, "\"wl_reg_on\":\"GGGGGGG\",\"pin_source\":\"UUUUUUU\",\"queue_len\":"));
     WS_DBG("status_widest_body=%u\n", (unsigned)body);
 }
 
@@ -3344,6 +3534,537 @@ static void run_ring_skip_checks(void) {
     g_range_lo = g_range_hi = 0;
 }
 
+/* ---- card watcher (no capture hook) ------------------------------------ */
+
+/* Figures of the card watcher model, printed by the host runner
+ * (test_checks_host.c): for each lookup cost of g_watch_cost (a missing
+ * name, a found one half that), the values WS_WF_* below. */
+#define WS_WATCH_COSTS  4u
+#define WS_WF_BUSY      0u   /* clock in ws_scan during the 20-shot burst run */
+#define WS_WF_TOTAL     1u   /* length of that run */
+#define WS_WF_SCAN_MAX  2u   /* the longest single scan */
+#define WS_WF_LAT_MAX   3u   /* last byte of a shot written -> its record queued, worst */
+#define WS_WF_LAT_SUM   4u
+#define WS_WF_LAT_N     5u
+#define WS_WF_IDLE_BUSY 6u   /* 60 s with nothing new, card watcher */
+#define WS_WF_IDLE_HOOK 7u   /* the same 60 s with the hook's scan */
+#define WS_WF_IDLE_TOTAL 8u
+#define WS_WF_N         9u
+const uint32_t g_watch_cost[WS_WATCH_COSTS] = { 0u, 2u, 10u, 30u };
+uint32_t g_watch_fig[WS_WATCH_COSTS][WS_WF_N];
+
+typedef struct watch_run {
+    uint32_t busy, total, scan_max, lat_max, lat_sum, lat_n, jpg_records, out_of_order, last_index;
+} watch_run;
+
+/* ws_scan once a second of the fake clock, as the mod's worker does (a scan
+ * a second after the last one began); each lookup advances the clock by its
+ * cost, so the clock inside ws_scan is the worker's busy time. For each shot
+ * of g_burst queued: the time from its last byte to the end of that scan. */
+static void watch_run_for(uint32_t ms, watch_run *r) {
+    uint32_t start = g_fs.now;
+    while (g_fs.now - start < ms) {
+        uint32_t t0 = g_fs.now, head0 = g_srv.q.head, seq, took;
+        (void)ws_scan(&g_srv);
+        took = g_fs.now - t0;
+        r->busy += took;
+        if (took > r->scan_max) r->scan_max = took;
+        for (seq = head0 + 1u; seq <= g_srv.q.head; seq++) {
+            const ws_entry *e = &g_srv.q.slot[(seq - 1u) % WS_QUEUE_CAP];
+            if (e->ext == WS_EXT_JPG) r->jpg_records++;
+            if (e->index < r->last_index) r->out_of_order++;
+            r->last_index = e->index;
+            if (g_burst.n && e->index >= g_burst.lo && e->index < g_burst.lo + g_burst.n) {
+                uint32_t s, end, lat;
+                burst_times(e->index - g_burst.lo, &s, &end);
+                lat = ((int32_t)(g_fs.now - end) > 0) ? g_fs.now - end : 0u;
+                if (lat > r->lat_max) r->lat_max = lat;
+                r->lat_sum += lat;
+                r->lat_n++;
+            }
+        }
+        if ((int32_t)(g_fs.now - (t0 + 1000u)) < 0) g_fs.now = t0 + 1000u;
+    }
+    r->total += g_fs.now - start;
+}
+
+/* Records in the ring for one stem (superseded ones included); *arw_ready:
+ * of them, a ready .ARW. */
+static uint32_t records_of(uint32_t index, uint32_t *arw_ready) {
+    uint32_t i, n = 0;
+    if (arw_ready) *arw_ready = 0;
+    for (i = 0; i < WS_QUEUE_CAP; i++) {
+        const ws_entry *e = &g_srv.q.slot[i];
+        if (!e->seq || e->index != index) continue;
+        n++;
+        if (arw_ready && e->ext == WS_EXT_ARW && e->ready) (*arw_ready)++;
+    }
+    return n;
+}
+
+/* Every shot of g_burst has exactly one record, a ready .ARW (want_arw) or
+ * .JPG, of the shot's final size. */
+static int burst_once(int want_arw) {
+    uint32_t k, i;
+    for (k = 0; k < g_burst.n; k++) {
+        uint32_t n = 0, ok = 0;
+        for (i = 0; i < WS_QUEUE_CAP; i++) {
+            const ws_entry *e = &g_srv.q.slot[i];
+            if (!e->seq || e->index != g_burst.lo + k) continue;
+            n++;
+            if (e->ready && e->ext == (want_arw ? WS_EXT_ARW : WS_EXT_JPG) &&
+                e->size == g_burst.speed * (want_arw ? g_burst.arw_ms : g_burst.jpg_ms)) ok = 1;
+        }
+        if (n != 1u || !ok) return 0;
+    }
+    return 1;
+}
+
+/* The camera without folder=: 100MSDCF holds DSC00001..DSC03000 (.JPG), all
+ * below the floor of ON (only newer photos are sent), the mod's default-mode
+ * values, the card watcher on. */
+static void watch_default(uint32_t miss_ms) {
+    reset_all();
+    g_srv.cfg.probe_forward = 8;
+    g_srv.cfg.probe_back = 8;
+    g_srv.cfg.discover_miss_limit = 512;
+    g_srv.cfg.scan_budget = 128;
+    g_range_lo = 1; g_range_hi = 3000;
+    (void)ws_restore(&g_srv, 0, 0, 0, 0, 0, 3000u);
+    ws_watch_start(&g_srv, WS_WATCH_CFG);
+    g_fs.miss_ms = miss_ms;
+    g_fs.hit_ms = miss_ms >> 1;
+}
+
+/* 20 RAW+JPG shots at 11 frames a second, the .JPG written first, then the
+ * .ARW: 6 MB and 24 MB at 60 MB/s (the card writes one file at a time). */
+static void burst_20(uint32_t lo, uint32_t order, uint32_t grow) {
+    ws_memset(&g_burst, 0, sizeof(g_burst));
+    g_burst.lo = lo; g_burst.n = 20; g_burst.t0 = g_fs.now + 300u; g_burst.period = 90;
+    g_burst.order = order; g_burst.gap_ms = 5; g_burst.grow = grow;
+    g_burst.arw_ms = 400; g_burst.jpg_ms = 100; g_burst.speed = 60000;
+}
+
+/* A folder listing for the folder switch: the photos of g_burst present now
+ * when `dir` is its folder, the range's when it is g_range_folder. */
+static const char *g_wd_newest;
+static uint32_t g_wd_lists;                  /* wd_list calls */
+static int wd_list(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg) {
+    char name[WS_NAME_MAX];
+    uint32_t k;
+    (void)ctx;
+    g_wd_lists++;
+    if (g_burst.folder && ws_streq(dir, g_burst.folder)) {
+        for (k = 0; k < g_burst.n; k++) {
+            if (burst_lookup(k, WS_EXT_JPG) && ws_build_name(g_burst.lo + k, WS_EXT_JPG, name) == 0) each(arg, name);
+            if (burst_lookup(k, WS_EXT_ARW) && ws_build_name(g_burst.lo + k, WS_EXT_ARW, name) == 0) each(arg, name);
+        }
+        return 0;
+    }
+    if (g_range_folder && ws_streq(dir, g_range_folder)) {
+        for (k = g_range_lo; k <= g_range_hi; k++)
+            if (ws_build_name(k, WS_EXT_JPG, name) == 0) each(arg, name);
+        return 0;
+    }
+    return -1;
+}
+static int wd_newest(void *ctx, char *out, uint32_t cap) {
+    uint32_t i = 0;
+    (void)ctx;
+    if (!g_wd_newest) return -1;
+    while (g_wd_newest[i] && i + 1u < cap) { out[i] = g_wd_newest[i]; i++; }
+    out[i] = 0;
+    return 0;
+}
+
+static void run_watcher_basic_checks(void) {
+    ws_config c;
+    ws_conn k;
+    uint32_t i, stats0;
+    watch_run r;
+
+    /* capture_hook= in wifisync.cfg */
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "capture_hook=off\n");
+    i = c.capture_hook_off;
+    (void)ws_parse_cfg(&c, "capture_hook=on\r\n");
+    i |= (uint32_t)(c.capture_hook_off == 0u) << 1;
+    (void)ws_parse_cfg(&c, "# x\ncapture_hook=OFF\n");
+    i |= (uint32_t)(c.capture_hook_off == 1u) << 2;
+    (void)ws_parse_cfg(&c, "capture_hook=maybe\n");
+    i |= (uint32_t)(c.capture_hook_off == 1u) << 3;
+    (void)ws_parse_cfg(&c, "capture_hook=1\n");
+    i |= (uint32_t)(c.capture_hook_off == 0u) << 4;
+    (void)ws_parse_cfg(&c, "capture_hook=0\n");
+    i |= (uint32_t)(c.capture_hook_off == 1u) << 5;
+    chk("watch_cfg_capture_hook_key", i == 0x3Fu);
+
+    /* /status and /log say which mode runs, and why. */
+    reset_all();
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("watch_status_hook_by_default", contains(g_conn.resp, "\"capture_mode\":\"hook\",\"capture_reason\":\"\","));
+    g_cap_n = 0;
+    ws_watch_start(&g_srv, WS_WATCH_CFG);
+    chk("watch_on_logged_once", logged("card_watcher", WS_WATCH_CFG) && g_cap_n == 1u);
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("watch_status_mode_and_reason",
+        contains(g_conn.resp, "\"capture_mode\":\"watcher\",\"capture_reason\":\"capture_hook=off\",\"settling\":0,"));
+    g_srv.watcher_why = WS_WATCH_NO_SITE;
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &k);
+    chk("watch_status_no_site_reason", contains(g_conn.resp, "\"capture_reason\":\"no capture site in the camera profile\""));
+
+    /* A .JPG written over 3 s: never offered, nor even opened, while it
+     * grows; offered whole, once, about 2 s after its last byte. */
+    watch_default(0);
+    ws_memset(&g_burst, 0, sizeof(g_burst));
+    g_burst.lo = 3001; g_burst.n = 1; g_burst.t0 = g_fs.now + 100u; g_burst.order = 2;
+    g_burst.jpg_ms = 3000; g_burst.speed = 2000;
+    ws_memset(&r, 0, sizeof(r));
+    watch_run_for(3100u, &r);
+    chk("watch_growing_never_offered", g_srv.q.head == 0u && g_fs.opens == 0u && ws_watch_settling(&g_srv) == 1u);
+    watch_run_for(4000u, &r);
+    chk("watch_growing_offered_whole_once", burst_once(0) && g_srv.q.head == 1u);
+    chk("watch_growing_lone_jpg_latency", r.lat_n == 1u && r.lat_max >= WS_SETTLE_JPG_MS && r.lat_max <= 3000u);
+
+    /* Back-off while the camera writes: a scan in which a stem it already saw
+     * has grown reads only that stem (its two names), not the window; the
+     * window comes back once the file stops growing. */
+    watch_default(0);
+    ws_memset(&g_burst, 0, sizeof(g_burst));
+    g_burst.lo = 3001; g_burst.n = 1; g_burst.t0 = g_fs.now + 100u; g_burst.order = 2;
+    g_burst.jpg_ms = 3000; g_burst.speed = 2000;
+    ws_memset(&r, 0, sizeof(r));
+    watch_run_for(1500u, &r);                    /* found, growing */
+    {
+        uint32_t stats0 = g_fs.stats, b0 = g_srv.watch_backoffs, t0 = g_fs.now;
+        (void)ws_scan(&g_srv);
+        chk("watch_backoff_reads_only_the_growing_stem", g_srv.watch_backoffs == b0 + 1u && g_fs.stats - stats0 == 2u &&
+                                                        g_srv.q.head == 0u);
+        if ((int32_t)(g_fs.now - (t0 + 1000u)) < 0) g_fs.now = t0 + 1000u;
+        watch_run_for(3000u, &r);                /* the write ends, the stem settles */
+        b0 = g_srv.watch_backoffs;
+        stats0 = g_fs.stats;
+        (void)ws_scan(&g_srv);
+        chk("watch_backoff_ends_with_the_write", g_srv.watch_backoffs == b0 && g_fs.stats - stats0 > 2u &&
+                                                 burst_once(0) && g_srv.q.head == 1u);
+    }
+
+    /* RAW+JPG, the camera writing the .JPG first: only the .ARW is sent,
+     * whether the .ARW follows at once or 1.5 s later (more than a scan),
+     * and whether Fsys shows a file being written at its size so far or at
+     * 0 bytes until it is closed. */
+    for (i = 0; i < 4u; i++) {
+        watch_default(0);
+        ws_memset(&g_burst, 0, sizeof(g_burst));
+        g_burst.lo = 3001; g_burst.n = 1; g_burst.t0 = g_fs.now + 100u; g_burst.order = 1;
+        g_burst.gap_ms = 5; g_burst.grow = i & 1u; g_burst.arw_late_ms = (i & 2u) ? 1500u : 0u;
+        g_burst.arw_ms = 400; g_burst.jpg_ms = 100; g_burst.speed = 60000;
+        ws_memset(&r, 0, sizeof(r));
+        watch_run_for(15000u, &r);
+        if (!burst_once(1) || r.jpg_records) break;
+    }
+    chk("watch_jpg_first_arw_only", i == 4u);
+    /* The .ARW first: the same. */
+    watch_default(0);
+    burst_20(3001, 0, 0);
+    g_burst.n = 1;
+    ws_memset(&r, 0, sizeof(r));
+    watch_run_for(15000u, &r);
+    chk("watch_arw_first_arw_only", burst_once(1) && r.jpg_records == 0u);
+
+    /* 20 shots (RAW+JPG, .JPG first) as fast as the card writes them: each
+     * shot once, its .ARW, in shot order, about two scans after its last byte. */
+    for (i = 0; i < 2u; i++) {
+        watch_default(0);
+        burst_20(3001, 1, i);
+        ws_memset(&r, 0, sizeof(r));
+        watch_run_for(30000u, &r);
+        if (!burst_once(1) || r.jpg_records || r.out_of_order || r.lat_n != 20u || r.lat_max > 2500u) break;
+    }
+    chk("watch_burst_20_once_each_in_order", i == 2u);
+
+    /* More new stems than the table holds: the window waits at the first it
+     * cannot hold, nothing is lost or sent twice. */
+    watch_default(0);
+    ws_memset(&g_burst, 0, sizeof(g_burst));
+    g_burst.lo = 3001; g_burst.n = 40; g_burst.t0 = g_fs.now; g_burst.order = 3;
+    g_burst.arw_ms = 1; g_burst.speed = 200000;
+    g_fs.now += 100u;
+    ws_memset(&r, 0, sizeof(r));
+    (void)ws_scan(&g_srv);
+    chk("watch_table_full_window_waits", ws_watch_settling(&g_srv) == WS_SETTLE_SLOTS && g_srv.q.head == 0u &&
+                                         g_srv.next_index == 3001u + WS_SETTLE_SLOTS);
+    g_fs.now += 1000u;
+    watch_run_for(5000u, &r);
+    chk("watch_table_full_all_once", burst_once(1) && g_srv.q.head == 40u && r.out_of_order == 0u &&
+                                     ws_watch_settling(&g_srv) == 0u);
+
+    /* A photo deleted while it settles is forgotten. */
+    watch_default(0);
+    fake_put(3001, WS_EXT_JPG, 8000);
+    (void)ws_scan(&g_srv);
+    stats0 = ws_watch_settling(&g_srv);
+    g_fs.f[0].used = 0;
+    g_fs.now += 1000u;
+    (void)ws_scan(&g_srv);
+    chk("watch_deleted_while_settling", stats0 == 1u && ws_watch_settling(&g_srv) == 0u && g_srv.q.head == 0u);
+
+    /* An .ARW name that stays at 0 bytes holds its stem for 30 s, then its
+     * .JPG is the shot; a lone .JPG under min_jpg is given up. */
+    watch_default(0);
+    fake_put(3001, WS_EXT_ARW, 0);
+    fake_put(3001, WS_EXT_JPG, 8000);
+    fake_put(3002, WS_EXT_JPG, 10);
+    ws_memset(&r, 0, sizeof(r));
+    watch_run_for(29000u, &r);
+    chk("watch_zero_arw_holds_its_jpg", g_srv.q.head == 0u && ws_watch_settling(&g_srv) == 2u);
+    watch_run_for(3000u, &r);
+    chk("watch_zero_arw_given_up_jpg_sent", records_of(3001, 0) == 1u && g_srv.q.slot[0].ext == WS_EXT_JPG &&
+                                            g_srv.q.head == 1u && ws_watch_settling(&g_srv) == 0u &&
+                                            logged("settle_gave_up", 3002));
+
+    /* An .ARW written more than 2 s after its .JPG: the .JPG was offered
+     * alone; the look-behind finds the .ARW and it supersedes the .JPG. */
+    watch_default(0);
+    ws_memset(&g_burst, 0, sizeof(g_burst));
+    g_burst.lo = 3001; g_burst.n = 1; g_burst.t0 = g_fs.now + 100u; g_burst.order = 1;
+    g_burst.gap_ms = 5; g_burst.arw_late_ms = 6000; g_burst.arw_ms = 400; g_burst.jpg_ms = 100;
+    g_burst.speed = 60000;
+    ws_memset(&r, 0, sizeof(r));
+    watch_run_for(25000u, &r);
+    chk("watch_late_arw_jpg_offered_first", g_srv.q.head == 1u && g_srv.q.slot[0].ext == WS_EXT_JPG);
+    watch_run_for(10000u, &r);
+    {
+        uint32_t arw = 0, n = records_of(3001, &arw);
+        chk("watch_late_arw_found_behind_mark", n == 2u && arw == 1u && g_srv.q.slot[0].ready == 0u &&
+                                                ws_queue_pending(&g_srv) == 2u);
+    }
+
+    /* A camera suspend (should_stop) while a photo settles: no Fsys call,
+     * the stem is kept; after the wake it is sent once. */
+    watch_default(0);
+    fake_put(3001, WS_EXT_ARW, 300000);
+    (void)ws_scan(&g_srv);
+    g_fs.stop = 1;
+    stats0 = g_fs.stats;
+    ws_memset(&r, 0, sizeof(r));
+    watch_run_for(60000u, &r);
+    chk("watch_suspend_no_card_access", g_fs.stats == stats0 && g_fs.opens == 0u &&
+                                        ws_watch_settling(&g_srv) == 1u && g_srv.q.head == 0u);
+    g_fs.stop = 0;
+    watch_run_for(1000u, &r);
+    chk("watch_suspend_sent_once_after_wake", g_srv.q.head == 1u && records_of(3001, 0) == 1u &&
+                                              ws_watch_settling(&g_srv) == 0u);
+    g_range_lo = g_range_hi = 0;
+}
+
+/* The camera moves to a new folder (rollover, New Folder, Date Form). */
+static void run_watcher_folder_checks(void) {
+    ws_dir_ops ops;
+    uint32_t files, seq, rc;
+    watch_run r;
+    ops.ctx = 0; ops.list = wd_list; ops.newest_folder = wd_newest;
+
+    watch_default(0);
+    g_range_lo = 1; g_range_hi = 50; g_range_folder = "A:/DCIM/100MSDCF";
+    (void)ws_restore(&g_srv, 0, 0, 0, 0, 0, 50u);
+    g_wd_newest = "A:/DCIM/100MSDCF";
+    rc = (uint32_t)ws_watch_folder(&g_srv, &ops, &files);
+    chk("watch_folder_first_check_is_baseline", rc == WS_FOLDER_SAME && g_srv.folder_base == 1u &&
+                                                ws_streq(g_srv.folder_seen, "A:/DCIM/100MSDCF"));
+    /* Three shots in 100MSDCF, queued, not fetched yet. */
+    ws_memset(&g_burst, 0, sizeof(g_burst));
+    g_burst.lo = 51; g_burst.n = 3; g_burst.t0 = g_fs.now + 100u; g_burst.period = 200; g_burst.order = 2;
+    g_burst.jpg_ms = 50; g_burst.speed = 60000; g_burst.folder = "A:/DCIM/100MSDCF";
+    ws_memset(&r, 0, sizeof(r));
+    watch_run_for(6000u, &r);
+    chk("watch_folder_old_folder_shots", g_srv.q.head == 3u);
+    /* The camera opens 101MSDCF and goes on numbering there. */
+    g_wd_newest = "A:/DCIM/101MSDCF";
+    g_burst.lo = 54; g_burst.t0 = g_fs.now + 100u; g_burst.folder = "A:/DCIM/101MSDCF";
+    g_fs.now += WS_WATCH_FOLDER_MS;
+    rc = (uint32_t)ws_watch_folder(&g_srv, &ops, &files);
+    chk("watch_folder_waits_for_old_photos", rc == WS_FOLDER_WAITING &&
+                                             ws_streq(g_srv.cfg.dcim_dir, "A:/DCIM/100MSDCF") &&
+                                             logged("folder_new", 0));
+    for (seq = 1; seq <= 3u; seq++) ws_queue_ack(&g_srv, seq);
+    g_fs.now += WS_WATCH_RELIST_MS;
+    rc = (uint32_t)ws_watch_folder(&g_srv, &ops, &files);
+    chk("watch_folder_switch_once_fetched", rc == WS_FOLDER_SWITCHED && files == 3u &&
+                                            ws_streq(g_srv.cfg.dcim_dir, "A:/DCIM/101MSDCF") &&
+                                            g_srv.folder_switches == 1u && g_srv.q.ack == g_srv.q.head &&
+                                            !ws_delivered_test(&g_srv, 51));
+    watch_run_for(5000u, &r);
+    chk("watch_folder_new_photos_offered", burst_once(0) && g_srv.q.head == 6u && r.out_of_order == 0u);
+    /* An old seq acked again (a phone repeating its ack) names nothing in
+     * the new folder: a duplicate, not recorded as delivered there. */
+    http("POST /ack/2 HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
+    chk("watch_folder_old_seq_not_recorded", contains(g_conn.resp, "\"duplicate\":true") &&
+                                             !ws_delivered_test(&g_srv, 52) && ws_queue_find(&g_srv, 2) < 0);
+
+    /* File Number Reset: the new folder starts again at DSC00001, below the
+     * old folder's numbers: still offered. An empty new folder waits. */
+    watch_default(0);
+    g_range_lo = 1; g_range_hi = 50; g_range_folder = "A:/DCIM/100MSDCF";
+    (void)ws_restore(&g_srv, 0, 0, 0, 0, 0, 50u);
+    g_wd_newest = "A:/DCIM/100MSDCF";
+    (void)ws_watch_folder(&g_srv, &ops, &files);
+    g_wd_newest = "A:/DCIM/101MSDCF";
+    ws_memset(&g_burst, 0, sizeof(g_burst));
+    g_burst.lo = 1; g_burst.n = 3; g_burst.t0 = g_fs.now + 60000u; g_burst.period = 200; g_burst.order = 2;
+    g_burst.jpg_ms = 50; g_burst.speed = 60000; g_burst.folder = "A:/DCIM/101MSDCF";
+    g_fs.now += WS_WATCH_FOLDER_MS;
+    rc = (uint32_t)ws_watch_folder(&g_srv, &ops, &files);
+    chk("watch_folder_empty_waits", rc == WS_FOLDER_WAITING && ws_streq(g_srv.cfg.dcim_dir, "A:/DCIM/100MSDCF"));
+    g_fs.now += 31000u;                     /* the shots are on the card */
+    rc = (uint32_t)ws_watch_folder(&g_srv, &ops, &files);
+    ws_memset(&r, 0, sizeof(r));
+    watch_run_for(5000u, &r);
+    chk("watch_folder_reset_numbering_offered", rc == WS_FOLDER_SWITCHED && burst_once(0) && g_srv.q.head == 3u);
+
+    /* A new folder that stays empty is listed again after 5 s, 10 s, 20 s,
+     * 40 s, then every 60 s, not every 5 s; it is still followed once a
+     * photo lands in it. */
+    watch_default(0);
+    g_range_lo = 1; g_range_hi = 50; g_range_folder = "A:/DCIM/100MSDCF";
+    (void)ws_restore(&g_srv, 0, 0, 0, 0, 0, 50u);
+    g_wd_newest = "A:/DCIM/100MSDCF";
+    (void)ws_watch_folder(&g_srv, &ops, &files);
+    g_wd_newest = "A:/DCIM/101MSDCF";
+    ws_memset(&g_burst, 0, sizeof(g_burst));
+    g_burst.lo = 1; g_burst.n = 1; g_burst.t0 = g_fs.now + 600000u; g_burst.order = 2;
+    g_burst.jpg_ms = 50; g_burst.speed = 60000; g_burst.folder = "A:/DCIM/101MSDCF";
+    g_fs.now += WS_WATCH_FOLDER_MS;
+    g_wd_lists = 0;
+    {
+        uint32_t t, switched = 0;
+        for (t = 0; t < 300u; t++) {             /* five minutes, one call a second */
+            if (ws_watch_folder(&g_srv, &ops, &files) == WS_FOLDER_SWITCHED) switched = 1;
+            g_fs.now += 1000u;
+        }
+        chk("watch_folder_empty_relist_backs_off", !switched && g_wd_lists <= 9u && g_wd_lists >= 5u &&
+                                                   g_srv.folder_relist_ms == WS_WATCH_RELIST_MAX_MS);
+        g_fs.now = g_burst.t0 + 1000u;           /* the first photo is on the card */
+        for (t = 0; t < 61u && !switched; t++) {
+            if (ws_watch_folder(&g_srv, &ops, &files) == WS_FOLDER_SWITCHED) switched = 1;
+            g_fs.now += 1000u;
+        }
+        chk("watch_folder_followed_after_back_off", switched && ws_streq(g_srv.cfg.dcim_dir, "A:/DCIM/101MSDCF"));
+    }
+
+    /* ON's own listing was cut: the defaults named 100MSDCF while 105MSDCF
+     * was the newest. The first check moves there, and only what is shot
+     * after is sent, as ON would have decided. */
+    watch_default(0);
+    g_range_lo = 1; g_range_hi = 20; g_range_folder = "A:/DCIM/105MSDCF";
+    g_srv.acked_index = 0; g_srv.next_index = 1;
+    g_wd_newest = "A:/DCIM/105MSDCF";
+    rc = (uint32_t)ws_watch_folder(&g_srv, &ops, &files);
+    ws_memset(&g_burst, 0, sizeof(g_burst));
+    g_burst.lo = 21; g_burst.n = 1; g_burst.t0 = g_fs.now + 100u; g_burst.order = 2;
+    g_burst.jpg_ms = 50; g_burst.speed = 60000; g_burst.folder = "A:/DCIM/105MSDCF";
+    ws_memset(&r, 0, sizeof(r));
+    watch_run_for(5000u, &r);
+    chk("watch_folder_newest_at_first_check_only_new",
+        rc == WS_FOLDER_SWITCHED && logged("folder_newest", 0) && g_srv.q.head == 1u &&
+        g_srv.q.slot[0].index == 21u && ws_streq(g_srv.cfg.dcim_dir, "A:/DCIM/105MSDCF"));
+    g_range_lo = g_range_hi = 0;
+    g_range_folder = 0;
+}
+
+/* Lookups priced as in a 3,000-photo folder: busy time and latency of a
+ * 20-shot burst, and of 60 s with nothing new, card watcher and hook scan. */
+static void run_watcher_cost_checks(void) {
+    uint32_t c, all = 1, bounded = 1;
+    watch_run r;
+    for (c = 0; c < WS_WATCH_COSTS; c++) {
+        uint32_t miss = g_watch_cost[c];
+        watch_default(miss);
+        burst_20(3001, 1, 0);
+        ws_memset(&r, 0, sizeof(r));
+        while (!burst_once(1) && r.total < 60000u) watch_run_for(1000u, &r);   /* until the last is queued */
+        if (!burst_once(1) || r.out_of_order) all = 0;
+        /* A scan: its slice, and past it at most one stem (two lookups) for
+         * each of its two parts. */
+        if (r.scan_max > WS_SCAN_SLICE_MS + 2u * (2u * miss + (miss >> 1))) bounded = 0;
+        g_watch_fig[c][WS_WF_BUSY] = r.busy;
+        g_watch_fig[c][WS_WF_TOTAL] = r.total;
+        g_watch_fig[c][WS_WF_SCAN_MAX] = r.scan_max;
+        g_watch_fig[c][WS_WF_LAT_MAX] = r.lat_max;
+        g_watch_fig[c][WS_WF_LAT_SUM] = r.lat_sum;
+        g_watch_fig[c][WS_WF_LAT_N] = r.lat_n;
+        ws_memset(&r, 0, sizeof(r));                /* the burst's photos stay on the card */
+        watch_run_for(60000u, &r);
+        g_watch_fig[c][WS_WF_IDLE_BUSY] = r.busy;
+        g_watch_fig[c][WS_WF_IDLE_TOTAL] = r.total;
+        watch_default(miss);
+        g_srv.watcher = 0;                  /* the same card with the hook's scan */
+        ws_memset(&r, 0, sizeof(r));
+        watch_run_for(60000u, &r);
+        g_watch_fig[c][WS_WF_IDLE_HOOK] = r.busy;
+    }
+    chk("watch_cost_burst_once_each", all);
+    chk("watch_cost_scan_bounded", bounded);
+    /* Busy at most 15% of a core over the burst up to 10 ms a lookup, and
+     * with nothing new at every cost. */
+    chk("watch_cost_burst_under_15pct", g_watch_fig[1][WS_WF_BUSY] * 100u <= 15u * g_watch_fig[1][WS_WF_TOTAL] &&
+                                        g_watch_fig[2][WS_WF_BUSY] * 100u <= 15u * g_watch_fig[2][WS_WF_TOTAL]);
+    for (c = 0, all = 1; c < WS_WATCH_COSTS; c++)
+        if (g_watch_fig[c][WS_WF_IDLE_BUSY] * 100u > 15u * g_watch_fig[c][WS_WF_IDLE_TOTAL]) all = 0;
+    chk("watch_cost_idle_under_15pct", all);
+    /* With nothing new, the watcher costs what the hook's scan costs, give
+     * or take one point of a core (its look-behind every 30 s). */
+    for (c = 0, all = 1; c < WS_WATCH_COSTS; c++)
+        if (g_watch_fig[c][WS_WF_IDLE_BUSY] * 100u >
+            g_watch_fig[c][WS_WF_IDLE_HOOK] * 100u + g_watch_fig[c][WS_WF_IDLE_TOTAL]) all = 0;
+    chk("watch_cost_idle_as_hook_scan", all);
+    g_range_lo = g_range_hi = 0;
+}
+
+/* folder= with 3,000 photos listed at ON and a phone fetching in order: the
+ * first sweep and the backfill still move while a burst is watched. */
+static void run_watcher_big_folder_checks(void) {
+    ws_dir_ops ops;
+    uint32_t files, t, seq, swept_before;
+    ops.ctx = 0; ops.list = fd_list; ops.newest_folder = fd_newest;
+    reset_all();
+    g_srv.cfg.scan_budget = 32;
+    g_srv.cfg.probe_forward = 8;
+    g_srv.cfg.probe_back = 8;
+    g_srv.cfg.discover_miss_limit = 512;
+    ws_memset(&g_dcim, 0, sizeof(g_dcim));
+    g_dcim.folder = "A:/DCIM/100MSDCF"; g_dcim.lo = 1; g_dcim.hi = 3000;
+    g_range_lo = 1; g_range_hi = 3000;
+    (void)ws_folder_plan(&g_srv, &ops, &files);
+    ws_watch_start(&g_srv, WS_WATCH_CFG);
+    g_fs.miss_ms = 10; g_fs.hit_ms = 5;
+    burst_20(3001, 1, 0);
+    g_burst.t0 = g_fs.now + 20000u;
+    swept_before = 0;
+    for (t = 0; t < 120u; t++) {
+        uint32_t t0 = g_fs.now, n;
+        (void)ws_scan(&g_srv);
+        if (t == 20u) swept_before = g_srv.q.head;
+        for (n = 0; n < 40u && ws_queue_pending(&g_srv); n++) {   /* the phone: 40 photos a second */
+            seq = ws_queue_next_pending(&g_srv);
+            ws_queue_ack(&g_srv, seq);
+        }
+        if ((int32_t)(g_fs.now - (t0 + 1000u)) < 0) g_fs.now = t0 + 1000u;
+    }
+    chk("watch_big_folder_burst_once", burst_once(1));
+    /* The sweep goes on; it pauses only in the scans that back off while the
+     * burst is written (at most one scan budget each). */
+    chk("watch_big_folder_sweep_goes_on", g_srv.q.head + 32u * g_srv.watch_backoffs >= swept_before + 1000u &&
+                                          g_srv.watch_backoffs > 0u && g_srv.watch_backoffs <= 15u && files == 3000u);
+    g_range_lo = g_range_hi = 0;
+}
+
 int ws_run_checks(void);
 
 int ws_run_checks(void) {
@@ -3624,6 +4345,10 @@ int ws_run_checks(void) {
     run_manifest_folder_checks();
     run_request_deadline_checks();
     run_zeroed_state_checks();
+    run_watcher_basic_checks();
+    run_watcher_folder_checks();
+    run_watcher_cost_checks();
+    run_watcher_big_folder_checks();
 
     return (int)g_check_fail;
 }

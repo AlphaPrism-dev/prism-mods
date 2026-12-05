@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -38,7 +39,10 @@ static int         g_no_crc_step;       /* --no-crc-step: like the mod, no backg
 static unsigned    g_emu_read_us_per_kib;
 static unsigned    g_emu_yield_us;
 static int         g_sndbuf;
+static char        g_dcim[512];         /* --dcim: a DCIM tree (DCF folders) instead of one folder */
+static unsigned    g_scan_ms = 300u;    /* --scan-ms: the camera's worker scans once a second */
 static volatile sig_atomic_t g_stop;
+static volatile sig_atomic_t g_suspended;   /* SIGUSR1 .. SIGUSR2: a camera suspend */
 
 typedef struct host_file {
     int fd;
@@ -51,10 +55,12 @@ static const char *base_of(const char *p) {
     return b;
 }
 
-/* "A:/..." under --card when given (the catalog's by-name routes); else the
- * file name under --root, the one folder the queue watches. */
+/* The host file of a card path: "A:/..." under --card when given (the
+ * catalog's by-name routes); with --dcim, "A:/DCIM/<folder>/<name>" is
+ * <dcim>/<folder>/<name>; otherwise every name is in the one --root folder. */
 static void host_path(char *out, size_t cap, const char *path) {
     if (g_card[0] && !strncmp(path, "A:/", 3)) snprintf(out, cap, "%s/%s", g_card, path + 3);
+    else if (g_dcim[0] && !strncmp(path, "A:/DCIM/", 8)) snprintf(out, cap, "%s/%s", g_dcim, path + 8);
     else snprintf(out, cap, "%s/%s", g_root, base_of(path));
 }
 
@@ -122,9 +128,11 @@ static uint32_t host_now(void *ctx) {
     return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
 }
 
+/* As the mod's platform_log: the line also goes to the RAM ring of GET /log. */
 static void host_log(void *ctx, const char *msg, uint32_t value) {
     (void)ctx;
     fprintf(stderr, "wifisync: %s %u\n", msg, value);
+    ws_log_push(&g_srv, host_now(0), msg, value);
 }
 
 static int host_power(void *ctx, uint32_t state) {
@@ -133,7 +141,9 @@ static int host_power(void *ctx, uint32_t state) {
     return 0;
 }
 
-static int host_should_stop(void *ctx) { (void)ctx; return g_stop ? 1 : 0; }
+/* A suspend asks every running loop to stop, as the mod's should_stop does
+ * while the camera goes to sleep (srv.suspending). */
+static int host_should_stop(void *ctx) { (void)ctx; return (g_stop || g_suspended) ? 1 : 0; }
 
 /* ---- sockets ---- */
 
@@ -192,6 +202,7 @@ static int sc_wait(void *ctx, uint32_t timeout_ms) {
 }
 
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
+static void on_suspend(int sig) { g_suspended = (sig == SIGUSR1) ? 1 : 0; }
 
 /* Stand-in for the camera's capture hook. On the camera ws_note_capture() runs
  * from the ConPutWriteStill hook when a still write completes
@@ -218,15 +229,33 @@ static void note_dir_change(void) {
     last_nsec = nsec;
 }
 
+static int g_folder_mode;
+static ws_dir_ops g_dops;
+static void reload_delivered(void);
+
 /* One maintenance tick: discover new photos, compute CRCs while idle, apply
  * the power state machine. Called between connections and between long-poll
- * slices, so /events wakes as soon as a scan enqueues a new photo. */
+ * slices, so /events wakes as soon as a scan enqueues a new photo. While a
+ * suspend is emulated (SIGUSR1 until SIGUSR2) nothing touches the card, as
+ * the mod's maintenance() returns at once while should_stop says so. With
+ * capture_hook=off the card watcher runs: no stand-in for the hook, and in
+ * the default mode (--dcim without folder mode) the mod's folder check. */
 static void maintenance(void *ctx) {
+    static int was_suspended;
     uint32_t now;
     (void)ctx;
-    note_dir_change();
+    if (g_suspended != was_suspended) {
+        was_suspended = g_suspended;
+        host_log(0, "host_suspend", (uint32_t)was_suspended);
+    }
+    if (g_suspended) return;
+    if (!g_srv.watcher) note_dir_change();
     now = host_now(0);
-    if ((uint32_t)(now - g_srv.last_scan_ms) >= 300u) {
+    if ((uint32_t)(now - g_srv.last_scan_ms) >= g_scan_ms) {
+        if (g_srv.watcher && g_dcim[0] && !g_folder_mode) {
+            uint32_t files = 0;
+            if (ws_watch_folder(&g_srv, &g_dops, &files) == WS_FOLDER_SWITCHED) reload_delivered();
+        }
         (void)ws_scan(&g_srv);
         if (!g_no_crc_step) (void)ws_crc_step(&g_srv);
         ws_power_tick(&g_srv, now);
@@ -245,6 +274,8 @@ static void idle_cb(void *ctx) { maintenance(ctx); }
 static void state_path(char *out, size_t cap, const char *name) {
     snprintf(out, cap, "%s/%s", g_state_dir, name);
 }
+
+static uint32_t g_disc_max;              /* default mode: the card's highest stem at start */
 
 static void save_state(void) {
     char path[640];
@@ -293,19 +324,35 @@ static void load_state(void) {
             rec_len = (uint32_t)fread(rec, 1, sizeof(rec), f);
             fclose(f);
         }
-        /* The host is always a fixed folder: folder mode, no disc_max_idx. */
-        applied = ws_restore(&g_srv, ack, acked, rec, rec_len, 1, 0);
+        /* One folder (--root): folder mode. --dcim without --camera-cfg: the
+         * default mode, only photos above the card's highest at start. */
+        applied = ws_restore(&g_srv, ack, acked, rec, rec_len, (g_folder_mode || !g_dcim[0]) ? 1 : 0,
+                             g_disc_max);
         fprintf(stderr, "wifisync: restored ack=%u acked_index=%u delivered_record=%d\n",
                 ack, g_srv.acked_index, applied);
     }
 }
 
-/* The folder-mode values the mod applies on the camera (wifisync_mod.c
- * cfg_defaults; discover_dcim_dir() only overrides them without folder=). */
-static int g_folder_mode;
+/* After a folder switch: the delivered record of the new folder, if the
+ * state directory holds one (the mod reads delivered.bin the same way). */
+static void reload_delivered(void) {
+    char path[640];
+    uint8_t rec[WS_DELIVERED_REC + 1u];
+    size_t n = 0;
+    FILE *f;
+    ws_delivered_clear(&g_srv);
+    if (!g_state_dir[0]) return;
+    state_path(path, sizeof(path), "delivered.bin");
+    f = fopen(path, "rb");
+    if (!f) return;
+    n = fread(rec, 1, sizeof(rec), f);
+    fclose(f);
+    (void)ws_delivered_load(&g_srv, rec, (uint32_t)n);
+}
 
-/* Folder mode lists the card at ON (ws_folder_plan). The host card is one
- * flat directory: it is the configured folder, and there is no other. */
+/* Folder mode lists the card at ON (ws_folder_plan). With --root the card is
+ * one flat directory: it is the configured folder, and there is no other.
+ * With --dcim it is a DCIM tree: each DCF folder is a subdirectory. */
 /* The listing as Sony's FindFirst/FindNext gives it: in name order (a FAT
  * directory the camera wrote in order), or shuffled (--list-shuffle SEED:
  * deleted and reused slots), and ending after --list-max entries ("." and
@@ -317,9 +364,12 @@ static int name_cmp(const void *a, const void *b) {
 static int host_list_dir(void *ctx, const char *dir, void (*each)(void *arg, const char *name), void *arg) {
     static char names[12000][64];
     unsigned n = 0, i;
-    DIR *d = opendir(g_root);
+    char full[640];
+    DIR *d;
     struct dirent *e;
-    (void)ctx; (void)dir;
+    (void)ctx;
+    host_path(full, sizeof(full), dir);
+    d = opendir(g_dcim[0] ? full : g_root);
     if (!d) return -1;
     /* "%.63s": a longer name is cut as before; gcc refuses a bare "%s" here
      * (-Werror=format-truncation, d_name can hold 255 bytes). */
@@ -421,6 +471,51 @@ static int host_cat_stat(void *ctx, const char *path, uint32_t *size, uint32_t *
     return 0;
 }
 
+/* --dcim: "A:/DCIM/<highest-named DCF folder>", as the mod's walk of A:/DCIM
+ * picks it (valid_dcim_subdir: 8 to 16 characters, three digits first, no '.'). */
+static int host_newest_folder(void *ctx, char *out, uint32_t cap) {
+    char best[64] = "";
+    DIR *d;
+    struct dirent *e;
+    (void)ctx;
+    if (!g_dcim[0] || !(d = opendir(g_dcim))) return -1;
+    while ((e = readdir(d)) != 0) {
+        const char *n = e->d_name;
+        size_t len = strlen(n);
+        if (len < 8 || len > 16 || n[0] < '1' || n[0] > '9' || n[1] < '0' || n[1] > '9' ||
+            n[2] < '0' || n[2] > '9' || strchr(n, '.')) continue;
+        if (strcmp(n, best) > 0) snprintf(best, sizeof(best), "%s", n);
+    }
+    closedir(d);
+    if (!best[0]) return -1;
+    snprintf(out, cap, "A:/DCIM/%s", best);
+    return 0;
+}
+
+/* Default mode (--dcim without --camera-cfg), as the mod's ON without folder=:
+ * the newest folder, the prefix and the highest stem of its photos; the
+ * first sweep starts above it and only newer photos are sent. */
+typedef struct { uint32_t max; char pfx[5]; } host_max;
+static void host_max_each(void *arg, const char *name) {
+    host_max *m = (host_max *)arg;
+    unsigned v;
+    if (strlen(name) != 12 || name[8] != '.' || sscanf(name + 4, "%4u", &v) != 1 || !v) return;
+    if (strcasecmp(name + 9, "JPG") && strcasecmp(name + 9, "ARW")) return;
+    if (v >= m->max) { m->max = v; memcpy(m->pfx, name, 4); m->pfx[4] = 0; }
+}
+static void host_default_discover(void) {
+    char dir[WS_PATH_MAX];
+    host_max m;
+    memset(&m, 0, sizeof(m));
+    if (host_newest_folder(0, dir, sizeof(dir)) == 0) snprintf(g_cfg.dcim_dir, sizeof(g_cfg.dcim_dir), "%s", dir);
+    (void)host_list_dir(0, g_cfg.dcim_dir, host_max_each, &m);
+    if (m.pfx[0]) memcpy(g_cfg.prefix, m.pfx, 5);
+    g_cfg.first_index = (m.max > 0 && m.max < 9999u) ? m.max + 1u : 1u;
+    g_cfg.discover_span = 32u;
+    g_disc_max = m.max;
+    fprintf(stderr, "wifisync: default mode dcim_dir=%s max=%u\n", g_cfg.dcim_dir, m.max);
+}
+
 static void camera_cfg(void) {
     g_folder_mode = 1;
     g_cfg.probe_forward = 8;
@@ -449,10 +544,12 @@ static int load_cfg_file(const char *path) {
 
 static void print_cfg(void) {
     printf("folder=%d dcim_dir=%s ssid=%s psk=%s channel=%u width=%u idle_sec=%u standby=%u "
-           "first_index=%u min_jpg=%u min_arw=%u camera_id=%08x\n",
+           "first_index=%u min_jpg=%u min_arw=%u camera_id=%08x capture_hook=%s allow_untested=%u "
+           "resolver=%s pin_read=%s\n",
            g_cfg_folder, g_cfg.dcim_dir, g_cfg.ssid, g_cfg.psk, g_cfg.channel, g_cfg.width,
            g_cfg.idle_sec, g_cfg.standby_mode, g_cfg.first_index, g_cfg.min_jpg, g_cfg.min_arw,
-           g_cfg.camera_id);
+           g_cfg.camera_id, g_cfg.capture_hook_off ? "off" : "on", g_cfg.allow_untested,
+           g_cfg.resolver_decide ? "decide" : "shadow", g_cfg.pin_read_off ? "off" : "on");
 }
 
 static void defaults(void) {
@@ -480,12 +577,19 @@ int main(int argc, char **argv) {
     struct sockaddr_in addr;
     time_t start;
     uint32_t saved_ack, saved_acks;
+    unsigned watch_every = 0;
 
     defaults();
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--root") && i + 1 < argc) snprintf(g_root, sizeof(g_root), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--card") && i + 1 < argc) snprintf(g_card, sizeof(g_card), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--cat-entry-ms") && i + 1 < argc) g_cat_entry_ms = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dcim") && i + 1 < argc) {
+            snprintf(g_dcim, sizeof(g_dcim), "%s", argv[++i]);
+            if (!g_root[0]) snprintf(g_root, sizeof(g_root), "%s", g_dcim);
+        }
+        else if (!strcmp(argv[i], "--scan-ms") && i + 1 < argc) g_scan_ms = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--watch-every") && i + 1 < argc) watch_every = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = (uint16_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--duration") && i + 1 < argc) duration = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--idle") && i + 1 < argc) g_cfg.idle_sec = (uint16_t)atoi(argv[++i]);
@@ -507,16 +611,24 @@ int main(int argc, char **argv) {
             return 0;
         }
         else {
-            fprintf(stderr, "usage: %s --root DIR | --card DIR [--port N] [--duration S] [--idle S] [--first N]"
-                            " [--forward N] [--camera-cfg] [--no-crc-step] [--state-dir DIR]"
+            fprintf(stderr, "usage: %s --root DIR | --card DIR | --dcim DIR [--port N] [--duration S] [--idle S]"
+                            " [--first N] [--forward N] [--camera-cfg] [--no-crc-step] [--state-dir DIR]"
                             " [--cfg FILE [--print-cfg]] [--emu-read-us-per-kib N] [--emu-yield-us N]"
-                            " [--sndbuf BYTES] [--cat-entry-ms N]\n", argv[0]);
+                            " [--sndbuf BYTES] [--cat-entry-ms N] [--scan-ms MS] [--watch-every MS]\n", argv[0]);
             return 2;
         }
     }
     /* --card alone: the queue watches the card's 100MSDCF. */
     if (!g_root[0] && g_card[0]) snprintf(g_root, sizeof(g_root), "%.400s/DCIM/100MSDCF", g_card);
-    if (!g_root[0]) { fprintf(stderr, "--root or --card is required\n"); return 2; }
+    if (!g_root[0]) { fprintf(stderr, "--root, --card or --dcim is required\n"); return 2; }
+    if (g_dcim[0] && !g_folder_mode) {
+        /* The mod's values without folder= (cfg_defaults), then its discovery. */
+        g_cfg.probe_forward = 8;
+        g_cfg.probe_back = 8;
+        g_cfg.discover_miss_limit = 512;
+        g_cfg.scan_budget = 128;
+        host_default_discover();
+    }
 
     fs.ctx = 0; fs.stat = host_stat; fs.open = host_open; fs.read = host_read; fs.close = host_close;
     memset(&plat, 0, sizeof(plat));
@@ -530,13 +642,18 @@ int main(int argc, char **argv) {
         g_srv.cat.list = host_cat_list;
         g_srv.cat.stat = host_cat_stat;
     }
+    g_dops.ctx = 0;
+    g_dops.list = host_list_dir;
+    g_dops.newest_folder = g_dcim[0] ? host_newest_folder : 0;
+    if (g_cfg.capture_hook_off) {
+        /* capture_hook=off: the card watcher, and no stand-in for the hook. */
+        ws_watch_start(&g_srv, WS_WATCH_CFG);
+        if (watch_every) g_srv.behind_every = g_srv.folder_every = watch_every;
+    }
     if (g_folder_mode) {
-        ws_dir_ops dops;
+        ws_dir_ops dops = g_dops;
         uint32_t files = 0;
         int plan;
-        dops.ctx = 0;
-        dops.list = host_list_dir;
-        dops.newest_folder = 0;
         plan = ws_folder_plan(&g_srv, &dops, &files);
         if (plan == WS_PLAN_NO_LISTING) g_srv.cfg.discover_span = 512u;
         if (plan == WS_PLAN_NO_PHOTO) g_srv.cfg.discover_span = 64u;
@@ -557,6 +674,8 @@ int main(int argc, char **argv) {
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    signal(SIGUSR1, on_suspend);
+    signal(SIGUSR2, on_suspend);
     printf("wifisync-host ready port=%u root=%s\n", port, g_root);
     fflush(stdout);
 

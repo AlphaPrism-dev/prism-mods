@@ -224,11 +224,29 @@ static int real_process_checks(void) {
     return ok;
 }
 
+/* The card watcher model's figures (wifisync_checks.c, run_watcher_cost_checks). */
+extern const unsigned int g_watch_cost[4];
+extern unsigned int g_watch_fig[4][9];
+
+static void print_watch_figures(void) {
+    unsigned int c;
+    printf("card watcher model: 20 RAW+JPG shots (.JPG first) at 11 fps, 3,000 photos in the folder,"
+           " one scan a second; lookup of a missing name / a found one\n");
+    for (c = 0; c < 4u; c++) {
+        const unsigned int *f = g_watch_fig[c];
+        printf("  %2u/%-2u ms: burst busy %u of %u ms (%.1f%%), longest scan %u ms, latency max %u ms avg %u ms;"
+               " idle 60 s busy %.1f%% (hook scan %.1f%%)\n",
+               g_watch_cost[c], g_watch_cost[c] / 2u, f[0], f[1], f[1] ? 100.0 * f[0] / f[1] : 0.0, f[2], f[3],
+               f[5] ? f[4] / f[5] : 0u, f[8] ? 100.0 * f[6] / f[8] : 0.0, f[8] ? 100.0 * f[7] / f[8] : 0.0);
+    }
+}
+
 int main(void) {
     unsigned int i;
     int failures = ws_run_checks();
     for (i = 0; i < g_check_count; i++)
         printf("%s %s\n", g_checks[i].pass ? "PASS" : "FAIL", g_checks[i].name);
+    print_watch_figures();
     if (!real_process_checks()) failures++;
     printf("checks=%u failures=%d\n", g_check_count + 8u, failures);
     return failures ? 1 : 0;

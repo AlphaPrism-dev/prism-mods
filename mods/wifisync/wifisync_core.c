@@ -178,6 +178,7 @@ int ws_build_path(const ws_config *cfg, uint32_t index, uint8_t ext, char *out) 
 static const char *find_key(const char *from, const char *end, const char *key, uint32_t key_len);
 static void pace_start(ws_server *s);
 static void pace(ws_server *s, uint32_t n);
+static uint32_t count_ready(const ws_server *s);
 
 void ws_crc_init(ws_server *s) {
     uint32_t i, j, c;
@@ -700,8 +701,149 @@ static int smart_pick_in(ws_server *s, uint32_t index, uint32_t floor) {
     return ws_find_unacked(s, index, ext) ? PICK_KNOWN : PICK_NO_ROOM;
 }
 
-static int smart_pick(ws_server *s, uint32_t index) {
-    return smart_pick_in(s, index, s->acked_index);
+/* ---- card watcher: settle before offering --------------------------------
+ * With the capture hook, a new photo is probed after a 300 ms quiet window
+ * that follows the camera's own write, and queued at first sight. Without
+ * it nothing says when the camera has finished a file, so a stem is offered
+ * only once the sizes of its two names have not changed for WS_SETTLE_MS
+ * (two scans on the camera). Smart Single-Best sends one file per shot: a
+ * .JPG with no .ARW waits WS_SETTLE_JPG_MS, so an .ARW the camera writes
+ * after its .JPG is still the one sent, and an .ARW name under min_arw holds
+ * its stem (Fsys may show 0 bytes until a file is closed). Until then the
+ * names are only looked up (Fsys_Stat), never opened. */
+#define PICK_SETTLING 4   /* exists, its sizes not settled yet: held in s->settle */
+
+static ws_settle *settle_find(ws_server *s, uint32_t index) {
+    uint32_t i;
+    for (i = 0; i < WS_SETTLE_SLOTS; i++)
+        if (s->settle[i].index == index) return &s->settle[i];   /* index 0: a free slot */
+    return 0;
+}
+
+/* A stem held for WS_SETTLE_GIVEUP_MS with nothing to send: forgotten. */
+static int settle_give_up(ws_server *s, ws_settle *t) {
+    cb_log(s, "settle_gave_up", t->index);
+    t->index = 0;
+    return PICK_KNOWN;
+}
+
+uint32_t ws_watch_settling(const ws_server *s) {
+    uint32_t i, n = 0;
+    for (i = 0; i < WS_SETTLE_SLOTS; i++)
+        if (s->settle[i].index) n++;
+    return n;
+}
+
+/* One stem. Returns PICK_*: PICK_SETTLING while it waits (in s->settle),
+ * PICK_NO_ROOM when s->settle or the ring is full (the caller stops there and
+ * comes back), or -1. `behind`: the look-behind, which holds no file under
+ * its minimum size (a broken one would be held again every round). */
+static int watch_pick(ws_server *s, uint32_t index, uint32_t floor, int behind) {
+    char path[WS_PATH_MAX], name[WS_NAME_MAX];
+    uint32_t arw = 0, jpg = 0, amt = 0, jmt = 0, names = 0, now, size, mtime;
+    uint8_t ext;
+    ws_settle *t;
+    void *h = 0;
+    pace(s, 0);
+    if (!index || ws_build_path(&s->cfg, index, WS_EXT_ARW, path) != 0) return -1;
+    if (fs_stat_(s, path, &arw, &amt) == 0) names |= 1u;
+    if (ws_build_path(&s->cfg, index, WS_EXT_JPG, path) != 0) return -1;
+    if (fs_stat_(s, path, &jpg, &jmt) == 0) names |= 2u;
+    now = cb_now(s);
+    if ((int32_t)(now - s->scan_until) >= 0) s->scan_left = 0;   /* the bound of this part (scan_walk_part) */
+    t = settle_find(s, index);
+    if (!names || index <= floor || ws_delivered_test(s, index)) {
+        if (t) t->index = 0;                    /* deleted, or nothing to send */
+        return names ? PICK_KNOWN : PICK_MISSING;
+    }
+    ext = (names & 1u) ? WS_EXT_ARW : WS_EXT_JPG;
+    size = (ext == WS_EXT_ARW) ? arw : jpg;
+    mtime = (ext == WS_EXT_ARW) ? amt : jmt;
+    if (ws_find_unacked(s, index, ext)) {
+        /* Queued already (a growth since is recorded, as the hook's path does). */
+        if (build_name_with_prefix(s->cfg.prefix, index, ext, name) == 0)
+            (void)ws_queue_push(s, index, ext, name, size, mtime);
+        if (t) t->index = 0;
+        return PICK_KNOWN;
+    }
+    if (ext == WS_EXT_ARW && arw < s->cfg.min_arw && ws_find_unacked(s, index, WS_EXT_JPG)) {
+        /* Its .JPG went alone (the .ARW was late or is broken): it stands; a
+         * complete .ARW is found by a later look-behind. */
+        if (t) t->index = 0;
+        return PICK_KNOWN;
+    }
+    if (!t || t->names != names || t->arw != arw || t->jpg != jpg) {
+        if (!t && behind && size < ws_min_size_for(s, ext)) return PICK_KNOWN;
+        if (!t) t = settle_find(s, 0);
+        if (!t) return PICK_NO_ROOM;
+        t->index = index;
+        t->names = names;
+        t->arw = arw;
+        t->jpg = jpg;
+        t->since = now;
+        t->seen = s->watch_scan;
+        s->watch_grew = s->watch_scan;          /* a stem appeared or grew: the camera is writing */
+        return PICK_SETTLING;
+    }
+    t->seen = s->watch_scan;
+    if ((uint32_t)(now - t->since) < ((names & 1u) ? WS_SETTLE_MS : WS_SETTLE_JPG_MS))
+        return PICK_SETTLING;
+    if (size < ws_min_size_for(s, ext)) {
+        if ((uint32_t)(now - t->since) < WS_SETTLE_GIVEUP_MS) return PICK_SETTLING;
+        if (ext != WS_EXT_ARW || !(names & 2u) || jpg < s->cfg.min_jpg) return settle_give_up(s, t);
+        ext = WS_EXT_JPG;                       /* a broken .ARW: its .JPG is the shot */
+        size = jpg;
+        mtime = jmt;
+    }
+    if (ws_build_path(&s->cfg, index, ext, path) != 0) return -1;
+    if (fs_open_(s, path, &h) != 0) {           /* not readable yet: held, then given up */
+        if ((uint32_t)(now - t->since) < WS_SETTLE_GIVEUP_MS) return PICK_SETTLING;
+        return settle_give_up(s, t);
+    }
+    (void)fs_close_(s, h);
+    if (build_name_with_prefix(s->cfg.prefix, index, ext, name) != 0) return -1;
+    if (ws_queue_push(s, index, ext, name, size, mtime) != 0u) {
+        t->index = 0;
+        s->settled++;
+        cb_log(s, "queued", index);
+        return PICK_QUEUED;
+    }
+    if (ws_find_unacked(s, index, ext)) {
+        t->index = 0;
+        return PICK_KNOWN;
+    }
+    return PICK_NO_ROOM;                        /* a full ring: kept, offered when room appears */
+}
+
+/* With the card watcher, a stem not below the highest one ON's listing found
+ * is a new capture, or may still be being written: it settles first. Below
+ * it the listing says the camera has moved on, as the hook's path assumes. */
+static int pick(ws_server *s, uint32_t index, uint32_t floor) {
+    if (s->watcher && !(s->present_hi && index < s->present_hi)) return watch_pick(s, index, floor, 0);
+    return smart_pick_in(s, index, floor);
+}
+
+/* Each stem of s->settle is read once a scan, lowest first (photos are
+ * queued in shot order), before the window: what the last scan saw is
+ * offered as soon as it has settled. Floor 0: acks of newer photos raise
+ * acked_index past a stem still settling (a lone .JPG waits longer than an
+ * .ARW); the delivered bitmap says which photos the phone has. Returns the
+ * probes made. */
+static uint32_t settle_pass(ws_server *s, uint32_t *added) {
+    uint32_t used = 0;
+    for (;;) {
+        ws_settle *best = 0;
+        uint32_t i;
+        for (i = 0; i < WS_SETTLE_SLOTS; i++) {
+            ws_settle *t = &s->settle[i];
+            if (t->index && t->seen != s->watch_scan && (!best || t->index < best->index)) best = t;
+        }
+        if (!best || !s->scan_left || cb_stop(s)) return used;
+        s->scan_left--;
+        used++;
+        best->seen = s->watch_scan;
+        if (watch_pick(s, best->index, 0, 0) == PICK_QUEUED) (*added)++;
+    }
 }
 
 /* The new-capture window ahead of *mark (watch_index above the listed range
@@ -715,8 +857,9 @@ static int smart_pick(ws_server *s, uint32_t index) {
  * a net. A whole pass cut by the scan's bound goes on from where it stopped
  * at the next scan (after the first stem), so its reach does not shrink
  * with slow lookups. A found
- * photo (queued or known) moves the mark and the window with it; a full
- * ring stops at that stem, the mark never passes it. Returns the probes.
+ * photo (queued, known, or settling in the card watcher's table, which looks
+ * at it again) moves the mark and the window with it; a full ring or table
+ * stops at that stem, the mark never passes it. Returns the probes.
  *
  * The mark only passes a stem that was looked up in the same scan. When the
  * part of a pass that goes on from an earlier scan finds a photo, the stems
@@ -743,13 +886,13 @@ static uint32_t window_scan(ws_server *s, uint32_t *mark, uint32_t floor, uint32
         s->scan_left--;
         used++;
         if (cb_stop(s)) return used;
-        r = smart_pick_in(s, p, floor);
+        r = pick(s, p, floor);
         if (r == PICK_NO_ROOM) return used;
-        if (r == PICK_QUEUED || r == PICK_KNOWN) {
+        if (r == PICK_QUEUED || r == PICK_KNOWN || r == PICK_SETTLING) {
             if (r == PICK_QUEUED) (*added)++;
             for (q = *mark + 1u; resumed && q < resumed; q++) {
                 if (cb_stop(s)) return used;        /* the pass goes on from here again */
-                r = smart_pick_in(s, q, floor);
+                r = pick(s, q, floor);
                 if (r == PICK_QUEUED) (*added)++;
                 if (r == PICK_NO_ROOM) {
                     /* The ring took the photo found first and has no room
@@ -839,6 +982,21 @@ int ws_scan(ws_server *s) {
     s->scan_until = now + WS_SCAN_SLICE_MS;
     if (s->discovering || s->refused_index || s->verify_index) s->scan_until -= WS_SCAN_WALK_MS;
     pace_start(s);
+    /* Card watcher: the stems the last scans saw, before the window. Part of
+     * the window's share of the slice. */
+    if (s->watcher) {
+        s->watch_scan++;
+        used = settle_pass(s, &added);
+        /* Back-off: a stem the last scans saw has grown since (or a new name
+         * of it appeared): the camera is writing, so this scan stops after the
+         * settle pass, as the hook's quiet window leaves the card alone during
+         * a burst. The window finds the next shots once the writing stops. */
+        if (s->watch_grew == s->watch_scan) {
+            s->watch_backoffs++;
+            s->last_scan_ms = now;
+            return (int)added;
+        }
+    }
 
     if (s->discovering) {
         /* Bounded first sweep over [first_index, first_index + discover_span).
@@ -848,7 +1006,7 @@ int ws_scan(ws_server *s) {
          * run like one that is queued now. */
         /* New captures land above the listed range: watched at every
          * tick, so a new shot never waits for the sweep. */
-        if (s->watch_index) used = window_scan(s, &s->watch_index, s->sweep_floor, &added);
+        if (s->watch_index) used += window_scan(s, &s->watch_index, s->sweep_floor, &added);
         scan_walk_part(s, now, budget - used);
         while (s->next_index < s->scan_end && s->scan_left) {
             i = s->next_index;
@@ -862,7 +1020,7 @@ int ws_scan(ws_server *s) {
              * window's photos above the sweep while it runs, and a floor
              * raised past stems not reached yet would skip them for the
              * session (the delivered bitmap names what was acked). */
-            r = smart_pick_in(s, i, s->sweep_floor);
+            r = pick(s, i, s->sweep_floor);
             if (r == PICK_NO_ROOM && s->present_hi) {
                 /* The ring is full and a listing says where the photos
                  * are: the rest of the range is the backfill's (from here,
@@ -875,7 +1033,7 @@ int ws_scan(ws_server *s) {
                 s->miss_run = 0;
                 break;
             }
-            if (r == PICK_QUEUED || r == PICK_KNOWN || r == PICK_NO_ROOM) {
+            if (r == PICK_QUEUED || r == PICK_KNOWN || r == PICK_NO_ROOM || r == PICK_SETTLING) {
                 if (r == PICK_QUEUED) added++;
                 if (r == PICK_NO_ROOM && !s->refused_index) s->refused_index = i;
                 s->window_added = 1;
@@ -912,7 +1070,7 @@ int ws_scan(ws_server *s) {
          * Misses do not move the high-water mark, so the window does not run
          * away while the camera is idle; a delivered photo moves it like a
          * queued one, so the window never stalls on photos already sent. */
-        used = window_scan(s, &s->next_index, s->acked_index, &added);
+        used += window_scan(s, &s->next_index, s->acked_index, &added);
         /* Resync behind the high-water mark around a fresh capture, so a
          * numbering reset or a re-inserted card is still caught. */
         if (added == 0u && s->cfg.probe_back && s->next_index > 1u &&
@@ -920,7 +1078,27 @@ int ws_scan(ws_server *s) {
             uint32_t back = s->next_index - 1u;
             uint32_t floor = (back > s->cfg.probe_back) ? back - s->cfg.probe_back : 1u;
             for (i = floor; i <= back; i++) {
-                if (smart_pick(s, i) == PICK_QUEUED) added++;
+                if (pick(s, i, s->acked_index) == PICK_QUEUED) added++;
+            }
+        }
+        /* Card watcher: no capture to start that resync, so the stems behind
+         * the mark are looked at every behind_every instead (an .ARW that came
+         * after its .JPG was offered alone supersedes it). Within the
+         * window's share, nearest the mark first: a round cut by the scan's
+         * bound drops its oldest stems, and the next round is the next one
+         * (restarting it at every scan kept slow lookups busy for good). */
+        if (s->watcher && s->cfg.probe_back && s->next_index > 1u &&
+            (uint32_t)(now - s->behind_ms) >= s->behind_every) {
+            uint32_t back = s->next_index - 1u;
+            uint32_t lo = (back > s->cfg.probe_back) ? back - s->cfg.probe_back + 1u : 1u;
+            s->behind_ms = now;
+            for (i = back; i >= lo && s->scan_left && !cb_stop(s); i--) {
+                if (settle_find(s, i)) continue;        /* the settle pass reads it */
+                s->scan_left--;
+                used++;
+                r = (s->present_hi && i < s->present_hi) ? smart_pick_in(s, i, s->acked_index)
+                                                         : watch_pick(s, i, s->acked_index, 1);
+                if (r == PICK_QUEUED) added++;
             }
         }
         /* Backfill: photos the full queue refused during the first sweep lie
@@ -944,7 +1122,7 @@ int ws_scan(ws_server *s) {
              * client that acks a newer capture passes it), and the floor
              * would skip the stem for the session; the delivered bitmap
              * still says which photos the phone has. */
-            r = smart_pick_in(s, s->refused_index, 0);
+            r = pick(s, s->refused_index, 0);
             if (r == PICK_NO_ROOM) break;
             if (r == PICK_QUEUED) added++;
             s->refused_index++;
@@ -961,7 +1139,7 @@ int ws_scan(ws_server *s) {
             }
             if (listed_absent(s, i)) {
                 s->scan_left--;
-                r = smart_pick_in(s, i, s->sweep_floor);
+                r = pick(s, i, s->sweep_floor);
                 if (r == PICK_NO_ROOM) break;
                 if (r == PICK_QUEUED) added++;
             }
@@ -970,6 +1148,116 @@ int ws_scan(ws_server *s) {
     }
     s->last_scan_ms = now;
     return (int)added;
+}
+
+/* ---------------------------------------------------------- card watcher */
+
+void ws_watch_start(ws_server *s, uint32_t why) {
+    s->watcher = 1;
+    s->watcher_why = why;
+    s->behind_every = WS_WATCH_BEHIND_MS;
+    s->folder_every = WS_WATCH_FOLDER_MS;
+    s->behind_ms = cb_now(s);
+    cb_log(s, "card_watcher", why);
+}
+
+/* Move to folder_new, which holds photos. No photo of the folder in use is
+ * left to fetch (ws_watch_folder waits for that), so every record of the
+ * ring is let go: none is served, checked or recorded as delivered under the
+ * new folder's name, and seqs go on from the same head. The floors and the
+ * delivered bitmap named the old folder's stems. A listing that fails leaves
+ * the folder in use, without its own listing (ws_folder_plan cleared it):
+ * more lookups, nothing skipped. */
+static int watch_switch(ws_server *s, const ws_dir_ops *ops, uint32_t *files) {
+    ws_dir_ops o = *ops;
+    char old[WS_PATH_MAX];
+    uint32_t i;
+    int plan;
+    o.newest_folder = 0;                        /* this folder, no fallback */
+    ws_memcpy(old, s->cfg.dcim_dir, sizeof(old));
+    ws_memcpy(s->cfg.dcim_dir, s->folder_new, sizeof(s->cfg.dcim_dir));
+    plan = ws_folder_plan(s, &o, files);
+    if (plan != WS_PLAN_FOLDER) {
+        ws_memcpy(s->cfg.dcim_dir, old, sizeof(old));
+        s->present_hi = 0;
+        s->verify_index = 0;
+        if (plan == WS_PLAN_NO_LISTING) {
+            s->listing_abandoned++;
+            return WS_FOLDER_CUT;
+        }
+        return WS_FOLDER_WAITING;               /* no photo in it yet */
+    }
+    for (i = 0; i < WS_QUEUE_CAP; i++) s->q.slot[i].ready = 0;
+    queue_advance(s);
+    s->acked_index = s->acked_hi = 0;
+    ws_delivered_clear(s);
+    ws_memset(s->settle, 0, sizeof(s->settle));
+    s->window_pending = 0;
+    s->window_pos = 0;
+    s->refused_index = 0;
+    if (s->folder_fresh) {
+        s->floor_set = 0;                       /* the first sweep: every photo of it */
+        s->next_index = 0;
+    } else {
+        /* The newest folder already at the first check (ON's own listing was
+         * cut): what it held then is not new, as ON would have decided. */
+        s->acked_index = s->sweep_floor = s->present_hi;
+        s->floor_set = 1;
+        s->next_index = (s->present_hi < 9999u) ? s->present_hi + 1u : 9999u;
+        s->discovering = 0;
+        s->watch_index = 0;
+        s->verify_index = 0;
+    }
+    s->folder_new[0] = 0;
+    s->folder_switches++;
+    cb_log(s, "folder_switch", *files);
+    return WS_FOLDER_SWITCHED;
+}
+
+int ws_watch_folder(ws_server *s, const ws_dir_ops *ops, uint32_t *files) {
+    char dir[WS_PATH_MAX];
+    uint32_t now = cb_now(s);
+    int rc;
+    *files = 0;
+    if (!s->watcher || !ops || !ops->list || !ops->newest_folder || cb_stop(s)) return WS_FOLDER_SAME;
+    if (!s->folder_tries || (uint32_t)(now - s->folder_ms) >= s->folder_every) {
+        uint32_t first = s->folder_base ? 0u : 1u;
+        s->folder_ms = now;
+        s->folder_tries++;
+        rc = ops->newest_folder(ops->ctx, dir, sizeof(dir));
+        if (rc > 0) {
+            s->listing_abandoned++;
+            return WS_FOLDER_CUT;
+        }
+        s->folder_base = 1;                     /* no DCF folder yet counts as the baseline too */
+        if (rc == 0 && !ws_streq(dir, s->folder_seen)) {
+            ws_memcpy(s->folder_seen, dir, sizeof(s->folder_seen));
+            s->folder_seen[sizeof(s->folder_seen) - 1u] = 0;
+            if (ws_streq(dir, s->cfg.dcim_dir)) {
+                s->folder_new[0] = 0;           /* the folder in use (again) */
+            } else {
+                ws_memcpy(s->folder_new, s->folder_seen, sizeof(s->folder_new));
+                s->folder_fresh = first ? 0u : 1u;
+                s->folder_relist_ms = WS_WATCH_RELIST_MS;
+                s->folder_list_ms = now - WS_WATCH_RELIST_MS;
+                cb_log(s, first ? "folder_newest" : "folder_new", 0);
+            }
+        }
+    }
+    if (!s->folder_new[0]) return WS_FOLDER_SAME;
+    /* A queued record is served from the folder in use. */
+    if (count_ready(s)) return WS_FOLDER_WAITING;
+    if (!s->folder_relist_ms) s->folder_relist_ms = WS_WATCH_RELIST_MS;
+    if ((uint32_t)(now - s->folder_list_ms) < s->folder_relist_ms) return WS_FOLDER_WAITING;
+    s->folder_list_ms = now;
+    rc = watch_switch(s, ops, files);
+    /* Still no photo there, or the listing was cut: wait twice as long before
+     * the next one (5 s, 10 s, 20 s, 40 s, then every 60 s), as relist_folder
+     * stops retrying a cut listing. A walk costs the worker its slice. */
+    if (rc != WS_FOLDER_SWITCHED)
+        s->folder_relist_ms = s->folder_relist_ms >= WS_WATCH_RELIST_MAX_MS / 2u ? WS_WATCH_RELIST_MAX_MS
+                                                                               : s->folder_relist_ms * 2u;
+    return rc;
 }
 
 /* --------------------------------------------------------------- CRC step */
@@ -1094,12 +1382,14 @@ void ws_power_tick(ws_server *s, uint32_t now_ms) {
     if (s->power == WS_POWER_OFF) return;
     /* A capture or any queued file keeps the AP ACTIVE at full TX rate. */
     /* Nor while photos are still being looked for on the card (the first
-     * sweep, the refused backfill). Not the check of a big listing: it is a
-     * net behind everything else, it can take an hour over a folder with
-     * many unused numbers (two lookups for each), and a photo it finds is
-     * queued, which brings the AP back like any other. */
+     * sweep, the refused backfill), or the card watcher waits for a new
+     * photo to settle (as a capture does with the hook). Not the check of a
+     * big listing: it is a net behind everything else, it can take an hour
+     * over a folder with many unused numbers (two lookups for each), and a
+     * photo it finds is queued, which brings the AP back like any other. */
     if ((s->last_capture_ms && (uint32_t)(now_ms - s->last_capture_ms) < 5000u) ||
-        count_ready(s) > 0u || s->discovering || s->refused_index) {
+        count_ready(s) > 0u || s->discovering || s->refused_index ||
+        ws_watch_settling(s)) {
         power_apply(s, WS_POWER_ACTIVE);
         s->last_activity_ms = now_ms;
         return;
@@ -1212,6 +1502,22 @@ static uint64_t ready_bytes(const ws_server *s) {
     return n;
 }
 
+/* /status capture_reason: why the card watcher runs instead of the hook. */
+static const char *capture_reason(const ws_server *s) {
+    uint32_t why = s->watcher_why;
+    if (!s->watcher) return "";
+    /* Two short chains, not one of four: GCC turns a chain of equality tests
+     * on small numbers into a TBB jump table, which the packaging forbids. */
+    if (why <= WS_WATCH_NO_SITE) {
+        if (why == WS_WATCH_CFG) return "capture_hook=off";
+        if (why == WS_WATCH_NO_SITE) return "no capture site in the camera profile";
+        return "other";
+    }
+    if (why == WS_WATCH_UNTESTED) return "body not tested, allow_untested=1";
+    if (why == WS_WATCH_NOT_FOUND) return "capture site not found";
+    return "other";
+}
+
 static int send_status(ws_server *s, ws_conn *c) {
     char b[WS_STATUS_MAX];   /* the widest body is checked (status_widest_has_margin) */
     ws_buf o;
@@ -1231,7 +1537,40 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_puts(w, s->firmware);
     buf_puts(w, "\",\"camera_profile\":\"");   /* additive: camera_profiles/<id>.json in use */
     buf_puts(w, s->profile);
-    buf_puts(w, "\",\"queue_len\":");
+    /* Additive: the body as read at ON, its trust level and the run mode
+     * (wifisync_trust.c); the adapter keeps the strings to [A-Za-z0-9._-]. */
+    buf_puts(w, "\",\"body_code\":");
+    buf_putu(w, s->ident.body_code);
+    buf_puts(w, ",\"body_name\":\"");
+    buf_puts(w, s->ident.body_name);
+    buf_puts(w, "\",\"system_version\":\"");
+    buf_puts(w, s->ident.system_version);
+    buf_puts(w, "\",\"os_build\":\"");
+    buf_puts(w, s->ident.os_build);
+    buf_puts(w, "\",\"trust\":\"");
+    buf_puts(w, s->ident.trust);
+    buf_puts(w, "\",\"mode\":\"");
+    buf_puts(w, s->ident.mode);
+    buf_puts(w, "\",\"mode_reason\":\"");
+    buf_puts(w, s->ident.mode_reason);
+    buf_puts(w, "\",\"allow_untested\":");
+    buf_putu(w, s->ident.allow_untested);
+    /* Additive: the resolver (wifisync_resolver.c) at ON, and the Wi-Fi power
+     * pin in use; the adapter keeps the strings to [a-z0-9_,]. */
+    buf_puts(w, ",\"resolver_mode\":\"");
+    buf_puts(w, s->rsv.mode);
+    buf_puts(w, "\",\"resolver_shadow\":\"");
+    buf_puts(w, s->rsv.shadow);
+    buf_puts(w, "\",\"resolver_differs\":");
+    buf_putu(w, s->rsv.differs);
+    buf_puts(w, ",\"resolver_found\":");
+    buf_putu(w, s->rsv.found);
+    buf_puts(w, ",\"wl_reg_on\":\"");
+    buf_puts(w, s->rsv.pin);
+    buf_puts(w, "\",\"pin_source\":\"");
+    buf_puts(w, s->rsv.pin_source);
+    buf_puts(w, "\"");
+    buf_puts(w, ",\"queue_len\":");
     buf_putu(w, ws_queue_pending(s));
     buf_puts(w, ",\"queue_head\":");
     buf_putu(w, s->q.head);
@@ -1259,6 +1598,15 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->present_hi);
     buf_puts(w, ",\"listing_abandoned\":");    /* additive: listings cut short this ON */
     buf_putu(w, s->listing_abandoned);
+    /* Additive: how new photos are found this ON, and why not by the hook. */
+    buf_puts(w, ",\"capture_mode\":\"");
+    buf_puts(w, s->watcher ? "watcher" : "hook");
+    buf_puts(w, "\",\"capture_reason\":\"");
+    buf_puts(w, capture_reason(s));
+    buf_puts(w, "\",\"settling\":");
+    buf_putu(w, ws_watch_settling(s));
+    buf_puts(w, ",\"folder_switches\":");
+    buf_putu(w, s->folder_switches);
     buf_puts(w, ",\"files_served\":");
     buf_putu(w, s->files_served);
     buf_puts(w, ",\"errors\":");
@@ -3017,7 +3365,9 @@ static void cfg_copy(char *dst, uint32_t cap, const char *v, uint32_t n) {
  * module parameter path, never in anything a shell expands. */
 static int cfg_nvram_ok(const char *v, uint32_t n) {
     uint32_t i;
-    if (n == 0 || n >= sizeof(((ws_config *)0)->nvram) || v[0] == '/') return 0;
+    /* Not "/..." (outside the folder) and not "-...": ap.sh echoes the value,
+     * and "-n" there would print nothing (an empty name). */
+    if (n == 0 || n >= sizeof(((ws_config *)0)->nvram) || v[0] == '/' || v[0] == '-') return 0;
     for (i = 0; i < n; i++) {
         char ch = v[i];
         if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
@@ -3036,6 +3386,17 @@ static int cfg_country_ok(const char *v, uint32_t n) {
         char ch = v[i];
         if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '/'))
             return 0;
+    }
+    return 1;
+}
+
+/* 1 when v[0..n) is `word` (lowercase letters and digits), in any case. */
+static int cfg_is(const char *v, uint32_t n, const char *word) {
+    uint32_t i;
+    if (n != ws_strlen(word)) return 0;
+    for (i = 0; i < n; i++) {
+        char ch = (v[i] >= 'A' && v[i] <= 'Z') ? (char)(v[i] - 'A' + 'a') : v[i];
+        if (ch != word[i]) return 0;
     }
     return 1;
 }
@@ -3120,6 +3481,29 @@ int ws_parse_cfg(ws_config *c, const char *text) {
             }
             else if (ws_streq(key, "allow_2g")) {
                 if (vn == 1 && (v[0] == '0' || v[0] == '1')) c->allow_2g = (uint8_t)(v[0] - '0');
+            }
+            else if (ws_streq(key, "capture_hook")) {
+                /* off (or 0): the card watcher, the capture site is not written;
+                 * on (or 1): the hook where the camera profile allows it (default). */
+                if (cfg_is(v, vn, "off") || cfg_is(v, vn, "0")) c->capture_hook_off = 1;
+                else if (cfg_is(v, vn, "on") || cfg_is(v, vn, "1")) c->capture_hook_off = 0;
+            }
+            else if (ws_streq(key, "resolver")) {
+                /* shadow (default): the camera profile decides; decide: the
+                 * addresses the mod finds in the running camera are used.
+                 * Anything else leaves the value as it was. */
+                if (cfg_is(v, vn, "decide")) c->resolver_decide = 1;
+                else if (cfg_is(v, vn, "shadow")) c->resolver_decide = 0;
+            }
+            else if (ws_streq(key, "pin_read")) {
+                /* off (or 0): no Backup_read_4Byte call at ON; on (or 1): the default. */
+                if (cfg_is(v, vn, "off") || cfg_is(v, vn, "0")) c->pin_read_off = 1;
+                else if (cfg_is(v, vn, "on") || cfg_is(v, vn, "1")) c->pin_read_off = 0;
+            }
+            else if (ws_streq(key, "allow_untested")) {
+                /* Exactly "1" or "0"; anything else ("yes", " 1", "1 # x")
+                 * leaves the value as it was: the dry run by default. */
+                if (vn == 1 && (v[0] == '0' || v[0] == '1')) c->allow_untested = (uint8_t)(v[0] - '0');
             }
             else if (ws_streq(key, "camera_id")) {
                 uint32_t x = 0, i;

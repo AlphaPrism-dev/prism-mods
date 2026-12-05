@@ -500,23 +500,26 @@ def run_package_fn(code: bytes, bss_size: int, name: str, args: list[int], bss_w
 
 
 def check_gpio_requests(vals: list[dict], code: bytes, code_size: int, bss_size: int) -> None:
-    """WL_REG_ON as the package drives it: gpio_mode() run from the .mod's code for every
-    profile and both modes. A profile with a pin: open("/dev/gpio", O_RDWR), ioctl 0xC0104702
-    with exactly 00000000 GG000000 BB000000 <mode>, the group and bit of its JSON file, then
-    close. A profile whose pin is not known, no profile, or an index past the table: nothing
-    opened, nothing driven, -1."""
+    """WL_REG_ON as the package drives it: gpio_mode() run from the .mod's code, for the pin of
+    every profile (as ON decides it: the two state words WS_STATE->pin_group and pin_bit) and
+    both modes. A pin: open("/dev/gpio", O_RDWR), ioctl 0xC0104702 with exactly 00000000
+    GG000000 BB000000 <mode>, the group and bit of the profile's JSON file, then close. No pin
+    decided (0, 0), a profile whose pin is not known (0xFF, 0xFF) or a value out of range:
+    nothing opened, nothing driven, -1."""
     check("gpio_package_bss_follows_code", symbol("__smod_bss") == code_size == len(code),
           f"__smod_bss {symbol('__smod_bss'):#x}, code {code_size:#x}")
-    # The state word gpio_mode() reads (WS_STATE->cam_profile): with 0 it returns at once.
+    # The state words gpio_mode() reads (the pin decided at ON): with both 0 it returns at once.
     rc, calls, reads = run_package_fn(code, bss_size, "gpio_mode", [GPIO_MODES[0]], {}, watch_bss=True)
-    check("gpio_mode_reads_one_state_word", len(reads) == 1 and rc == 0xFFFFFFFF and not calls,
+    check("gpio_mode_reads_two_state_words", len(reads) == 2 and rc == 0xFFFFFFFF and not calls,
           f"reads {sorted(hex(r) for r in reads)}, rc {rc:#x}, calls {calls}")
-    (cam_off,) = reads
-    for i, v in enumerate(vals):
+    if len(reads) != 2:
+        return
+    group_off, bit_off = sorted(reads)
+    for v in vals:
         group, bit = v["wl_reg"]
         got = []
         for mode in GPIO_MODES:
-            rc, calls, _ = run_package_fn(code, bss_size, "gpio_mode", [mode], {cam_off: i + 1})
+            rc, calls, _ = run_package_fn(code, bss_size, "gpio_mode", [mode], {group_off: group, bit_off: bit})
             got.append((mode, rc, calls))
         if (group, bit) == (0xFF, 0xFF):
             check(f"gpio_{v['id']}:pin_not_known_nothing_driven",
@@ -527,9 +530,9 @@ def check_gpio_requests(vals: list[dict], code: bytes, code_size: int, bss_size:
                            ("close", GPIO_FD)]) for mode in GPIO_MODES]
         check(f"gpio_{v['id']}:ioctl_bytes_group_{group}_bit_{bit}", got == want,
               f"{got} != {want}")
-    outside = [run_package_fn(code, bss_size, "gpio_mode", [GPIO_MODES[1]], {cam_off: k})[:2]
-               for k in (0, len(vals) + 1, 0xFFFFFFFF)]
-    check("gpio_no_profile_nothing_driven", all(rc == 0xFFFFFFFF and not calls for rc, calls in outside),
+    outside = [run_package_fn(code, bss_size, "gpio_mode", [GPIO_MODES[1]], {group_off: g, bit_off: b})[:2]
+               for g, b in ((0, 0), (255, 18), (9, 32), (0xFFFFFFFF, 0xFFFFFFFF))]
+    check("gpio_no_pin_nothing_driven", all(rc == 0xFFFFFFFF and not calls for rc, calls in outside),
           str(outside))
 
 
