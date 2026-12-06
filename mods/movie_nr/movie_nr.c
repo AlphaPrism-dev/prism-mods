@@ -85,6 +85,66 @@ static const uint16_t s2_thr_off[6] = {0x1B00u, 0x1B10u, 0x1B20u, 0x1B30u, 0x1B4
 #define BK_RAM_PA           0x02E80000u /* Backup RAM image (Backup.bin layout) */
 #define BK_LIVE_NTSC_OFF    0x0003CB88u /* live data of 0x3002E */
 #define BK_LIVE_PAL_OFF     0x00051554u /* live data of 0x300D7 */
+#elif defined(TARGET_ILCE7C_203)
+/* ILCE-7C FW 2.03 av-cam.bin 0c77df57... */
+#define ORIL_DATA_VA_EXP    0x64588400u
+#define ORIL_DATA_SZ_EXP    0x000CA5C4u
+
+#ifndef NR_GOT_SLOT_PA
+#define NR_GOT_SLOT_PA      0x046574ECu /* GOT slot read by NR::CalcOnOff & CAMNRSTL */
+#endif
+#define NR_WORK_VA          0x643EC99Cu /* expected slot value */
+#define NR_WORK_LEN         0x3100u     /* 12,544 B: size of Backup property 0x3002E / 0x300D7 */
+#define VA2PA               0x60000000u
+
+/* block 2 (CAMNRSTL) words inside the working copy */
+#define S2_SW_OFF           0x0A60u     /* switches +0xA60..+0xA65 (+0xA66/0xA67 kept) */
+#define S2_THR_WORDS        24u         /* 6 tables x 8 halfwords */
+static const uint16_t s2_thr_off[6] = {0x1B00u, 0x1B10u, 0x1B20u, 0x1B30u, 0x1B40u, 0x2FA0u};
+#define S2_THR_LT_TABLES    2u          /* first two "q < t" gates: off = 0; rest "q >= t": off = 0xFFFF */
+
+/* CamShadow: index 134 of its id (0x645FA964/0x645FAC18) and pointer (0x645FAED8) tables */
+#ifndef CS_PTR_NR_PA
+#define CS_PTR_NR_PA        0x045FB0F0u /* pointer table 0x645FAED8 + 134*4 */
+#endif
+#define CS_ID_NTSC_PA       0x045FAB7Cu /* id table 0x645FA964 + 134*4 = 0x0003002E */
+#define CS_ID_PAL_PA        0x045FAE30u /* id table 0x645FAC18 + 134*4 = 0x000300D7 */
+#define CS_ID_NTSC          0x0003002Eu
+#define CS_ID_PAL           0x000300D7u
+#define CS_IS_PAL_PA        0x04544D29u /* byte 0: 0 NTSC, 1 PAL (selects the id table) */
+#define BK_RAM_PA           0x02E80000u /* Backup RAM image (Backup.bin layout) */
+#define BK_LIVE_NTSC_OFF    0x00038348u /* live data of 0x3002E */
+#define BK_LIVE_PAL_OFF     0x0004CD14u /* live data of 0x300D7 */
+#elif defined(TARGET_ILCE7M3_404)
+/* ILCE-7M3 FW 4.04 av-cam.bin e1b0f84e... */
+#define ORIL_DATA_VA_EXP    0x64696C80u
+#define ORIL_DATA_SZ_EXP    0x000BCC34u
+
+#ifndef NR_GOT_SLOT_PA
+#define NR_GOT_SLOT_PA      0x047581CCu /* GOT slot read by NR::CalcOnOff & CAMNRSTL */
+#endif
+#define NR_WORK_VA          0x64341BF8u /* expected slot value */
+#define NR_WORK_LEN         0x3100u     /* 12,544 B: size of Backup property 0x3002E / 0x300D7 */
+#define VA2PA               0x60000000u
+
+/* block 2 (CAMNRSTL) words inside the working copy */
+#define S2_SW_OFF           0x0A60u     /* switches +0xA60..+0xA65 (+0xA66/0xA67 kept) */
+#define S2_THR_WORDS        24u         /* 6 tables x 8 halfwords */
+static const uint16_t s2_thr_off[6] = {0x1B00u, 0x1B10u, 0x1B20u, 0x1B30u, 0x1B40u, 0x2FA0u};
+#define S2_THR_LT_TABLES    2u          /* first two "q < t" gates: off = 0; rest "q >= t": off = 0xFFFF */
+
+/* CamShadow: index 132 of its id (0x64707958/0x64707C0C) and pointer (0x64707EBC) tables */
+#ifndef CS_PTR_NR_PA
+#define CS_PTR_NR_PA        0x047080CCu /* pointer table 0x64707EBC + 132*4 */
+#endif
+#define CS_ID_NTSC_PA       0x04707B68u /* id table 0x64707958 + 132*4 = 0x0003002E */
+#define CS_ID_PAL_PA        0x04707E1Cu /* id table 0x64707C0C + 132*4 = 0x000300D7 */
+#define CS_ID_NTSC          0x0003002Eu
+#define CS_ID_PAL           0x000300D7u
+#define CS_IS_PAL_PA        0x04685DC4u /* byte 0: 0 NTSC, 1 PAL (selects the id table) */
+#define BK_RAM_PA           0x02E80000u /* Backup RAM image (Backup.bin layout) */
+#define BK_LIVE_NTSC_OFF    0x000353A4u /* live data of 0x3002E */
+#define BK_LIVE_PAL_OFF     0x00049D30u /* live data of 0x300D7 */
 #else
 #define ORIL_DATA_VA_EXP    0x644D3380u /* 8.2.5.7 av-cam.bin 90d515cf... */
 #define ORIL_DATA_SZ_EXP    0x000CEE64u
@@ -233,10 +293,18 @@ static int phys_equal(long mem_fd, uint32_t pa_a, uint32_t pa_b, uint32_t n) {
 }
 
 /* CamShadow preflight for ON: returns 0 and the Backup live-copy VA, or an error code (8/9/10) */
+static int phys_read_u8(long mem_fd, uint32_t pa, uint8_t *out) {
+    uint32_t v = 0;
+    if (phys_read_u32(mem_fd, pa & ~3u, &v) != 0) return -1;
+    *out = (uint8_t)((v >> ((pa & 3u) * 8u)) & 0xFFu);
+    return 0;
+}
+
 static uint32_t cs_preflight(long mem_fd, uint32_t *live_va) {
-    uint32_t pal = 0, id = 0, ptr = 0;
-    if (phys_read_u32(mem_fd, CS_IS_PAL_PA, &pal) != 0 || (pal & 0xFFu) > 1u) return 10u;
-    pal &= 0xFFu;
+    uint8_t pal_b = 0;
+    uint32_t id = 0, ptr = 0;
+    if (phys_read_u8(mem_fd, CS_IS_PAL_PA, &pal_b) != 0 || pal_b > 1u) return 10u;
+    uint32_t pal = (uint32_t)pal_b;
     if (phys_read_u32(mem_fd, pal ? CS_ID_PAL_PA : CS_ID_NTSC_PA, &id) != 0 ||
         id != (pal ? CS_ID_PAL : CS_ID_NTSC)) return 8u;
     if (phys_read_u32(mem_fd, CS_PTR_NR_PA, &ptr) != 0 || ptr != NR_WORK_VA) return 8u;
