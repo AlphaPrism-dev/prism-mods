@@ -4066,6 +4066,81 @@ static void run_watcher_big_folder_checks(void) {
     g_range_lo = g_range_hi = 0;
 }
 
+/* ---- Live ISP endpoints: writes only with isp_write=1 ---- */
+static uint32_t g_isp_applies, g_isp_resets, g_isp_statuses;
+static int g_isp_apply_rc;
+static int fake_isp_status(void *ctx, char *out, uint32_t cap) {
+    (void)ctx;
+    g_isp_statuses++;
+    if (cap > 20u) ws_memcpy(out, "{\"supported\":true}", 18u);
+    return 0;
+}
+static int fake_isp_apply(void *ctx, const char *body, uint32_t len) {
+    (void)ctx; (void)body; (void)len;
+    g_isp_applies++;
+    return g_isp_apply_rc;
+}
+static int fake_isp_reset(void *ctx) { (void)ctx; g_isp_resets++; return 0; }
+
+static int isp_req(const char *req) {
+    ws_conn k;
+    conn_init(&g_conn, &g_srv, req);
+    k = conn_ops(&g_conn);
+    return ws_http_serve(&g_srv, &k);
+}
+
+static void run_isp_checks(void) {
+    static const char matrix[] = "POST /isp/matrix HTTP/1.1\r\nContent-Length: 11\r\n\r\n{\"a0\":[0,0]}";
+    static const char reset[] = "POST /isp/reset HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+    ws_config c;
+    reset_all();
+    g_srv.plat.isp_status = fake_isp_status;
+    g_srv.plat.isp_apply = fake_isp_apply;
+    g_srv.plat.isp_reset = fake_isp_reset;
+    g_isp_applies = g_isp_resets = g_isp_statuses = 0;
+    g_isp_apply_rc = 0;
+
+    /* Default (no isp_write line): both writers refused before the platform is called. */
+    chk("isp_write_default_off", g_srv.cfg.isp_write == 0u);
+    (void)isp_req(matrix);
+    chk("isp_matrix_403_without_isp_write", contains(g_conn.resp, "HTTP/1.1 403 ") &&
+                                            contains(g_conn.resp, "isp_write_off") && g_isp_applies == 0u);
+    (void)isp_req(reset);
+    chk("isp_reset_403_without_isp_write", contains(g_conn.resp, "HTTP/1.1 403 ") && g_isp_resets == 0u);
+    /* The read-only status stays available. */
+    (void)isp_req("GET /isp/status HTTP/1.1\r\n\r\n");
+    chk("isp_status_200_without_isp_write", contains(g_conn.resp, "HTTP/1.1 200 ") && g_isp_statuses == 1u);
+    /* A GET on a writer is still a 405, not a write. */
+    (void)isp_req("GET /isp/matrix HTTP/1.1\r\n\r\n");
+    chk("isp_matrix_get_405", contains(g_conn.resp, "HTTP/1.1 405 ") && g_isp_applies == 0u);
+
+    /* isp_write=1: the platform is called. */
+    g_srv.cfg.isp_write = 1u;
+    (void)isp_req(matrix);
+    chk("isp_matrix_200_with_isp_write", contains(g_conn.resp, "HTTP/1.1 200 ") && g_isp_applies == 1u);
+    (void)isp_req(reset);
+    chk("isp_reset_200_with_isp_write", contains(g_conn.resp, "HTTP/1.1 200 ") && g_isp_resets == 1u);
+
+    /* wifisync.cfg: only "isp_write=1" or "=0" changes it. */
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "isp_write=1\n");
+    chk("cfg_isp_write_set", c.isp_write == 1u);
+    {
+        static const char *bad[] = { "isp_write=yes\n", "isp_write= 1\n", "isp_write=11\n", "#isp_write=1\n",
+                                     "isp_write=\n", "ISP_WRITE=1\n", "isp_write=on\n" };
+        uint32_t i, kept = 0;
+        for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            ws_memset(&c, 0, sizeof(c));
+            (void)ws_parse_cfg(&c, bad[i]);
+            kept += c.isp_write == 0u;
+        }
+        chk("cfg_isp_write_garbage_ignored", kept == sizeof(bad) / sizeof(bad[0]));
+    }
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "isp_write=1\nisp_write=0\n");
+    chk("cfg_isp_write_last_wins", c.isp_write == 0u);
+}
+
 int ws_run_checks(void);
 
 int ws_run_checks(void) {
@@ -4231,6 +4306,7 @@ int ws_run_checks(void) {
     ws_scan(&g_srv); g_fs.now += 400u; ws_scan(&g_srv);
     chk("http_setup_one_pending", ws_queue_pending(&g_srv) == 1u);
     run_protocol_checks();
+    run_isp_checks();
 
     /* ---- power machine ---- */
     reset_all();
