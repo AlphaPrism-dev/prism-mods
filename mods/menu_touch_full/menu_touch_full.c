@@ -191,6 +191,15 @@
 #define MT_POPUP_SET_ROW     0x15dd0371u
 #define MT_POPUP_CONFIRM     0x15dcf7ebu
 #define MT_POPUP_APPLY       0x158d1c21u
+/* FW 2.03 key events (viewUnified2.so key table): press = base + 2. */
+#define MT_KEY_ENTER_LO      0x0042u
+#define MT_KEY_UP_LO         0x0052u
+#define MT_KEY_DOWN_LO       0x0062u
+#define MT_KEY_RIGHT_LO      0x0072u
+#define MT_KEY_LEFT_LO       0x0082u
+#define MT_KEY_MENU_LO       0x00f2u
+#define MT_POPUP_BY_KEYS     1
+#define MT_NAV_BY_KEYS       1
 #define MT_VT_SETTING_NODE   0x172a8fd8u
 #define MT_NODE_SEL_INDEX    0x16ec7529u
 #define MT_NODE_IDX_CHILD    0x16ec74cdu
