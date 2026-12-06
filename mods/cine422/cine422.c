@@ -2,10 +2,12 @@
  *
  * All-in-one RAM-only cinema video mod for ILCE-6400 (2.00, av-cam.bin dd8f8d0c...):
  *   1. Video Mode (cfg[0]):
- *        0 = 4K 10-bit 4:2:2 (stock APL0 InputFormat=3, 1.00 B/px, PXW-Z90 path, E0815)
- *        1 = 6K-oversampled -> 1080p 10-bit 4:2:2 (APL0 bypass -> 0x2d9, C0067 path)
- *        2 = Stock 4:2:0 8-bit
- *      In modes 0 and 1, HD 50M rows (10..14) are also upgraded to High 4:2:2 10-bit L5.1 @ 100M.
+ *        0 = 4K 10b 420   (High 10 L5.1 10-bit 4:2:0, PredMode=1, EbcMode=(4,6), <= 240M)
+ *        1 = 4K 10b 422 I (High 4:2:2 L5.1 10-bit 4:2:2, PredMode=0 All-Intra, EbcMode=(6,6), capped at 100M)
+ *        2 = 4K 8b 422    (High 4:2:2 L5.1 8-bit 4:2:2, PredMode=1, EbcMode=(5,7), capped at 100M)
+ *        3 = 6K-1080 10b  (6K-oversampled -> 1080p 10-bit 4:2:2, APL0 bypass -> 0x2d9, PredMode=3, EbcMode=(4,6))
+ *        4 = Stock 420    (stock 8-bit 4:2:0)
+ *      In modes 0..3, HD 50M rows (10..14) are also upgraded to High 4:2:2 10-bit L5.1 @ 100M.
  *   2. 4K Bitrate (cfg[1]): Stock 100M | 150 Mbps | 200 Mbps | 240 Mbps (rows 0, 1, 4).
  *   3. GOP (cfg[2]): Stock | Short (6/12/15f) | Short no-B (IPPP, M=1).
  *   4. Debayer / DCV (cfg[3]): Soft 50% (halves /usr/sabin/dcv_psf_table_movie*.bin via bind-mount) | Stock.
@@ -197,16 +199,22 @@ static int check_oril(long fd) {
 
 /* --- Tables for Video Mode / 4K Bitrate / GOP / 6K->1080p APL0 bypass --- */
 
-static const uint8_t PROF_422_10B[6] = {0x7Au, 0x33u, 0x02u, 0x01u, 0x04u, 0x06u};
-static const uint8_t PROF_4K_STK[6]  = {0x64u, 0x33u, 0x01u, 0x00u, 0x05u, 0x07u};
-static const uint8_t PROF_HD_L42[6]  = {0x64u, 0x2Au, 0x01u, 0x00u, 0x05u, 0x07u};
-static const uint8_t PROF_HD_L41[6]  = {0x64u, 0x29u, 0x01u, 0x00u, 0x05u, 0x07u};
-static const uint8_t CH_422_10B[6]   = {0x01u, 0x02u, 0x01u, 0x03u, 0x04u, 0x06u};
-static const uint8_t CH_STK[6]       = {0x00u, 0x01u, 0x01u, 0x03u, 0x05u, 0x07u};
+static const uint8_t PROF_4K_10B_422_I[6] = {0x7Au, 0x33u, 0x02u, 0x01u, 0x06u, 0x06u};
+static const uint8_t CH_4K_10B_422_I[6]   = {0x01u, 0x02u, 0x01u, 0x00u, 0x06u, 0x06u};
+static const uint8_t PROF_4K_10B_420[6]   = {0x6Eu, 0x33u, 0x01u, 0x01u, 0x04u, 0x06u};
+static const uint8_t CH_4K_10B_420[6]     = {0x01u, 0x01u, 0x01u, 0x01u, 0x04u, 0x06u};
+static const uint8_t PROF_4K_8B_422[6]    = {0x7Au, 0x33u, 0x02u, 0x00u, 0x05u, 0x07u};
+static const uint8_t CH_4K_8B_422[6]      = {0x00u, 0x02u, 0x01u, 0x01u, 0x05u, 0x07u};
+static const uint8_t PROF_422_10B[6]    = {0x7Au, 0x33u, 0x02u, 0x01u, 0x04u, 0x06u};
+static const uint8_t PROF_4K_STK[6]     = {0x64u, 0x33u, 0x01u, 0x00u, 0x05u, 0x07u};
+static const uint8_t PROF_HD_L42[6]     = {0x64u, 0x2Au, 0x01u, 0x00u, 0x05u, 0x07u};
+static const uint8_t PROF_HD_L41[6]     = {0x64u, 0x29u, 0x01u, 0x00u, 0x05u, 0x07u};
+static const uint8_t CH_422_10B[6]      = {0x01u, 0x02u, 0x01u, 0x03u, 0x04u, 0x06u};
+static const uint8_t CH_STK[6]          = {0x00u, 0x01u, 0x01u, 0x03u, 0x05u, 0x07u};
 
-static const uint8_t  K4_ROWS[3]       = {0u, 1u, 4u};
-static const uint32_t K4_MN_STK[3]     = {0x000F0003u, 0x000C0003u, 0x000C0003u};
-static const uint32_t K4_IDR_STK[3]    = {0x0800001Eu, 0x08000018u, 0x08000018u};
+static const uint8_t  K4_ROWS[3]         = {0u, 1u, 4u};
+static const uint32_t K4_ALL_MN_STK[6]   = {0x000F0003u, 0x000C0003u, 0x000F0003u, 0x000C0003u, 0x000C0003u, 0x000C0003u};
+static const uint32_t K4_ALL_IDR_STK[6]  = {0x0800001Eu, 0x08000018u, 0x0800001Eu, 0x08000018u, 0x08000018u, 0x08000018u};
 static const uint32_t K4_TIERS[4][3]   = {
     {0x00172068u, 0x00002FAEu, 0x00031974u}, /* 100M stock */
     {0x0022B09Cu, 0x00004785u, 0x0004A62Eu}, /* 150M */
@@ -251,9 +259,9 @@ static const hd1080_site_t HD1080_SITES[9] = {
      {0x26,0x62,0xd5,0xf8,0xb0,0x77,0x00,0x2f,0x08,0xbf,0x5b,0x00,0xe3,0x61,0x02,0x23,0x84,0xf8,0x23,0x30,0x00,0x2f,0x00,0xbf,0x00,0xbf}},
 };
 
-static uint32_t gop_mn(uint32_t mn_stock, uint32_t n_short, uint8_t gop) {
-    if (gop == 2u) return mn_stock;
-    return (gop == 1u ? 3u : 1u) | (n_short << 16);
+static uint32_t gop_mn(uint32_t mn_stock, uint32_t n_short, uint8_t gop, int force_no_b) {
+    if (gop == 2u) return force_no_b ? ((mn_stock & 0xFFFF0000u) | 1u) : mn_stock;
+    return ((gop == 1u && !force_no_b) ? 3u : 1u) | (n_short << 16);
 }
 
 static uint32_t gop_idr(uint32_t idr_stock, uint32_t n_short, uint8_t gop) {
@@ -272,29 +280,40 @@ static int preflight_bytes(long fd, uint32_t pa, const uint8_t *a, const uint8_t
 }
 
 static int preflight_video(long fd) {
-    /* Verify 4K rows 0..5 + create_ch */
+    /* Verify 4K rows 0..5 + create_ch + GOP */
     for (uint32_t r = 0; r < 6u; r++) {
         uint32_t rpa = CINE_ROW_BASE_PA + r * CINE_ROW_STRIDE;
         uint32_t cpa = CINE_CH_4K_BASE_PA + r * CINE_CH_STRIDE;
-        if (!preflight_bytes(fd, rpa + OFF_PROF6, PROF_4K_STK, PROF_422_10B, 6u)) return -1;
-        if (!preflight_bytes(fd, cpa, CH_STK, CH_422_10B, 6u)) return -1;
+        int ok_p = preflight_bytes(fd, rpa + OFF_PROF6, PROF_4K_STK, PROF_4K_10B_422_I, 6u) ||
+                   preflight_bytes(fd, rpa + OFF_PROF6, PROF_4K_10B_420, PROF_4K_8B_422, 6u) ||
+                   preflight_bytes(fd, rpa + OFF_PROF6, PROF_422_10B, PROF_422_10B, 6u);
+        int ok_c = preflight_bytes(fd, cpa, CH_STK, CH_4K_10B_422_I, 6u) ||
+                   preflight_bytes(fd, cpa, CH_4K_10B_420, CH_4K_8B_422, 6u) ||
+                   preflight_bytes(fd, cpa, CH_422_10B, CH_422_10B, 6u);
+        if (!ok_p || !ok_c) return -1;
+        uint32_t mn = 0, idr = 0;
+        if (read_u32_pa(fd, rpa + OFF_MN, &mn) || read_u32_pa(fd, rpa + OFF_IDR_SL, &idr)) return -1;
+        int ok_g = (mn == 0x00010001u && idr == ((K4_ALL_IDR_STK[r] & 0xFFFF0000u) | 1u));
+        for (uint8_t g = 0; g < 3u; g++) {
+            if (idr == gop_idr(K4_ALL_IDR_STK[r], 6u, g)) {
+                for (int fnb = 0; fnb < 2; fnb++) {
+                    if (mn == gop_mn(K4_ALL_MN_STK[r], 6u, g, fnb)) ok_g = 1;
+                }
+            }
+        }
+        if (!ok_g) return -1;
     }
-    /* Verify 4K 100M rows 0, 1, 4 bitrate + GOP */
+    /* Verify 4K 100M rows 0, 1, 4 bitrate */
     for (uint32_t k = 0; k < 3u; k++) {
         uint32_t rpa = CINE_ROW_BASE_PA + K4_ROWS[k] * CINE_ROW_STRIDE;
-        uint32_t tv = 0, pv = 0, cv = 0, mn = 0, idr = 0;
+        uint32_t tv = 0, pv = 0, cv = 0;
         if (read_u32_pa(fd, rpa + OFF_TGT_V, &tv) || read_u32_pa(fd, rpa + OFF_PEAK_V, &pv) ||
-            read_u32_pa(fd, rpa + OFF_CPB_V, &cv) || read_u32_pa(fd, rpa + OFF_MN, &mn) ||
-            read_u32_pa(fd, rpa + OFF_IDR_SL, &idr)) return -1;
+            read_u32_pa(fd, rpa + OFF_CPB_V, &cv)) return -1;
         int ok_t = 0;
         for (uint32_t t = 0; t < 4u; t++) {
             if (tv == K4_TIERS[t][0] && pv == K4_TIERS[t][1] && cv == K4_TIERS[t][2]) ok_t = 1;
         }
-        int ok_g = 0;
-        for (uint8_t g = 0; g < 3u; g++) {
-            if (mn == gop_mn(K4_MN_STK[k], 6u, g) && idr == gop_idr(K4_IDR_STK[k], 6u, g)) ok_g = 1;
-        }
-        if (!ok_t || !ok_g) return -1;
+        if (!ok_t) return -1;
     }
     /* Verify HD rows 10..14 + create_ch */
     for (uint32_t k = 0; k < 5u; k++) {
@@ -312,23 +331,37 @@ static int preflight_video(long fd) {
                    (tv == W100_TGT_V && pv == W100_PEAK_V && cv == W100_CPB_V);
         int ok_g = 0;
         for (uint8_t g = 0; g < 3u; g++) {
-            if (mn == gop_mn(h->mn_stock, h->n_short, g) && idr == gop_idr(h->idr_stock, h->n_short, g)) ok_g = 1;
+            if (mn == gop_mn(h->mn_stock, h->n_short, g, 0) && idr == gop_idr(h->idr_stock, h->n_short, g)) ok_g = 1;
         }
         if (!ok_b || !ok_g) return -1;
     }
-    /* Verify 6K->1080p APL0 bypass sites only when mode == 1 or already patched */
+    /* Verify 6K->1080p APL0 bypass sites only when mode == 3 or already patched */
     if (!preflight_bytes(fd, HD1080_SITES[6].pa, HD1080_SITES[6].stock,
                          HD1080_SITES[6].patched, HD1080_SITES[6].len)) return -1;
     return 0;
 }
 
 static int apply_video(long fd, int on, uint8_t mode, uint8_t tier, uint8_t gop) {
-    int want_10b = (on && mode < 2u);
-    int want_6k1080 = (on && mode == 1u);
-    uint8_t use_tier = on ? (tier < 4u ? tier : 0u) : 0u;
+    int want_hd_10b = (on && mode < 4u);
+    int want_6k1080 = (on && mode == 3u);
+    int k4_all_i = (on && mode == 1u);
+    int k4_no_b = (on && (mode == 0u || mode == 2u));
+    uint8_t use_tier = !on ? 0u
+                     : (mode == 1u || mode == 2u) ? 0u
+                     : (tier < 4u ? tier : 0u);
     uint8_t use_gop = on ? (gop < 3u ? gop : 0u) : 2u;
+    const uint8_t *prof_4k = (!on || mode >= 4u) ? PROF_4K_STK
+                           : (mode == 0u)        ? PROF_4K_10B_420
+                           : (mode == 1u)        ? PROF_4K_10B_422_I
+                           : (mode == 2u)        ? PROF_4K_8B_422
+                                                 : PROF_422_10B;
+    const uint8_t *ch_4k   = (!on || mode >= 4u) ? CH_STK
+                           : (mode == 0u)        ? CH_4K_10B_420
+                           : (mode == 1u)        ? CH_4K_10B_422_I
+                           : (mode == 2u)        ? CH_4K_8B_422
+                                                 : CH_422_10B;
 
-    /* 1. 6K->1080p APL0 bypass sites (preflight & touch only when entering or leaving mode 1) */
+    /* 1. 6K->1080p APL0 bypass sites (preflight & touch only when entering or leaving mode 3) */
     int is_6k1080_active = !preflight_bytes(fd, HD1080_SITES[6].pa, HD1080_SITES[6].stock,
                                             HD1080_SITES[6].stock, HD1080_SITES[6].len);
     if (want_6k1080 || is_6k1080_active) {
@@ -346,16 +379,18 @@ static int apply_video(long fd, int on, uint8_t mode, uint8_t tier, uint8_t gop)
     for (uint32_t r = 0; r < 6u; r++) {
         uint32_t rpa = CINE_ROW_BASE_PA + r * CINE_ROW_STRIDE;
         uint32_t cpa = CINE_CH_4K_BASE_PA + r * CINE_CH_STRIDE;
-        if (write_bytes_pa(fd, rpa + OFF_PROF6, want_10b ? PROF_422_10B : PROF_4K_STK, 6u) < 0) return -1;
-        if (write_bytes_pa(fd, cpa, want_10b ? CH_422_10B : CH_STK, 6u) < 0) return -1;
+        uint32_t mn = k4_all_i ? 0x00010001u : gop_mn(K4_ALL_MN_STK[r], 6u, use_gop, k4_no_b);
+        uint32_t idr = k4_all_i ? ((K4_ALL_IDR_STK[r] & 0xFFFF0000u) | 1u) : gop_idr(K4_ALL_IDR_STK[r], 6u, use_gop);
+        if (write_bytes_pa(fd, rpa + OFF_PROF6, prof_4k, 6u) < 0) return -1;
+        if (write_bytes_pa(fd, cpa, ch_4k, 6u) < 0) return -1;
+        if (write_u32_pa(fd, rpa + OFF_MN, mn) < 0) return -1;
+        if (write_u32_pa(fd, rpa + OFF_IDR_SL, idr) < 0) return -1;
     }
     for (uint32_t k = 0; k < 3u; k++) {
         uint32_t rpa = CINE_ROW_BASE_PA + K4_ROWS[k] * CINE_ROW_STRIDE;
         if (write_u32_pa(fd, rpa + OFF_TGT_V, K4_TIERS[use_tier][0]) < 0) return -1;
         if (write_u32_pa(fd, rpa + OFF_PEAK_V, K4_TIERS[use_tier][1]) < 0) return -1;
         if (write_u32_pa(fd, rpa + OFF_CPB_V, K4_TIERS[use_tier][2]) < 0) return -1;
-        if (write_u32_pa(fd, rpa + OFF_MN, gop_mn(K4_MN_STK[k], 6u, use_gop)) < 0) return -1;
-        if (write_u32_pa(fd, rpa + OFF_IDR_SL, gop_idr(K4_IDR_STK[k], 6u, use_gop)) < 0) return -1;
     }
 
     /* 3. HD rows 10..14 */
@@ -364,14 +399,14 @@ static int apply_video(long fd, int on, uint8_t mode, uint8_t tier, uint8_t gop)
         uint32_t rpa = CINE_ROW_BASE_PA + h->row * CINE_ROW_STRIDE;
         uint32_t cpa = CINE_CH_HD_BASE_PA + k * CINE_CH_STRIDE;
         const uint8_t *stk = h->is_l42 ? PROF_HD_L42 : PROF_HD_L41;
-        if (write_bytes_pa(fd, rpa + OFF_PROF6, want_10b ? PROF_422_10B : stk, 6u) < 0) return -1;
-        if (write_bytes_pa(fd, cpa, want_10b ? CH_422_10B : CH_STK, 6u) < 0) return -1;
-        if (write_u32_pa(fd, rpa + OFF_TGT_V, want_10b ? W100_TGT_V : W50_TGT_V) < 0) return -1;
-        if (write_u32_pa(fd, rpa + OFF_PEAK_S, want_10b ? W100_PEAK_S : W50_PEAK_S) < 0) return -1;
-        if (write_u32_pa(fd, rpa + OFF_PEAK_V, want_10b ? W100_PEAK_V : W50_PEAK_V) < 0) return -1;
-        if (write_u32_pa(fd, rpa + OFF_CPB_S, want_10b ? W100_CPB_S : W50_CPB_S) < 0) return -1;
-        if (write_u32_pa(fd, rpa + OFF_CPB_V, want_10b ? W100_CPB_V : W50_CPB_V) < 0) return -1;
-        if (write_u32_pa(fd, rpa + OFF_MN, gop_mn(h->mn_stock, h->n_short, use_gop)) < 0) return -1;
+        if (write_bytes_pa(fd, rpa + OFF_PROF6, want_hd_10b ? PROF_422_10B : stk, 6u) < 0) return -1;
+        if (write_bytes_pa(fd, cpa, want_hd_10b ? CH_422_10B : CH_STK, 6u) < 0) return -1;
+        if (write_u32_pa(fd, rpa + OFF_TGT_V, want_hd_10b ? W100_TGT_V : W50_TGT_V) < 0) return -1;
+        if (write_u32_pa(fd, rpa + OFF_PEAK_S, want_hd_10b ? W100_PEAK_S : W50_PEAK_S) < 0) return -1;
+        if (write_u32_pa(fd, rpa + OFF_PEAK_V, want_hd_10b ? W100_PEAK_V : W50_PEAK_V) < 0) return -1;
+        if (write_u32_pa(fd, rpa + OFF_CPB_S, want_hd_10b ? W100_CPB_S : W50_CPB_S) < 0) return -1;
+        if (write_u32_pa(fd, rpa + OFF_CPB_V, want_hd_10b ? W100_CPB_V : W50_CPB_V) < 0) return -1;
+        if (write_u32_pa(fd, rpa + OFF_MN, gop_mn(h->mn_stock, h->n_short, use_gop, 0)) < 0) return -1;
         if (write_u32_pa(fd, rpa + OFF_IDR_SL, gop_idr(h->idr_stock, h->n_short, use_gop)) < 0) return -1;
     }
     return 0;
@@ -589,7 +624,7 @@ static void cine_run(int on, int reason) {
         ST->dcv_mask = 0u;
     }
 
-    uint8_t mode = ST->cfg[0] < 3u ? ST->cfg[0] : 0u;
+    uint8_t mode = ST->cfg[0] < 5u ? ST->cfg[0] : 0u;
     uint8_t tier = ST->cfg[1] < 4u ? ST->cfg[1] : 0u;
     uint8_t gop  = ST->cfg[2] < 3u ? ST->cfg[2] : 0u;
     uint8_t dcv  = ST->cfg[3] < 2u ? ST->cfg[3] : 0u;
@@ -621,7 +656,7 @@ static void cine_run(int on, int reason) {
         return;
     }
     if (apply_video(fd, on, mode, tier, gop) < 0) {
-        apply_video(fd, 0, 0u, 0u, 0u);
+        apply_video(fd, 0, 4u, 0u, 2u);
         sc3(6, fd, 0, 0);
         lb_str(&l, " st=write_err_rb\n");
         lb_flush(&l);

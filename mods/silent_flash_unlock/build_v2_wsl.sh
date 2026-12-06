@@ -42,6 +42,5 @@ python3 -m tools.research.pack_mod_v2 \
   --hook "0x0411532c:2de9f0410d46194982b08046:sflash_inh3_hook" \
   --hook "0x041153a4:f0b50d46174983b0064600af:sflash_inh2_hook" \
   --hook "0x06729d28:2de9f843044600af16468846:sflash_pset_hook" \
-  --hook "0x063f8d1c:f0b500af15461c467e691eb9:sflash_mget_hook" \
   --reloc-layout tools/native_camera/mlv2/reference_layout_ilce6400.txt \
   --out "$OUT/SilentFlashUnlock.mod" | tee "$OUT/pack.json"

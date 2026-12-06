@@ -21,7 +21,7 @@ assert magic == 0x444F4D53, f"bad magic {magic:#x}"
 assert ver == 2, f"bad ver {ver}"
 assert name.rstrip(b"\0") == b"Silent Flash", name
 assert bss == 6980, f"unexpected bss {bss}"
-assert hooks == 5, f"expected 5 hooks, got {hooks}"
+assert hooks == 4, f"expected 4 hooks, got {hooks}"
 assert (flags & 4) != 0, "expected FLAG_RELOC (4)"
 
 hook_off = 68
@@ -40,21 +40,21 @@ code = mod[code_off : code_off + code_size]
 rlc_off = code_off + code_size
 rlc_magic, rlc_libs, rlc_count = struct.unpack_from("<IHH", mod, rlc_off)
 assert rlc_magic == 0x31434C52, f"expected RLC1 trailer, got {rlc_magic:#x}"
-assert rlc_libs == 3 and rlc_count == 8, f"expected 3 libs / 8 words, got {rlc_libs}/{rlc_count}"
+assert rlc_libs == 3 and rlc_count == 6, f"expected 3 libs / 6 words, got {rlc_libs}/{rlc_count}"
 libs = [struct.unpack_from("<II24s", mod, rlc_off + 8 + 32 * i)[2].rstrip(b"\0").decode() for i in range(rlc_libs)]
 reloc_vals = {}
 for i in range(rlc_count):
     e = struct.unpack_from("<I", mod, rlc_off + 8 + 32 * rlc_libs + 4 * i)[0]
     reloc_vals.setdefault(libs[e >> 24], set()).add(struct.unpack_from("<I", code, e & 0xFFFFFF)[0])
-assert reloc_vals == {"libObj.so": {0x069888AD, 0x06729D35, 0x0708A57C, 0x063F8D29, 0x063F8D31}, "libSysDef.so": {0x056918B8},
+assert reloc_vals == {"libObj.so": {0x069888AD, 0x06729D35, 0x067D4DF6}, "libSysDef.so": {0x056918B8},
                       "libMWF.so": {0x04115339, 0x041153B1}}, reloc_vals
 INH_HOOKS = []
-for k in (1, 2, 3, 4):
+for k in (1, 2, 3):
     t_va, o_len, f_off, o_b, t_b = struct.unpack_from("<IBB2x16s16s", mod, hook_off + 40 * k)
     INH_HOOKS.append((t_va, o_len, f_off, o_b[:o_len], t_b[:o_len]))
 assert [(h[0], h[3].hex()) for h in INH_HOOKS] == [
     (0x0411532C, "2de9f0410d46194982b08046"), (0x041153A4, "f0b50d46174983b0064600af"),
-    (0x06729D28, "2de9f843044600af16468846"), (0x063F8D1C, "f0b500af15461c467e691eb9")], INH_HOOKS
+    (0x06729D28, "2de9f843044600af16468846")], INH_HOOKS
 
 
 SYSDEF_RW_BASE = 0x05691000
@@ -69,23 +69,18 @@ INH_FEATS = [0x180, 0x181, 0x182, 0x184, 0x185, 0x186, 0x187, 0x769, 0x76B]
 SENTINEL_FEATS = [0x16, 0x118, 0x183, 0x509, 0x51B, 0x832]
 
 BASE = 0x40AB3000
-DB_SINGLE = 0x20020000
-DB_ARRAY = 0x20021000
-DB_PARAMS = 0x20025000
 LIBOBJ_PAGE = 0x06988000
 RESUME_ADDR = 0x069888AC
 OUT_BUF_ADDR = 0x20008000
 SELF_PTR = 0x12345678
 STOP = 0x31000000
-AVCAM_PA = 0x03BCFD26
-DEVMEM_VA = 0x32000000
-AVCAM_CTX_STOCK = bytes.fromhex("e4f49ffd10b1032384f8")
-AVCAM_CTX_PATCH = bytes.fromhex("e4f49ffd02e0032384f8")
-AVCAM_OFF = (AVCAM_PA & 0xFFF) - 4
-MASK_OFF = 0xDF4
-MASK_STOCK = bytes.fromhex("11fa03f313f07b0203d1")
-MASK_PATCH = bytes.fromhex("11fa03f313f07f0203d1")
-devmem_maps: list[int] = []
+GATE_PAGE = 0x067D4000
+GATE_ADDR = 0x067D4DF0
+GATE_STOCK = bytes.fromhex("40f25143984203d042f2e633984206d12046ab21")
+GATE_PATCH = bytes.fromhex("40f2514398420ae042f2e633984206d12046ab21")
+mprotect_calls: list[tuple[int, int, int]] = []
+cacheflush_calls: list[tuple[int, int]] = []
+mprotect_rc = [0]
 
 # Mock original body at 0x069888AC (same as the SilentShutterUnlock test): records
 # self, r0 (0xc0b6 from the replayed prologue), src, dst, dst_val in out_buf; returns 0x3a.
@@ -106,12 +101,8 @@ def make_machine() -> tuple[uc.Uc, list[str]]:
     m.mem_write(target_va, bytes(patched))
     m.mem_map(0x04115000, 0x1000)
     m.mem_map(0x06729000, 0x1000)
-    m.mem_map(0x063F8000, 0x1000)
-    m.mem_map(0x0708A000, 0x1000)
-    m.mem_map(0x20020000, 0x10000)
-    m.mem_write(0x0708A57C, struct.pack("<I", DB_SINGLE))
-    m.mem_write(DB_SINGLE + 0x1A20, struct.pack("<I", DB_ARRAY))
-    m.mem_write(0x063F8D28, bytes.fromhex("00f06ab800bf00bf00f066b800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000049f271539d4203d1086820600020f0bd49f685139d4205d1886818b1486820600020f0bd0120f0bd"))
+    m.mem_map(GATE_PAGE, 0x1000)
+    m.mem_write(GATE_ADDR, GATE_STOCK)
     for t_va, o_len, f_off, _o, t_b in INH_HOOKS:
         pt = bytearray(t_b)
         struct.pack_into("<I", pt, f_off, BASE + struct.unpack_from("<I", t_b, f_off)[0])
@@ -123,9 +114,6 @@ def make_machine() -> tuple[uc.Uc, list[str]]:
     m.mem_write(RESUME_ADDR, MOCK_ORIG_CODE)
     m.mem_map(0x20000000, 0x10000)
     m.mem_map(STOP, 0x1000)
-    m.mem_map(DEVMEM_VA, 0x1000)
-    m.mem_write(DEVMEM_VA + AVCAM_OFF, AVCAM_CTX_STOCK)
-    m.mem_write(DEVMEM_VA + MASK_OFF, MASK_STOCK)
     m.mem_map(SYSDEF_RW_BASE, 0x160000)
     m.mem_write(INH_REF_TBL_VA, ORIG_INH_TBL)
     logs: list[str] = []
@@ -135,20 +123,15 @@ def make_machine() -> tuple[uc.Uc, list[str]]:
         a = [mu.reg_read(r) for r in (A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2)]
         if nr == 5:
             path = bytes(mu.mem_read(a[0], 80)).split(b"\0")[0].decode(errors="replace")
-            if path == "/dev/mem":
-                assert a[1] == (0o2 | 0o4010000), f"/dev/mem flags {a[1]:#o}"   # O_RDWR | O_SYNC
-                ret = 7
-            else:
-                assert path == "/tmp_bt/mods/silent_flash_unlock.log", f"unexpected open {path}"
-                ret = 4
-        elif nr == 192:   # mmap2(addr, len, prot, flags, fd, pgoff)
-            r3, r4, r5 = (mu.reg_read(r) for r in (A.UC_ARM_REG_R3, A.UC_ARM_REG_R4, A.UC_ARM_REG_R5))
-            assert a[1] == 4096 and a[2] == 3 and r3 == 1 and r4 == 7, (a, r3, r4)
-            assert r5 == AVCAM_PA >> 12, f"mmap2 pgoff {r5:#x}"
-            devmem_maps.append(r5)
-            ret = DEVMEM_VA
-        elif nr == 91:
-            assert a[0] == DEVMEM_VA and a[1] == 4096
+            assert path == "/tmp_bt/mods/silent_flash_unlock.log", f"unexpected open {path}"
+            ret = 4
+        elif nr == 125:  # mprotect(addr, len, prot)
+            assert a[0] == GATE_PAGE and a[1] == 4096 and a[2] in (5, 7), (hex(a[0]), a[1], a[2])
+            mprotect_calls.append((a[0], a[1], a[2]))
+            ret = mprotect_rc[0]
+        elif nr == 0x0F0002:  # __ARM_NR_cacheflush(start, end, flags)
+            assert a[0] == 0x067D4DF6 and a[1] == 0x067D4DFA and a[2] == 0, [hex(x) for x in a]
+            cacheflush_calls.append((a[0], a[1]))
             ret = 0
         elif nr == 4:
             assert a[0] == 4
@@ -157,7 +140,7 @@ def make_machine() -> tuple[uc.Uc, list[str]]:
         elif nr == 6:
             ret = 0
         else:
-            raise AssertionError(f"unexpected syscall {nr}")
+            raise AssertionError(f"unexpected syscall {nr:#x}")
         mu.reg_write(A.UC_ARM_REG_R0, ret & 0xFFFFFFFF)
 
     m.hook_add(uc.UC_HOOK_INTR, intr)
@@ -197,9 +180,10 @@ assert ret == 0x3A and out == [SELF_PTR, 0xC0B6, 0x9983, 0x956F, 0x100], (hex(re
 
 # 2. ON
 call_life(m, on_off)
-assert bytes(m.mem_read(DEVMEM_VA + AVCAM_OFF, 10)) == AVCAM_CTX_PATCH, "av-cam branch not patched"
-assert bytes(m.mem_read(DEVMEM_VA + MASK_OFF, 10)) == MASK_PATCH, "av-cam mask not patched"
-assert logs[-1].rstrip().endswith("avcam=ww"), logs[-1]
+assert bytes(m.mem_read(GATE_ADDR, 20)) == GATE_PATCH, "libObj gate not patched"
+assert mprotect_calls == [(GATE_PAGE, 4096, 7), (GATE_PAGE, 4096, 5)], mprotect_calls
+assert cacheflush_calls == [(0x067D4DF6, 0x067D4DFA)], cacheflush_calls
+assert logs[-1].rstrip().endswith("gate=w"), logs[-1]
 def inh_word(feat: int, fac: int) -> int:
     return struct.unpack("<I", m.mem_read(INH_REF_TBL_VA + (feat * 160 + (fac >> 5)) * 4, 4))[0]
 
@@ -302,14 +286,8 @@ assert r0 == (0, 0x9571, STOP | 1, 0x11111111, 7, 0xAB, 0x44444444), [hex(x) for
 assert r1[:3] == (1, 0x9983, STOP | 1), [hex(x) for x in r1]
 
 
-# 2d. STROBE_MODE_ACT override in ParamDB::Set (v7/v8): OFF becomes the user's mode only while
-# Silent Shooting is ON, the flash is raised (ParamDB) and the user selected a flash mode (ParamDB).
-def set_db(param: int, value: int) -> None:
-    obj = DB_PARAMS + 16 * (param - 0x9500)
-    m.mem_write(obj, struct.pack("<4I", value, 0x0413767C, 0, 0x11))
-    m.mem_write(DB_ARRAY + 4 * (param - 0x9500), struct.pack("<I", obj))
-
-
+# 2d. ParamDB::Set is pure observation in v12: 0x9571 = 0xAB passes through unmodified
+# while being recorded in p_ring and state counters.
 def pset(param: int, value: int) -> int:
     m.mem_write(PARAM_OBJ, struct.pack("<4I", value, 0x0413767C, 0, 0x0413767C))
     call_inh(0x06729D28, [0x12340000, param, PARAM_OBJ])
@@ -320,80 +298,51 @@ def counters() -> tuple:
     return struct.unpack("<6I", m.mem_read(BASE + len(code) + 6952, 24))
 
 
-set_db(0x956F, 0xAA)          # user: Fill-flash
-set_db(0x95FC, 0)             # flash down
-pset(0x9985, 0x451)           # Silent ON (ACT) in the message
-assert pset(0x9571, 0xAB) == 0xAB, "override with flash down"
-set_db(0x95FC, 1)             # flash raised
-assert pset(0x9571, 0xAB) == 0xAA, "OFF not replaced by user mode"
-assert pset(0x9571, 0xAD) == 0xAD, "non-OFF ACT modified"
-pset(0x9985, 0x450)           # Silent OFF
-assert pset(0x9571, 0xAB) == 0xAB, "override while Silent OFF"
-pset(0x9985, 0x451)
-set_db(0x956F, 0xAB)          # user: Flash Off
-assert pset(0x9571, 0xAB) == 0xAB, "override although user chose Flash Off"
-assert counters()[3] == 1, counters()
+assert pset(0x956F, 0xAA) == 0xAA
+assert pset(0x9985, 0x451) == 0x451
+assert pset(0x95FC, 1) == 1
+assert pset(0x9571, 0xAB) == 0xAB, "ParamDB::Set must not rewrite 0x9571 in v12"
+c = counters()
+assert c[:5] == (0xAA, 0x451, 1, 0, 1), c
 
-# 2e. v8 StillRec model message getter (+0x6e0d1c): same rule; Silent state from the message,
-# falling back to ParamDB when the message does not carry SILENT_ACT.
-MSG = 0x20026000
-OUTV = 0x20026100
-
-
-def mget(param: int, strobe: int, silent: int, silent_present: int, a5: int = 1) -> tuple[int, int]:
-    m.mem_write(MSG, struct.pack("<3I", strobe, silent, silent_present))
-    m.mem_write(OUTV, struct.pack("<I", 0xDEADBEEF))
-    sp = 0x2000F000
-    m.mem_write(sp, struct.pack("<I", a5))
-    m.reg_write(A.UC_ARM_REG_SP, sp)
-    m.reg_write(A.UC_ARM_REG_LR, STOP | 1)
-    for r, v in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3),
-                    (0x55550000, MSG, param, OUTV)):
-        m.reg_write(r, v)
-    m.emu_start(0x063F8D1C | 1, STOP, count=20000)
-    assert m.reg_read(A.UC_ARM_REG_SP) == sp, "stack not balanced"
-    return m.reg_read(A.UC_ARM_REG_R0), struct.unpack("<I", m.mem_read(OUTV, 4))[0]
-
-
-set_db(0x956F, 0xAA)
-set_db(0x95FC, 1)
-assert mget(0x9571, 0xAB, 0x451, 1) == (0, 0xAA), "model getter not overridden"
-assert mget(0x9571, 0xAB, 0x451, 1, a5=0) == (0, 0xAA), "a5 == 0 path"
-assert mget(0x9571, 0xAB, 0x450, 1) == (0, 0xAB), "override while message says Silent OFF"
-set_db(0x9985, 0x451)
-assert mget(0x9571, 0xAB, 0, 0) == (0, 0xAA), "ParamDB fallback for SILENT_ACT"
-set_db(0x9985, 0x450)
-assert mget(0x9571, 0xAB, 0, 0) == (0, 0xAB), "fallback says Silent OFF"
-assert mget(0x9571, 0xAC, 0x451, 1) == (0, 0xAC), "non-OFF value modified"
-assert mget(0x9985, 0, 0x451, 1) == (0, 0x451), "other param modified"
-assert mget(0x9999, 0, 0, 0)[0] == 1, "missing param must stay not-found"
-set_db(0x95FC, 0)
-assert mget(0x9571, 0xAB, 0x451, 1) == (0, 0xAB), "override with flash down"
-assert counters()[5] == 3, counters()
-
-# 3. OFF restores fall-through.
+# 3. OFF restores fall-through and stock libObj.so gate.
 call_life(m, off_off)
 assert f"silent_flash on=0 bypass=0x{bypass:08x} total=0x{total:08x} pairs=0x{pair_count:08x} inh=0x00000000" in logs[-1], logs[-1]
 assert bytes(m.mem_read(INH_REF_TBL_VA, INH_TBL_LEN)) == ORIG_INH_TBL, "DefInh table not restored byte-for-byte"
-assert bytes(m.mem_read(DEVMEM_VA + AVCAM_OFF, 10)) == AVCAM_CTX_STOCK, "av-cam branch not restored"
-assert bytes(m.mem_read(DEVMEM_VA + MASK_OFF, 10)) == MASK_STOCK, "av-cam mask not restored"
-assert logs[-1].rstrip().endswith("avcam=ww"), logs[-1]
-# Foreign content: neither ON nor OFF may write.
-m.mem_write(DEVMEM_VA + AVCAM_OFF, bytes.fromhex("e4f49ffd10b1032300f8"))   # context mismatch
+assert bytes(m.mem_read(GATE_ADDR, 20)) == GATE_STOCK, "libObj gate not restored"
+assert logs[-1].rstrip().endswith("gate=w"), logs[-1]
+
+# Foreign content at +0xabce02: neither ON nor OFF may write or call mprotect.
+mprotect_calls.clear()
+cacheflush_calls.clear()
+bad_gate = bytearray(GATE_STOCK)
+bad_gate[-1] = 0x00
+m.mem_write(GATE_ADDR, bytes(bad_gate))
 call_life(m, on_off)
-assert bytes(m.mem_read(DEVMEM_VA + AVCAM_OFF, 10)) == bytes.fromhex("e4f49ffd10b1032300f8") and logs[-1].rstrip().endswith("avcam=xw"), logs[-1]
-assert bytes(m.mem_read(DEVMEM_VA + MASK_OFF, 10)) == MASK_PATCH
+assert bytes(m.mem_read(GATE_ADDR, 20)) == bytes(bad_gate) and logs[-1].rstrip().endswith("gate=x"), logs[-1]
+assert mprotect_calls == [] and cacheflush_calls == []
 call_life(m, off_off)
-assert bytes(m.mem_read(DEVMEM_VA + AVCAM_OFF, 10)) == bytes.fromhex("e4f49ffd10b1032300f8") and logs[-1].rstrip().endswith("avcam=xw"), logs[-1]
-assert bytes(m.mem_read(DEVMEM_VA + MASK_OFF, 10)) == MASK_STOCK
-# Already patched: ON reports 'a' without writing.
-m.mem_write(DEVMEM_VA + AVCAM_OFF, AVCAM_CTX_PATCH)
-m.mem_write(DEVMEM_VA + MASK_OFF, MASK_PATCH)
+assert bytes(m.mem_read(GATE_ADDR, 20)) == bytes(bad_gate) and logs[-1].rstrip().endswith("gate=x"), logs[-1]
+assert mprotect_calls == [] and cacheflush_calls == []
+
+# Already patched: ON reports 'a' without calling mprotect; OFF restores stock.
+m.mem_write(GATE_ADDR, GATE_PATCH)
 call_life(m, on_off)
-assert logs[-1].rstrip().endswith("avcam=aa"), logs[-1]
+assert logs[-1].rstrip().endswith("gate=a"), logs[-1]
+assert mprotect_calls == [] and cacheflush_calls == []
 call_life(m, off_off)
-assert bytes(m.mem_read(DEVMEM_VA + AVCAM_OFF, 10)) == AVCAM_CTX_STOCK and bytes(m.mem_read(DEVMEM_VA + MASK_OFF, 10)) == MASK_STOCK
-assert set(devmem_maps) == {AVCAM_PA >> 12} and len(devmem_maps) == 6, devmem_maps
+assert bytes(m.mem_read(GATE_ADDR, 20)) == GATE_STOCK and logs[-1].rstrip().endswith("gate=w"), logs[-1]
+
+# mprotect failure (-13): ON reports 'p' and leaves stock bytes untouched.
+mprotect_calls.clear()
+cacheflush_calls.clear()
+mprotect_rc[0] = -13
+call_life(m, on_off)
+assert logs[-1].rstrip().endswith("gate=p"), logs[-1]
+assert bytes(m.mem_read(GATE_ADDR, 20)) == GATE_STOCK
+assert mprotect_calls == [(GATE_PAGE, 4096, 7)] and cacheflush_calls == []
+mprotect_rc[0] = 0
+call_life(m, off_off)
 ret, out = call_hook(m, 0x9983, 0x451, 0x956F, 0x333)
 assert ret == 0x3A and out == [SELF_PTR, 0xC0B6, 0x9983, 0x956F, 0x333], (hex(ret), out)
 

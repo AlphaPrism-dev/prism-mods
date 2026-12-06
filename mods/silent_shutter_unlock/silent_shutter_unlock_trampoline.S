@@ -25,4 +25,15 @@ silent_get_inh_ref_tbl:
 .Linh_ref_tbl:
     .word 0x056918b8
 
+.balign 4
+.global silent_get_strobe_gate
+.hidden silent_get_strobe_gate
+.thumb_func
+silent_get_strobe_gate:
+    ldr r0, .Lstrobe_gate
+    bx lr
+.align 2
+.Lstrobe_gate:
+    .word 0x067d4df6
+
 .section .note.GNU-stack,"",%progbits
