@@ -30,8 +30,10 @@ from unicorn import (
     Uc,
 )
 from unicorn.arm_const import (
+    UC_ARM_REG_C1_C0_2,
     UC_ARM_REG_C13_C0_3,
     UC_ARM_REG_CPSR,
+    UC_ARM_REG_FPEXC,
     UC_ARM_REG_LR,
     UC_ARM_REG_PC,
     UC_ARM_REG_R0,
@@ -111,6 +113,23 @@ TARGETS = {
         "enc_hook_va": 0x0759BE1C,
         "resume_va": 0x0759BEA7,
         "libmpr_range": (0x06D00000, 0x07900000),
+    },
+    "ilce_7c_203": {
+        "oril_b8": 0x64588400,
+        "oril_bc": 0x000CA5C4,
+        "hook_va": 0x079E99F4,
+        "enc_hook_va": 0x079E9974,
+        "resume_va": 0x079E9A01,
+        "libmpr_range": (0x07144000, 0x07E2C000),
+        "write_still_orig_hex": "b0b582b000af044608467960",
+    },
+    "ilce_7m3_404": {
+        "oril_b8": 0x64696C80,
+        "oril_bc": 0x000BCC34,
+        "hook_va": 0x07E4DD3A,
+        "enc_hook_va": 0x07E4DCBC,
+        "resume_va": 0x07E4DD47,
+        "libmpr_range": (0x075EF000, 0x082B3000),
     },
 }
 
@@ -235,17 +254,11 @@ class ModHarness:
         parsed = parse_mod_sections(raw)
         assert parsed["submenu"] is not None
         items = parsed["submenu"]["items"]
-<<<<<<< HEAD
         assert len(items) in (4, 5)
         assert [it[0] for it in items[:4]] == ["Halation", "Halation Mix", "Film Grain", "JPEG Quality"]
         assert [it[1] for it in items[:4]] == [4, 0, 0, 0], "Halation defaults to Off (4)"
         if len(items) == 5:
             assert items[4][0] == "Mode"
-=======
-        assert len(items) == 4
-        assert [it[0] for it in items] == ["Halation", "Halation Mix", "Film Grain", "JPEG Quality"]
-        assert [it[1] for it in items] == [4, 0, 0, 0], "Halation defaults to Off (4)"
->>>>>>> origin/feat/bm-blockers-phase-a
 
         target = next(name for name, cfg in TARGETS.items() if cfg is target_cfg)
         if parsed["targets"] is not None:
@@ -259,10 +272,14 @@ class ModHarness:
             assert len(tgt["hooks"]) == 2
             libmpr_base = target_cfg["libmpr_range"][0]
             assert libmpr_base + tgt["hooks"][0]["offset"] == target_cfg["hook_va"]
-            assert tgt["hooks"][0]["orig_hex"] == EXPECTED_ORIG_HEX
+            expected_orig = target_cfg.get("write_still_orig_hex", EXPECTED_ORIG_HEX)
+            assert tgt["hooks"][0]["orig_hex"] == expected_orig
             for coff, lib_name, val in tgt["words"]:
-                assert lib_name == "libmpr.so"
-                struct.pack_into("<I", parsed["code"], coff, libmpr_base + val + ASLR_SLIDE)
+                if lib_name == "":
+                    struct.pack_into("<I", parsed["code"], coff, val)
+                else:
+                    assert lib_name == "libmpr.so"
+                    struct.pack_into("<I", parsed["code"], coff, libmpr_base + val + ASLR_SLIDE)
             hook0 = tgt["hooks"][0]
         else:
             info = parse_smod(raw, filename="FilmPost.mod")
@@ -272,7 +289,7 @@ class ModHarness:
             assert info.flags & SMOD_V2_FLAG_SUBMENU
             assert info.hook_count == 2
             assert info.hooks[0]["target"] == f"{target_cfg['hook_va']:#010x}"
-            assert info.hooks[0]["orig_hex"] == EXPECTED_ORIG_HEX
+            assert info.hooks[0]["orig_hex"] == target_cfg.get("write_still_orig_hex", EXPECTED_ORIG_HEX)
             assert len(parsed["reloc_offs"]) == 2, f"Expected 2 relocs, got {parsed['reloc_offs']}"
 
             # The pre-slide RLC1 words must be exactly this target's two resume literals, so a mod
@@ -298,6 +315,8 @@ class ModHarness:
         self.parsed = parsed
         self.target_cfg = target_cfg
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        self.uc.reg_write(UC_ARM_REG_C1_C0_2, self.uc.reg_read(UC_ARM_REG_C1_C0_2) | 0xF00000)
+        self.uc.reg_write(UC_ARM_REG_FPEXC, 0x40000000)
 
         total_mod = ((parsed["code_size"] + parsed["bss_size"] + 4095) // 4096) * 4096
         self.uc.mem_map(MOD_BASE, total_mod)
@@ -359,13 +378,16 @@ class ModHarness:
         if addr != self.resume_addr:
             return
         r7 = uc.reg_read(UC_ARM_REG_R7)
-        saved_r2 = struct.unpack("<I", uc.mem_read(r7, 4))[0]
+        if self.target_cfg.get("write_still_orig_hex", EXPECTED_ORIG_HEX).endswith("7960"):
+            stack_key, stack_val = "stack_r1_param", struct.unpack("<I", uc.mem_read(r7 + 4, 4))[0]
+        else:
+            stack_key, stack_val = "stack_r2_still", struct.unpack("<I", uc.mem_read(r7, 4))[0]
         self.orig_calls.append(
             {
                 "r4_this": uc.reg_read(UC_ARM_REG_R4),
                 "r0_param": uc.reg_read(UC_ARM_REG_R0),
                 "r2_still": uc.reg_read(UC_ARM_REG_R2),
-                "stack_r2_still": saved_r2,
+                stack_key: stack_val,
                 "r3_flags": uc.reg_read(UC_ARM_REG_R3),
             }
         )
@@ -688,11 +710,12 @@ def run_suite(build_dir: Path, target: str) -> None:
         assert ret == ORIG_RET_SENTINEL, f"{label}: unexpected return {ret:#x}"
         assert len(h.orig_calls) == orig_calls_before + 1
         call = h.orig_calls[-1]
+        stack_exp = ("stack_r1_param", 0x22220000) if h.target_cfg.get("write_still_orig_hex", EXPECTED_ORIG_HEX).endswith("7960") else ("stack_r2_still", still_addr)
         assert call == {
             "r4_this": 0x11110000,
             "r0_param": 0x22220000,
             "r2_still": still_addr,
-            "stack_r2_still": still_addr,
+            stack_exp[0]: stack_exp[1],
             "r3_flags": 0x000000A5,
         }
         assert not h.active_mmaps, f"{label}: mmap leak {h.active_mmaps}"
@@ -981,7 +1004,6 @@ class TestConsumerModeUnicorn(unittest.TestCase):
         self.assertGreater(stats["halo_r"], stats["halo_b"] + 3.0,
                            "a stale record must keep the SMNU halation")
 
-<<<<<<< HEAD
     def test_shipped_universal_auto_on_bypasses_when_unpaired_and_follows_when_valid(self):
         shipped = Path(__file__).resolve().parent / "FilmPost.mod"
         raw = shipped.read_bytes()
@@ -1021,9 +1043,6 @@ class TestConsumerModeUnicorn(unittest.TestCase):
         _, sz1 = struct.unpack("<2I", h.uc.mem_read(still_addr2 + 0x08 + 0x90, 8))
         stats1 = region_stats(Image.open(io.BytesIO(bytes(h.uc.mem_read(buf_addr2, sz1)))).convert("RGB"))
         self.assertGreater(stats1["mid_std"], 1.0, "Fuji Weak Small grain expected")
-
-=======
->>>>>>> origin/feat/bm-blockers-phase-a
 
 class TestUpdaterLibmprPrologues(unittest.TestCase):
     """BM-4.1: the declared ilce_6400_8257 hook VAs must land on the real 12-byte prologues

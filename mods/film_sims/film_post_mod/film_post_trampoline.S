@@ -18,11 +18,17 @@
     .hidden fp_orig_write_still
     .thumb_func
 fp_orig_write_still:
-#ifdef TARGET_ILCE7C_203
+    .short 0xb5b0, 0xb082, 0xaf00, 0x4604
+#ifdef TARGET_UNIVERSAL
+    .globl fp_orig_ws_w2
+    .hidden fp_orig_ws_w2
+fp_orig_ws_w2:
+    .short 0x4608, 0x603a
+#elif defined(TARGET_ILCE7C_203)
     /* ILCE-7C 2.03 WriteStill+10 is `79 60` (`str r1, [r7, #4]`), not `3a 60`. */
-    .short 0xb5b0, 0xb082, 0xaf00, 0x4604, 0x4608, 0x6079
+    .short 0x4608, 0x6079
 #else
-    .short 0xb5b0, 0xb082, 0xaf00, 0x4604, 0x4608, 0x603a
+    .short 0x4608, 0x603a
 #endif
     ldr.w pc, [pc, #0]
 #ifdef TARGET_UNIVERSAL

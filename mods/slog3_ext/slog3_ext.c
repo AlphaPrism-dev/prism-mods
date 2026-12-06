@@ -42,6 +42,35 @@
 #endif
 #define SLOT63_PA           0x045F5D24u /* curve table + 63*4 */
 #define REC_FNV_EXP         0x0F64E280u /* FNV-1a of words 0..87 and 96..104 (retail) */
+#elif defined(TARGET_ILCE7C_203)
+#define AVCAM_PHYS_BASE     0x035C6000u
+#define ORIL_MAGIC_0        0xEA00000Au
+#define ORIL_MAGIC_1        0x4C49524Fu /* "ORIL" */
+#define ORIL_VERSION        0x00000004u
+#define ORIL_DATA_VA_EXP    0x64588400u /* ILCE-7C 2.03 av-cam.bin 0c77df57... */
+#define ORIL_DATA_SZ_EXP    0x000CA5C4u
+#define VA2PA               0x60000000u
+
+#ifndef REC31_VA
+#define REC31_VA            0x63EBF190u
+#endif
+#define SLOT63_PA           0x04620B0Cu /* curve table 0x64620A10 + 63*4 */
+#define REC_FNV_EXP         0x0F64E280u /* FNV-1a of words 0..87 and 96..104 (retail) */
+#elif defined(TARGET_ILCE7M3_404)
+#define AVCAM_PHYS_BASE     0x035C6000u
+#define ORIL_MAGIC_0        0xEA00000Au
+#define ORIL_MAGIC_1        0x4C49524Fu /* "ORIL" */
+#define ORIL_VERSION        0x00000004u
+#define ORIL_DATA_VA_EXP    0x64696C80u /* ILCE-7M3 4.04 av-cam.bin e1b0f84e... */
+#define ORIL_DATA_SZ_EXP    0x000BCC34u
+#define VA2PA               0x60000000u
+
+#ifndef REC31_VA
+#define REC31_VA            0x63E7D90Cu
+#endif
+#define SLOT63_PA           0x0472949Cu /* curve table 0x647293A0 + 63*4 */
+#define REC_IS_U16          1u          /* u16[96] knots (192 B) + u16[9] exponents (18 B) */
+#define REC_FNV_EXP         0xC2EE2F98u /* FNV-1a of u16[0..87] and exp u16[96..104] (retail) */
 #else
 #define AVCAM_PHYS_BASE     0x035C6000u
 #define ORIL_MAGIC_0        0xEA00000Au
@@ -134,20 +163,33 @@ static void apply(int enable, int reason) {
     uint32_t slot = 0, code = 0u;
     if (check_oril(fd) != 0) code = 2u;
     else if (read_u32(fd, SLOT63_PA, &slot) != 0 || slot != REC31_VA) code = 3u;
+#ifdef REC_IS_U16
+#define REC_BYTES 210u
+#else
+#define REC_BYTES 420u
+#endif
     uint32_t pg = 0u;
     if (!code) {
-        /* the whole record (420 B) lies in one page */
-        if (((rec_pa & 0xfffu) + 420u) > 4096u) code = 4u;
+        /* the whole record lies in one page */
+        if (((rec_pa & 0xfffu) + REC_BYTES) > 4096u) code = 4u;
         else if (!(pg = map_page(fd, rec_pa, 3))) code = 1u;
     }
+#ifdef REC_IS_U16
+    volatile uint16_t *w = (volatile uint16_t *)(pg + (rec_pa & 0xfffu));
+#else
     volatile uint32_t *w = (volatile uint32_t *)(pg + (rec_pa & 0xfffu));
+#endif
     uint32_t state = 0u; /* 1 stock top, 2 ours, 3 other, 4 each word stock or ours (partial) */
     if (!code) {
         uint32_t h = 0x811C9DC5u;
         for (uint32_t i = 0; i < 105u; i++) {
             if (i >= 88u && i < 96u) continue;
             uint32_t v = w[i];
+#ifdef REC_IS_U16
+            for (uint32_t k = 0; k < 2u; k++) { h ^= (v >> (8u * k)) & 0xffu; h *= 0x01000193u; }
+#else
             for (uint32_t k = 0; k < 4u; k++) { h ^= (v >> (8u * k)) & 0xffu; h *= 0x01000193u; }
+#endif
         }
         if (h != REC_FNV_EXP) code = 5u;
         int all_stock = 1, all_ours = 1, all_known = 1;
@@ -161,7 +203,7 @@ static void apply(int enable, int reason) {
         if (!code && (state == 3u || (enable && state == 4u))) code = 6u;
     }
     lb_str(&l, " top=");
-    lb_hex(&l, pg ? w[95] : 0u);
+    lb_hex(&l, pg ? (uint32_t)w[95] : 0u);
     if (code) {
         if (pg) sc3(91 /* munmap */, (long)pg, 4096, 0);
         sc3(6 /* close */, fd, 0, 0);
@@ -175,20 +217,28 @@ static void apply(int enable, int reason) {
     int err = 0, rb_ok = 1;
     if ((enable && state == 1u) || (!enable && (state == 2u || state == 4u))) {
         for (uint32_t i = 0; i < 8u; i++) {
+#ifdef REC_IS_U16
+            uint16_t want = (uint16_t)(enable ? ((uint32_t)ext_codes[i] << 6) : STOCK_TOP);
+#else
             uint32_t want = enable ? ((uint32_t)ext_codes[i] << 6) : STOCK_TOP;
+#endif
             w[88u + i] = want;
             __asm__ volatile("dsb sy" ::: "memory");
             if (w[88u + i] != want) err = 1;
             written++;
         }
         if (err) {
+#ifdef REC_IS_U16
+            for (uint32_t i = 0; i < 8u; i++) w[88u + i] = (uint16_t)STOCK_TOP;
+#else
             for (uint32_t i = 0; i < 8u; i++) w[88u + i] = STOCK_TOP;
+#endif
             __asm__ volatile("dsb sy" ::: "memory");
             for (uint32_t i = 0; i < 8u; i++)
                 if (w[88u + i] != STOCK_TOP) rb_ok = 0;
         }
     }
-    uint32_t top = w[95];
+    uint32_t top = (uint32_t)w[95];
     sc3(91 /* munmap */, (long)pg, 4096, 0);
     sc3(6 /* close */, fd, 0, 0);
     s->apply_count++;

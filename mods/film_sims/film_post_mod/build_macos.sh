@@ -79,7 +79,7 @@ case "$TARGET" in
         MOD_NAME="FilmPost_ilce7m3_404"
         ;;
     universal)
-        # Note: TARGET_UNIVERSAL hardcodes 0x603a in fp_orig_write_still; ilce_7c_203 uses --target ilce_7c_203.
+        # TARGET_UNIVERSAL patches fp_orig_ws_w2 per target (0x60794608 for ilce_7c_203, 0x603a4608 otherwise).
         TARGET_CFLAGS=(-DTARGET_UNIVERSAL=1 -DFP_RUNTIME_MODE=1)
         MOD_NAME="FilmPost"
         ;;
@@ -183,7 +183,8 @@ if [[ "$TARGET" == "universal" ]]; then
       ],
       "word_patches": [
         {"symbol": "fp_resume_write_still", "lib": "libmpr.so", "value": "0x0088CA27"},
-        {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x0088C9A9"}
+        {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x0088C9A9"},
+        {"symbol": "fp_orig_ws_w2", "lib": "", "value": "0x603a4608"}
       ]
     },
     {
@@ -196,7 +197,8 @@ if [[ "$TARGET" == "universal" ]]; then
       ],
       "word_patches": [
         {"symbol": "fp_resume_write_still", "lib": "libmpr.so", "value": "0x0089BEA7"},
-        {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x0089BE29"}
+        {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x0089BE29"},
+        {"symbol": "fp_orig_ws_w2", "lib": "", "value": "0x603a4608"}
       ]
     },
     {
@@ -209,7 +211,8 @@ if [[ "$TARGET" == "universal" ]]; then
       ],
       "word_patches": [
         {"symbol": "fp_resume_write_still", "lib": "libmpr.so", "value": "0x00871BF3"},
-        {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x00871B75"}
+        {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x00871B75"},
+        {"symbol": "fp_orig_ws_w2", "lib": "", "value": "0x603a4608"}
       ]
     },
     {
@@ -222,7 +225,22 @@ if [[ "$TARGET" == "universal" ]]; then
       ],
       "word_patches": [
         {"symbol": "fp_resume_write_still", "lib": "libmpr.so", "value": "0x0085ED47"},
-        {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x0085ECC9"}
+        {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x0085ECC9"},
+        {"symbol": "fp_orig_ws_w2", "lib": "", "value": "0x603a4608"}
+      ]
+    },
+    {
+      "name": "ilce_7c_203",
+      "oril_b8": "0x64588400",
+      "oril_bc": "0x000CA5C4",
+      "hooks": [
+        {"lib": "libmpr.so", "offset": "0x008A59F4", "orig_hex": "b0b582b000af044608467960", "handler_sym": "fp_hook_write_still"},
+        {"lib": "libmpr.so", "offset": "0x008A5974", "orig_hex": "b0b50c46054600af03c9a269", "handler_sym": "fp_hook_encode_still"}
+      ],
+      "word_patches": [
+        {"symbol": "fp_resume_write_still", "lib": "libmpr.so", "value": "0x008A5A01"},
+        {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x008A5981"},
+        {"symbol": "fp_orig_ws_w2", "lib": "", "value": "0x60794608"}
       ]
     }
   ]
