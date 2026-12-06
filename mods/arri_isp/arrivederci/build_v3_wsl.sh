@@ -1,17 +1,25 @@
 #!/bin/bash
-# Build Arrivederci (SMOD v2) with the fitted Classic matrix. Usage:
-#   build_v3_wsl.sh NEW_OUTPUT_DIR (MATRIX_FIT_JSON | --from-v5-mod) [--target ilce_6400|ilce_6400a|ilce_7m3]
-# MATRIX_FIT_JSON comes from fit_matrix.py (run on Windows with a NumPy Python).
+# Build Arrivederci (SMOD v2) with the fitted Classic or v6 Phantom G4 data. Usage:
+#   build_v3_wsl.sh NEW_OUTPUT_DIR (MATRIX_FIT_JSON | --from-v5-mod | --fit-v6 FIT_V6_JSON) [--sabin-dir DIR] [--target ilce_6400|ilce_6400a|ilce_7m3]
+# MATRIX_FIT_JSON comes from fit_matrix.py; FIT_V6_JSON comes from fit_phantom_g4.py.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 OUT=$1
 FIT=$2
 shift 2
+FIT_V6_JSON=""
+if [[ "$FIT" == "--fit-v6" ]]; then
+  FIT_V6_JSON="$1"
+  shift 1
+fi
 TARGET="${MOD_TARGET:-ilce_6400}"
+SABIN_DIR=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target) TARGET="$2"; shift 2 ;;
     --target=*) TARGET="${1#*=}"; shift ;;
+    --sabin-dir) SABIN_DIR="$2"; shift 2 ;;
+    --sabin-dir=*) SABIN_DIR="${1#*=}"; shift ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -25,9 +33,15 @@ elif [[ "$TARGET" == "ilce_7m3" ]]; then
 elif [[ "$TARGET" != "ilce_6400" ]]; then
   echo "Unsupported target: $TARGET" >&2; exit 2
 fi
-mkdir "$OUT"
+mkdir -p "$OUT"
 if [[ "$FIT" == "--from-v5-mod" ]]; then
   python3 mods/arri_isp/arrivederci/make_data.py "$OUT/arrivederci_data.h" --from-v5-mod ${data_flags[@]+"${data_flags[@]}"}
+elif [[ "$FIT" == "--fit-v6" ]]; then
+  sabin_args=()
+  if [[ -n "$SABIN_DIR" ]]; then
+    sabin_args=(--sabin-dir "$SABIN_DIR")
+  fi
+  python3 mods/arri_isp/arrivederci/make_data.py "$OUT/arrivederci_data.h" --fit-v6 "$FIT_V6_JSON" ${sabin_args[@]+"${sabin_args[@]}"} ${data_flags[@]+"${data_flags[@]}"}
 else
   cp "$FIT" "$OUT/arrivederci-matrix-fit.json"
   python3 mods/arri_isp/arrivederci/make_data.py "$OUT/arrivederci_data.h" "$OUT/arrivederci-matrix-fit.json" ${data_flags[@]+"${data_flags[@]}"}

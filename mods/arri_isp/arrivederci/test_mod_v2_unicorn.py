@@ -184,4 +184,12 @@ case("OFF with sabin staged", 0, g_arri, c_arri, g_stock, c_stock,
 case("OFF leaves foreign gamma", 0, g_arri[:-4] + b"\0\0\0\0", c_arri, g_arri[:-4] + b"\0\0\0\0", c_stock,
      f"arrivederci on=0 gamma=x color=w sabin={'u' if embedded else 'n'} lut3d={l3_w}",
      want_u=6 if embedded else 0)
-print("ALL ARRIVEDERCI v5 CHECKS PASSED (base %#x)" % BASE)
+if "REFADR_HAS_LEGACY" in hdr:
+    r_old = bytes(arr("REFADR_LEGACY"))
+    case("ON over legacy v5 lut3d", 1, g_old, c_old, g_arri, c_arri,
+         f"arrivederci on=1 gamma=l color=l sabin={on_log_sabin} lut3d=l", want_m=on_sabin_m,
+         refentry=r_old, ccentry=cc_arri)
+    case("OFF from legacy v5 lut3d", 0, g_old, c_old, g_stock, c_stock,
+         f"arrivederci on=0 gamma=l color=l sabin={'u' if embedded else 'n'} lut3d=l",
+         want_u=6 if embedded else 0, refentry=r_old, ccentry=cc_arri)
+print("ALL ARRIVEDERCI v6 CHECKS PASSED (base %#x)" % BASE)
