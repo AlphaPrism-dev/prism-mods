@@ -62,9 +62,9 @@ arm-linux-gnueabi-nm -n "$OUT/mui.elf" > "$OUT/mui.sym"
 # Hook: InfraInput::SendAttachEvent prologue (libObj.so + 0x860444 at reference base 0x05d18000).
 python3 -m tools.research.pack_mod_v2 --elf "$OUT/mui.elf" --name "Mods UI" \
   --on mui_life --off mui_life --bss 2048 --auto-on \
-  --hook 0x06578444:b0b584b00d4604af1446096a:mui_send_hook \
+  --hook "${HOOK_ADDR}:b0b584b00d4604af1446096a:mui_send_hook" \
   --no-reloc 0x06000001 --no-reloc 0x06000081 \
   --data-symbol mf24_meta --data-symbol mf24_data \
   --data-symbol mf19_meta --data-symbol mf19_data \
-  --reloc-layout tools/native_camera/mlv2/reference_layout_ilce6400.txt \
+  --reloc-layout "$LAYOUT" \
   --out "$OUT/ModsUI.mod" | tee "$OUT/pack.json"
