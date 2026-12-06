@@ -18,7 +18,18 @@
     .hidden fp_orig_write_still
     .thumb_func
 fp_orig_write_still:
-    .short 0xb5b0, 0xb082, 0xaf00, 0x4604, 0x4608, 0x603a
+    .short 0xb5b0, 0xb082, 0xaf00, 0x4604
+#ifdef TARGET_UNIVERSAL
+    .globl fp_orig_ws_w2
+    .hidden fp_orig_ws_w2
+fp_orig_ws_w2:
+    .short 0x4608, 0x603a
+#elif defined(TARGET_ILCE7C_203)
+    /* ILCE-7C 2.03 WriteStill+10 is `79 60` (`str r1, [r7, #4]`), not `3a 60`. */
+    .short 0x4608, 0x6079
+#else
+    .short 0x4608, 0x603a
+#endif
     ldr.w pc, [pc, #0]
 #ifdef TARGET_UNIVERSAL
     .globl fp_resume_write_still
@@ -36,6 +47,12 @@ fp_resume_write_still:
 #elif defined(TARGET_A6400_8257)
     /* updater libmpr.so ref base 0x07144000 + offset 0x0089BE9A + 12 + 1 */
     .word 0x079DFEA7
+#elif defined(TARGET_ILCE7C_203)
+    /* ILCE-7C 2.03 libmpr.so ref base 0x07144000 + offset 0x008A59F4 + 12 + 1 */
+    .word 0x079E9A01
+#elif defined(TARGET_ILCE7M3_404)
+    /* ILCE-7M3 4.04 libmpr.so ref base 0x075EF000 + offset 0x0085ED3A + 12 + 1 */
+    .word 0x07E4DD47
 #else
     /* libmpr.so ref base 0x07144000 + offset 0x0088CA1A + 12 + 1 */
     .word 0x079D0A27
@@ -75,6 +92,12 @@ fp_resume_encode_still:
 #elif defined(TARGET_A6400_8257)
     /* updater libmpr.so ref base 0x07144000 + offset 0x0089BE1C + 12 + 1 */
     .word 0x079DFE29
+#elif defined(TARGET_ILCE7C_203)
+    /* ILCE-7C 2.03 libmpr.so ref base 0x07144000 + offset 0x008A5974 + 12 + 1 */
+    .word 0x079E9981
+#elif defined(TARGET_ILCE7M3_404)
+    /* ILCE-7M3 4.04 libmpr.so ref base 0x075EF000 + offset 0x0085ECBC + 12 + 1 */
+    .word 0x07E4DCC9
 #else
     /* libmpr.so ref base 0x07144000 + offset 0x0088C99C + 12 + 1 */
     .word 0x079D09A9

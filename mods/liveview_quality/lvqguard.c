@@ -39,6 +39,10 @@
 #define MAXQ_LVQ    80u
 #define MINQ_STOCK  5u
 
+#if defined(TARGET_ILCE7C_203) || defined(TARGET_ILCE7M3_404)
+#include "lvq_targets.h"
+#endif
+
 static long sc(long n, long a, long b, long c, long d, long e, long f) {
     register long r0 __asm__("r0") = a, r1 __asm__("r1") = b, r2 __asm__("r2") = c;
     register long r3 __asm__("r3") = d, r4 __asm__("r4") = e, r5 __asm__("r5") = f, r7 __asm__("r7") = n;

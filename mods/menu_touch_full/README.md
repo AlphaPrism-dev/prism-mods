@@ -2,10 +2,10 @@
 
 | | |
 | :--- | :--- |
-| **Status** | **Verified on camera:** `ILCE-6400` 2.00 ([E0520](../../docs/evidence/0520-mtf2-full-menu-touch-verified-on-a6400.md), loader build [E0522](../../docs/evidence/0522-mods-tab-icon-and-uxd-image-container.md)); `ZV-E10` by direct RAM injection ([guide](../../tools/native_camera/zve10/README.md)). **Emulator only:** `ILCE-6400A` 1.01 ([`mods/ilce_6400a/`](../ilce_6400a/README.md)) |
-| **Tested on** | `ILCE-6400` 2.00, Mod Loader build v3 (2026-11-15); `ZV-E10` (direct RAM) |
-| **Known issues** | Mod Loader is untested on `ZV-E10`; there the mod is injected directly |
-| **Not tested yet** | `ILCE-6400A` and `ILCE-6100` on a camera |
+| **Status** | **Verified on camera:** `ILCE-6400` 2.00 ([E0520](../../docs/evidence/0520-mtf2-full-menu-touch-verified-on-a6400.md), loader build [E0522](../../docs/evidence/0522-mods-tab-icon-and-uxd-image-container.md)); `ZV-E10` by direct RAM injection ([guide](../../tools/native_camera/zve10/README.md)); `ILCE-7M3` 4.04 with the RAM test pack v3 and the 7M3 fixes ([notes](ILCE7M3_REAL_BODY.md)). **Emulator only:** `ILCE-6400A` 1.01 ([`mods/ilce_6400a/`](../ilce_6400a/README.md)); `ILCE-7RM4A` 1.13, `--target ilce_7rm4a`, with Sony's `Touch Operation` On ([E0829](../../docs/evidence/0829-ilce-7rm4a-ilce-6400-mods-port-in-qemu.md)) |
+| **Tested on** | `ILCE-6400` 2.00, Mod Loader build v3 (2026-11-15); `ZV-E10` (direct RAM); `ILCE-7M3` 4.04 (RAM test pack v3) |
+| **Known issues** | Mod Loader is untested on `ZV-E10`; there the mod is injected directly. `ILCE-7M3`: tapping outside a popup does not close it (use the popup's back icon); tab jumps send one key per page, so they animate ([notes](ILCE7M3_REAL_BODY.md)) |
+| **Not tested yet** | `ILCE-6400A`, `ILCE-6100` and `ILCE-7RM4A` on a camera |
 | **How to revert** | Turn it OFF in `MENU → Mods`, or power off (RAM-only) |
 | **What to send back** | Which menu screens and gestures worked or failed, via a [physical test report](../../.github/ISSUE_TEMPLATE/physical-test-report.yml) |
 

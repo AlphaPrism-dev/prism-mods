@@ -40,6 +40,17 @@ See [docs/plans/silent-shutter-mod-ideas.md](../../docs/plans/silent-shutter-mod
 ## Rebuild & Offline Verification
 
 ```powershell
-wsl.exe --exec bash mods/silent_shutter_unlock/build_v2_wsl.sh artifacts/tests/silent-shutter-unlock-v5
-C:\Python314\python.exe mods/silent_shutter_unlock/test_mod_v2_unicorn.py artifacts/tests/silent-shutter-unlock-v5
+wsl.exe --exec bash mods/silent_shutter_unlock/build_v2_wsl.sh artifacts/tests/silent-shutter-unlock-v5 --target ilce_6400
+wsl.exe --exec bash mods/silent_shutter_unlock/build_v2_wsl.sh artifacts/tests/silent-shutter-unlock-8257 --target ilce_6400_8257
+C:\Python314\python.exe mods/silent_shutter_unlock/test_mod_v2_unicorn.py artifacts/tests/silent-shutter-unlock-v5 artifacts/tests/silent-shutter-unlock-8257
 ```
+
+On macOS (`llvm@22` + `lld@22`):
+
+```bash
+bash mods/silent_shutter_unlock/build_v2_macos.sh artifacts/tests/silent-unlock-8260 --target ilce_6400
+bash mods/silent_shutter_unlock/build_v2_macos.sh artifacts/tests/silent-unlock-8257 --target ilce_6400_8257
+./venv/bin/python mods/silent_shutter_unlock/test_mod_v2_unicorn.py artifacts/tests/silent-unlock-8260 artifacts/tests/silent-unlock-8257
+```
+
+The retail `ILCE-6400` 2.00 (`8.2.5.7`) build is packaged at [`mods/ilce_6400_8257/SilentShutterUnlock.mod`](../ilce_6400_8257/SilentShutterUnlock.mod) (`ExcMgr` `libObj.so + 0x00c70920`, strobe gate `libObj.so + 0x00abce76`, `DefInh::sm_refTbl` `libSysDef.so + 0x000208b8`).

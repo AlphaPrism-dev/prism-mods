@@ -29,11 +29,15 @@
  * proves GAMMA_STOCK against the packaged 8.2.5.7 image (the record-31 stock EC is byte-identical
  * to the 8.2.6.0 one, E9277 correction of the earlier "tables differ" note), but this build still
  * carries no COLOR_PA: the color swap stays compiled out until an on-guest 8.2.5.7 swap is
- * recorded. */
+ * recorded. B8 sits in the color-mode block that Sony's backup saves (E0505), so a B8 write would
+ * bring back the Backup.bin persistence. The /usr/sabin bind mounts are compiled out too
+ * (ARRI_NO_SABIN), and build_v3_wsl.sh --target ilce_6400_8257 embeds no REFADR table, so this
+ * build writes only the EC record-31 curve (and its log line in /tmp_bt). */
 #define GAMMA_PA      0x03e3c9d8u
 #define GAMMA_ELEM_SZ 4
 #define CC_TUNING_PA  0x0442d8b8u
 #define REFADR0_PA    0x04490025u
+#define ARRI_NO_SABIN 1
 #elif defined(TARGET_ZVE10)
 #define GAMMA_PA      0x03ea7a18u
 #define GAMMA_ELEM_SZ 4
@@ -44,6 +48,10 @@
 #elif defined(TARGET_ILCE7M3)
 #define GAMMA_PA      0x03e7d90cu
 #define GAMMA_ELEM_SZ 2
+#define ARRI_NO_SABIN 1
+#elif defined(TARGET_A7C_203)
+#define GAMMA_PA      0x03ebf190u
+#define GAMMA_ELEM_SZ 4
 #define ARRI_NO_SABIN 1
 #else
 /* ILCE-6400 captured 8.2.6.0 (`av-cam.bin` dd8f8d0c...): the default build, byte-identical to the

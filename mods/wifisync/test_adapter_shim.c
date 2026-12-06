@@ -613,6 +613,55 @@ static void t_off_wait(void) {
                                  shim_log_has("worker_stop_timeout") && shim_log_has("mod_off"));
 }
 
+/* ---- the sender thread outliving its worker -------------------------- */
+static void t_worker_keeps_sender_named(void) {
+    shim_file *mark;
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    g_sh.poll_default = SHIM_POLL_TIMEOUT;
+    g_stop_after_polls = 1;
+    g_sh.on_poll = stop_after_polls;
+    /* tx_stop() gave up (tx_stop_timeout): the sender, tid 4321, still runs. */
+    WS_STATE->tx.running = 1u;
+    WS_STATE->tx.tid = 4321u;
+    ws_worker();
+    mark = shim_file_get(WORKER_MARK);
+    chk("worker_names_a_sender_left_running", mark != 0 && mark->len == 5u && !memcmp(mark->data, "4321\n", 5u) &&
+                                              WS_STATE->worker_running == 0u);
+    /* The next ON asks the file: refused while that thread (named "wifisync"
+     * like the worker it was cloned from) is alive, allowed once it is gone. */
+    shim_file_put("/proc/self/task/4321/comm", "wifisync\n");
+    chk("on_refused_while_the_sender_runs", worker_alive() == 4321u);
+    shim_file_del("/proc/self/task/4321/comm");
+    chk("on_allowed_once_the_sender_is_gone", worker_alive() == 0u && shim_file_get(WORKER_MARK) == 0);
+}
+
+/* ---- on_abort frees both ports ---------------------------------------- */
+static void t_abort_closes_udp(void) {
+    fresh();
+    server_up();
+    WS_STATE->listen_fd = 50;
+    WS_STATE->udp_fd = 51;
+    on_abort();
+    chk("abort_closes_the_discovery_port", shim_called_with(6, 51) && WS_STATE->udp_fd == -1 &&
+                                           shim_called_with(6, 50) && WS_STATE->listen_fd == -1);
+}
+
+/* ---- cfg_append leaves a C string ------------------------------------- */
+static void t_cfg_append_terminates(void) {
+    char b[8];
+    uint32_t o = 0;
+    memset(b, 'X', sizeof(b));
+    cfg_append(b, &o, sizeof(b), "ab");
+    chk("cfg_append_terminates", o == 2u && b[2] == 0 && !strcmp(b, "ab"));
+    cfg_append(b, &o, 4u, "cdef");
+    chk("cfg_append_terminates_when_cut", o == 3u && !strcmp(b, "abc"));
+    o = 0;
+    cfg_append(b, &o, 0u, "z");
+    chk("cfg_append_cap_0_writes_nothing", o == 0u && b[0] == 'a');
+}
+
 /* ---- AP health, without a fork --------------------------------------- */
 static void t_health(void) {
     fresh();
@@ -2561,6 +2610,117 @@ static void pin_none(ws_pin_camera *c) {
 
 
 /* pin_read=off, the time the Backup calls take, and the line before them kept. */
+/* ---- STA attempt then AP fallback in ap_cold_start(), one 30 s cap ---- */
+static int g_fb_forks, g_fb_rc[2], g_fb_polls[2], g_fb_survives;
+static void fb_on_call(int nr, int a) {
+    (void)a;
+    if (nr == 2 && g_fb_forks < 2) {
+        g_sh.next_child.rc = g_fb_rc[g_fb_forks];
+        g_sh.next_child.polls_to_exit = g_fb_polls[g_fb_forks];
+        g_sh.next_child.survives_kill = g_fb_forks == 0 ? g_fb_survives : 0;
+        g_fb_forks++;
+    }
+}
+/* A normal AP ON, then the session switched to STA (as POST /config does),
+ * then one cold start whose STA `up` gives rc1 after polls1 polls of 20 ms
+ * (0: never exits) and whose AP `up` gives rc2 after polls2. */
+static int fb_run(int rc1, int polls1, int rc2, int polls2, uint32_t *elapsed) {
+    uint32_t t0;
+    int rc;
+    fresh();
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    WS_STATE->srv.cfg.mode = WS_MODE_STA;
+    snprintf(WS_STATE->srv.cfg.sta_ssid, sizeof(WS_STATE->srv.cfg.sta_ssid), "Home");
+    WS_STATE->srv.sta_save_pending = 1;
+    write_effective_cfg(&WS_STATE->srv.cfg);
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\n");
+    g_fb_forks = 0;
+    g_fb_rc[0] = rc1; g_fb_polls[0] = polls1; g_fb_rc[1] = rc2; g_fb_polls[1] = polls2;
+    g_sh.on_call = fb_on_call;
+    t0 = g_sh.now_ms;
+    rc = ap_cold_start();
+    g_sh.on_call = 0;
+    g_fb_survives = 0;
+    *elapsed = g_sh.now_ms - t0;
+    return rc;
+}
+static int eff_cfg_has(const char *line) {
+    shim_file *f = shim_file_get("/tmp_bt/wifisync/wifisync.cfg");
+    return f && strstr(f->data, line) != 0;
+}
+static void t_sta_fallback(void) {
+    uint32_t ms;
+    int rc;
+
+    /* Association failed (7) at 15 s: the AP by up_ap in the 15 s left. */
+    rc = fb_run(7, 750, 0, 400, &ms);
+    chk("sta7_falls_back_to_ap", rc == 0 && g_fb_forks == 2 && ms <= 30000u && WS_STATE->ap_up &&
+        WS_STATE->srv.cfg.mode == WS_MODE_AP && WS_STATE->srv.sta_fallback == 7u &&
+        !WS_STATE->srv.sta_save_pending && shim_log_has("ap_call_up_ap") && shim_log_has("sta_fallback_ap"));
+    /* The worker did not rewrite the effective config: still the session's last write. */
+    chk("sta_fallback_writes_no_cfg", eff_cfg_has("mode=sta\n"));
+
+    /* STA refused at once (9: no DHCP client, no static_ip): the AP right after. */
+    rc = fb_run(9, 1, 0, 400, &ms);
+    chk("sta9_falls_back_at_once", rc == 0 && g_fb_forks == 2 && ms < 9000u &&
+        WS_STATE->srv.sta_fallback == 9u && WS_STATE->srv.cfg.mode == WS_MODE_AP);
+
+    /* STA `up` that never ends: cut at 20 s (124), then the AP in the 10 s left. */
+    rc = fb_run(0, 0, 0, 400, &ms);
+    chk("sta_timeout_falls_back_within_30s", rc == 0 && g_fb_forks == 2 && ms <= 30000u &&
+        WS_STATE->srv.sta_fallback == 124u && shim_log_has("ap_timeout") && shim_log_has("ap_call_up_ap"));
+
+    /* Cut at 20 s and the AP hangs too: cut at what was left, 30 s in all. */
+    rc = fb_run(0, 0, 0, 0, &ms);
+    chk("sta_timeout_then_ap_hang_capped_at_30s", rc == 124 && g_fb_forks == 2 && ms <= 30300u && ms >= 29000u);
+
+    /* A STA `up` stuck in the kernel (its group survives the kill): the AP
+     * `up` is not spawned on top of it, ON is refused as before. */
+    g_fb_survives = 1;
+    rc = fb_run(0, 0, 0, 400, &ms);
+    chk("sta_stuck_group_no_second_spawn", rc == (int)WS_AP_BUSY && g_fb_forks == 1 && ms <= 30000u);
+
+    /* Association failed just under the STA cap (19.8 s): the AP still gets
+     * its 10 s, and the two together stay under 30 s. */
+    rc = fb_run(7, 990, 0, 450, &ms);
+    chk("sta7_late_ap_gets_the_rest", rc == 0 && g_fb_forks == 2 && ms <= 30000u && !shim_log_has("sta_fallback_no_time"));
+
+    /* Setup failures do not fall back (the AP would fail the same way). */
+    rc = fb_run(5, 10, 0, 1, &ms);
+    chk("sta5_no_fallback", rc == 5 && g_fb_forks == 1 && WS_STATE->srv.cfg.mode == WS_MODE_STA &&
+        WS_STATE->srv.sta_fallback == 0u);
+
+    /* Joined: settings saved (once), no fallback recorded. */
+    rc = fb_run(0, 10, 0, 1, &ms);
+    chk("sta_joined_no_fallback", rc == 0 && g_fb_forks == 1 && WS_STATE->srv.cfg.mode == WS_MODE_STA &&
+        WS_STATE->srv.sta_fallback == 0u && !WS_STATE->srv.sta_save_pending);
+
+    /* After a fallback: a submenu change (ws_cfg) keeps mode=ap in the
+     * effective config although the card says mode=sta, and the next AP
+     * recovery is an up_ap, not a STA attempt. */
+    rc = fb_run(8, 100, 0, 100, &ms);
+    g_ff_file = 1;
+    g_ff_text = "mode=sta\nsta_ssid=Home\nsta_psk=testtest1\n";
+    ws_cfg(1);
+    chk("ws_cfg_keeps_ap_after_fallback", rc == 0 && eff_cfg_has("mode=ap\n") && !eff_cfg_has("mode=sta\n"));
+    g_fb_forks = 0;
+    g_fb_rc[0] = 0; g_fb_polls[0] = 10;
+    g_sh.on_call = fb_on_call;
+    shim_file_put("/proc/modules", "cfg80211 1 0 - Live 0x0\n");
+    rc = ap_cold_start();
+    g_sh.on_call = 0;
+    chk("recovery_after_fallback_is_up_ap", rc == 0 && g_fb_forks == 1 && WS_STATE->srv.cfg.mode == WS_MODE_AP &&
+        WS_STATE->srv.last_ap_action && !strcmp(WS_STATE->srv.last_ap_action, "up_ap"));
+    /* Without a fallback ws_cfg writes the card's mode as before. */
+    fresh();
+    g_ff_file = 1;
+    g_ff_text = "mode=sta\nsta_ssid=Home\n";
+    ws_cfg(1);
+    chk("ws_cfg_card_mode_without_fallback", eff_cfg_has("mode=sta\n"));
+}
+
 static void t_pin_read(void) {
     uni_on("pin_read=off\n");
     chk("pin_read_off_shadow_runs_on_profile_pin", shim_log_has("mod_active") && log_is("pin_read_off", 1) &&
@@ -2856,12 +3016,119 @@ static void t_hardening(void) {
     watcher_off();
 }
 
+
+/* ---- Live ISP: what reaches /dev/mem (the shim records each access) --- */
+#define SHIM_ISP_LOG 64u
+static struct { uint32_t pa, len; int write; } g_isp_log[SHIM_ISP_LOG];
+static uint32_t g_isp_n;
+static int shim_isp_rw_pa(int fd, uint32_t pa, void *buf, uint32_t len, int write) {
+    if (fd < 0 || !buf || len == 0u) return -1;
+    if (g_isp_n < SHIM_ISP_LOG) {
+        g_isp_log[g_isp_n].pa = pa;
+        g_isp_log[g_isp_n].len = len;
+        g_isp_log[g_isp_n].write = write;
+    }
+    g_isp_n++;
+    if (!write) memset(buf, 0x11, len);
+    return 0;
+}
+static uint32_t isp_writes_at(uint32_t pa) {
+    uint32_t i, n = 0;
+    for (i = 0; i < g_isp_n && i < SHIM_ISP_LOG; i++) if (g_isp_log[i].write && g_isp_log[i].pa == pa) n++;
+    return n;
+}
+static uint32_t isp_writes(void) {
+    uint32_t i, n = 0;
+    for (i = 0; i < g_isp_n && i < SHIM_ISP_LOG; i++) if (g_isp_log[i].write) n++;
+    return n;
+}
+static uint32_t devmem_opens(void) {
+    uint32_t i, n = 0;
+    for (i = 0; i < g_sh.ncalls && i < SHIM_CALLS; i++)
+        if (g_sh.calls[i].nr == 5 && !strcmp((const char *)(uintptr_t)(uint32_t)g_sh.calls[i].a, "/dev/mem")) n++;
+    return n;
+}
+static void isp_body(const char *target, const char *build) {
+    fresh();
+    snprintf(WS_STATE->srv.target, sizeof(WS_STATE->srv.target), "%s", target);
+    snprintf(WS_STATE->srv.build, sizeof(WS_STATE->srv.build), "%s", build);
+    shim_file_put("/dev/mem", "");
+    g_isp_n = 0;
+}
+static void t_isp_writes(void) {
+    static const char tone[] = "{\"contrast\":20,\"shadows\":-10}";
+    static const char matrix[] = "{\"a0\":[1024,0,0,0,1024,0,0,0,1024]}";
+    static const char both[] = "{\"a0\":[1024,0,0,0,1024,0,0,0,1024],\"contrast\":5}";
+    struct ws_isp_addrs a;
+    char out[512];
+    int rc;
+    uint32_t w;
+
+    /* 8.2.5.7 (target ilce_6400_8257): unsupported, /dev/mem never opened. */
+    isp_body("ilce_6400_8257", "8.2.5.7");
+    WS_STATE->isp.stock_saved = 1u;
+    WS_STATE->isp.active = 1u;          /* even if something said active */
+    WS_STATE->isp.wrote = WS_ISP_WROTE_TONE | WS_ISP_WROTE_MATRIX;
+    out[0] = 0;
+    (void)platform_isp_status(0, out, sizeof(out));
+    rc = platform_isp_apply(0, both, sizeof(both) - 1u);
+    chk("isp_8257_unsupported", strstr(out, "{\"supported\":false}") != 0 && rc == -2 &&
+                                platform_isp_reset(0) == 0 && g_isp_n == 0u && devmem_opens() == 0u);
+
+    /* 8.2.6.0, the only build with addresses. */
+    isp_body("ilce_6400", "8.2.6.0");
+    chk("isp_8260_addrs", isp_get_addrs(&a) == 1);
+    (void)platform_isp_status(0, out, sizeof(out));
+    chk("isp_status_reads_only", strstr(out, "\"supported\":true") != 0 && g_isp_n > 0u && isp_writes() == 0u);
+
+    /* Tone only: apply writes ec and fc; reset puts back ec and fc only. */
+    isp_body("ilce_6400", "8.2.6.0");
+    rc = platform_isp_apply(0, tone, sizeof(tone) - 1u);
+    chk("isp_tone_apply_writes_curves", rc == 0 && isp_writes() == 2u &&
+                                        isp_writes_at(a.ec_pa) == 1u && isp_writes_at(a.fc_pa) == 1u);
+    g_isp_n = 0;
+    rc = platform_isp_reset(0);
+    chk("isp_reset_after_tone_restores_curves_only",
+        rc == 0 && isp_writes() == 2u && isp_writes_at(a.ec_pa) == 1u && isp_writes_at(a.fc_pa) == 1u &&
+        isp_writes_at(a.a0_pa) == 0u && isp_writes_at(a.a1_pa) == 0u && isp_writes_at(a.b2_pa) == 0u &&
+        isp_writes_at(a.cc_pa) == 0u && isp_writes_at(a.cc_out0_copy2_pa) == 0u &&
+        isp_writes_at(a.cc_out1_copy2_pa) == 0u && !WS_STATE->isp.active && WS_STATE->isp.wrote == 0u);
+    g_isp_n = 0;
+    chk("isp_second_reset_writes_nothing", platform_isp_reset(0) == 0 && g_isp_n == 0u);
+
+    /* Matrix only: reset puts back a0, a1, b2 and the live buffers, not the curves, never cc. */
+    isp_body("ilce_6400", "8.2.6.0");
+    rc = platform_isp_apply(0, matrix, sizeof(matrix) - 1u);
+    w = isp_writes();
+    chk("isp_matrix_apply", rc == 0 && w >= 5u && isp_writes_at(a.ec_pa) == 0u && isp_writes_at(a.cc_pa) == 0u);
+    g_isp_n = 0;
+    rc = platform_isp_reset(0);
+    chk("isp_reset_after_matrix_restores_matrix_only",
+        rc == 0 && isp_writes() == w && isp_writes_at(a.a0_pa) == 1u && isp_writes_at(a.a1_pa) == 1u &&
+        isp_writes_at(a.b2_pa) == 1u && isp_writes_at(a.cc_out0_copy2_pa) >= 1u &&
+        isp_writes_at(a.ec_pa) == 0u && isp_writes_at(a.fc_pa) == 0u && isp_writes_at(a.cc_pa) == 0u);
+
+    /* Both, in two applies: reset puts back both, still never cc. */
+    isp_body("ilce_6400", "8.2.6.0");
+    (void)platform_isp_apply(0, matrix, sizeof(matrix) - 1u);
+    (void)platform_isp_apply(0, tone, sizeof(tone) - 1u);
+    g_isp_n = 0;
+    rc = platform_isp_reset(0);
+    chk("isp_reset_after_both_restores_both",
+        rc == 0 && isp_writes_at(a.ec_pa) == 1u && isp_writes_at(a.fc_pa) == 1u && isp_writes_at(a.a0_pa) == 1u &&
+        isp_writes_at(a.b2_pa) == 1u && isp_writes_at(a.cc_pa) == 0u);
+    (void)both;
+}
+
 int shim_run_all(void) {
     t_run_ap();
     t_sock_send();
     t_worker_pauses();
     t_worker_exit_order();
     t_off_wait();
+    t_worker_keeps_sender_named();
+    t_abort_closes_udp();
+    t_cfg_append_terminates();
     t_health();
     t_on_worker_alive();
     t_on_refused_sony();
@@ -2898,12 +3165,14 @@ int shim_run_all(void) {
     t_status_from_profile();
     t_camera_profiles();
     t_wl_reg_on();
+    t_sta_fallback();
     t_catalog();
     t_catalog_fsys_codes();
     t_card_watcher();
     t_universal();
     t_pin_read();
     t_hardening();
+    t_isp_writes();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }

@@ -484,6 +484,100 @@ static void reset_all(void) {
     g_fs.now = 100000u;
 }
 
+/* ---- STA mode: fallback to the AP, save only once joined, link loss ---- */
+static uint32_t g_sta_saves, g_sta_applies;
+static char g_sta_saved[256];
+static int fake_save_sta(void *ctx, const char *text, uint32_t len) {
+    (void)ctx;
+    g_sta_saves++;
+    if (len >= sizeof(g_sta_saved)) len = sizeof(g_sta_saved) - 1u;
+    ws_memcpy(g_sta_saved, text, len);
+    g_sta_saved[len] = 0;
+    return 0;
+}
+static int fake_apply_net(void *ctx, const ws_config *cfg) { (void)ctx; (void)cfg; g_sta_applies++; return 0; }
+
+static void run_sta_checks(void) {
+    char err[32];
+    const uint32_t ok = 1u | 2u | 4u | 8u;
+    uint32_t t = 100000u, k, acts = 0;
+    ws_conn kc;
+    reset_all();
+    g_srv.plat.save_sta_cfg = fake_save_sta;
+    g_srv.plat.apply_net_cfg = fake_apply_net;
+    g_sta_saves = g_sta_applies = 0;
+
+    /* POST /config with STA settings: applied (a reconfigure is scheduled),
+     * not saved to the card yet. */
+    conn_init(&g_conn, &g_srv, "POST /config HTTP/1.1\r\nContent-Length: 46\r\n\r\n"
+                               "{\"mode\":\"sta\",\"ssid\":\"Home\",\"psk\":\"testtest1\"}");
+    kc = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &kc);
+    chk("sta_config_200", contains(g_conn.resp, "HTTP/1.1 200 "));
+    chk("sta_config_not_saved_before_join", g_sta_saves == 0u && g_sta_applies == 1u &&
+                                            contains(g_conn.resp, "\"saved_sd\":false,\"save_pending\":true"));
+    chk("sta_config_mode_sta", g_srv.cfg.mode == WS_MODE_STA && g_srv.sta_save_pending == 1u);
+    /* The camera joined: saved now, once. */
+    chk("sta_joined_saves", ws_sta_joined(&g_srv) == 1 && g_sta_saves == 1u &&
+                            contains(g_sta_saved, "mode=sta\nsta_ssid=Home\nsta_psk=testtest1\n"));
+    chk("sta_joined_saves_once", ws_sta_joined(&g_srv) == 0 && g_sta_saves == 1u);
+
+    /* New settings that cannot join: the AP comes back for this ON and they
+     * are never saved. */
+    (void)ws_apply_config_json(&g_srv, "{\"mode\":\"sta\",\"ssid\":\"Typo\",\"psk\":\"wrongpass\"}", 45u,
+                               err, sizeof(err));
+    chk("sta_typo_pending", g_srv.sta_save_pending == 1u && g_sta_saves == 1u);
+    chk("sta_assoc_fail_falls_back", ws_sta_fallback(&g_srv, WS_AP_STA_ASSOC) == 1 &&
+                                     g_srv.cfg.mode == WS_MODE_AP && g_srv.sta_fallback == WS_AP_STA_ASSOC &&
+                                     ws_streq(g_srv.active_ip, "192.168.122.1"));
+    chk("sta_typo_never_saved", ws_sta_joined(&g_srv) == 0 && g_sta_saves == 1u && g_srv.sta_save_pending == 0u);
+    chk("sta_fallback_not_twice", ws_sta_fallback(&g_srv, WS_AP_STA_ASSOC) == 0);   /* AP now */
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    kc = conn_ops(&g_conn);
+    (void)ws_http_serve(&g_srv, &kc);
+    chk("sta_fallback_in_status", contains(g_conn.resp, "\"sta_fallback\":7,\"mode\":\"ap\""));
+
+    /* Which codes fall back: ap.sh's own STA failures (7, 8, 9) and a STA
+     * attempt cut at its cap (124); not a setup failure, a stop or a refusal. */
+    {
+        static const uint32_t yes[] = { WS_AP_STA_ASSOC, WS_AP_STA_NO_IP, WS_AP_STA_UNUSABLE, WS_WAIT_TIMED_OUT };
+        static const uint32_t no[] = { 0u, 1u, 5u, WS_AP_SONY_BUSY, 4u, 6u, 122u, 123u, 125u, 126u, 254u, 255u };
+        uint32_t i, good = 0;
+        for (i = 0; i < sizeof(yes) / sizeof(yes[0]); i++) {
+            g_srv.cfg.mode = WS_MODE_STA;
+            good += ws_sta_fallback(&g_srv, yes[i]) == 1 && g_srv.sta_fallback == yes[i];
+        }
+        for (i = 0; i < sizeof(no) / sizeof(no[0]); i++) {
+            g_srv.cfg.mode = WS_MODE_STA;
+            good += ws_sta_fallback(&g_srv, no[i]) == 0 && g_srv.cfg.mode == WS_MODE_STA;
+        }
+        chk("sta_fallback_codes", good == sizeof(yes) / sizeof(yes[0]) + sizeof(no) / sizeof(no[0]));
+        g_srv.cfg.mode = WS_MODE_AP;
+        chk("sta_fallback_ap_mode_untouched", ws_sta_fallback(&g_srv, WS_AP_STA_ASSOC) == 0);
+    }
+
+    /* AP mode settings are saved at once (the AP is what a failure gives anyway). */
+    g_sta_saves = 0;
+    (void)ws_apply_config_json(&g_srv, "{\"mode\":\"ap\"}", 13u, err, sizeof(err));
+    chk("sta_config_ap_saved_at_once", g_sta_saves == 1u && g_srv.sta_save_pending == 0u &&
+                                       ws_streq(g_sta_saved, "mode=ap\n"));
+
+    /* STA link lost (operstate down, driver and wpa_supplicant alive):
+     * wpa_supplicant joins again, never a recovery (unload, power pin). */
+    reset_all();
+    g_srv.cfg.mode = WS_MODE_STA;
+    for (k = 0; k < 40u; k++, t += 5000u) acts |= ws_ap_watch(&g_srv, (1u | 4u | 8u) | 16u, t, 0);
+    chk("sta_link_down_is_not_ap_lost", acts == 0u && g_srv.ap_attempts == 0u);
+    chk("sta_link_down_on_wake_no_recover", ws_ap_watch(&g_srv, (1u | 4u | 8u) | 16u, t, 1) == 0u);
+    /* The driver or wpa_supplicant gone still is. */
+    (void)ws_ap_watch(&g_srv, 1u | 4u, t, 0);
+    chk("sta_wpa_dead_recovers", ws_ap_watch(&g_srv, 1u | 4u, t + 5000u, 0) == (WS_AP_LOST | WS_AP_RECOVER));
+    /* AP mode keeps the old rule: operstate down is gone. */
+    reset_all();
+    (void)ws_ap_watch(&g_srv, ok | 16u, t, 0);
+    chk("ap_operstate_down_still_gone", ws_ap_watch(&g_srv, ok | 16u, t + 5000u, 0) == (WS_AP_LOST | WS_AP_RECOVER));
+}
+
 static void run_protocol_checks(void) {
     ws_conn k;
     char req[256];
@@ -497,6 +591,7 @@ static void run_protocol_checks(void) {
         chk("http_status_200", rc == 0 && contains(c.resp, "HTTP/1.1 200 OK"));
         chk("http_status_json", contains(c.resp, "\"power_state\":"));
         chk("http_status_identity", contains(c.resp, "a6400001"));
+        chk("http_status_ble_prov_off_by_default", contains(c.resp, "\"ble_prov\":false"));
         chk("http_status_queue_len", contains(c.resp, "\"queue_len\":1"));
         chk("http_status_no_overflow", c.overflow == 0);
         chk("http_status_ap_recovery", contains(c.resp, "\"ap_recoveries\":0,\"last_recover_rc\":0,"));
@@ -4065,6 +4160,81 @@ static void run_watcher_big_folder_checks(void) {
     g_range_lo = g_range_hi = 0;
 }
 
+/* ---- Live ISP endpoints: writes only with isp_write=1 ---- */
+static uint32_t g_isp_applies, g_isp_resets, g_isp_statuses;
+static int g_isp_apply_rc;
+static int fake_isp_status(void *ctx, char *out, uint32_t cap) {
+    (void)ctx;
+    g_isp_statuses++;
+    if (cap > 20u) ws_memcpy(out, "{\"supported\":true}", 18u);
+    return 0;
+}
+static int fake_isp_apply(void *ctx, const char *body, uint32_t len) {
+    (void)ctx; (void)body; (void)len;
+    g_isp_applies++;
+    return g_isp_apply_rc;
+}
+static int fake_isp_reset(void *ctx) { (void)ctx; g_isp_resets++; return 0; }
+
+static int isp_req(const char *req) {
+    ws_conn k;
+    conn_init(&g_conn, &g_srv, req);
+    k = conn_ops(&g_conn);
+    return ws_http_serve(&g_srv, &k);
+}
+
+static void run_isp_checks(void) {
+    static const char matrix[] = "POST /isp/matrix HTTP/1.1\r\nContent-Length: 11\r\n\r\n{\"a0\":[0,0]}";
+    static const char reset[] = "POST /isp/reset HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+    ws_config c;
+    reset_all();
+    g_srv.plat.isp_status = fake_isp_status;
+    g_srv.plat.isp_apply = fake_isp_apply;
+    g_srv.plat.isp_reset = fake_isp_reset;
+    g_isp_applies = g_isp_resets = g_isp_statuses = 0;
+    g_isp_apply_rc = 0;
+
+    /* Default (no isp_write line): both writers refused before the platform is called. */
+    chk("isp_write_default_off", g_srv.cfg.isp_write == 0u);
+    (void)isp_req(matrix);
+    chk("isp_matrix_403_without_isp_write", contains(g_conn.resp, "HTTP/1.1 403 ") &&
+                                            contains(g_conn.resp, "isp_write_off") && g_isp_applies == 0u);
+    (void)isp_req(reset);
+    chk("isp_reset_403_without_isp_write", contains(g_conn.resp, "HTTP/1.1 403 ") && g_isp_resets == 0u);
+    /* The read-only status stays available. */
+    (void)isp_req("GET /isp/status HTTP/1.1\r\n\r\n");
+    chk("isp_status_200_without_isp_write", contains(g_conn.resp, "HTTP/1.1 200 ") && g_isp_statuses == 1u);
+    /* A GET on a writer is still a 405, not a write. */
+    (void)isp_req("GET /isp/matrix HTTP/1.1\r\n\r\n");
+    chk("isp_matrix_get_405", contains(g_conn.resp, "HTTP/1.1 405 ") && g_isp_applies == 0u);
+
+    /* isp_write=1: the platform is called. */
+    g_srv.cfg.isp_write = 1u;
+    (void)isp_req(matrix);
+    chk("isp_matrix_200_with_isp_write", contains(g_conn.resp, "HTTP/1.1 200 ") && g_isp_applies == 1u);
+    (void)isp_req(reset);
+    chk("isp_reset_200_with_isp_write", contains(g_conn.resp, "HTTP/1.1 200 ") && g_isp_resets == 1u);
+
+    /* wifisync.cfg: only "isp_write=1" or "=0" changes it. */
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "isp_write=1\n");
+    chk("cfg_isp_write_set", c.isp_write == 1u);
+    {
+        static const char *bad[] = { "isp_write=yes\n", "isp_write= 1\n", "isp_write=11\n", "#isp_write=1\n",
+                                     "isp_write=\n", "ISP_WRITE=1\n", "isp_write=on\n" };
+        uint32_t i, kept = 0;
+        for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            ws_memset(&c, 0, sizeof(c));
+            (void)ws_parse_cfg(&c, bad[i]);
+            kept += c.isp_write == 0u;
+        }
+        chk("cfg_isp_write_garbage_ignored", kept == sizeof(bad) / sizeof(bad[0]));
+    }
+    ws_memset(&c, 0, sizeof(c));
+    (void)ws_parse_cfg(&c, "isp_write=1\nisp_write=0\n");
+    chk("cfg_isp_write_last_wins", c.isp_write == 0u);
+}
+
 int ws_run_checks(void);
 
 int ws_run_checks(void) {
@@ -4230,6 +4400,7 @@ int ws_run_checks(void) {
     ws_scan(&g_srv); g_fs.now += 400u; ws_scan(&g_srv);
     chk("http_setup_one_pending", ws_queue_pending(&g_srv) == 1u);
     run_protocol_checks();
+    run_isp_checks();
 
     /* ---- power machine ---- */
     reset_all();
@@ -4349,6 +4520,7 @@ int ws_run_checks(void) {
     run_watcher_folder_checks();
     run_watcher_cost_checks();
     run_watcher_big_folder_checks();
+    run_sta_checks();
 
     return (int)g_check_fail;
 }

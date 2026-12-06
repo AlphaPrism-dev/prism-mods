@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **Status** | **Emulator and Unicorn only.** Not run on a camera. |
 | **Target** | `ILCE-6400` public updater 2.00, `av-cam.bin` `90d515cf…`, retail `/usr/sabin` tables |
-| **Package** | `mods/ilce_6400_8257/DcvSoft.mod` (SMOD v2, plain ON/OFF, no hooks) |
+| **Package** | `mods/ilce_6400_8257/DcvSoft.mod` (SMOD v2, plain ON/OFF, no hooks). The same file serves the `ILCE-7RM4A` 1.13, whose tables are byte-identical (QEMU only, [E0829](../../docs/evidence/0829-ilce-7rm4a-ilce-6400-mods-port-in-qemu.md)) |
 | **How to revert** | OFF in the Mods tab, or any power cycle (nothing persists) |
 | **Not known** | Which of the three movie tables a real body loads in each mode; the hardware fixed-point scale of the kernels (so the size of the visible change) |
 

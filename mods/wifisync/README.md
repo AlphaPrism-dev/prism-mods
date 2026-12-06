@@ -651,7 +651,7 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/status` | GET | JSON: `camera_id`, `fw`, `target`, `build`, `model` and `firmware` (the camera the package is for, see [Without the suspend hook](#without-the-suspend-hook)), `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering`, and for a progress bar `queue_ready` (files still to fetch; unlike `queue_len` it skips a `.JPG` superseded by its `.ARW`) and `bytes_pending` (their total size, may exceed 2^32), `ap_up` (the mod's view of the AP), `ap_rc` (last `ap.sh` exit code; 124 = timed out and killed), `standby_deep` (effective standby mode; the submenu overrides `standby=`), `weak_passphrase` (1: the AP passphrase is a published one, the built-in default, which a `psk` under 8 characters also becomes, or the sample of `wifisync.cfg`; anyone nearby who knows it can join, fetch and acknowledge photos; ON is not refused, `weak_passphrase 1` is logged), `ap_health` (checked every 5 s without forking: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded, 8 wpa_supplicant alive, 16 operstate down), `last_ap_action`, `last_ap_ms` and `worker_beat_ms` (uptime ms), and `ack_mode` (`"per_file"`: a client may download and ack out of order), `acked_ahead` (records acked above the watermark) and `ring_free` (records the queue can still take, `1024 - queue_len`), the transfer timing since ON (see [Transfer timing](#transfer-timing)), `ap_recoveries` (AP recoveries since ON) and `last_recover_rc` (0 = AP back; otherwise `ap.sh up`'s code, 126 = stopped by OFF, 254 = WLAN chip not powered; 122 = refused, the chip may be dead, 123 = an older `ap.sh` call of ours still alive), `chip_dead` (0, or why the chip may be dead: 1 the kernel logged SDIO failures, 2 the driver stayed loaded across a camera suspend, 3 found dead before an OFF, 4 without the hook, OFF found no look by the worker for more than 10 s), `restart_needed` (1: the chip is dead with our modules loaded, Wi-Fi stays off until the camera restarts), `wakes` (camera wakes seen since ON), `suspend_hook` (1: the pre-suspend teardown is armed), `suspend_protection` (`"hook"`, `"unavailable for this firmware build"` or `"none"` while OFF), `listing_abandoned` (card listings cut this ON, see [Card listings](#card-listings)), `presuspends` and `last_presuspend_rc` (`ap.sh suspend`'s code, 0 = nothing of ours loaded, 122 = chip already dead, 123 = an older call still alive), `catalog` (1: the [card catalog](#card-catalog) routes below exist; absent in older packages), `catalog_pages`, `catalog_cut` (catalog requests whose listing was cut: its time bound or a card that could not be read), `cfiles_served`, `cpreviews_served`, `capture_mode` (`hook` or `watcher`), `capture_reason`, `settling` and `folder_switches` ([Card watcher](#card-watcher-no-capture-hook)), and of the resolver at ON `resolver_mode`, `resolver_shadow`, `resolver_differs`, `resolver_found` ([Universal mode](#universal-mode)), `wl_reg_on` and `pin_source` (the Wi-Fi power pin in use and where it came from), and the body as read at ON with its trust and run mode ([Untested bodies](#untested-bodies)): `body_code`, `body_name`, `system_version`, `os_build`, `trust`, `mode`, `mode_reason`, `allow_untested` |
+| `/status` | GET | JSON: `camera_id`, `fw`, `target`, `build`, `model` and `firmware` (the camera the package is for, see [Without the suspend hook](#without-the-suspend-hook)), `queue_len`, `queue_head`, `ack`, `power_state`, `ap_chanspec`, `ap_width`, `captures`, `files_served`, `errors`, `uptime_ms`, `next_index`, `discovering`, and for a progress bar `queue_ready` (files still to fetch; unlike `queue_len` it skips a `.JPG` superseded by its `.ARW`) and `bytes_pending` (their total size, may exceed 2^32), `ap_up` (the mod's view of the AP), `ap_rc` (last `ap.sh` exit code; 124 = timed out and killed; in STA mode 7 = not associated within 8 s, 8 = no DHCP address within 2 s plus what the association left of its 8 s, 9 = STA not tried: no `sta_ssid`, or no DHCP client in the firmware and no `static_ip` (see [Known limits](#known-limits)); a STA `up` gets 20 s of the 30 s cap, and after a 7, 8, 9 or a STA `up` cut at 20 s (124) the AP is brought up in the rest by `ap.sh up_ap`), `sta_fallback` (0, or the code of this ON's failed STA attempt: the normal AP was brought up instead and stays until OFF, also across a submenu change or an AP recovery; STA settings sent by `POST /config` or BLE are saved to the card only once the camera has joined that network), `standby_deep` (effective standby mode; the submenu overrides `standby=`), `weak_passphrase` (1: the AP passphrase is a published one, the built-in default, which a `psk` under 8 characters also becomes, or the sample of `wifisync.cfg`; anyone nearby who knows it can join, fetch and acknowledge photos; ON is not refused, `weak_passphrase 1` is logged), `ap_health` (checked every 5 s without forking: 1 wlan0 exists, 2 operstate up, 4 bcmdhd loaded, 8 wpa_supplicant alive, 16 operstate down), `last_ap_action`, `last_ap_ms` and `worker_beat_ms` (uptime ms), and `ack_mode` (`"per_file"`: a client may download and ack out of order), `acked_ahead` (records acked above the watermark) and `ring_free` (records the queue can still take, `1024 - queue_len`), the transfer timing since ON (see [Transfer timing](#transfer-timing)), `ap_recoveries` (AP recoveries since ON) and `last_recover_rc` (0 = AP back; otherwise `ap.sh up`'s code, 126 = stopped by OFF, 254 = WLAN chip not powered; 122 = refused, the chip may be dead, 123 = an older `ap.sh` call of ours still alive), `chip_dead` (0, or why the chip may be dead: 1 the kernel logged SDIO failures, 2 the driver stayed loaded across a camera suspend, 3 found dead before an OFF, 4 without the hook, OFF found no look by the worker for more than 10 s), `restart_needed` (1: the chip is dead with our modules loaded, Wi-Fi stays off until the camera restarts), `wakes` (camera wakes seen since ON), `suspend_hook` (1: the pre-suspend teardown is armed), `suspend_protection` (`"hook"`, `"unavailable for this firmware build"` or `"none"` while OFF), `listing_abandoned` (card listings cut this ON, see [Card listings](#card-listings)), `presuspends` and `last_presuspend_rc` (`ap.sh suspend`'s code, 0 = nothing of ours loaded, 122 = chip already dead, 123 = an older call still alive), `catalog` (1: the [card catalog](#card-catalog) routes below exist; absent in older packages), `catalog_pages`, `catalog_cut` (catalog requests whose listing was cut: its time bound or a card that could not be read), `cfiles_served`, `cpreviews_served`, `capture_mode` (`hook` or `watcher`), `capture_reason`, `settling` and `folder_switches` ([Card watcher](#card-watcher-no-capture-hook)), and of the resolver at ON `resolver_mode`, `resolver_shadow`, `resolver_differs`, `resolver_found` ([Universal mode](#universal-mode)), `wl_reg_on` and `pin_source` (the Wi-Fi power pin in use and where it came from), and the body as read at ON with its trust and run mode ([Untested bodies](#untested-bodies)): `body_code`, `body_name`, `system_version`, `os_build`, `trust`, `mode`, `mode_reason`, `allow_untested` |
 | `/log` | GET | The last 32 log lines kept in RAM, oldest first, as `ms message value`, where `ms` is the monotonic clock since the camera booted (not since ON, unlike `uptime_ms`, `last_ap_ms` and `worker_beat_ms` in `/status`) (`ap_call_up` is logged before each `ap.sh` call, `ap_timeout` and `ap_rc` after it); each request adds `req <route> <seq> <range start>` before it is served and `req_end <rc> <ms>` after it. The same lines go to `/tmp_bt/mods/wifisync.log`, which stops just under 64 KiB with one `log_full` line |
 | `/events?since=N` | GET | Long poll (20 s): returns immediately when a scan enqueues a photo or the capture hook fires (`"woke":true`; after a bare capture notice `head` may not have advanced yet) |
 | `/manifest?since=N` | GET | Bounded page of unacknowledged files (`seq_id`, `name`, `ext`, `size`, `mtime`, `crc32` or `null`, and last `folder`: the DCF folder the card scan found the file in, e.g. `"100MSDCF"`, kept if the watched folder changes later, `null` when the watched folder is not a DCF folder; absent in older packages). `folder` and `name` are the photo's key in the [card catalog](#card-catalog) (`/cfile/<folder>/<name>`) |
@@ -662,6 +662,8 @@ unloads `bcmdhd` and drives WL_REG_ON low.
 | `/cpreview/<folder>/<name>` | GET | By name: the embedded JPEG of an `.ARW` (as `/preview`), or the EXIF thumbnail of a `.JPG` |
 | `/cfile/<folder>/<name>` | GET | By name: the whole file or a `Range`, with the headers of `/file/<seq>` |
 | `/cinfo/<folder>/<name>` | GET | By name: the size now and the CRC-32 (`?crc=1` computes a missing one) |
+| `/isp/status` | GET | Live ISP tables, ILCE-6400 2.00 8.2.6.0 only: reads them through `/dev/mem`, writes nothing. Every other body and build, 8.2.5.7 included, answers `{"supported":false}` without opening `/dev/mem` |
+| `/isp/matrix`, `/isp/reset` | POST | Write the live ISP tables through `/dev/mem`, only with `isp_write=1` in `wifisync.cfg`; otherwise 403 `isp_write_off` and nothing is written. Where `/isp/status` says `"supported":false` (8.2.5.7 included) nothing is written: matrix answers 501 `isp_unsupported`, reset is a no-op |
 
 Seq numbers keep increasing across OFF/ON: OFF saves the highest seq ever
 assigned (`ack=` in `/tmp_bt/wifisync/state.txt`) and the next ON numbers
@@ -1189,6 +1191,26 @@ shows it read-write and its lowest word holds the cookie the mod wrote there
 buffers stay off the frame (488 bytes in the ARM build) from which the menu
 thread calls Sony's Fsys.
 
+The sender thread (it writes the large transfer buffers while the worker reads
+the next ones) runs on bytes 4,096 to 12,288 of that same mapping, not in the
+mod state: the loader zeroes the state at each ON, also under a sender that
+outlived OFF. OFF waits up to 2 s for it (`tx_stop_timeout` when it does not
+end); a sender still running stays named in `/tmp_bt/wifisync/worker`, so the
+next ON is refused until it has ended. Waits on it stop after 15 s without a
+byte sent, or 0.5 s after OFF asked the worker to stop (so OFF's 4 s wait for
+the worker holds). Either way the sender is then marked stuck
+(`tx_flush_timeout`, once), so a connection waits for it at most once: 15 s
+in all, also when the wait that gave up was in the middle of a response. A
+sender still holding the socket then keeps it: its fd is not closed under it
+(`tx_fd_left_open`), and no `shutdown()` is called on it (a sender blocked in
+`sendto()` holds the socket's lock). The worker closes that fd later, once the
+sender holds no buffer any more or has ended (`tx_fd_closed`), never while it
+may still be in a call on it; a sender that never comes back keeps it until
+the camera restarts. Only that socket is left open: later connections do not
+wait for the stuck sender again, send on the worker and close their own socket
+as usual. An error of the sender on the stuck socket belongs to that
+connection only: it is dropped, not reported to the connection being served.
+
 An ON that cannot start its worker after the AP came up (`stack_mmap_failed`,
 `clone_failed`) takes the AP down again and frees port 8765.
 
@@ -1559,9 +1581,13 @@ python mods/wifisync/test_wifisync_trampoline.py --firmware-dir PATH/fw-cache --
 
 ## Safety
 
-* No `/dev/mem`, no flash access, no SD mount; WL_REG_ON uses the `/dev/gpio`
-  ioctl only.
-* All writes are under `/tmp_bt/wifisync/`; the SD card is only read, through
+* No flash access, no SD mount; WL_REG_ON uses the `/dev/gpio` ioctl only.
+  `/dev/mem` only for the Live ISP routes on the ILCE-6400 2.00 8.2.6.0:
+  `/isp/status` reads, `/isp/matrix` and `/isp/reset` write only with
+  `isp_write=1`. Never on 8.2.5.7 or any other build.
+* All writes are under `/tmp_bt/wifisync/`, but the STA settings overlay
+  (`A:/mods/ws_sta.cfg`, else `A:/ws_sta.cfg`) that `POST /config` and BLE
+  provisioning write through Fsys; otherwise the SD card is only read, through
   Fsys: `A:/mods/wifisync.cfg`, `A:/mods/wifisync_ap.sh` and the photos under
   `A:/DCIM`. The catalog routes reach `A:/DCIM/<DCF folder>/<DCF name>` only; a
   request's name is checked before any Fsys call ([Names](#names)).
@@ -1591,6 +1617,11 @@ python mods/wifisync/test_wifisync_trampoline.py --firmware-dir PATH/fw-cache --
   card: after swapping in another card with the same folder name in the same
   camera session, photos whose numbers the phone already acknowledged on the
   first card are skipped. Power-cycling the camera clears the record.
+* STA mode on the ILCE-6400 2.00 (`8.2.5.7`) needs `static_ip` (with
+  `static_mask` and `static_gw`): that firmware has no DHCP client (its
+  BusyBox 1.13.4 has no `udhcpc` applet, `/usr/sbin` holds `pump` and `dhcpd`
+  only, read from the public firmware). Without `static_ip`, `ap.sh up`
+  refuses STA at once with code 9 and the mod brings the AP up instead.
 * BLE wake-on-demand (Phase 2.5) is not implemented; `standby=deep` is therefore
   only usable with the phone retrying.
 * `ws_on()` writes the same four `/proc/sys/net` buffer sizes as `ap.sh up`

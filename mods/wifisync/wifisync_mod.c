@@ -12,9 +12,16 @@
  *     wpa_supplicant + dhcpd), with the WL_REG_ON GPIO ioctl done in C.
  *
  * Safety boundaries:
- *   - no /dev/mem, no flash access, no SD mount;
- *   - every written path is under /tmp_bt/wifisync/;
- *   - config and the AP script are read from A:/mods/ read-only;
+ *   - no flash access, no SD mount; /dev/mem only for the Live ISP
+ *     endpoints on the ILCE-6400 2.00 8.2.6.0: GET /isp/status reads the
+ *     tables, POST /isp/matrix and /isp/reset write them only with
+ *     isp_write=1 in wifisync.cfg (default 0: 403, nothing written). Every
+ *     other body and build, 8.2.5.7 included, answers {"supported":false}
+ *     and never opens /dev/mem;
+ *   - every written path is under /tmp_bt/wifisync/, but the STA settings
+ *     overlay (A:/mods/ws_sta.cfg, else A:/ws_sta.cfg) that POST /config and
+ *     BLE provisioning write through Fsys;
+ *   - wifisync.cfg and the AP script are read from A:/mods/ read-only;
  *   - one package for several bodies and firmware builds: at ON the body is
  *     read from /version.txt and the running libmpr.so and libInfraFsys.so
  *     are fingerprinted (size + FNV-1a of the first 4 KiB); the first camera
@@ -503,13 +510,18 @@ struct ws_mod_state {
     volatile uint32_t ap_busy;      /* an ap.sh call is being waited for */
     struct {
         uint8_t  buf[262144];
-        uint8_t  stack[8192] __attribute__((aligned(8)));
+        /* Its stack is in the worker stack mapping, not here: Mod Loader v2
+         * zeroes this state at every ON, under a sender that outlived OFF. */
         volatile uint32_t busy;
         volatile uint32_t stop;
         volatile uint32_t running;
+        uint32_t tid;            /* the sender's thread id while it may run */
+        volatile uint32_t moved; /* bytes sock_send() has sent (wraps): progress */
         int32_t  fd;
         int32_t  err;
         uint32_t len;
+        uint32_t stuck;          /* 1: a wait gave up on the sender holding tx.fd */
+        uint32_t left;           /* fd + 1 of the socket left open under a stuck sender, 0 none */
     } tx;
     volatile uint32_t resumed;      /* susp_gen of the suspend im.elf just ended (it closed
                                      * /sys/power/state), 0 none */
@@ -576,6 +588,7 @@ struct ws_mod_state {
         int16_t  b2_stock[9];
         int16_t  cc0_stock[9];
         int16_t  cc1_stock[9];
+        uint8_t  wrote;         /* WS_ISP_WROTE_*: what an apply wrote since the last reset */
     } isp;
     volatile uint32_t session;
 };
@@ -676,6 +689,11 @@ static uint32_t find_lib_base(const char *suffix) {
  * read-write mapping over the whole range, and the cookie is there. */
 #define STACK_FILE       "/tmp_bt/wifisync/stack"
 #define WS_STACK_SIZE    (64u * 1024u)
+/* The sender thread's 8 KiB, at the bottom of the same mapping (above the
+ * cookie's page; the worker grows down from the top, about 10 KiB deep): it
+ * survives the state zeroing at ON like the worker's own stack. */
+#define WS_TX_STACK_LO   4096u
+#define WS_TX_STACK_TOP  (WS_TX_STACK_LO + 8192u)
 #define WS_STACK_COOKIE  0x4B545357u   /* "WSTK", xored with the address */
 
 /* 1 when /proc/self/maps has a readable mapping covering [a, a + len),
@@ -1462,8 +1480,13 @@ static int child_read_rc(void *ctx, uint32_t *rc) {
 /* Caps: `up` loads modules and waits for wlan0 (3 s) and the AP (5 s);
  * the others are a few commands. A blocked driver can make any of them hang,
  * and ws_on() runs on the camera's real-time menu thread: never wait forever. */
+/* A STA `up` gets 20 s of the 30 s, so that a failed attempt and the AP
+ * brought up instead (ap_cold_start) stay within the one 30 s cap. */
+#define WS_UP_CAP_MS       30000u
+#define WS_STA_UP_CAP_MS   20000u
+#define WS_FALLBACK_MIN_MS 8000u     /* below this the AP `up` is not tried */
 static uint32_t ap_cap_ms(const char *action) {
-    if (action[0] == 'u') return 30000u;        /* up */
+    if (action[0] == 'u') return WS_UP_CAP_MS;  /* up (STA: see ap_cold_start) */
     if (action[0] == 'd') return 10000u;        /* down */
     return 4000u;                               /* standby, active */
 }
@@ -1515,7 +1538,7 @@ static void pend_save(void) {
     else (void)sc3(SYS_unlink, (int)AP_PEND_FILE, 0, 0);
 }
 
-static int run_ap(const char *action) {
+static int run_ap_cap(const char *action, uint32_t cap_ms) {
     ws_child_ops ops;
     ws_wlan_ops wo;
     int pid, wait_err = 0;
@@ -1555,7 +1578,7 @@ static int run_ap(const char *action) {
     ops.read_rc = child_read_rc;
     ops.stop = child_stop;
     ops.now_ms = platform_now_cb;            /* the cap is time, whatever a sleep lasts */
-    rc = ws_wait_bounded(&ops, pid, ap_cap_ms(action), 20u, &wait_err);
+    rc = ws_wait_bounded(&ops, pid, cap_ms, 20u, &wait_err);
     /* Killed or lost: a child in D state may outlive the kill. Track the group
      * so nothing new is spawned until it is gone. */
     if (rc == WS_WAIT_TIMED_OUT || rc == WS_WAIT_STOPPED || rc == WS_WAIT_LOST) {
@@ -1566,11 +1589,13 @@ static int run_ap(const char *action) {
     WS_STATE->srv.ap_rc = rc;
     if (rc == WS_WAIT_STOPPED) platform_log("ap_stopped", 0);
     if (wait_err) platform_log("ap_wait_err", (uint32_t)(-wait_err));   /* 10 = ECHILD */
-    if (rc == WS_WAIT_TIMED_OUT) platform_log("ap_timeout", ap_cap_ms(action));
+    if (rc == WS_WAIT_TIMED_OUT) platform_log("ap_timeout", cap_ms);
     if (rc == WS_WAIT_LOST) platform_log("ap_rc_unknown", 0);
     platform_log("ap_rc", rc);
     return (int)rc;     /* ap.sh's code, 124 timed out, 125 unknown, 126 stopped, 255 no fork */
 }
+
+static int run_ap(const char *action) { return run_ap_cap(action, ap_cap_ms(action)); }
 
 static int wlan_mods_loaded(void) {
     int fd = ml_open("/proc/modules", O_RDONLY);
@@ -1645,11 +1670,11 @@ static int pid_is(uint32_t pid, const char *name) {
  * through the driver, which is what must not happen on a dead chip. Only when
  * the pid is still that daemon: a pidfile left by one that died may name a pid
  * reused since, and kill() on a thread id of im.elf would kill the camera. */
-static void kill_pidfile_now(const char *path, const char *name) {
+static void kill_pidfile_now(const char *path, const char *name, const char *alt) {
     char buf[16];
     uint32_t n = 0, pid = 0;
     if (read_file(path, buf, sizeof(buf), &n) == 0 && ws_parse_u32(buf, &pid) == 0 && pid > 1u) {
-        if (pid_is(pid, name)) (void)sc3(SYS_kill, (int)pid, 9 /*SIGKILL*/, 0);
+        if (pid_is(pid, name) || (alt && pid_is(pid, alt))) (void)sc3(SYS_kill, (int)pid, 9 /*SIGKILL*/, 0);
         else platform_log("pidfile_stale", pid);
     }
     (void)sc3(SYS_unlink, (int)path, 0, 0);
@@ -1657,8 +1682,10 @@ static void kill_pidfile_now(const char *path, const char *name) {
 
 static void kill_daemons_cb(void *ctx) {
     (void)ctx;
-    kill_pidfile_now("/tmp_bt/wifisync/wpa.pid", "wpa_supplicant");
-    kill_pidfile_now("/tmp_bt/wifisync/dhcpd.pid", "dhcpd");
+    kill_pidfile_now("/tmp_bt/wifisync/wpa.pid", "wpa_supplicant", 0);
+    kill_pidfile_now("/tmp_bt/wifisync/dhcpd.pid", "dhcpd", 0);
+    /* STA mode's DHCP client (the BusyBox applet runs as udhcpc or busybox). */
+    kill_pidfile_now("/tmp_bt/wifisync/udhcpc.pid", "udhcpc", "busybox");
 }
 
 static void wlan_ops(ws_wlan_ops *o) {
@@ -1764,11 +1791,35 @@ static int ap_cold_start(void) {
     platform_log("wlan_power_on", (uint32_t)(rc == 0));
     if (rc != 0) return 254;
     delay_ms(150);
-    rc = run_ap("up");
+    if (WS_STATE->srv.cfg.mode != WS_MODE_STA) {
+        /* After a STA fallback of this session the effective config can say
+         * mode=sta again (ws_cfg() reloads the card): up_ap brings the AP up
+         * whatever it says, and nothing rewrites that file from here. */
+        rc = run_ap(WS_STATE->srv.sta_fallback ? "up_ap" : "up");
+    } else {
+        uint32_t t0 = platform_now(), used, left;
+        rc = run_ap_cap("up", WS_STA_UP_CAP_MS);
+        /* STA could not join, could not be tried (ap.sh said why) or was cut
+         * at its cap: the normal AP for this ON, so the phone can still reach
+         * the camera. Both calls together stay within WS_UP_CAP_MS: the AP
+         * gets what the STA attempt left. */
+        if (rc != 0 && ws_sta_fallback(&WS_STATE->srv, (uint32_t)rc)) {
+            used = platform_now() - t0;
+            left = used < WS_UP_CAP_MS ? WS_UP_CAP_MS - used : 0u;
+            if (left >= WS_FALLBACK_MIN_MS) rc = run_ap_cap("up_ap", left);
+            else platform_log("sta_fallback_no_time", left);
+        }
+    }
     if (rc == 0) {
         WS_STATE->ap_up = 1;
         kmsg_rebase();
         refresh_active_ip();
+        /* Joined: settings from POST /config or BLE go to the card now, and
+         * an earlier fallback of this session is over. */
+        if (WS_STATE->srv.cfg.mode == WS_MODE_STA) {
+            WS_STATE->srv.sta_fallback = 0;
+            (void)ws_sta_joined(&WS_STATE->srv);
+        }
     }
     WS_STATE->srv.ap_up = WS_STATE->ap_up;
     return rc;
@@ -1892,10 +1943,12 @@ static int platform_save_sta_cfg(void *ctx, const char *text, uint32_t len) {
     return 0;
 }
 
-/* ---- Live ISP table control (ILCE-6400 2.00 8.2.5.7 / 8.2.6.0) --------- */
+/* ---- Live ISP table control (ILCE-6400 2.00 8.2.6.0 only) -------------- */
 
 #define WS_ISP_PA_MIN  0x035C6000u
 #define WS_ISP_PA_MAX  0x05000000u
+#define WS_ISP_WROTE_TONE    1u     /* ec, fc */
+#define WS_ISP_WROTE_MATRIX  2u     /* a0, a1, b2 and the two live colour buffers */
 
 struct ws_isp_addrs {
     uint32_t ec_pa;
@@ -1911,37 +1964,26 @@ struct ws_isp_addrs {
     uint32_t cc_out1_copy2_pa;
 };
 
+/* Only the 8.2.6.0 profile (target "ilce_6400") has addresses. The 8.2.5.7
+ * profile's target is "ilce_6400_8257", so a table for that build here could
+ * never be selected; it was dropped rather than left as code that looks live.
+ * Its cc_buf_idx address also broke the 0x1C8DC distance to 8.2.6.0 that the
+ * rest of its group keeps, so it would need checking on a camera first. */
 static int isp_get_addrs(struct ws_isp_addrs *a) {
     if (!a || !ws_streq(WS_STATE->srv.target, "ilce_6400")) return 0;
-    if (ws_streq(WS_STATE->srv.build, "8.2.6.0")) {
-        a->ec_pa            = 0x03E55330u;
-        a->fc_pa            = 0x03E8F154u;
-        a->a0_pa            = 0x0444A244u;
-        a->a1_pa            = 0x0444A256u;
-        a->b2_pa            = 0x0444B168u;
-        a->cc_pa            = 0x0444A19Eu;
-        a->cc_buf_idx_pa    = 0x044B73D8u;
-        a->cc_out0_idx_pa   = 0x043CB270u;
-        a->cc_out0_copy2_pa = 0x043CB81Au;
-        a->cc_out1_idx_pa   = 0x043CC460u;
-        a->cc_out1_copy2_pa = 0x043CCA0Au;
-        return 1;
-    }
-    if (ws_streq(WS_STATE->srv.build, "8.2.5.7")) {
-        a->ec_pa            = 0x03E3E6CCu;
-        a->fc_pa            = 0x03E784F0u;
-        a->a0_pa            = 0x0442D968u;
-        a->a1_pa            = 0x0442D97Au;
-        a->b2_pa            = 0x0442E88Cu;
-        a->cc_pa            = 0x0442D8C2u;
-        a->cc_buf_idx_pa    = 0x044997D9u;
-        a->cc_out0_idx_pa   = 0x043AE994u;
-        a->cc_out0_copy2_pa = 0x043AEF3Eu;
-        a->cc_out1_idx_pa   = 0x043AFB84u;
-        a->cc_out1_copy2_pa = 0x043B012Eu;
-        return 1;
-    }
-    return 0;
+    if (!ws_streq(WS_STATE->srv.build, "8.2.6.0")) return 0;
+    a->ec_pa            = 0x03E55330u;
+    a->fc_pa            = 0x03E8F154u;
+    a->a0_pa            = 0x0444A244u;
+    a->a1_pa            = 0x0444A256u;
+    a->b2_pa            = 0x0444B168u;
+    a->cc_pa            = 0x0444A19Eu;
+    a->cc_buf_idx_pa    = 0x044B73D8u;
+    a->cc_out0_idx_pa   = 0x043CB270u;
+    a->cc_out0_copy2_pa = 0x043CB81Au;
+    a->cc_out1_idx_pa   = 0x043CC460u;
+    a->cc_out1_copy2_pa = 0x043CCA0Au;
+    return 1;
 }
 
 static void isp_append_i32(char *out, uint32_t *o, uint32_t cap, int32_t v) {
@@ -1969,7 +2011,11 @@ static void isp_append_i32(char *out, uint32_t *o, uint32_t cap, int32_t v) {
     if (*o < cap) out[*o] = 0;
 }
 
-#ifndef WS_ADAPTER_SHIM
+#ifdef WS_ADAPTER_SHIM
+/* The host shim records each access instead of mapping /dev/mem. */
+static int shim_isp_rw_pa(int fd, uint32_t pa, void *buf, uint32_t len, int write);
+#define isp_rw_pa shim_isp_rw_pa
+#else
 static int isp_rw_pa(int fd, uint32_t pa, void *buf, uint32_t len, int write) {
     uint8_t *p = (uint8_t *)buf;
     if (fd < 0 || !buf || len == 0u) return -1;
@@ -1998,6 +2044,7 @@ static int isp_rw_pa(int fd, uint32_t pa, void *buf, uint32_t len, int write) {
     }
     return 0;
 }
+#endif
 
 static int isp_capture_stock(int fd, const struct ws_isp_addrs *a) {
     if (WS_STATE->isp.stock_saved) return 0;
@@ -2035,7 +2082,6 @@ static void isp_write_live_cc(int fd, const struct ws_isp_addrs *a,
     if (a_mat) isp_write_cc_buf(fd, a_idx, a_cp2, a_mat);
     if (i_mat) isp_write_cc_buf(fd, i_idx, i_cp2, i_mat);
 }
-#endif
 
 static const char *isp_find_key(const char *body, uint32_t len, const char *key) {
     uint32_t klen = ws_strlen(key);
@@ -2082,7 +2128,6 @@ static int platform_isp_status(void *ctx, char *out, uint32_t cap) {
         return 0;
     }
     ws_memset(cur_a0, 0, sizeof(cur_a0));
-#ifndef WS_ADAPTER_SHIM
     {
         int fd = sc3(SYS_open, (int)"/dev/mem", 0x101000 /*O_RDONLY|O_SYNC*/, 0);
         if (fd >= 0) {
@@ -2095,7 +2140,6 @@ static int platform_isp_status(void *ctx, char *out, uint32_t cap) {
             sc3(SYS_close, fd, 0, 0);
         }
     }
-#endif
     cfg_append(out, &o, cap, "{\"supported\":true,\"active\":");
     cfg_append(out, &o, cap, WS_STATE->isp.active ? "true" : "false");
     cfg_append(out, &o, cap, ",\"a0\":[");
@@ -2155,7 +2199,6 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
     if (shadows > 100) shadows = 100;
     if (!have_a0 && !have_tone) return -1;
 
-#ifndef WS_ADAPTER_SHIM
     {
         int fd = sc3(SYS_open, (int)"/dev/mem", 0x101002 /*O_RDWR|O_SYNC*/, 0);
         if (fd < 0) return -1;
@@ -2168,6 +2211,7 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
             (void)isp_rw_pa(fd, a.a1_pa, a0, sizeof(a0), 1);
             (void)isp_rw_pa(fd, a.b2_pa, a0, sizeof(a0), 1);
             isp_write_live_cc(fd, &a, a0, a0);
+            WS_STATE->isp.wrote |= WS_ISP_WROTE_MATRIX;
         }
         if (have_tone) {
             uint32_t ec_new[96];
@@ -2198,11 +2242,11 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
             }
             (void)isp_rw_pa(fd, a.ec_pa, ec_new, sizeof(ec_new), 1);
             (void)isp_rw_pa(fd, a.fc_pa, fc_new, sizeof(fc_new), 1);
+            WS_STATE->isp.wrote |= WS_ISP_WROTE_TONE;
         }
         WS_STATE->isp.active = 1u;
         sc3(SYS_close, fd, 0, 0);
     }
-#endif
     return 0;
 }
 
@@ -2211,20 +2255,25 @@ static int platform_isp_reset(void *ctx) {
     (void)ctx;
     if (!WS_STATE->isp.stock_saved || !WS_STATE->isp.active) return 0;
     if (!isp_get_addrs(&a)) return 0;
-#ifndef WS_ADAPTER_SHIM
     {
         int fd = sc3(SYS_open, (int)"/dev/mem", 0x101002 /*O_RDWR|O_SYNC*/, 0);
         if (fd < 0) return -1;
-        (void)isp_rw_pa(fd, a.ec_pa, WS_STATE->isp.ec_stock, sizeof(WS_STATE->isp.ec_stock), 1);
-        (void)isp_rw_pa(fd, a.fc_pa, WS_STATE->isp.fc_stock, sizeof(WS_STATE->isp.fc_stock), 1);
-        (void)isp_rw_pa(fd, a.a0_pa, WS_STATE->isp.a0_stock, sizeof(WS_STATE->isp.a0_stock), 1);
-        (void)isp_rw_pa(fd, a.a1_pa, WS_STATE->isp.a1_stock, sizeof(WS_STATE->isp.a1_stock), 1);
-        (void)isp_rw_pa(fd, a.b2_pa, WS_STATE->isp.b2_stock, sizeof(WS_STATE->isp.b2_stock), 1);
-        (void)isp_rw_pa(fd, a.cc_pa, &WS_STATE->isp.cc_stock, sizeof(WS_STATE->isp.cc_stock), 1);
-        isp_write_live_cc(fd, &a, WS_STATE->isp.cc0_stock, WS_STATE->isp.cc1_stock);
+        /* Only what an apply of this session wrote: a table apply never
+         * touched (cc never is) may have been changed by the camera since the
+         * snapshot, and the snapshot would overwrite the live value. */
+        if (WS_STATE->isp.wrote & WS_ISP_WROTE_TONE) {
+            (void)isp_rw_pa(fd, a.ec_pa, WS_STATE->isp.ec_stock, sizeof(WS_STATE->isp.ec_stock), 1);
+            (void)isp_rw_pa(fd, a.fc_pa, WS_STATE->isp.fc_stock, sizeof(WS_STATE->isp.fc_stock), 1);
+        }
+        if (WS_STATE->isp.wrote & WS_ISP_WROTE_MATRIX) {
+            (void)isp_rw_pa(fd, a.a0_pa, WS_STATE->isp.a0_stock, sizeof(WS_STATE->isp.a0_stock), 1);
+            (void)isp_rw_pa(fd, a.a1_pa, WS_STATE->isp.a1_stock, sizeof(WS_STATE->isp.a1_stock), 1);
+            (void)isp_rw_pa(fd, a.b2_pa, WS_STATE->isp.b2_stock, sizeof(WS_STATE->isp.b2_stock), 1);
+            isp_write_live_cc(fd, &a, WS_STATE->isp.cc0_stock, WS_STATE->isp.cc1_stock);
+        }
         sc3(SYS_close, fd, 0, 0);
     }
-#endif
+    WS_STATE->isp.wrote = 0u;
     WS_STATE->isp.active = 0u;
     return 0;
 }
@@ -2590,7 +2639,13 @@ static void ble_prov_start(const ws_config *cfg) {
     ws_bsa_se_start_t ss;
     void (**slot)(int, void *);
 
-    if (cfg->ble_prov_off || WS_STATE->ble.registered) return;
+    if (WS_STATE->ble.registered) return;
+    /* Off unless the owner asked for it, and then only on a body and build
+     * validated on a real camera (wifisync_trust.c). */
+    if (!ws_ble_prov_allowed(cfg->ble_prov, WS_STATE->trust.trust)) {
+        if (cfg->ble_prov) platform_log("ble_prov_refused_trust", WS_STATE->trust.trust);
+        return;
+    }
     fd_sock = sc3(33 /*SYS_access*/, (int)"/tmp_bt/bt-daemon-socket", 0, 0);
     if (fd_sock != 0) {
         ble_write_state("no_sock");
@@ -3423,6 +3478,7 @@ static int sock_send(void *ctx, const void *buf, uint32_t len) {
         if (n <= 0) return -1;      /* 0: no progress, never spin on this thread */
         p += n;
         len -= (uint32_t)n;
+        WS_STATE->tx.moved += (uint32_t)n;   /* tx_wait_idle(): a slow send still moves */
     }
     return 0;
 }
@@ -3439,10 +3495,21 @@ static void ws_futex_wake(volatile uint32_t *uaddr) {
     (void)sc6(SYS_futex, (int)uaddr, FUTEX_WAKE_PRIV, 1, 0, 0, 0);
 }
 
+/* Bounds on the sender: OFF and the end of a connection never wait on it
+ * for ever. A send gives up after 5 s without progress (sock_ready) and at
+ * OFF within one 200 ms poll; these caps are wider than that. */
+#define WS_TX_STOP_MS    2000u
+#define WS_TX_IDLE_MS    15000u
+#define WS_TX_OFF_MS     500u       /* once OFF asks: more than the sender's 200 ms poll */
+
 static void tx_thread_entry(void) {
+    /* The session it was started in: the loader zeroes the state at the
+     * next ON (session 0), so a sender that outlived OFF ends at its next
+     * look instead of waiting on zeroed flags. */
+    uint32_t session = WS_STATE->session;
     WS_STATE->tx.running = 1u;
     ws_futex_wake(&WS_STATE->tx.running);
-    while (!WS_STATE->tx.stop) {
+    while (!WS_STATE->tx.stop && session && WS_STATE->session == session) {
         if (!WS_STATE->tx.busy) {
             ws_futex_wait(&WS_STATE->tx.busy, 0u, 100u);
             continue;
@@ -3461,13 +3528,18 @@ static void tx_thread_entry(void) {
 }
 
 static void tx_start(void) {
-    uint32_t top = ((uint32_t)&WS_STATE->tx.stack[sizeof(WS_STATE->tx.stack)]) & ~7u;
+    uint32_t top = (WS_STATE->worker_stack + WS_TX_STACK_TOP) & ~7u;
     uint32_t waited = 0;
+    int tid;
     WS_STATE->tx.busy = 0;
     WS_STATE->tx.stop = 0;
     WS_STATE->tx.running = 0;
     WS_STATE->tx.err = 0;
-    if (ml_clone(tx_thread_entry, top) > 0) {
+    WS_STATE->tx.tid = 0;
+    if (!WS_STATE->worker_stack) return;          /* sends stay synchronous */
+    tid = ml_clone(tx_thread_entry, top);
+    if (tid > 0) {
+        WS_STATE->tx.tid = (uint32_t)tid;
         while (!WS_STATE->tx.running && waited < 500u) {
             ws_futex_wait(&WS_STATE->tx.running, 0u, 20u);
             waited += 20u;
@@ -3475,40 +3547,118 @@ static void tx_start(void) {
     }
 }
 
-static void tx_stop(void) {
-    uint32_t waited = 0;
-    if (!WS_STATE->tx.running) return;
-    WS_STATE->tx.stop = 1u;
-    ws_futex_wake(&WS_STATE->tx.busy);
-    while (WS_STATE->tx.running && waited < 500u) {
-        ws_futex_wait(&WS_STATE->tx.running, 1u, 20u);
-        waited += 20u;
-    }
+/* The socket a flush left open under a stuck sender (tx.left) is closed
+ * once that sender holds no buffer any more or has ended: never while it may
+ * still be in a call on it. Its error goes with it: it is no other
+ * connection's. */
+static void tx_close_left(void) {
+    uint32_t f = WS_STATE->tx.left;
+    if (!f || (WS_STATE->tx.busy && WS_STATE->tx.running)) return;
+    WS_STATE->tx.left = 0u;
+    if ((int32_t)(f - 1u) == WS_STATE->tx.fd) WS_STATE->tx.err = 0;
+    ml_close((int)(f - 1u));
+    platform_log("tx_fd_closed", f - 1u);
 }
 
-static int tx_flush(void) {
-    int err;
+static void tx_stop(void) {
+    uint32_t t0 = platform_now();
+    if (WS_STATE->tx.running) {
+        WS_STATE->tx.stop = 1u;
+        ws_futex_wake(&WS_STATE->tx.busy);
+        while (WS_STATE->tx.running && (uint32_t)(platform_now() - t0) < WS_TX_STOP_MS)
+            ws_futex_wait(&WS_STATE->tx.running, 1u, 20u);
+        if (WS_STATE->tx.running) platform_log("tx_stop_timeout", WS_STATE->tx.tid);
+    }
+    tx_close_left();
+}
+
+/* 0 once the sender holds no buffer; -1 when it is gone, has moved no byte
+ * for cap_ms (by the clock: a slow send that still moves is not cut), or
+ * WS_TX_OFF_MS after OFF (or a suspend) asked the worker to stop, so that
+ * OFF's 4 s wait for the worker holds even with a sender stuck in a call. */
+static int tx_wait_idle(uint32_t cap_ms) {
+    uint32_t t0 = platform_now(), seen = WS_STATE->tx.moved, stop_t0 = 0;
+    int stopping = 0;
     while (WS_STATE->tx.busy) {
+        uint32_t now = platform_now();
+        if (!WS_STATE->tx.running) return -1;
+        if (!stopping && platform_should_stop(0)) {
+            stopping = 1;
+            stop_t0 = now;
+        }
+        if (stopping && (uint32_t)(now - stop_t0) >= WS_TX_OFF_MS) return -1;
+        if (WS_STATE->tx.moved != seen) {
+            seen = WS_STATE->tx.moved;
+            t0 = now;
+        } else if ((uint32_t)(now - t0) >= cap_ms) {
+            return -1;
+        }
         ws_futex_wait(&WS_STATE->tx.busy, 1u, 50u);
     }
+    WS_STATE->tx.stuck = 0u;
+    tx_close_left();
+    return 0;
+}
+
+/* A wait gave up with the sender still holding tx.fd's buffer: later waits
+ * on it (the end of this connection, other connections) do not wait again. */
+static void tx_mark_stuck(void) {
+    if (!WS_STATE->tx.stuck) platform_log("tx_flush_timeout", WS_STATE->tx.tid);
+    WS_STATE->tx.stuck = 1u;
+}
+
+/* The connection is done: wait (bounded) for the last buffer. Returns the
+ * sender's error on this socket (an error on another socket is not this
+ * connection's), -1 for a socket the sender does not hold, or WS_TX_STUCK
+ * when the sender still holds this socket: the caller must not close it
+ * (the fd number would be reused under the sender); tx_close_left() closes
+ * it once the sender has let go of it. No shutdown(): a sender
+ * that makes no progress for that long is blocked in sendto() holding the
+ * socket lock, and shutdown() would block the worker on that same lock.
+ * Once a sender is known stuck, later connections do not wait for it again
+ * (cap 0) and their socket is closed as usual. */
+#define WS_TX_STUCK (-2)
+static int tx_flush_fd(int fd) {
+    int err;
+    if (tx_wait_idle(WS_STATE->tx.stuck ? 0u : WS_TX_IDLE_MS) != 0 && WS_STATE->tx.busy && WS_STATE->tx.running) {
+        tx_mark_stuck();
+        if (fd >= 0 && fd != WS_STATE->tx.fd) return -1;
+        if (fd >= 0) WS_STATE->tx.left = (uint32_t)fd + 1u;
+        return WS_TX_STUCK;
+    }
+    if (WS_STATE->tx.busy && !WS_STATE->tx.running) {
+        /* The sender is gone with a buffer taken: it holds nothing any more,
+         * the caller closes the socket. */
+        WS_STATE->tx.busy = 0u;
+        WS_STATE->tx.err = -1;
+    }
+    tx_close_left();
     WS_DMB();
     err = WS_STATE->tx.err;
     WS_STATE->tx.err = 0;
+    if (fd >= 0 && fd != WS_STATE->tx.fd) err = 0;
     return err;
 }
 
 static int sock_send_async(void *ctx, const void *buf, uint32_t len) {
+    /* The sender is stuck on an earlier connection's socket with its buffer:
+     * this connection sends on the worker, as without a sender. */
+    if (WS_STATE->tx.stuck && WS_STATE->tx.busy && WS_STATE->tx.running &&
+        WS_STATE->tx.fd != (int32_t)(uint32_t)ctx)
+        return sock_send(ctx, buf, len);
     if (!WS_STATE->tx.running || len < 4096u || len > sizeof(WS_STATE->tx.buf)) {
-        if (tx_flush() != 0) return -1;
+        if (tx_flush_fd((int)(uint32_t)ctx) != 0) return -1;
         return sock_send(ctx, buf, len);
     }
-    while (WS_STATE->tx.busy) {
-        ws_futex_wait(&WS_STATE->tx.busy, 1u, 50u);
+    if (tx_wait_idle(WS_TX_IDLE_MS) != 0) {
+        if (WS_STATE->tx.busy && WS_STATE->tx.running) tx_mark_stuck();
+        return -1;
     }
     WS_DMB();
     if (WS_STATE->tx.err != 0) {
+        int mine = WS_STATE->tx.fd == (int32_t)(uint32_t)ctx;
         WS_STATE->tx.err = 0;
-        return -1;
+        if (mine) return -1;            /* another socket's error is not this connection's */
     }
     ws_memcpy(WS_STATE->tx.buf, buf, len);
     WS_STATE->tx.fd = (int32_t)(uint32_t)ctx;
@@ -3519,9 +3669,10 @@ static int sock_send_async(void *ctx, const void *buf, uint32_t len) {
     return 0;
 }
 #else
+#define WS_TX_STUCK (-2)
 static void tx_start(void) {}
 static void tx_stop(void) {}
-static int  tx_flush(void) { return 0; }
+static int  tx_flush_fd(int fd) { (void)fd; return 0; }
 static int  sock_send_async(void *ctx, const void *buf, uint32_t len) {
     return sock_send(ctx, buf, len);
 }
@@ -3989,7 +4140,7 @@ static void ws_worker(void) {
     int ufd = WS_STATE->udp_fd;
     uint32_t last_health_ms = 0, last_mono = platform_now(), last_wall = platform_sleep_clock_ms();
     uint32_t last_real = clock_ms(0 /*CLOCK_REALTIME*/, 0);
-    uint32_t session = WS_STATE->session;
+    uint32_t session = WS_STATE->session, tx_left;
     WS_STATE->worker_tid = (uint32_t)sc3(224 /*SYS_gettid*/, 0, 0, 0);
     WS_STATE->worker_running = 1;
     (void)sc3(SYS_prctl, 15 /*PR_SET_NAME*/, (int)"wifisync", 0);   /* this thread only */
@@ -4136,8 +4287,8 @@ static void ws_worker(void) {
                 k.gone = sock_gone;
                 WS_STATE->tx.err = 0;
                 (void)ws_http_serve(&WS_STATE->srv, &k);
-                (void)tx_flush();
-                ml_close(fd);
+                if (tx_flush_fd(fd) != WS_TX_STUCK) ml_close(fd);
+                else platform_log("tx_fd_left_open", (uint32_t)fd);
             }
         }
         maintenance();
@@ -4153,6 +4304,9 @@ static void ws_worker(void) {
     platform_log("worker_stop", 0);
     (void)platform_isp_reset(0);
     tx_stop();
+    /* A sender still running (tx_stop_timeout) keeps its thread named in
+     * the worker file: ON is refused until it has ended (worker_alive()). */
+    tx_left = WS_STATE->tx.running ? WS_STATE->tx.tid : 0u;
     if (lfd >= 0) ml_close(lfd);
     if (ufd >= 0) ml_close(ufd);
     if (WS_STATE->listen_fd == lfd) WS_STATE->listen_fd = -1;
@@ -4160,8 +4314,9 @@ static void ws_worker(void) {
     WS_STATE->worker_running = 0;
     /* Last: ON is refused while this file names a live "wifisync" thread, so
      * once it is gone this thread must not write to the state any more (a
-     * new ON may already have set it up again). */
-    worker_mark(0);
+     * new ON may already have set it up again). The sender inherited the
+     * name: a sender left running stays named here instead. */
+    worker_mark(tx_left);
 }
 
 /* -------------------------------------------------------------- config */
@@ -4266,8 +4421,11 @@ static int load_config(ws_config *c) {
 }
 
 /* Write the effective config for ap.sh (submenu choices win over the SD file). */
+/* Always NUL-terminated (when cap > 0): callers pass the result to
+ * ws_strlen() (BLE status, ble.state) without terminating it themselves. */
 static void cfg_append(char *out, uint32_t *o, uint32_t cap, const char *s) {
     while (*s && *o + 1u < cap) out[(*o)++] = *s++;
+    if (*o < cap) out[*o] = 0;
 }
 
 static void cfg_append_u2(char *out, uint32_t *o, uint32_t cap, uint32_t v) {
@@ -4396,11 +4554,15 @@ static int load_state(uint32_t *acked_index) {
  * Without a worker and the suspend hook nothing would watch an AP left up,
  * and port 8765 left bound would refuse every later ON. */
 static void on_abort(void) {
+    ble_prov_stop();                       /* Sony's GATT callback back, our service gone */
     ws_power_off(&WS_STATE->srv);          /* nothing to do when the AP never came up */
     guard_modules_left();
     WS_STATE->ready = 0;
     ml_close(WS_STATE->listen_fd);
     WS_STATE->listen_fd = -1;
+    /* The discovery port too: no worker will ever close it. */
+    if (WS_STATE->udp_fd >= 0) ml_close(WS_STATE->udp_fd);
+    WS_STATE->udp_fd = -1;
 }
 
 /* ---- the universal mod at ON: resolve, compare, decide ------------------
@@ -5215,6 +5377,9 @@ __attribute__((used)) void ws_cfg(int reason) {
     if (!WS_STATE->fsys.ready) return;
     (void)load_config(&cfg);                  /* folder= takes effect at the next ON */
     apply_submenu(&cfg);
+    /* This ON fell back from STA to the AP: the card still says mode=sta,
+     * the session stays AP until OFF (ws_sta_fallback()). */
+    if (WS_STATE->srv.sta_fallback && WS_STATE->srv.cfg.mode != WS_MODE_STA) cfg.mode = WS_MODE_AP;
     write_effective_cfg(&cfg);
     platform_log("cfg_changed", (uint32_t)reason);
     /* AP channel/width changes take effect on the next ON. */

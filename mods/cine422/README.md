@@ -20,4 +20,31 @@ RAM-only `SMOD v2` mod with an `SMNU` submenu (`MENU -> Mods -> Cine422 >`) comb
 
 ```bash
 wsl.exe --exec bash mods/cine422/build_wsl.sh artifacts/tests/cine422-build
+# Retail ILCE-6400 8.2.5.7 (90d515cf...):
+wsl.exe --exec bash mods/cine422/build_wsl.sh artifacts/tests/cine422-8257 -DTARGET_ILCE6400_8257=1
+# macOS (LLVM 22):
+bash mods/cine422/build_macos.sh artifacts/tests/cine422-8257 -DTARGET_ILCE6400_8257=1
 ```
+
+## ILCE-7M3 FW 4.04 build (`ilce_7m3/Cine422.mod`)
+
+Same mod built with `--target ilce_7m3` for `av-cam.bin` `e1b0f84e...` (`ORIL_DATA_VA = 0x64696C80`,
+`ORIL_DATA_SZ = 0x000BCC34`). Not yet run on a camera.
+
+| Option | Values (default first) | ILCE-7M3 effect |
+| :--- | :--- | :--- |
+| `Video Mode` | `4K 422` / `HD 422 unc` / `Stock 420` | `4K 422`: 4K rows `0..5` and HD rows `10..14` in High 4:2:2 (same row and `create_ch` bytes as the a6400 build; the 4K part matches clip `C0136` from an external fork). `HD 422 unc`: 1080p 24/25/30p uncompressed (`comp=0`) 4:2:2 instead of the a6400 6K-1080 bypass: YC mode pool/comp words, VFX src/dst formats, AIC enables, SAIC port counts, IMOLA `input_image_chroma = 1`, `InputBufferWidth x2`, APL0 bypass ([E0822](../../docs/evidence/0822-ilce-7m3-hd-comp0-422-1080p-port-three-missing-imola-patches.md), clip `C0169`). |
+| `4K Bitrate` | as above | Same rows and words (`config_start_param_avc` row 0 at PA `0x03E34054`, identical layout; 200M matches clip `C0171`). |
+| `GOP` | as above | Same rows and words. |
+| `Debayer` | as above | Same algorithm; the ILCE-7M3 tables have the a6400 layout, new FNV-1a fingerprints. |
+
+- The ILCE-7M3 YC producer is 8-bit ([E0824](../../docs/evidence/0824-ilce-7m3-10bit-internal-video-is-architectural-8bit-yc-sizer.md)): the 4:2:2 chroma is real, the 10 bits are container only.
+- `Movie NR` is not ported (its CamShadow slot, working copy and Backup RAM addresses are not located on this body) and is compiled out.
+- Not tested on the ILCE-7M3: HD rows `10..14` in 4:2:2 with the stock compressed producer (`4K 422` mode), the 50/60p rows with `HD 422 unc`, HD at 100M, and the `Short`/`Short no-B` GOP options.
+- Unicorn test against the real image and tables: `python -m unittest tests.test_cine422_ilce7m3_mod`.
+
+```bash
+wsl.exe --exec bash mods/cine422/build_wsl.sh artifacts/tests/cine422-7m3-build --target ilce_7m3
+```
+The packaged file was built with Apple clang and a small local ELF linker (no GNU toolchain on that host),
+so a GNU build gives a different SHA-256 with the same behaviour.

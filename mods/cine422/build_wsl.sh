@@ -1,6 +1,7 @@
 #!/bin/bash
-# Build Cine422.mod (SMOD v2 + SMNU submenu) for the ILCE-6400 FW 2.00 camera build (dd8f8d0c...).
-# Usage: build_wsl.sh OUTPUT_DIR [extra gcc -D flags]
+# Build Cine422.mod (SMOD v2 + SMNU submenu) for the ILCE-6400 FW 2.00 camera build (dd8f8d0c...),
+# or with --target ilce_7m3 for ILCE-7M3 FW 4.04 (e1b0f84e...; no Movie NR item).
+# Usage: build_wsl.sh OUTPUT_DIR [--target ilce_6400|ilce_7m3] [extra gcc -D flags]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -15,7 +16,23 @@ fi
 
 OUT=$1
 shift
+TARGET=ilce_6400
+if [[ "${1:-}" == "--target" ]]; then TARGET=$2; shift 2; fi
 EXTRA=("$@")
+items=(--submenu-item "Video Mode:0:4K 10b 420|4K 10b 422 I|4K 8b 422|6K-1080 10b|Stock 420"
+       --submenu-item "4K Bitrate:2:Stock 100M|150 Mbps|200 Mbps|240 Mbps"
+       --submenu-item "GOP:0:Short no-B|Short|Stock"
+       --submenu-item "Debayer:0:Soft 50%|Stock"
+       --submenu-item "Movie NR:0:Off|Stock")
+if [[ "$TARGET" == "ilce_7m3" ]]; then
+  EXTRA=(-DTARGET_ILCE7M3=1 ${EXTRA[@]+"${EXTRA[@]}"})
+  items=(--submenu-item "Video Mode:0:4K 422|HD 422 unc|Stock 420"
+         --submenu-item "4K Bitrate:0:Stock 100M|150 Mbps|200 Mbps|240 Mbps"
+         --submenu-item "GOP:0:Short no-B|Short|Stock"
+         --submenu-item "Debayer:0:Soft 50%|Stock")
+elif [[ "$TARGET" != "ilce_6400" ]]; then
+  echo "Unsupported target: $TARGET" >&2; exit 2
+fi
 mkdir -p "$OUT"
 MD=mods/cine422
 common=(-mthumb -mcpu=cortex-a5 -mno-unaligned-access -mfpu=vfpv3-d16 -mfloat-abi=softfp -Os
@@ -25,7 +42,7 @@ common=(-mthumb -mcpu=cortex-a5 -mno-unaligned-access -mfpu=vfpv3-d16 -mfloat-ab
 if [[ -d /usr/arm-linux-gnueabi/bin ]]; then
   common+=(-B/usr/arm-linux-gnueabi/bin)
 fi
-arm-linux-gnueabi-gcc "${common[@]}" "${EXTRA[@]}" -c "$MD/cine422.c" -o "$OUT/cine422.o"
+arm-linux-gnueabi-gcc "${common[@]}" ${EXTRA[@]+"${EXTRA[@]}"} -c "$MD/cine422.c" -o "$OUT/cine422.o"
 if arm-linux-gnueabi-readelf -rW "$OUT/cine422.o" | grep -E "R_ARM_(ABS32|GOT|TARGET1|PLT32|JUMP_SLOT|GLOB_DAT)"; then
   echo "cine422.o has absolute or GOT relocations; not position-independent" >&2
   exit 1
@@ -45,10 +62,6 @@ python3 -m tools.research.pack_mod_v2 \
   --bss 128 \
   --submenu-bss-off 4 \
   --submenu-cfg cine_cfg \
-  --submenu-item "Video Mode:0:4K 10b 420|4K 10b 422 I|4K 8b 422|6K-1080 10b|Stock 420" \
-  --submenu-item "4K Bitrate:2:Stock 100M|150 Mbps|200 Mbps|240 Mbps" \
-  --submenu-item "GOP:0:Short no-B|Short|Stock" \
-  --submenu-item "Debayer:0:Soft 50%|Stock" \
-  --submenu-item "Movie NR:0:Off|Stock" \
+  "${items[@]}" \
   --out "$OUT/Cine422.mod" | tee "$OUT/pack_cine422.json"
 sha256sum "$OUT/Cine422.mod"
