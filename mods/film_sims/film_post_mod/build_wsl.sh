@@ -4,7 +4,7 @@ set -euo pipefail
 # Build FilmPost.mod (SMOD v2 + SMNU + RLC1) inside WSL for a Sony BIONZ X target.
 #
 # Usage:
-#   bash mods/film_sims/film_post_mod/build_wsl.sh [out_dir] [--target ilce_6400|ilce_6400a|ilce_6400_8257|ilce_6400_8257_qemu|ilce_7c_203]
+#   bash mods/film_sims/film_post_mod/build_wsl.sh [out_dir] [--target ilce_6400|ilce_6400a|ilce_6400_8257|ilce_6400_8257_qemu|ilce_7c_203|ilce_7m3_404]
 # Without the WSL arm-linux-gnueabi toolchain (macOS), build_macos.sh produces the same ilce_6400_8257 /
 # ilce_6400_8257_qemu mods with Homebrew llvm@22 + lld@22 (same sources and pack arguments; a clang build,
 # so not byte-identical to this gcc build; reproducible against its own earlier builds, E9277).
@@ -31,7 +31,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            echo "Usage: $0 [out_dir] [--target ilce_6400|ilce_6400a|ilce_6400_8257|ilce_6400_8257_qemu|ilce_7c_203] [--follow-filmsim]"
+            echo "Usage: $0 [out_dir] [--target ilce_6400|ilce_6400a|ilce_6400_8257|ilce_6400_8257_qemu|ilce_7c_203|ilce_7m3_404] [--follow-filmsim]"
             exit 0
             ;;
         *)
@@ -98,8 +98,16 @@ case "$TARGET" in
         TARGET_CFLAGS="-DTARGET_ILCE7C_203=1"
         FINAL_COPY="$SCRIPT_DIR/FilmPost_ilce7c_203.mod"
         ;;
+    ilce_7m3|ilce_7m3_404)
+        # ILCE-7M3 Ver.4.04 libmpr.so (16b0260a..., ref base 0x075EF000 in reference_layout_ilce7m3.txt).
+        HOOK_SPEC="0x07e4dd3a:b0b582b000af044608463a60:fp_hook_write_still"
+        HOOK_ENC_SPEC="0x07e4dcbc:b0b50c46054600af03c9a269:fp_hook_encode_still"
+        RELOC_LAYOUT="$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce7m3.txt"
+        TARGET_CFLAGS="-DTARGET_ILCE7M3_404=1"
+        FINAL_COPY="$SCRIPT_DIR/FilmPost_ilce7m3_404.mod"
+        ;;
     *)
-        echo "Unsupported target '$TARGET' (expected ilce_6400, ilce_6400a, ilce_6400_8257, ilce_6400_8257_qemu or ilce_7c_203)" >&2
+        echo "Unsupported target '$TARGET' (expected ilce_6400, ilce_6400a, ilce_6400_8257, ilce_6400_8257_qemu, ilce_7c_203 or ilce_7m3_404)" >&2
         exit 2
         ;;
 esac

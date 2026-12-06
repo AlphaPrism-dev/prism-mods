@@ -70,16 +70,24 @@ case "$TARGET" in
         TARGET_CFLAGS=(-DTARGET_ILCE7C_203=1)
         MOD_NAME="FilmPost_ilce7c_203"
         ;;
+    ilce_7m3|ilce_7m3_404)
+        # ILCE-7M3 Ver.4.04 libmpr.so (16b0260a..., ref base 0x075EF000).
+        HOOK_SPEC="0x07e4dd3a:b0b582b000af044608463a60:fp_hook_write_still"
+        HOOK_ENC_SPEC="0x07e4dcbc:b0b50c46054600af03c9a269:fp_hook_encode_still"
+        RELOC_LAYOUT="$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce7m3.txt"
+        TARGET_CFLAGS=(-DTARGET_ILCE7M3_404=1)
+        MOD_NAME="FilmPost_ilce7m3_404"
+        ;;
     universal)
         # Note: TARGET_UNIVERSAL hardcodes 0x603a in fp_orig_write_still; ilce_7c_203 uses --target ilce_7c_203.
         TARGET_CFLAGS=(-DTARGET_UNIVERSAL=1 -DFP_RUNTIME_MODE=1)
         MOD_NAME="FilmPost"
         ;;
     *)
-        echo "Unsupported target '$TARGET' (expected ilce_6400, ilce_6400_8257, ilce_6400_8257_qemu, ilce_7c_203, or universal)" >&2
+        echo "Unsupported target '$TARGET' (expected ilce_6400, ilce_6400_8257, ilce_6400_8257_qemu, ilce_7c_203, ilce_7m3_404, or universal)" >&2
         exit 2 ;;
 esac
-RELOC_LAYOUT="$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce6400.txt"
+RELOC_LAYOUT="${RELOC_LAYOUT:-$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce6400.txt}"
 
 if [[ "$FOLLOW_FILMSIM" -eq 1 ]]; then
     # Follow FilmSim is a qualification build until the picker payload carries a per-recipe cfg;
@@ -202,6 +210,19 @@ if [[ "$TARGET" == "universal" ]]; then
       "word_patches": [
         {"symbol": "fp_resume_write_still", "lib": "libmpr.so", "value": "0x00871BF3"},
         {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x00871B75"}
+      ]
+    },
+    {
+      "name": "ilce_7m3_404",
+      "oril_b8": "0x64696C80",
+      "oril_bc": "0x000BCC34",
+      "hooks": [
+        {"lib": "libmpr.so", "offset": "0x0085ED3A", "orig_hex": "b0b582b000af044608463a60", "handler_sym": "fp_hook_write_still"},
+        {"lib": "libmpr.so", "offset": "0x0085ECBC", "orig_hex": "b0b50c46054600af03c9a269", "handler_sym": "fp_hook_encode_still"}
+      ],
+      "word_patches": [
+        {"symbol": "fp_resume_write_still", "lib": "libmpr.so", "value": "0x0085ED47"},
+        {"symbol": "fp_resume_encode_still", "lib": "libmpr.so", "value": "0x0085ECC9"}
       ]
     }
   ]
