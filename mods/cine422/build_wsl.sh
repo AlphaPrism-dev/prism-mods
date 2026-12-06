@@ -25,7 +25,7 @@ common=(-mthumb -mcpu=cortex-a5 -mno-unaligned-access -mfpu=vfpv3-d16 -mfloat-ab
 if [[ -d /usr/arm-linux-gnueabi/bin ]]; then
   common+=(-B/usr/arm-linux-gnueabi/bin)
 fi
-arm-linux-gnueabi-gcc "${common[@]}" "${EXTRA[@]}" -c "$MD/cine422.c" -o "$OUT/cine422.o"
+arm-linux-gnueabi-gcc "${common[@]}" ${EXTRA[@]+"${EXTRA[@]}"} -c "$MD/cine422.c" -o "$OUT/cine422.o"
 if arm-linux-gnueabi-readelf -rW "$OUT/cine422.o" | grep -E "R_ARM_(ABS32|GOT|TARGET1|PLT32|JUMP_SLOT|GLOB_DAT)"; then
   echo "cine422.o has absolute or GOT relocations; not position-independent" >&2
   exit 1
