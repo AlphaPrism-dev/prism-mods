@@ -814,7 +814,7 @@ def run_cfg_values(server_exe: Path) -> None:
     for piece in ("folder=1 ", "dcim_dir=A:/DCIM/100MSDCF ", "ssid=A6400-5G-SYNC ", "psk=change-this-passphrase ",
                   "channel=36 ", "width=80 ", "idle_sec=45 ", "standby=0 ", "min_jpg=1024 ", "min_arw=100000 ",
                   "capture_hook=on ", "allow_untested=0 ", "resolver=shadow ",
-                  "pin_read=on "):
+                  "pin_read=on ", "ble_prov=0 "):
         check(f"cfg_shipped_{piece.strip().split('=')[0]}", piece in out + " ", repr(out))
 
 

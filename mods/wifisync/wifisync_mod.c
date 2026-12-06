@@ -2590,7 +2590,13 @@ static void ble_prov_start(const ws_config *cfg) {
     ws_bsa_se_start_t ss;
     void (**slot)(int, void *);
 
-    if (cfg->ble_prov_off || WS_STATE->ble.registered) return;
+    if (WS_STATE->ble.registered) return;
+    /* Off unless the owner asked for it, and then only on a body and build
+     * validated on a real camera (wifisync_trust.c). */
+    if (!ws_ble_prov_allowed(cfg->ble_prov, WS_STATE->trust.trust)) {
+        if (cfg->ble_prov) platform_log("ble_prov_refused_trust", WS_STATE->trust.trust);
+        return;
+    }
     fd_sock = sc3(33 /*SYS_access*/, (int)"/tmp_bt/bt-daemon-socket", 0, 0);
     if (fd_sock != 0) {
         ble_write_state("no_sock");
@@ -4396,6 +4402,7 @@ static int load_state(uint32_t *acked_index) {
  * Without a worker and the suspend hook nothing would watch an AP left up,
  * and port 8765 left bound would refuse every later ON. */
 static void on_abort(void) {
+    ble_prov_stop();                       /* Sony's GATT callback back, our service gone */
     ws_power_off(&WS_STATE->srv);          /* nothing to do when the AP never came up */
     guard_modules_left();
     WS_STATE->ready = 0;

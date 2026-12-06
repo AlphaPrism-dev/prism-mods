@@ -1644,7 +1644,7 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_puts(w, "\",\"ip\":\"");
     buf_puts_json(w, s->active_ip[0] ? s->active_ip : (s->cfg.mode == WS_MODE_STA ? "" : "192.168.122.1"));
     buf_puts(w, "\",\"ble_prov\":");
-    buf_puts(w, s->cfg.ble_prov_off ? "false" : "true");
+    buf_puts(w, s->cfg.ble_prov ? "true" : "false");
     buf_puts(w, ",\"ap_health\":");
     buf_putu(w, s->ap_health);
     buf_puts(w, ",\"last_ap_action\":\"");
@@ -3782,8 +3782,7 @@ int ws_parse_cfg(ws_config *c, const char *text) {
                 cfg_copy(c->static_gw, sizeof(c->static_gw), v, vn);
             }
             else if (ws_streq(key, "ble_prov")) {
-                if (vn == 1 && v[0] == '0') c->ble_prov_off = 1u;
-                else if (vn == 1 && v[0] == '1') c->ble_prov_off = 0u;
+                if (vn == 1 && (v[0] == '0' || v[0] == '1')) c->ble_prov = (uint8_t)(v[0] - '0');
             }
             else if (ws_streq(key, "camera_id")) {
                 uint32_t x = 0, i;

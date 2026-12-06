@@ -116,6 +116,13 @@ void ws_trust_mode(ws_trust_decision *d, uint32_t trust, uint32_t allow_untested
 void ws_trust_decide(ws_trust_decision *d, const ws_identity *id, uint32_t allow_untested,
                      uint32_t resolved);
 
+/* 1 when the BLE provisioning helper may start: ble_prov=1 in wifisync.cfg
+ * and a (body, build) pair that passed a supervised session on a real camera
+ * (WS_TRUST_CAMERA). The helper calls Sony's Bluetooth library by symbol name
+ * with structure layouts taken on trust, and replaces Sony's GATT callback:
+ * an offline-verified profile says nothing about those. */
+uint32_t ws_ble_prov_allowed(uint32_t ble_prov, uint32_t trust);
+
 /* Names as /status and the log write them. */
 const char *ws_trust_name(uint32_t trust);
 const char *ws_mode_name(uint32_t mode);

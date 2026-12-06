@@ -217,7 +217,10 @@ struct ws_config {
      * wl_reg_on=, else ON is refused. 0 (default): asked once at ON. */
     uint8_t  pin_read_off;
     uint8_t  mode;                   /* WS_MODE_AP (0) or WS_MODE_STA (1) */
-    uint8_t  ble_prov_off;           /* 0 = BLE provisioning enabled (default), 1 = disabled */
+    /* 1: ble_prov=1, the BLE provisioning helper may start, and only on a
+     * body and build validated on a real camera (ws_ble_prov_allowed());
+     * 0 (default): no BLE. Only "1" or "0" changes it. */
+    uint8_t  ble_prov;
     uint8_t  reserved2;
     char     sta_ssid[33];
     char     sta_psk[65];
