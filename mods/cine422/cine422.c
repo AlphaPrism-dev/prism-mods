@@ -62,7 +62,6 @@
 #endif
 #define CINE_CH_4K_BASE_PA  0x03E3B570u /* 4K create_ch rows 0..5, stride 0x28 */
 #define CINE_CH_HD_BASE_PA  0x03E3B700u /* HD create_ch rows 10..14, stride 0x28 */
-#endif
 #define CINE_ROW_STRIDE     0x64u
 #define CINE_CH_STRIDE      0x28u
 #endif
