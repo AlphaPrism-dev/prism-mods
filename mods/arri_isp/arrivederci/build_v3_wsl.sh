@@ -32,9 +32,10 @@ else
   cp "$FIT" "$OUT/arrivederci-matrix-fit.json"
   python3 mods/arri_isp/arrivederci/make_data.py "$OUT/arrivederci_data.h" "$OUT/arrivederci-matrix-fit.json" ${data_flags[@]+"${data_flags[@]}"}
 fi
+cp mods/arri_isp/arrivederci/arrivederci.c "$OUT/arrivederci.c"
 arm-linux-gnueabi-gcc -mthumb -mcpu=cortex-a5 -mfloat-abi=softfp -Os -ffreestanding -fno-builtin \
   -nostdlib -nostartfiles -fno-stack-protector -fomit-frame-pointer -Wall -Wextra -Werror \
-  -fpie -fvisibility=hidden "${target_defs[@]}" -I"$OUT" -c mods/arri_isp/arrivederci/arrivederci.c -o "$OUT/arrivederci.o"
+  -fpie -fvisibility=hidden "${target_defs[@]}" -I"$OUT" -c "$OUT/arrivederci.c" -o "$OUT/arrivederci.o"
 if arm-linux-gnueabi-readelf -rW "$OUT/arrivederci.o" | grep -E "R_ARM_(ABS32|GOT|TARGET1|PLT32)"; then
   echo "absolute relocations: not position-independent" >&2; exit 1
 fi
