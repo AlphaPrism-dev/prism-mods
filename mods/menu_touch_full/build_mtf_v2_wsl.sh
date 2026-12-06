@@ -34,6 +34,11 @@ elif [[ "$TARGET" == "ilce_7m3" ]]; then
   HOOK_REL=0x068a6dd8
   HOOK_PRS=0x068a6ee4
   LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7m3.txt
+elif [[ "$TARGET" == "ilce_7c_203" || "$TARGET" == "a7c_203" ]]; then
+  target_defs=(-DTARGET_A7C_203=1)
+  HOOK_REL=0x06330040
+  HOOK_PRS=0x0633014c
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7c_203.txt
 elif [[ "$TARGET" == "ilce_6400" ]]; then
   HOOK_REL=0x06309d48
   HOOK_PRS=0x06309e54

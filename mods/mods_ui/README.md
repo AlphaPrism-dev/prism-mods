@@ -11,14 +11,17 @@
   - D-pad `Up`/`Down`, `Control Wheel`, `Top Dial`, `Center`, `Left`/`Right` (passes through at top level to switch stock tabs), and `MENU` (yields immediately to close the menu).
   - Turning `Mods UI` OFF inside the menu restores the classic Sony Mods tab rows immediately.
 
-## Build (WSL)
+## Build (WSL & macOS)
 ```bash
 bash tools/native_camera/mlv2/build_wsl.sh artifacts/tests/mlv2-ui-build-1
-bash mods/mods_ui/build_v2_wsl.sh artifacts/tests/modsui-build-4
+bash mods/mods_ui/build_v2_wsl.sh artifacts/tests/modsui-build-4 [--target ilce_6400|ilce_6400_8257|ilce_7c_203]
+# macOS (LLVM 22):
+bash mods/mods_ui/build_v2_macos.sh artifacts/tests/modsui-build-4 [--target ilce_6400|ilce_6400_8257|ilce_7c_203]
 ```
 
 ## Verification
-Verified in full-system `sony-a6400` QEMU (`11.1.3`) with `mlv2` (`MlUiApi` v1), `ModsTabLook`, `OpenGate32` (`SMNU` submenu), `MenuTouchFull`, `RearLcd60fps`, and `SilentShutterUnlock`:
+- **Unicorn (all 3 targets):** `./venv/bin/python mods/mods_ui/test_mod_v2_unicorn.py` (verifies `RLC1` relocation, prologue replay, touch/key forwarding & swallowing, and `KEY_MENU` yield at two `libObj.so` load bases).
+- Verified in full-system `sony-a6400` QEMU (`11.1.3`) with `mlv2` (`MlUiApi` v1), `ModsTabLook`, `OpenGate32` (`SMNU` submenu), `MenuTouchFull`, `RearLcd60fps`, and `SilentShutterUnlock`:
 - `bash mods/mods_ui/test_qemu.sh artifacts/tests/modsui-build-4`
 - Zero absolute/GOT relocations, zero libgcc runtime helpers, zero VFP/NEON instructions (`26,024 B`, single `libObj.so` trampoline relocation).
 - Not yet tested on physical camera hardware (RAM-only verification pending user go-ahead).

@@ -24,7 +24,7 @@ HOOK_ADDR=0x0655a528
 HOOK_ORIG=2de9f04184b0044602af0846
 mkdir -p "$OUT" "$ASSETS"
 
-FLAGS="-mthumb -mcpu=cortex-a5 -mfloat-abi=softfp -Os -ffreestanding -fno-builtin -nostdlib -nostartfiles -fno-stack-protector -fomit-frame-pointer -Wall -Wextra -Werror -fpie -fvisibility=hidden -I$LP"
+FLAGS="-mthumb -mcpu=cortex-a5 -mfpu=vfpv3-d16 -mfloat-abi=softfp -Os -ffreestanding -fno-builtin -nostdlib -nostartfiles -fno-stack-protector -fomit-frame-pointer -fno-tree-loop-distribute-patterns -Wall -Wextra -Werror -fpie -fvisibility=hidden -I$LP"
 
 arm-linux-gnueabi-gcc $FLAGS -c "$LP/film_sim_live_template.c" -o "$OUT/live.o"
 arm-linux-gnueabi-gcc $FLAGS -c "$LP/film_sim_live_trampoline.S" -o "$OUT/live_tramp.o"
@@ -34,7 +34,8 @@ for o in "$OUT/live.o" "$OUT/live_tramp.o"; do
     exit 1
   fi
 done
-arm-linux-gnueabi-ld --build-id=none -T tools/native_camera/mlv2/mod_v2.ld "$OUT/live.o" "$OUT/live_tramp.o" -o "$OUT/live.elf"
+LIBGCC="$(arm-linux-gnueabi-gcc $FLAGS -print-libgcc-file-name)"
+arm-linux-gnueabi-ld --build-id=none -T tools/native_camera/mlv2/mod_v2.ld "$OUT/live.o" "$OUT/live_tramp.o" "$LIBGCC" -o "$OUT/live.elf"
 arm-linux-gnueabi-nm -n "$OUT/live.elf" > "$OUT/live.sym"
 grep -q " T live_life$" "$OUT/live.sym" || { echo "live_life is not in .text" >&2; exit 1; }
 
@@ -42,7 +43,7 @@ python3 -m tools.research.pack_mod_v2 --elf "$OUT/live.elf" --name "Film Simulat
   --on live_life --bss 320 --action \
   --hook "${HOOK_ADDR}:${HOOK_ORIG}:live_event_push" \
   --reloc-layout tools/native_camera/mlv2/reference_layout_ilce6400.txt \
-  --data-symbol live_payload --data-symbol live_font \
+  --data-symbol live_payload --data-symbol live_font $(awk '/ [trRdD] p10\./{print "--data-symbol " $3}' "$OUT/live.sym") \
   --out "$OUT/FilmSimulations.mod" > "$OUT/pack.json"
 python3 -c "import json,sys; d=json.load(open('$OUT/pack.json')); sys.exit(0 if d.get('reloc_words') is not None else 1)" \
   || { echo "the live template must carry a relocation table" >&2; exit 1; }
@@ -98,6 +99,8 @@ const unsigned live_payload_offsets[] = {
     offsetof(struct live_payload, b8),
     offsetof(struct live_payload, slog3_refadr),
     offsetof(struct live_payload, slog3_lut_enabled),
+    offsetof(struct live_payload, ec_is_u16),
+    offsetof(struct live_payload, tgt_ec_is_u16),
 };
 EOF
 arm-linux-gnueabi-gcc $FLAGS -c "$OUT/payload_offsets.c" -o "$OUT/payload_offsets.o"

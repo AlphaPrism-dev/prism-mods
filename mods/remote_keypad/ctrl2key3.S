@@ -72,18 +72,7 @@ key:
     cmp     r1, #1                  @ key: value 1 only
     bne     9f
 4:  mov     r7, r5
-    bl      post
-    movs    r7, #0
-    bl      post
-    subs    r6, #1
-    bne     4b
-9:  movs    r0, #0
-    pop     {r3, r4, r5, r6, r7, pc}
-
-@ post: r4 = phys, r7 = state. Same calls and message layout as SendEvtToInput 0x98fc-0x9930.
-post:
-    push    {r0, lr}                @ [sp] = message pointer slot
-    mov     r1, sp
+40: mov     r1, sp                  @ [sp] = message pointer slot (post inlined for <=268 B fit)
     ldr     r0, =0x7A0020
     movs    r2, #0x10
     movs    r3, #1
@@ -99,7 +88,13 @@ post:
     str     r3, [r1, #-4]           @ message id
     ldr     r0, =0x7A0020
     blx     osal_snd_msg
-5:  pop     {r0, pc}
+5:  cbz     r7, 7f
+    movs    r7, #0
+    b       40b
+7:  subs    r6, #1
+    bne     4b
+9:  movs    r0, #0
+    pop     {r3, r4, r5, r6, r7, pc}
 
 @ adv_hook(dst, src, nbytes): memcpy, then append the keypad codes after the copied stock codes.
 @ MakeSupportedCodeList allocated (n + 1 + NKP) zeroed halfwords when this hook is installed.

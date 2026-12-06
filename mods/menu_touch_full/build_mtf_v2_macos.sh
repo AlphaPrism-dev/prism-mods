@@ -45,6 +45,16 @@ elif [[ "$TARGET" == "ilce_6400_8257" ]]; then
   HOOK_REL=0x06309dc0
   HOOK_PRS=0x06309ecc
   LAYOUT=tools/native_camera/mlv2/reference_layout_ilce6400.txt
+elif [[ "$TARGET" == "ilce_7c_203" || "$TARGET" == "a7c_203" ]]; then
+  target_defs=(-DTARGET_A7C_203=1)
+  HOOK_REL=0x06330040
+  HOOK_PRS=0x0633014c
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7c_203.txt
+elif [[ "$TARGET" == "ilce_7m3" ]]; then
+  target_defs=(-DTARGET_ILCE7M3=1 -mfpu=vfpv3-d16)
+  HOOK_REL=0x068a6dd8
+  HOOK_PRS=0x068a6ee4
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7m3.txt
 elif [[ "$TARGET" == "ilce_6400" ]]; then
   HOOK_REL=0x06309d48
   HOOK_PRS=0x06309e54
@@ -65,8 +75,18 @@ if "$OBJDUMP" -d "$OUT/mtf.elf" | grep -qE "<(memcpy|memset|__aeabi_.*)>"; then
   echo "unexpected runtime helper in mtf.elf" >&2; exit 1
 fi
 "$OBJDUMP" -d "$OUT/mtf.elf" > "$OUT/mtf.dis"
+if [[ "$TARGET" == "ilce_7m3" ]]; then
+  dis=$("$OBJDUMP" -d --no-addresses --no-show-raw-insn "$OUT/mtf.elf")
+  if grep -E $'\t(vld[1-4]|vst[1-4]|vdup|vmov\\.i|vorr|veor|vadd\\.i)|[[:space:],{]q[0-9]+|[[:space:],{]d(1[6-9]|2[0-9]|3[01])\\b' <<< "$dis"; then
+    echo "NEON instruction in $OUT/mtf.elf" >&2; exit 1
+  fi
+fi
 "$READELF" -sW "$OUT/mtf.elf" | awk '/[0-9a-f]{8}/ {print $2, $4, $8}' > "$OUT/mtf.sym"
-python3 -m tools.research.pack_mod_v2 --elf "$OUT/mtf.elf" --name "Menu Touch Full" \
+PY=python3
+if [[ -x "./venv/bin/python" ]]; then
+  PY="./venv/bin/python"
+fi
+"$PY" -m tools.research.pack_mod_v2 --elf "$OUT/mtf.elf" --name "Menu Touch Full" \
   --on mt_life --off mt_life --bss 632 \
   --hook "${HOOK_REL}:2de9f04788b04ff014080122:mt_full_release" \
   --hook "${HOOK_PRS}:2de9f04788b04ff014090122:mt_full_press" \

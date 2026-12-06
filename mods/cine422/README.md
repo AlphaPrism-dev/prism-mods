@@ -20,4 +20,8 @@ RAM-only `SMOD v2` mod with an `SMNU` submenu (`MENU -> Mods -> Cine422 >`) comb
 
 ```bash
 wsl.exe --exec bash mods/cine422/build_wsl.sh artifacts/tests/cine422-build
+# Retail ILCE-6400 8.2.5.7 (90d515cf...):
+wsl.exe --exec bash mods/cine422/build_wsl.sh artifacts/tests/cine422-8257 -DTARGET_ILCE6400_8257=1
+# macOS (LLVM 22):
+bash mods/cine422/build_macos.sh artifacts/tests/cine422-8257 -DTARGET_ILCE6400_8257=1
 ```

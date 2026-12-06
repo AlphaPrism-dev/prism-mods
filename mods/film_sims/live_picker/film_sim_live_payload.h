@@ -103,6 +103,10 @@ struct live_payload {
     int16_t  b8[LIVE_MAX_LOOKS][9];
     uint8_t  slog3_refadr[LIVE_MAX_LOOKS][1215];
     uint8_t  slog3_lut_enabled[LIVE_MAX_LOOKS];
+    /* Opt-in 16-bit EC table stride (e.g. ILCE-7M3 FW 4.04 where EC_REC28_V1 and
+     * RECORD31_EC_SLOG3 are u16[96] = 192 B). 0 = u32[96] (384 B, default). */
+    uint8_t  ec_is_u16;
+    uint8_t  tgt_ec_is_u16[16];
 };
 
 #define LIVE_TARGETS_MAGIC 0x4C565431u /* "LVT1" */

@@ -15,6 +15,9 @@ build as firmware 2.00, like the captured `8.2.6.0` build that `mods/open_gate/`
 | `DcvSoft.mod` | `DCV Soft 50%` | `2,344` | `481713ef0cf26278024125bd6a6a093a398564972813caed7a6595a55dca49c0` |
 | `SLog3Ext.mod` | `S-Log3 Ext` | `1,624` | `d7df39d4d9482d9d091527b3ccb6a1d788e08903222f4bf4ee0d70b073ba1f8b` |
 | `ModsTabLook.mod` | `Mods Tab Look` | `2,000` | `72c981e1b1749b9364166278f919c2a81c96cc26fe7b2d45de0b3af397894f34` |
+| `ModsUI.mod` | `Mods UI` | `30,856` | `54da1513288111d73bf71b45d0d1298754cde9fb52641da6befc1e0b0cf2836e` |
+| `Cine422.mod` | `Cine422` | `8,160` | `89d94cbdf56bd9957b9ff33887ce0cc7d9c37b9bbf8b6757826fcf2fa5931ff2` |
+| `SilentShutterUnlock.mod` | `Silent Unlock` | `2,092` | `f7be17059c3e6cc0cacd7a13393d2fec9d0fd19113c8073e269ba486fcc61fd3` |
 | [`WiFiSync.mod`](../wifisync/WiFiSync.mod) (in `mods/wifisync/`, one package for every body) | `WiFiSync` | `85,936` | `306b36dfc022e591464d4d751886fc02034307d0ac2a3330c17e40876b2d6c33` |
 
 `WiFiSync.mod` is not a port for this build: the one package carries a camera profile per body
@@ -34,6 +37,9 @@ bash mods/movie_nr/build_wsl.sh artifacts/tests/movie-nr
 bash mods/dcv_soft/build_wsl.sh artifacts/tests/dcv-soft
 bash mods/slog3_ext/build_wsl.sh artifacts/tests/slog3-ext
 bash mods/mods_tab_look/build_mtl_v2_wsl.sh artifacts/tests/mtl-8257 --target ilce_6400_8257
+bash mods/mods_ui/build_v2_wsl.sh artifacts/tests/modsui-8257 --target ilce_6400_8257
+bash mods/cine422/build_wsl.sh artifacts/tests/cine422-8257 -DTARGET_ILCE6400_8257=1
+bash mods/silent_shutter_unlock/build_v2_wsl.sh artifacts/tests/silent-unlock-8257 --target ilce_6400_8257
 ```
 
 Open Gate verification, method and limits: [external receipt](../../docs/evidence/external-open-gate-retail-200/README.md).

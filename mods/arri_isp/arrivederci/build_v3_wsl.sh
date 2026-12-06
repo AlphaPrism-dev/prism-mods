@@ -30,6 +30,9 @@ if [[ "$TARGET" == "ilce_6400a" ]]; then
 elif [[ "$TARGET" == "ilce_7m3" ]]; then
   target_defs=(-DTARGET_ILCE7M3=1 -mfpu=vfpv3-d16)
   data_flags=(--u16-gamma --no-sabin --no-refadr)
+elif [[ "$TARGET" == "ilce_7c_203" || "$TARGET" == "a7c_203" ]]; then
+  target_defs=(-DTARGET_A7C_203=1)
+  data_flags=(--no-sabin --no-refadr)
 elif [[ "$TARGET" != "ilce_6400" ]]; then
   echo "Unsupported target: $TARGET" >&2; exit 2
 fi
@@ -46,9 +49,10 @@ else
   cp "$FIT" "$OUT/arrivederci-matrix-fit.json"
   python3 mods/arri_isp/arrivederci/make_data.py "$OUT/arrivederci_data.h" "$OUT/arrivederci-matrix-fit.json" ${data_flags[@]+"${data_flags[@]}"}
 fi
+cp mods/arri_isp/arrivederci/arrivederci.c "$OUT/arrivederci.c"
 arm-linux-gnueabi-gcc -mthumb -mcpu=cortex-a5 -mfloat-abi=softfp -Os -ffreestanding -fno-builtin \
   -nostdlib -nostartfiles -fno-stack-protector -fomit-frame-pointer -Wall -Wextra -Werror \
-  -fpie -fvisibility=hidden "${target_defs[@]}" -I"$OUT" -c mods/arri_isp/arrivederci/arrivederci.c -o "$OUT/arrivederci.o"
+  -fpie -fvisibility=hidden "${target_defs[@]}" -I"$OUT" -c "$OUT/arrivederci.c" -o "$OUT/arrivederci.o"
 if arm-linux-gnueabi-readelf -rW "$OUT/arrivederci.o" | grep -E "R_ARM_(ABS32|GOT|TARGET1|PLT32)"; then
   echo "absolute relocations: not position-independent" >&2; exit 1
 fi

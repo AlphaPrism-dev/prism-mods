@@ -21,6 +21,17 @@
  */
 #include <stdint.h>
 #include "film_sim_live_payload.h"
+
+/* Freestanding helpers needed by GCC 13 (-Os / libgcc _dvmd_lnx.o). */
+void *memset(void *dst, int c, unsigned int n) {
+    unsigned char *p = (unsigned char *)dst;
+    while (n--) *p++ = (unsigned char)c;
+    return dst;
+}
+int raise(int sig) {
+    (void)sig;
+    return 0;
+}
 #include "../include/fuji_recipe_state.h"
 
 /* This file carries two containers built from the same shared source:
@@ -349,6 +360,14 @@ static uint32_t active_osd_b_pa(const volatile struct live_state *s) {
 static uint32_t active_cc_tuning_pa(const volatile struct live_state *s) {
     const volatile struct live_target_desc *t = active_target(s);
     return t ? t->cc_tuning_pa : LP->cc_tuning_pa;
+}
+
+static int active_ec_is_u16(const volatile struct live_state *s) {
+    if (is_universal_payload()) {
+        if (s->target_idx >= LP->n_targets || s->target_idx >= LIVE_MAX_TARGETS) return 0;
+        return LP->tgt_ec_is_u16[s->target_idx] != 0u;
+    }
+    return LP->ec_is_u16 != 0u;
 }
 
 static const volatile struct live_movie_target_desc *active_movie_target(
@@ -906,6 +925,23 @@ static void write_owner_marker(char owner) {
     }
 }
 
+static void write_ec_table(int fd, uint32_t pa, int is_u16, const volatile uint32_t *src) {
+    if (!is_u16) {
+        write_table(fd, pa, 96, 4, src);
+        return;
+    }
+    uint16_t tmp[96];
+    for (int i = 0; i < 96; i++) {
+        uint32_t v = src[i];
+        if (v > 0xffffu) {
+            write_fail(pa);
+            return;
+        }
+        tmp[i] = (uint16_t)v;
+    }
+    write_table(fd, pa, 96, 2, tmp);
+}
+
 static void restore_std_tables(int fd, volatile struct live_state *s) {
     if (!s->dirty_std) return;
     const volatile struct live_target_desc *tgt = active_target(s);
@@ -921,7 +957,7 @@ static void restore_std_tables(int fd, volatile struct live_state *s) {
     const volatile int16_t *a0_st = eb ? eb->a0_stock : LP->a0_stock;
     const volatile int16_t *a1_st = eb ? eb->a1_stock : LP->a1_stock;
     const volatile int16_t *b2_st = eb ? eb->b2_stock : LP->b2_stock;
-    write_table(fd, ec_pa, 96, 4, eb ? eb->ec_stock : LP->ec_stock);
+    write_ec_table(fd, ec_pa, active_ec_is_u16(s), eb ? eb->ec_stock : LP->ec_stock);
     write_table(fd, fc_pa, 96, 2, eb ? eb->fc_stock : LP->fc_stock);
     write_table(fd, a0_pa, 9, 2, a0_st);
     write_table(fd, a1_pa, 9, 2, a1_st);
@@ -946,7 +982,7 @@ static void restore_pp8_tables(int fd, volatile struct live_state *s) {
             write_movie_lutmode(fd, mt->movie_cc_pa, s->movie_cc_stock_b0, s->movie_cc_stock_b2);
         }
         write_table(fd, ref_pa, 1215, 1, 0);
-        write_table(fd, mt->record31_ec_pa, 96, 4, LP->slog3_ec_stock);
+        write_ec_table(fd, mt->record31_ec_pa, active_ec_is_u16(s), LP->slog3_ec_stock);
         write_b8_and_live_cc(fd, mt, LP->b8_stock);
     }
     s->dirty_pp8 = 0u;
@@ -1013,12 +1049,12 @@ static void apply_preset(uint32_t idx) {
                 write_movie_lutmode(fd, mt->movie_cc_pa, s->movie_cc_stock_b0, s->movie_cc_stock_b2);
             }
             write_table(fd, ref_pa, 1215, 1, 0);
-            write_table(fd, mt->record31_ec_pa, 96, 4, LP->slog3_ec_stock);
+            write_ec_table(fd, mt->record31_ec_pa, active_ec_is_u16(s), LP->slog3_ec_stock);
             write_b8_and_live_cc(fd, mt, LP->b8_stock);
             s->dirty_pp8 = 0u;
         } else {
             uint32_t p = idx - 1u;
-            write_table(fd, mt->record31_ec_pa, 96, 4, LP->slog3_ec[p]);
+            write_ec_table(fd, mt->record31_ec_pa, active_ec_is_u16(s), LP->slog3_ec[p]);
             write_b8_and_live_cc(fd, mt, LP->b8[p]);
             if (LP->slog3_lut_enabled[p]) {
                 write_table(fd, ref_pa, 1215, 1, LP->slog3_refadr[p]);
@@ -1061,7 +1097,7 @@ static void apply_preset(uint32_t idx) {
         const volatile int16_t *a0_st = eb ? eb->a0_stock : LP->a0_stock;
         const volatile int16_t *a1_st = eb ? eb->a1_stock : LP->a1_stock;
         const volatile int16_t *b2_st = eb ? eb->b2_stock : LP->b2_stock;
-        write_table(fd, ec_pa, 96, 4, eb ? eb->ec_stock : LP->ec_stock);
+        write_ec_table(fd, ec_pa, active_ec_is_u16(s), eb ? eb->ec_stock : LP->ec_stock);
         write_table(fd, fc_pa, 96, 2, eb ? eb->fc_stock : LP->fc_stock);
         write_table(fd, a0_pa, 9, 2, a0_st);
         write_table(fd, a1_pa, 9, 2, a1_st);
@@ -1077,7 +1113,7 @@ static void apply_preset(uint32_t idx) {
         const volatile int16_t *a0_sim = eb ? eb->a0[p] : LP->a0[p];
         const volatile int16_t *a1_sim = eb ? eb->a1[p] : LP->a1[p];
         const volatile int16_t *b2_sim = eb ? eb->b2[p] : LP->b2[p];
-        write_table(fd, ec_pa, 96, 4, eb ? eb->ec[p] : LP->ec[p]);
+        write_ec_table(fd, ec_pa, active_ec_is_u16(s), eb ? eb->ec[p] : LP->ec[p]);
         write_table(fd, fc_pa, 96, 2, eb ? eb->fc[p] : LP->fc[p]);
         write_table(fd, a0_pa, 9, 2, a0_sim);
         write_table(fd, a1_pa, 9, 2, a1_sim);

@@ -23,8 +23,20 @@
 #define PW           640
 #define H            480
 #define CONTENT_Y0   66     /* Sony stock tab bar occupies y = 0..65 (height 0x42) */
-#define OSD_A_PA     0x23A80000u
-#define OSD_B_PA     0x23B16000u
+#ifndef OSD_A_PA
+#  ifdef TARGET_A7C_203
+#    define OSD_A_PA 0x22AB2000u
+#  else
+#    define OSD_A_PA 0x23A80000u
+#  endif
+#endif
+#ifndef OSD_B_PA
+#  ifdef TARGET_A7C_203
+#    define OSD_B_PA 0x22B48000u
+#  else
+#    define OSD_B_PA 0x23B16000u
+#  endif
+#endif
 #define SHIM_OFF     0x2800u
 
 #define KEY_CENTER   0x15010050u
