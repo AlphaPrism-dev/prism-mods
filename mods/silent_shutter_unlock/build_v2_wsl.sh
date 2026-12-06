@@ -1,17 +1,37 @@
 #!/bin/bash
 # Build SilentShutterUnlock as an SMOD v2 (relocatable) mod for Mod Loader v2.
-# Usage: build_v2_wsl.sh NEW_OUTPUT_DIR
+# Usage: build_v2_wsl.sh NEW_OUTPUT_DIR [--target ilce_6400|ilce_6400_8257]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 OUT=$1
+shift
+TARGET="${MOD_TARGET:-ilce_6400}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --target) TARGET="$2"; shift 2 ;;
+    --target=*) TARGET="${1#*=}"; shift ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
 mkdir -p "$OUT"
 DIR=mods/silent_shutter_unlock
 common=(-mthumb -mcpu=cortex-a5 -mfloat-abi=softfp -Os -ffreestanding -fno-builtin -nostdlib
         -nostartfiles -fno-stack-protector -fomit-frame-pointer -Wall -Wextra -Werror
         -fpie -fvisibility=hidden)
 
-arm-linux-gnueabi-gcc "${common[@]}" -c "$DIR/silent_shutter_unlock.c" -o "$OUT/silent.o"
-arm-linux-gnueabi-gcc "${common[@]}" -c "$DIR/silent_shutter_unlock_trampoline.S" -o "$OUT/silent_tramp.o"
+target_defs=()
+if [[ "$TARGET" == "ilce_6400" ]]; then
+  HOOK_ADDR=0x069888a0
+elif [[ "$TARGET" == "ilce_6400_8257" ]]; then
+  target_defs=(-DTARGET_ILCE6400_8257=1)
+  HOOK_ADDR=0x06988920
+else
+  echo "Unsupported target: $TARGET" >&2; exit 2
+fi
+
+arm-linux-gnueabi-gcc "${common[@]}" ${target_defs[@]+"${target_defs[@]}"} -c "$DIR/silent_shutter_unlock.c" -o "$OUT/silent.o"
+arm-linux-gnueabi-gcc "${common[@]}" ${target_defs[@]+"${target_defs[@]}"} -c "$DIR/silent_shutter_unlock_trampoline.S" -o "$OUT/silent_tramp.o"
 
 for o in "$OUT/silent.o" "$OUT/silent_tramp.o"; do
   if arm-linux-gnueabi-readelf -rW "$o" | grep -E "R_ARM_(ABS32|GOT|TARGET1|PLT32|JUMP_SLOT|GLOB_DAT)"; then
@@ -21,7 +41,7 @@ for o in "$OUT/silent.o" "$OUT/silent_tramp.o"; do
 done
 
 arm-linux-gnueabi-ld --build-id=none -T tools/native_camera/mlv2/mod_v2.ld \
-  "$OUT/silent.o" "$OUT/silent_tramp.o" -o "$OUT/silent.elf"
+  "$OUT/silent_tramp.o" "$OUT/silent.o" -o "$OUT/silent.elf"
 
 if arm-linux-gnueabi-objdump -d "$OUT/silent.elf" | grep -qE "<(memcpy|memset|__aeabi_[a-z]*)>"; then
   echo "unexpected runtime helper in silent.elf" >&2
@@ -37,7 +57,7 @@ python3 -m tools.research.pack_mod_v2 \
   --on silent_on \
   --off silent_off \
   --bss 88 \
-  --hook "0x069888a0:2de9f04104464cf2b60000af:silent_unlock_hook" \
+  --hook "${HOOK_ADDR}:2de9f04104464cf2b60000af:silent_unlock_hook" \
   --data-symbol UNLOCK_FEAT_RANGES \
   --data-symbol SILENT_FACTORS \
   --data-symbol SILENT_MODE_FACTOR_RANGES \
