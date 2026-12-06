@@ -1,8 +1,9 @@
-"""Emit hash-checked gamma and color data for Arrivederci (offline).
+"""Emit hash-checked gamma, color, 3D LUT, and SABIN data for Arrivederci (offline).
 
 Usage:
   make_data.py [--target a6400|a6400_8257] [--avcam PATH] OUT_HEADER [MATRIX_FIT_JSON]
   make_data.py [--target a6400|a6400_8257] [--avcam PATH] OUT_HEADER --from-v5-mod [ARRIVEDERCI_MOD_PATH]
+  make_data.py OUT_HEADER --fit-v6 FIT_V6_JSON [--sabin-dir SABIN_V6_DIR]
 Without a fit, COLOR_ARRI is the camera-tested Rec.709 primary matrix (2026-11-16). With the
 output of fit_matrix.py, COLOR_ARRI is its "classic_fit" candidate and the earlier matrix is
 emitted as COLOR_LEGACY, so ON and OFF also recognize a B8 that still holds the old values.
@@ -17,6 +18,8 @@ S-Log3 stock EC words at PA 0x03E3C9D8 must equal GAMMA_STOCK, and COLOR_STOCK m
 it is not in the file). Any mismatch aborts, so the 8.2.5.7 build never embeds an unverified
 table. The data are build-independent for these stock tables; this only replaces the old
 "pinned to 8.2.6.0" provenance with a check against the image the build targets.
+With --fit-v6, emits the joint 3-stage Phantom Neutral G4 fit (gamma + Q10 matrix + 5x9x9 3D LUT)
+plus symmetric E0678-fixed SABIN tables while keeping v5 tables as *_LEGACY for seamless swap.
 """
 import hashlib
 import json
@@ -88,16 +91,108 @@ def _c_bytes(name: str, data: bytes) -> str:
     return f"static const uint8_t {name}[{len(data)}] = {{{hex_bytes}}};\n"
 
 
-if "--from-v5-mod" in sys.argv:
-    is_zve10 = "--zve10" in sys.argv
-    u16_gamma = "--u16-gamma" in sys.argv
-    no_sabin = "--no-sabin" in sys.argv
-    no_refadr = "--no-refadr" in sys.argv
-    gamma_c_type = "uint16_t" if u16_gamma else "uint32_t"
-    pos_args = [a for a in sys.argv[1:] if a not in ("--from-v5-mod", "--zve10", "--u16-gamma", "--no-sabin", "--no-refadr")]
-    mod_path = Path(pos_args[1]) if len(pos_args) > 1 else (
-        root / "mods/arri_isp/arrivederci/Arrivederci.mod"
+_flags = {a for a in sys.argv[1:] if a in ("--zve10", "--u16-gamma", "--no-sabin", "--no-refadr")}
+_raw_args = [a for a in sys.argv[1:] if a not in _flags]
+sabin_dir_override = None
+_args = []
+_i = 0
+while _i < len(_raw_args):
+    if _raw_args[_i] == "--sabin-dir" and _i + 1 < len(_raw_args):
+        sabin_dir_override = Path(_raw_args[_i + 1])
+        _i += 2
+    else:
+        _args.append(_raw_args[_i])
+        _i += 1
+is_zve10 = "--zve10" in _flags
+u16_gamma = "--u16-gamma" in _flags
+no_sabin = "--no-sabin" in _flags
+no_refadr = "--no-refadr" in _flags
+gamma_c_type = "uint16_t" if u16_gamma else "uint32_t"
+
+
+if len(_args) > 2 and _args[1] == "--fit-v6":
+    fit_path = Path(_args[2])
+    fit = json.loads(fit_path.read_text(encoding="utf-8"))
+    # Stock and v5 legacy tables come from the hash-verified v5 Arrivederci.mod
+    mod_path = root / "mods/arri_isp/arrivederci/Arrivederci.mod"
+    blob = mod_path.read_bytes()
+    actual = hashlib.sha256(blob).hexdigest()
+    if actual != V5_MOD_SHA256:
+        raise SystemExit(f"Unexpected v5 baseline Arrivederci.mod SHA-256: {actual}")
+    code_size = struct.unpack_from("<I", blob, 44)[0]
+    code = blob[68 : 68 + code_size]
+    gamma_stock = list(struct.unpack_from("<96I", code, 0x0790))
+    gamma_legacy = list(struct.unpack_from("<96I", code, 0x0910))
+    color_stock = list(struct.unpack_from("<9h", code, 0x0C10))
+    color_legacy = list(struct.unpack_from("<9h", code, 0x0C22))
+    refadr_legacy = code[0x0C46 : 0x0C46 + 1215]
+
+    gamma_arri = [int(v) for v in fit["gamma_u32"]]
+    assert len(gamma_arri) == 96 and all(gamma_arri[i] >= gamma_arri[i - 1] for i in range(1, 96))
+    if u16_gamma:
+        assert all(0 <= v <= 0xFFFF for v in gamma_stock + gamma_arri + gamma_legacy)
+    color_arri = sum(fit["color_q10"], [])
+    assert len(color_arri) == 9 and all(sum(color_arri[i : i + 3]) == 1024 for i in (0, 3, 6))
+    assert all(-32768 <= v <= 32767 for v in color_arri)
+
+    refadr_path = fit_path.parent / fit["refadr_file"]
+    refadr_bytes = refadr_path.read_bytes()
+    assert len(refadr_bytes) == 1215
+    assert hashlib.sha256(refadr_bytes).hexdigest() == fit["refadr_sha256"]
+
+    sabin_hdr = ""
+    if not no_sabin:
+        sdir = sabin_dir_override or (root / "artifacts/tests/arrivederci-v6-sabin")
+        dcv_bayer = (sdir / "dcv_psf_table_movie_bayer.bin").read_bytes()
+        dcv_4k = (sdir / "dcv_psf_table_movie_4k.bin").read_bytes()
+        y_tap_1 = (sdir / "spica_musashi_mov_4k_y_tap_step1.bin").read_bytes()
+        y_tap_2 = (sdir / "spica_musashi_mov_4k_y_tap_step2.bin").read_bytes()
+        assert len(dcv_bayer) == 18288 and len(dcv_4k) == 10728
+        assert len(y_tap_1) == 48000 and len(y_tap_2) == 48000
+        if all(b == 0 for b in y_tap_1) and all(b == 0 for b in y_tap_2):
+            sabin_hdr = (
+                "#define SABIN_EMBEDDED 1\n"
+                "#define SABIN_Y_TAP_ZERO 1\n"
+                + _c_bytes("SABIN_DCV_BAYER", dcv_bayer)
+                + _c_bytes("SABIN_DCV_4K", dcv_4k)
+            )
+        else:
+            sabin_hdr = (
+                "#define SABIN_EMBEDDED 1\n"
+                + _c_bytes("SABIN_DCV_BAYER", dcv_bayer)
+                + _c_bytes("SABIN_DCV_4K", dcv_4k)
+                + _c_bytes("SABIN_Y_TAP_1", y_tap_1)
+                + _c_bytes("SABIN_Y_TAP_2", y_tap_2)
+            )
+
+    refadr_hdr = ""
+    if not no_refadr:
+        refadr_hdr = (
+            "#define REFADR_EMBEDDED 1\n"
+            + _c_bytes("REFADR_ARRI", refadr_bytes)
+            + "#define REFADR_HAS_LEGACY 1\n"
+            + _c_bytes("REFADR_LEGACY", refadr_legacy)
+        )
+
+    legacy = (
+        "#define GAMMA_HAS_LEGACY 1\n"
+        f"static const {gamma_c_type} GAMMA_LEGACY[96] = {{{fmt(gamma_legacy, True)}}};\n"
+        "#define COLOR_HAS_LEGACY 1\n"
+        f"static const int16_t COLOR_LEGACY[9] = {{{fmt(color_legacy, False)}}};\n"
     )
+    Path(_args[0]).write_text(
+        "#include <stdint.h>\n"
+        f"static const {gamma_c_type} GAMMA_STOCK[96] = {{{fmt(gamma_stock, True)}}};\n"
+        f"static const {gamma_c_type} GAMMA_ARRI[96] = {{{fmt(gamma_arri, True)}}};\n"
+        f"static const int16_t COLOR_STOCK[9] = {{{fmt(color_stock, False)}}};\n"
+        f"static const int16_t COLOR_ARRI[9] = {{{fmt(color_arri, False)}}};\n"
+        + legacy + sabin_hdr + refadr_hdr
+    )
+    raise SystemExit(0)
+
+
+if len(_args) > 1 and _args[1] == "--from-v5-mod":
+    mod_path = Path(_args[2]) if len(_args) > 2 else (root / "mods/arri_isp/arrivederci/Arrivederci.mod")
     blob = mod_path.read_bytes()
     actual = hashlib.sha256(blob).hexdigest()
     if actual != V5_MOD_SHA256:
@@ -107,6 +202,8 @@ if "--from-v5-mod" in sys.argv:
     gamma_stock = struct.unpack_from("<96I", code, 0x0790)
     gamma_arri = struct.unpack_from("<96I", code, 0x0910)
     gamma_legacy = struct.unpack_from("<96I", code, 0x0A90)
+    if u16_gamma:
+        assert all(0 <= v <= 0xFFFF for v in gamma_stock + gamma_arri + gamma_legacy)
     color_stock = ZVE10_B8_STOCK if is_zve10 else struct.unpack_from("<9h", code, 0x0C10)
     color_arri = struct.unpack_from("<9h", code, 0x0C22)
     color_legacy = struct.unpack_from("<9h", code, 0x0C34)
@@ -142,7 +239,7 @@ if "--from-v5-mod" in sys.argv:
     )
     if not is_zve10:
         verify_target(gamma_stock, color_stock)
-    Path(pos_args[0]).write_text(
+    Path(_args[0]).write_text(
         "#include <stdint.h>\n"
         f"static const {gamma_c_type} GAMMA_STOCK[96] = {{{fmt(gamma_stock, True)}}};\n"
         f"static const {gamma_c_type} GAMMA_ARRI[96] = {{{fmt(gamma_arri, True)}}};\n"

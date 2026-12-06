@@ -171,12 +171,7 @@ static int write_all(long fd, const uint8_t *buf, uint32_t len) {
 }
 
 static int ensure_file(const char *path, const uint8_t *data, uint32_t len) {
-    long fd = sc3(5 /* open */, (long)path, 0 /* O_RDONLY */, 0);
-    if (fd >= 0) {
-        sc3(6 /* close */, fd, 0, 0);
-        return 0;
-    }
-    fd = sc3(5 /* open */, (long)path, 01 | 0100 | 01000 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
+    long fd = sc3(5 /* open */, (long)path, 01 | 0100 | 01000 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
     if (fd < 0) return -1;
     int rc = 0;
     if (data) {
@@ -201,9 +196,19 @@ static char sync_sabin(int on) {
     (void)on;
     return 'n';
 #else
+    /* (unused helpers gated by #ifndef ARRI_NO_SABIN above) */
 #ifdef SABIN_EMBEDDED
     if (on) {
         sc3(39 /* mkdir */, (long)"/tmp_bt/mods/sabin", 0755, 0);
+#ifdef SABIN_Y_TAP_ZERO
+        if (ensure_file(sabin_src(0), SABIN_DCV_BAYER, sizeof(SABIN_DCV_BAYER)) < 0 ||
+            ensure_file(sabin_src(1), SABIN_DCV_4K, sizeof(SABIN_DCV_4K)) < 0 ||
+            ensure_file(sabin_src(2), 0, 40000u) < 0 ||
+            ensure_file(sabin_src(4), 0, 48000u) < 0 ||
+            ensure_file(sabin_src(5), 0, 48000u) < 0) {
+            return 'e';
+        }
+#else
         if (ensure_file(sabin_src(0), SABIN_DCV_BAYER, sizeof(SABIN_DCV_BAYER)) < 0 ||
             ensure_file(sabin_src(1), SABIN_DCV_4K, sizeof(SABIN_DCV_4K)) < 0 ||
             ensure_file(sabin_src(2), 0, 40000u) < 0 ||
@@ -211,6 +216,7 @@ static char sync_sabin(int on) {
             ensure_file(sabin_src(5), SABIN_Y_TAP_2, sizeof(SABIN_Y_TAP_2)) < 0) {
             return 'e';
         }
+#endif
     }
 #else
     long probe = sc3(5 /* open */, (long)sabin_src(0), 0 /* O_RDONLY */, 0);
@@ -237,13 +243,13 @@ void arri_life(int on) {
 #else
     const arri_gamma_t *g_legacy = 0;
 #endif
+    char g = on ? swap(GAMMA_PA, GAMMA_ELEM_SZ, 96, GAMMA_STOCK, g_legacy, GAMMA_ARRI)
+                : swap(GAMMA_PA, GAMMA_ELEM_SZ, 96, GAMMA_ARRI, g_legacy, GAMMA_STOCK);
 #ifdef COLOR_HAS_LEGACY
     const int16_t *legacy = COLOR_LEGACY;
 #else
     const int16_t *legacy = 0;
 #endif
-    char g = on ? swap(GAMMA_PA, GAMMA_ELEM_SZ, 96, GAMMA_STOCK, g_legacy, GAMMA_ARRI)
-                : swap(GAMMA_PA, GAMMA_ELEM_SZ, 96, GAMMA_ARRI, g_legacy, GAMMA_STOCK);
 #ifdef COLOR_PA
     char c = on ? swap(COLOR_PA, 2, 9, COLOR_STOCK, legacy, COLOR_ARRI)
                 : swap(COLOR_PA, 2, 9, COLOR_ARRI, legacy, COLOR_STOCK);
@@ -269,8 +275,13 @@ void arri_life(int on) {
     char s = sync_sabin(on);
 #ifdef REFADR_EMBEDDED
     static const uint16_t cc_bypass = 0xffffu;
-    char l3 = on ? swap(REFADR0_PA, 1, sizeof(REFADR_ARRI), 0, 0, REFADR_ARRI)
-                 : swap(REFADR0_PA, 1, sizeof(REFADR_ARRI), REFADR_ARRI, 0, 0);
+#ifdef REFADR_HAS_LEGACY
+    const uint8_t *r_legacy = REFADR_LEGACY;
+#else
+    const uint8_t *r_legacy = 0;
+#endif
+    char l3 = on ? swap(REFADR0_PA, 1, sizeof(REFADR_ARRI), 0, r_legacy, REFADR_ARRI)
+                 : swap(REFADR0_PA, 1, sizeof(REFADR_ARRI), REFADR_ARRI, r_legacy, 0);
     char lmode = on ? swap(CC_TUNING_PA, 2, 1, &cc_bypass, 0, 0)
                     : swap(CC_TUNING_PA, 2, 1, 0, 0, &cc_bypass);
     if (lmode != 'w' && lmode != 'a') l3 = lmode;
