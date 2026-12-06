@@ -518,9 +518,14 @@ class ModHarness:
         self.uc.emu_start((MOD_BASE + entry_off) | 1, RETURN_SENTINEL, count=80_000_000)
         return self.uc.reg_read(UC_ARM_REG_R0)
 
-    def set_cfg(self, hal: int, hal_mix: int, grain: int, qual: int) -> None:
+    def set_cfg(self, hal: int, hal_mix: int, grain: int, qual: int, *, mode_val: int | None = None) -> None:
         cfg_off = self.parsed["submenu"]["bss_cfg_off"]
-        self.uc.mem_write(self.bss_addr + cfg_off, bytes([hal, hal_mix, grain, qual]))
+        if len(self.parsed["submenu"]["items"]) == 5 and mode_val is not None:
+            # FP_RUNTIME_MODE: item 4 (cfg[4]) is Mode (0=Follow, 1=Manual, 2=Off).
+            payload = bytes([hal, hal_mix, grain, qual, mode_val])
+        else:
+            payload = bytes([hal, hal_mix, grain, qual])
+        self.uc.mem_write(self.bss_addr + cfg_off, payload)
         cfg_call_off = self.parsed["submenu"]["cfg_call_off"]
         if cfg_call_off:
             self.call_thumb(cfg_call_off, 2)
@@ -693,6 +698,8 @@ def run_suite(build_dir: Path, target: str) -> None:
     assert not h.active_mmaps
     assert len([line for line in h.logs if "frs_follow" in line]) == follow_logs
     h.frs_blob = None
+    if len(h.parsed["submenu"]["items"]) == 5:
+        h.set_cfg(0, 0, 0, 0, mode_val=1)
 
     for label, sub in [("4:2:2", 1), ("4:2:0", 2)]:
         jpg_bytes = encode_test_jpeg(src_im, subsampling=sub, quality=95)
@@ -911,7 +918,7 @@ def main() -> int:
     ap.add_argument("--target", choices=sorted([*TARGETS, "universal"]), default="ilce_6400")
     args = ap.parse_args()
     if args.target == "universal":
-        for t in ("ilce_6400", "ilce_6400_8257", "ilce_6400a"):
+        for t in ("ilce_6400", "ilce_6400_8257", "ilce_6400a", "ilce_7c_203", "ilce_7m3_404"):
             run_suite(args.build_dir, t)
     else:
         run_suite(args.build_dir, args.target)

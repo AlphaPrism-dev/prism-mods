@@ -75,12 +75,12 @@ case "$TARGET" in
         HOOK_SPEC="0x07e4dd3a:b0b582b000af044608463a60:fp_hook_write_still"
         HOOK_ENC_SPEC="0x07e4dcbc:b0b50c46054600af03c9a269:fp_hook_encode_still"
         RELOC_LAYOUT="$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce7m3.txt"
-        TARGET_CFLAGS=(-DTARGET_ILCE7M3_404=1)
+        TARGET_CFLAGS=(-DTARGET_ILCE7M3_404=1 -mfpu=vfpv3-d16)
         MOD_NAME="FilmPost_ilce7m3_404"
         ;;
     universal)
         # TARGET_UNIVERSAL patches fp_orig_ws_w2 per target (0x60794608 for ilce_7c_203, 0x603a4608 otherwise).
-        TARGET_CFLAGS=(-DTARGET_UNIVERSAL=1 -DFP_RUNTIME_MODE=1)
+        TARGET_CFLAGS=(-DTARGET_UNIVERSAL=1 -DFP_RUNTIME_MODE=1 -mfpu=vfpv3-d16)
         MOD_NAME="FilmPost"
         ;;
     *)
