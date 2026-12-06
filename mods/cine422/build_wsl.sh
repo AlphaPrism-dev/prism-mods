@@ -45,8 +45,8 @@ python3 -m tools.research.pack_mod_v2 \
   --bss 128 \
   --submenu-bss-off 4 \
   --submenu-cfg cine_cfg \
-  --submenu-item "Video Mode:0:4K 10b 422|6K-1080 10b|Stock 420" \
-  --submenu-item "4K Bitrate:0:Stock 100M|150 Mbps|200 Mbps|240 Mbps" \
+  --submenu-item "Video Mode:0:4K 10b 420|4K 10b 422 I|4K 8b 422|6K-1080 10b|Stock 420" \
+  --submenu-item "4K Bitrate:2:Stock 100M|150 Mbps|200 Mbps|240 Mbps" \
   --submenu-item "GOP:0:Short no-B|Short|Stock" \
   --submenu-item "Debayer:0:Soft 50%|Stock" \
   --submenu-item "Movie NR:0:Off|Stock" \
