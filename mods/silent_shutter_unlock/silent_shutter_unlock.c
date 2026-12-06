@@ -7,17 +7,19 @@
  *   - Auto HDR / DRO (PARAMID_HDR_LEVEL, PARAMID_AUTO_HDR, PARAMID_DRO_LEVEL)
  *   - Multi Frame NR (PARAMID_ISO_SPEED_RATE, PARAMID_MULTI_FRAME_NR, PARAMID_MULTI_SHOT_NR_LEVEL, PARAMID_MULTI_FRAME_NR_LEVEL)
  *   - P/A/S/M Exposure Mode lock (PARAMID_EXPOSURE_MODE, PARAMID_MANUAL_EXPOSURE_MODE)
+ *   - Flash / Strobe (user-settable strobe parameters + libObj.so +0xabcdf6 gate,
+ *     verified up to 1/20 s sync on ILCE-6400)
  *
  * Additionally clears menu grey-out inhibition bits in libSysDef.so's DefInh::sm_refTbl
  * (+0x000208b8, ref VA 0x056918b8):
  *   - All 5 Silent Shooting FactorIds (0x0a83, 0x0de2, 0x114f, 0x1296, 0x13bb) across the
- *     69 verified FeatureIds for Picture Profile (+ sub-items), Picture Effect,
- *     Auto HDR / DRO, and Multi Frame NR.
+ *     78 verified FeatureIds for Picture Profile (+ sub-items), Picture Effect,
+ *     Auto HDR / DRO, Multi Frame NR, and Flash Mode.
  *   - Auto / Superior Auto / SCN / Panorama exposure-mode FactorIds (0x094b..0x0962,
- *     0x0967..0x0968, 0x0b1f..0x0b4b) on Silent Shooting (FeatureId 0x0832).
- * Original bits are saved in .bss and restored verbatim on silent_off().
+ *     0x0967..0x0968, 0x0b1f..0x0b4b, 0x0b8b, 0x0b8d, 0x0cdb..0x0ce1) on Silent Shooting (0x0832).
+ * Original bits and libObj.so +0xabcdf6 are saved and restored verbatim on silent_off().
  *
- * Flash, BULB, Long Exposure NR, and Flickerless remain untouched (stock behavior).
+ * BULB, Long Exposure NR, and Flickerless remain untouched (stock behavior).
  *
  * Log: /tmp_bt/mods/silent_shutter_unlock.log
  */
@@ -61,12 +63,12 @@ struct silent_unlock_state {
     uint32_t total_count;
     uint32_t inh_patched;
     uint32_t inh_cleared_count;
-    uint32_t saved_silent[11]; /* 69 * 5 = 345 bits (<= 352) */
-    uint32_t saved_mode[3];    /* 71 bits (<= 96) */
-    uint32_t reserved;
+    uint32_t saved_silent[13]; /* 78 * 5 = 390 bits (<= 416) */
+    uint32_t saved_mode[3];    /* 80 bits (<= 96) */
+    uint32_t gate_code;        /* 'w', 'a', 'x', 'p', 'v' for libObj.so +0xabcdf6 */
 };
 
-_Static_assert(sizeof(struct silent_unlock_state) == 80u, "state size must match --bss 80");
+_Static_assert(sizeof(struct silent_unlock_state) == 88u, "state size must match --bss 88");
 
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 #define S_STATE ((volatile struct silent_unlock_state *)__smod_bss)
@@ -87,16 +89,20 @@ static const uint16_t __attribute__((used)) SILENT_FACTORS[5] = {
     0x13bbu,
 };
 
-/* 69 verified FeatureIds inhibited by Silent Shooting FactorIds. */
-static const struct feat_range __attribute__((used)) UNLOCK_FEAT_RANGES[9] = {
+/* 78 verified FeatureIds inhibited by Silent Shooting FactorIds (69 ISP/NR + 9 Flash). */
+static const struct feat_range __attribute__((used)) UNLOCK_FEAT_RANGES[13] = {
     {0x00b6u, 0x00b6u}, /* DRO / Auto HDR */
     {0x00b8u, 0x00c4u}, /* DRO / Auto HDR sub-items */
+    {0x0180u, 0x0182u}, /* Flash Mode (Auto, Fill-flash, Slow Sync) */
+    {0x0184u, 0x0187u}, /* Flash Mode (Rear Sync, Wireless, etc.) */
     {0x036du, 0x0376u}, /* Multi Frame NR / ISO MFNR */
     {0x0379u, 0x0379u}, /* Picture Effect */
     {0x037bu, 0x0387u}, /* Picture Effect sub-modes */
     {0x03e8u, 0x03e9u}, /* Picture Effect extra */
     {0x041bu, 0x041fu}, /* Multi Frame NR / ISO */
     {0x0509u, 0x050au}, /* Picture Profile main */
+    {0x0769u, 0x0769u}, /* Flash sub-item */
+    {0x076bu, 0x076bu}, /* Flash sub-item */
     {0x07a2u, 0x07b7u}, /* Picture Profile sub-items */
 };
 
@@ -119,14 +125,14 @@ static void patch_inh_table(volatile struct silent_unlock_state *st) {
     uint32_t idx = 0u;
     uint32_t midx = 0u;
 
-    for (uint32_t i = 0u; i < 11u; i++) {
+    for (uint32_t i = 0u; i < 13u; i++) {
         st->saved_silent[i] = 0u;
     }
     for (uint32_t i = 0u; i < 3u; i++) {
         st->saved_mode[i] = 0u;
     }
 
-    for (uint32_t r = 0u; r < 9u; r++) {
+    for (uint32_t r = 0u; r < 13u; r++) {
         uint32_t lo = UNLOCK_FEAT_RANGES[r].lo;
         uint32_t hi = UNLOCK_FEAT_RANGES[r].hi;
         for (uint32_t feat = lo; feat <= hi; feat++) {
@@ -173,7 +179,7 @@ static void restore_inh_table(volatile struct silent_unlock_state *st) {
     uint32_t idx = 0u;
     uint32_t midx = 0u;
 
-    for (uint32_t r = 0u; r < 9u; r++) {
+    for (uint32_t r = 0u; r < 13u; r++) {
         uint32_t lo = UNLOCK_FEAT_RANGES[r].lo;
         uint32_t hi = UNLOCK_FEAT_RANGES[r].hi;
         for (uint32_t feat = lo; feat <= hi; feat++) {
@@ -198,7 +204,7 @@ static void restore_inh_table(volatile struct silent_unlock_state *st) {
         }
     }
 
-    for (uint32_t i = 0u; i < 11u; i++) {
+    for (uint32_t i = 0u; i < 13u; i++) {
         st->saved_silent[i] = 0u;
     }
     for (uint32_t i = 0u; i < 3u; i++) {
@@ -242,6 +248,17 @@ static inline int is_unlocked_target(uint32_t p) {
         p == PARAM_EXC_MODE_DIAL) {
         return 1;
     }
+    if ((p >= 0x956eu && p <= 0x9571u) ||
+        (p >= 0x95f7u && p <= 0x95fcu) ||
+        (p >= 0x95ffu && p <= 0x9604u) ||
+        (p >= 0x96f0u && p <= 0x96f2u) ||
+        (p == 0x972au) ||
+        (p >= 0x972cu && p <= 0x972fu) ||
+        (p >= 0x978fu && p <= 0x9791u) ||
+        (p >= 0x9925u && p <= 0x9927u) ||
+        (p >= 0x9f62u && p <= 0x9f64u)) {
+        return 1;
+    }
     return 0;
 }
 
@@ -272,6 +289,40 @@ static long sc3(long n, long a, long b, long c) {
     return r0;
 }
 
+static void arm_cacheflush(uint32_t start, uint32_t end) {
+    register long r0 __asm__("r0") = (long)start;
+    register long r1 __asm__("r1") = (long)end;
+    register long r2 __asm__("r2") = 0;
+    register long r7 __asm__("r7") = 0x0f0002L; /* __ARM_NR_cacheflush */
+    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r7) : "memory");
+}
+
+/* Non-ExcMgr strobe-OFF gate in libObj.so (+0xabcdf6, ref VA 0x067d4df6):
+ * `beq.n 0xabce00` (0xd003) -> `b.n 0xabce0e` (0xe00a) skips the 0x451 / 0x23e6
+ * override so av-cam.bin receives the user's StrobeMode directly. */
+extern volatile uint16_t *silent_get_strobe_gate(void);
+
+static uint32_t libobj_strobe_gate_swap(int enable) {
+    volatile uint16_t *p = silent_get_strobe_gate();
+    int ctx = (p[-3] == 0xf240u && p[-2] == 0x4351u && p[-1] == 0x4298u &&
+               p[1] == 0xf242u && p[2] == 0x33e6u && p[6] == 0x21abu);
+    if (!ctx) return 'x';
+    uint16_t from = enable ? 0xd003u : 0xe00au;
+    uint16_t to   = enable ? 0xe00au : 0xd003u;
+    if (p[0] == to) return 'a';
+    if (p[0] != from) return 'x';
+    uint32_t va = (uint32_t)p;
+    uint32_t page = va & ~4095u;
+    if (sc3(125 /* mprotect */, (long)page, 4096, 7 /* PROT_READ | PROT_WRITE | PROT_EXEC */) < 0) {
+        return 'p';
+    }
+    p[0] = to;
+    __asm__ volatile("dsb" ::: "memory");
+    arm_cacheflush(va, va + 4u);
+    sc3(125 /* mprotect */, (long)page, 4096, 5 /* PROT_READ | PROT_EXEC */);
+    return (p[0] == to) ? 'w' : 'v';
+}
+
 static char *put_str(char *dst, const char *s) {
     while (*s) *dst++ = *s++;
     return dst;
@@ -285,7 +336,7 @@ static char *put_hex(char *dst, uint32_t v) {
     return dst;
 }
 
-static void write_log(int on, uint32_t bypass, uint32_t total, uint32_t inh_cleared) {
+static void write_log(int on, uint32_t bypass, uint32_t total, uint32_t inh_cleared, uint32_t gate_code) {
     char buf[112];
     char *p = buf;
     p = put_str(p, "silent_unlock on=");
@@ -296,6 +347,8 @@ static void write_log(int on, uint32_t bypass, uint32_t total, uint32_t inh_clea
     p = put_hex(p, total);
     p = put_str(p, " inh=0x");
     p = put_hex(p, inh_cleared);
+    p = put_str(p, " gate=");
+    *p++ = (gate_code & 0xffu) ? (char)(gate_code & 0xffu) : '-';
     *p++ = '\n';
 
     long fd = sc3(5 /* open */, (long)"/tmp_bt/mods/silent_shutter_unlock.log",
@@ -310,9 +363,10 @@ __attribute__((visibility("default")))
 int silent_on(void) {
     volatile struct silent_unlock_state *st = S_STATE;
     patch_inh_table(st);
+    st->gate_code = libobj_strobe_gate_swap(1);
     st->enabled = 1u;
     __sync_synchronize();
-    write_log(1, st->bypass_count, st->total_count, st->inh_cleared_count);
+    write_log(1, st->bypass_count, st->total_count, st->inh_cleared_count, st->gate_code);
     return 0;
 }
 
@@ -321,7 +375,8 @@ int silent_off(void) {
     volatile struct silent_unlock_state *st = S_STATE;
     st->enabled = 0u;
     restore_inh_table(st);
+    st->gate_code = libobj_strobe_gate_swap(0);
     __sync_synchronize();
-    write_log(0, st->bypass_count, st->total_count, st->inh_cleared_count);
+    write_log(0, st->bypass_count, st->total_count, st->inh_cleared_count, st->gate_code);
     return 0;
 }

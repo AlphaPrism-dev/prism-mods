@@ -75,8 +75,8 @@ struct silent_flash_state {
     /* v8 */
     uint32_t popup_seen;     /* 0x95fc observed since load */
     uint32_t mget_overrides; /* StillRec model message-getter overrides */
-    /* v9 */
-    uint32_t avcam_code;     /* last av-cam swap result character (v10: charge branch) */
+    /* v9/v12: gate swap status char ('w', 'a', 'x', 'p', 'v') for libObj.so +0xabcdf6 */
+    uint32_t avcam_code;
 };
 
 _Static_assert(sizeof(struct silent_flash_state) == 196u + 12u * DIAG_MAX + 12u * QMAX + 28u * PRING,
@@ -254,75 +254,41 @@ static long sc3(long n, long a, long b, long c) {
     return r0;
 }
 
-static long sc6(long n, long a, long b, long c, long d, long e, long f) {
-    register long r0 __asm__("r0") = a, r1 __asm__("r1") = b, r2 __asm__("r2") = c,
-                  r3 __asm__("r3") = d, r4 __asm__("r4") = e, r5 __asm__("r5") = f;
-    register long r7 __asm__("r7") = n;
-    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7) : "memory");
-    return r0;
+static void arm_cacheflush(uint32_t start, uint32_t end) {
+    register long r0 __asm__("r0") = (long)start;
+    register long r1 __asm__("r1") = (long)end;
+    register long r2 __asm__("r2") = 0;
+    register long r7 __asm__("r7") = 0x0f0002L; /* __ARM_NR_cacheflush */
+    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r7) : "memory");
 }
 
-/* v10: av-cam strobe charge gate (ILCE-6400 av-cam.bin dd8f8d0c..., ORIL VA = PA + 0x60000000).
- * In the executed branch of the charge controller 0x63bcfb40 (taken because *(0x6444C78C) == 1,
- * verified live), 0x63bcfd22 `bl 0x638b4864` reads the global flag 0x644AC6AA and
- * 0x63bcfd26 `cbz r0, 0x63bcfd2e` skips `movs r3,#3; strb r3,[r4,#0x88]` only when it is clear.
- * With Silent Shooting ON obj5+0x88 was 3 and charging off (+0x7f/+0x80 = 0); with Silent OFF
- * +0x88 was 0 and charging on (read-only, 2026-11-27). The patch turns that cbz into an
- * unconditional `b 0x63bcfd2e` (0xb110 -> 0xe002), so the flag no longer forces state 3.
- * The (v9) inhibit table is not used on this path and is no longer touched.
- * Guarded swap of one halfword: both directions require the surrounding halfwords
- * (bl 0x638b4864 before, `movs r3,#3; strb.w` after) and the exact source opcode;
- * anything else is left untouched.
- * Codes: w written, a already in target state, x foreign content (untouched), v verify failed,
- * o open failed, m mmap failed. */
-#define AVCAM_PAGE_PA   0x03BCF000u
-#define AVCAM_BR_OFF    0xd26u    /* VA 0x63bcfd26 */
-#define AVCAM_BR_STOCK  0xb110u   /* cbz r0, #+4 */
-#define AVCAM_BR_PATCH  0xe002u   /* b   #+4     */
-/* v11: second gate in the same branch. 0x63bcfdec loads av-cam's shutter mode [r5+0xc]
- * (2 with Silent Shooting ON, 1 with it OFF; verified live). Modes in mask 0x7b set
- * obj5+0x86 = 1 (charge allowed); mode 2 (tst #4) clears r6, r7 and +0x86. Widening the mask of
- * `ands r2, r3, #0x7b` at 0x63bcfdf8 to 0x7f makes mode 2 take the mode-1 path.
- * Second halfword of that Thumb-2 instruction: 0x027b -> 0x027f. */
-#define AVCAM_MASK_OFF   0xdfau   /* VA 0x63bcfdfa */
-#define AVCAM_MASK_STOCK 0x027bu
-#define AVCAM_MASK_PATCH 0x027fu
+/* v12: non-ExcMgr strobe-OFF gate in libObj.so (+0xabcdf6, ref VA 0x067d4df6):
+ *   abcdb8..abcdf4: reads 0x9983 (PARAMID_SILENT_SHUTTER_MODE) and compares with 0x451 (ON)
+ *   abcdf6: beq.n 0xabce00 (0xd003) -> forces StrobeMode = 0xab (OFF) before 0x4021 packing.
+ * Patching +0xabcdf6 to `b.n 0xabce0e` (0xe00a) skips the 0x451 / 0x23e6 override so av-cam.bin
+ * receives the user's StrobeMode directly.
+ * Codes: w written, a already in target state, x foreign content, p mprotect failed, v verify failed. */
+extern volatile uint16_t *sflash_get_strobe_gate(void);
 
-static char hw_swap(volatile uint16_t *p, int ctx_ok, uint16_t stock, uint16_t patch, int enable) {
-    if (!ctx_ok) return 'x';
-    uint16_t from = enable ? stock : patch;
-    uint16_t to = enable ? patch : stock;
+static uint32_t libobj_strobe_gate_swap(int enable) {
+    volatile uint16_t *p = sflash_get_strobe_gate();
+    int ctx = (p[-3] == 0xf240u && p[-2] == 0x4351u && p[-1] == 0x4298u &&
+               p[1] == 0xf242u && p[2] == 0x33e6u && p[6] == 0x21abu);
+    if (!ctx) return 'x';
+    uint16_t from = enable ? 0xd003u : 0xe00au;
+    uint16_t to   = enable ? 0xe00au : 0xd003u;
     if (p[0] == to) return 'a';
     if (p[0] != from) return 'x';
+    uint32_t va = (uint32_t)p;
+    uint32_t page = va & ~4095u;
+    if (sc3(125 /* mprotect */, (long)page, 4096, 7 /* PROT_READ | PROT_WRITE | PROT_EXEC */) < 0) {
+        return 'p';
+    }
     p[0] = to;
     __asm__ volatile("dsb" ::: "memory");
+    arm_cacheflush(va, va + 4u);
+    sc3(125 /* mprotect */, (long)page, 4096, 5 /* PROT_READ | PROT_EXEC */);
     return (p[0] == to) ? 'w' : 'v';
-}
-
-/* Returns two result characters: low byte = charge-state branch, high byte = mode mask. */
-static uint32_t avcam_branch_swap(int enable_charge) {
-    long fd = sc3(5 /* open */, (long)"/dev/mem", 02 | 04010000 /* O_RDWR | O_SYNC */, 0);
-    if (fd < 0) return 'o' | ('o' << 8);
-    long base = sc6(192 /* mmap2 */, 0, 4096, 3 /* PROT_READ | PROT_WRITE */, 1 /* MAP_SHARED */, fd,
-                    (long)(AVCAM_PAGE_PA >> 12));
-    if (base < 0 && base > -4096) { sc3(6, fd, 0, 0); return 'm' | ('m' << 8); }
-    volatile uint16_t *b = (volatile uint16_t *)(base + AVCAM_BR_OFF);
-    volatile uint16_t *k = (volatile uint16_t *)(base + AVCAM_MASK_OFF);
-    /* context: `bl 0x638b4864` before, `movs r3,#3; strb.w` after the branch */
-    int bctx = b[-2] == 0xf4e4u && b[-1] == 0xfd9fu && b[1] == 0x2303u && b[2] == 0xf884u;
-    /* context: `lsls.w r3, r1, r3` before, `ands` first halfword, `bne` after */
-    int kctx = k[-3] == 0xfa11u && k[-2] == 0xf303u && k[-1] == 0xf013u && k[1] == 0xd103u;
-    char c1, c2;
-    if (enable_charge) {
-        c1 = hw_swap(b, bctx, AVCAM_BR_STOCK, AVCAM_BR_PATCH, 1);
-        c2 = hw_swap(k, kctx, AVCAM_MASK_STOCK, AVCAM_MASK_PATCH, 1);
-    } else {
-        c2 = hw_swap(k, kctx, AVCAM_MASK_STOCK, AVCAM_MASK_PATCH, 0);
-        c1 = hw_swap(b, bctx, AVCAM_BR_STOCK, AVCAM_BR_PATCH, 0);
-    }
-    sc3(91 /* munmap */, base, 4096, 0);
-    sc3(6 /* close */, fd, 0, 0);
-    return (uint32_t)(uint8_t)c1 | ((uint32_t)(uint8_t)c2 << 8);
 }
 
 static char *put_str(char *dst, const char *s) {
@@ -351,9 +317,8 @@ static void write_log(int on, volatile struct silent_flash_state *st) {
     p = put_hex(p, st->pair_count);
     p = put_str(p, " inh=0x");
     p = put_hex(p, st->inh_cleared);
-    p = put_str(p, " avcam=");
+    p = put_str(p, " gate=");
     *p++ = (st->avcam_code & 0xffu) ? (char)(st->avcam_code & 0xffu) : '-';
-    *p++ = (st->avcam_code >> 8) ? (char)(st->avcam_code >> 8) : '-';
     *p++ = '\n';
 
     long fd = sc3(5 /* open */, (long)"/tmp_bt/mods/silent_flash_unlock.log",
@@ -411,52 +376,14 @@ static inline int is_traced_param(uint32_t p) {
            p == 0x95feu || p == 0x95fdu || p == 0x9a76u;
 }
 
-/* v8: read a value straight from libObj's ParamDB. The camera-state singleton pointer sits in
- * the GOT slot at libObj +0x137257c (ref VA 0x0708a57c); ParamDB = *(singleton + 0x1a20) is an
- * array of MWF::Param * indexed by (param - 0x9500); word 0 of the Param holds the value
- * (all verified read-only on the live camera). Returns 0xffffffff when unavailable. */
-extern volatile uint32_t *sflash_get_state_got(void);
-
-static uint32_t paramdb_value(uint32_t param) {
-    volatile uint32_t *got = sflash_get_state_got();
-    uint32_t single = *got;
-    if (!single) return 0xffffffffu;
-    uint32_t db = *(volatile uint32_t *)(single + 0x1a20u);
-    if (!db || param < 0x9500u || param > 0x9500u + 0xb4au) return 0xffffffffu;
-    uint32_t slot = *(volatile uint32_t *)(db + 4u * (param - 0x9500u));
-    if (!slot) return 0xffffffffu;
-    return *(volatile uint32_t *)slot;
-}
-
-/* User flash mode to restore when Silent Shooting forced the actual mode OFF, or 0. */
-static uint32_t override_mode(uint32_t silent_act) {
-    if (silent_act != VALUEID_SILENT_SHUTTER_ON) return 0u;
-    if (paramdb_value(0x95fcu) != 1u) return 0u;           /* STROBE_POPUP_ACT: flash raised */
-    uint32_t user = paramdb_value(0x956fu);                 /* STROBE_MODE: user selection */
-    if (user < VALUEID_STROBE_MODE_AUTO || user > VALUEID_STROBE_REAR_SYNC ||
-        user == VALUEID_STROBE_MODE_OFF) return 0u;
-    return user;
-}
-
+/* v12: pure observation hook on libObj ParamDB::Set (+0xa11d28); no cosmetic rewrites. */
 __attribute__((visibility("default")))
 uint32_t sflash_pset_hook(void *obj, uint32_t param, const uint32_t *p) {
     volatile struct silent_flash_state *st = S_STATE;
     if (st->enabled && p) {
-        /* Word 0 of the ParamStd_Template<int> object holds the value (observed on camera:
-         * 0x9983 = 0x450/0x451, 0x9571 = 0xaa..0xae). */
         if (param == 0x956fu) st->user_strobe = p[0];
         else if (param == 0x9985u) st->silent_act = p[0];
         else if (param == 0x95fcu) { st->popup_act = p[0]; st->popup_seen = 1u; }
-        else if (param == 0x9571u && p[0] == VALUEID_STROBE_MODE_OFF) {
-            /* The SILENT_ACT write precedes STROBE_MODE_ACT in the same message (trace). */
-            uint32_t user = override_mode(st->silent_act);
-            if (user) {
-                /* Silent Shooting forced the actual strobe mode OFF although the user selected
-                 * a flash mode and the flash is raised: keep the user's mode instead. */
-                ((uint32_t *)p)[0] = user;
-                st->act_overrides++;
-            }
-        }
     }
     if (st->enabled && is_traced_param(param)) {
         uint32_t seq = __sync_fetch_and_add(&st->p_seq, 1u);
@@ -476,35 +403,12 @@ uint32_t sflash_pset_hook(void *obj, uint32_t param, const uint32_t *p) {
     return sflash_orig_pset(obj, param, p);
 }
 
-/* v8: the StillRec model (source of the view's flash-mode icon) reads STROBE_MODE_ACT from the
- * notification message itself via libObj +0x6e0d1c (model, msg, param, *out, a5; 0 = found),
- * not from ParamDB. Fix the value it reads the same way. */
-extern uint32_t sflash_orig_mget(void *model, void *msg, uint32_t param, uint32_t *out, uint32_t a5);
-
-__attribute__((visibility("default")))
-uint32_t sflash_mget_hook(void *model, void *msg, uint32_t param, uint32_t *out, uint32_t a5) {
-    uint32_t r = sflash_orig_mget(model, msg, param, out, a5);
-    volatile struct silent_flash_state *st = S_STATE;
-    if (st->enabled && r == 0u && param == 0x9571u && out && *out == VALUEID_STROBE_MODE_OFF) {
-        uint32_t silent = 0u;
-        if (sflash_orig_mget(model, msg, 0x9985u, &silent, a5) != 0u) {
-            silent = paramdb_value(0x9985u);   /* not in this message: current state */
-        }
-        uint32_t user = override_mode(silent);
-        if (user) {
-            *out = user;
-            st->mget_overrides++;
-        }
-    }
-    return r;
-}
-
 __attribute__((visibility("default")))
 int sflash_on(void) {
     volatile struct silent_flash_state *st = S_STATE;
     st->magic = 0x554c4653u; /* "SFLU" */
     patch_inh(st);
-    st->avcam_code = avcam_branch_swap(1);
+    st->avcam_code = libobj_strobe_gate_swap(1);
     st->enabled = 1u;
     __sync_synchronize();
     write_log(1, st);
@@ -516,7 +420,7 @@ int sflash_off(void) {
     volatile struct silent_flash_state *st = S_STATE;
     st->enabled = 0u;
     restore_inh(st);
-    st->avcam_code = avcam_branch_swap(0);
+    st->avcam_code = libobj_strobe_gate_swap(0);
     __sync_synchronize();
     write_log(0, st);
     return 0;

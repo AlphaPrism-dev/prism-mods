@@ -77,36 +77,17 @@ sflash_orig_pset:
     ldr.w pc, [pc, #0]
     .word 0x06729d35              /* resume at +0xa11d34 (Thumb) */
 
-/* v8: GOT slot holding libObj's camera-state singleton pointer (+0x137257c). */
+/* v12: address of the libObj.so +0xabcdf6 strobe-OFF gate (`beq.n 0xabce00`,
+ * ref VA 0x05d18000 + 0xabcdf6 = 0x067d4df6), relocated via RLC1 against libObj.so. */
 .balign 4
-.global sflash_get_state_got
-.hidden sflash_get_state_got
+.global sflash_get_strobe_gate
+.hidden sflash_get_strobe_gate
 .thumb_func
-sflash_get_state_got:
-    ldr r0, .Lstate_got
+sflash_get_strobe_gate:
+    ldr r0, .Lstrobe_gate
     bx lr
 .align 2
-.Lstate_got:
-    .word 0x0708a57c
-
-/* v8: replay of the StillRec model message getter prologue (+0x6e0d1c, ref VA 0x063f8d1c):
- * f0b5 00af 1546 1c46 7e69 1eb9 (cbnz r6 -> +0x6e0d30; fall-through -> +0x6e0d28). */
-.balign 4
-.global sflash_orig_mget
-.hidden sflash_orig_mget
-.thumb_func
-sflash_orig_mget:
-    push {r4, r5, r6, r7, lr}
-    add r7, sp, #0
-    mov r5, r2
-    mov r4, r3
-    ldr r6, [r7, #20]
-    cbnz r6, 1f
-    .balign 4
-    ldr.w pc, [pc, #0]
-    .word 0x063f8d29              /* +0x6e0d28 (Thumb): a5 == 0 path */
-    .balign 4
-1:  ldr.w pc, [pc, #0]
-    .word 0x063f8d31              /* +0x6e0d30 (Thumb): a5 != 0 path */
+.Lstrobe_gate:
+    .word 0x067d4df6
 
 .section .note.GNU-stack,"",%progbits
