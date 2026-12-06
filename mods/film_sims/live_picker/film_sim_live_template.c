@@ -244,24 +244,85 @@ static void live_unlock(volatile struct live_state *s) {
     __atomic_store_n(&s->lock, 0u, __ATOMIC_RELEASE);
 }
 
-static int is_picker_event(uint32_t id) {
+enum live_nav_key {
+    LK_NONE = 0,
+    LK_ENTER_PRESS,
+    LK_ENTER_REL,
+    LK_UP_PRESS,
+    LK_UP_REL,
+    LK_DOWN_PRESS,
+    LK_DOWN_REL,
+    LK_RIGHT_PRESS,
+    LK_RIGHT_REL,
+    LK_LEFT_PRESS,
+    LK_LEFT_REL,
+    LK_MENU_EVENT,
+};
+
+static uint32_t active_oril_b8(const volatile struct live_state *s) {
+    if (LP->tgt_magic == LIVE_TARGETS_MAGIC && LP->n_targets > 0u && LP->n_targets <= LIVE_MAX_TARGETS && s->target_idx < LP->n_targets) {
+        return LP->targets[s->target_idx].oril_b8;
+    }
+    return LP->oril_b8;
+}
+
+static enum live_nav_key classify_nav_key(uint32_t oril_b8, uint32_t id) {
+    if (oril_b8 == 0x64696C80u) { /* ILCE-7M3 FW 4.04 */
+        switch (id) {
+            case 0x15010062u: return LK_ENTER_PRESS;
+            case 0x15010061u: return LK_ENTER_REL;
+            case 0x15010072u: return LK_UP_PRESS;
+            case 0x15010071u: return LK_UP_REL;
+            case 0x15010082u: return LK_DOWN_PRESS;
+            case 0x15010081u: return LK_DOWN_REL;
+            case 0x15010092u: return LK_RIGHT_PRESS;
+            case 0x15010091u: return LK_RIGHT_REL;
+            case 0x150100a2u: return LK_LEFT_PRESS;
+            case 0x150100a1u: return LK_LEFT_REL;
+            case 0x15010112u: return LK_MENU_EVENT;
+            default: return LK_NONE;
+        }
+    }
+    if (oril_b8 == 0x64588400u) { /* ILCE-7C FW 2.03 */
+        switch (id) {
+            case 0x15010042u: return LK_ENTER_PRESS;
+            case 0x15010041u: return LK_ENTER_REL;
+            case 0x15010052u: return LK_UP_PRESS;
+            case 0x15010051u: return LK_UP_REL;
+            case 0x15010062u: return LK_DOWN_PRESS;
+            case 0x15010061u: return LK_DOWN_REL;
+            case 0x15010072u: return LK_RIGHT_PRESS;
+            case 0x15010071u: return LK_RIGHT_REL;
+            case 0x15010082u: return LK_LEFT_PRESS;
+            case 0x15010081u: return LK_LEFT_REL;
+            case 0x150100f2u: return LK_MENU_EVENT;
+            default: return LK_NONE;
+        }
+    }
+    switch (id) {
+        case KEY_ENTER_PRESS: return LK_ENTER_PRESS;
+        case KEY_ENTER_REL:   return LK_ENTER_REL;
+        case KEY_UP_PRESS:    return LK_UP_PRESS;
+        case KEY_UP_REL:      return LK_UP_REL;
+        case KEY_DOWN_PRESS:  return LK_DOWN_PRESS;
+        case KEY_DOWN_REL:    return LK_DOWN_REL;
+        case KEY_RIGHT_PRESS: return LK_RIGHT_PRESS;
+        case KEY_RIGHT_REL:   return LK_RIGHT_REL;
+        case KEY_LEFT_PRESS:  return LK_LEFT_PRESS;
+        case KEY_LEFT_REL:    return LK_LEFT_REL;
+        case KEY_MENU_EVENT:  return LK_MENU_EVENT;
+        default:              return LK_NONE;
+    }
+}
+
+static int is_picker_event(const volatile struct live_state *s, uint32_t id) {
+    if (classify_nav_key(active_oril_b8(s), id) != LK_NONE) return 1;
     switch (id) {
         case KEY_POWER_OFF:
         case KEY_PLAYBACK:
         case KEY_PLAYBACK_RETURN:
         case KEY_S1_PRESS:
         case KEY_S2_PRESS:
-        case KEY_MENU_EVENT:
-        case KEY_LEFT_PRESS:
-        case KEY_LEFT_REL:
-        case KEY_RIGHT_PRESS:
-        case KEY_RIGHT_REL:
-        case KEY_UP_PRESS:
-        case KEY_UP_REL:
-        case KEY_DOWN_PRESS:
-        case KEY_DOWN_REL:
-        case KEY_ENTER_PRESS:
-        case KEY_ENTER_REL:
         case 0x15070300u:
         case 0x15070190u:
             return 1;
@@ -2003,7 +2064,8 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
     volatile struct live_state *s = LIVE_STATE;
     if (ev && __atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) == LIVE_MAGIC) {
         uint32_t id = *(const volatile uint32_t *)((uintptr_t)ev + 4u);
-        if (!is_picker_event(id)) {
+        enum live_nav_key nav = classify_nav_key(active_oril_b8(s), id);
+        if (!is_picker_event(s, id)) {
             return live_original_event_push(mgr, ev, notify);
         }
         live_lock(s);
@@ -2094,7 +2156,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
                 return live_original_event_push(mgr, ev, notify);
             }
             if (s->armed == 0u && s->menu_hidden &&
-                (id == KEY_MENU_EVENT || id == KEY_S1_PRESS || id == KEY_S2_PRESS || id == KEY_PLAYBACK_RETURN)) {
+                (nav == LK_MENU_EVENT || id == KEY_S1_PRESS || id == KEY_S2_PRESS || id == KEY_PLAYBACK_RETURN)) {
                 s->menu_hidden = 0u;
                 find_osd_maps(s);
                 if (sync_pipeline(s, s->idx != 0u ? 1 : 0)) {
@@ -2105,7 +2167,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
                 live_unlock(s);
                 return live_original_event_push(mgr, ev, notify);
             }
-            if (s->armed == 0u && !s->menu_hidden && id == KEY_MENU_EVENT) {
+            if (s->armed == 0u && !s->menu_hidden && nav == LK_MENU_EVENT) {
                 s->menu_hidden = 1u;
                 clear_banner(s);
                 log_line("menu_disarm", s->idx);
@@ -2151,7 +2213,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
                     render_all_targets(s, 3);
                 }
             }
-            if (s->swallow_enter_rel && id == KEY_ENTER_REL) {
+            if (s->swallow_enter_rel && nav == LK_ENTER_REL) {
                 s->swallow_enter_rel = 0u;
                 live_unlock(s);
                 return 0u;
@@ -2171,7 +2233,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             live_unlock(s);
             return live_original_event_push(mgr, ev, notify);
         }
-        if (id == KEY_MENU_EVENT) {
+        if (nav == LK_MENU_EVENT) {
             if (s->skip_first_menu) {
                 s->skip_first_menu = 0u;
                 live_unlock(s);
@@ -2200,12 +2262,12 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             live_unlock(s);
             return live_original_event_push(mgr, ev, notify);
         }
-        if (id == KEY_LEFT_PRESS || id == KEY_RIGHT_PRESS) {
+        if (nav == LK_LEFT_PRESS || nav == LK_RIGHT_PRESS) {
             if (s->active_pipe != LIVE_PIPE_OTHER_PP &&
                 LP->n_presets >= 2u && LP->n_presets <= (uint32_t)LIVE_MAX_SLOTS) {
                 s->skip_first_menu = 0u;
                 s->peek_stock = 0u;
-                s->idx = (id == KEY_LEFT_PRESS)
+                s->idx = (nav == LK_LEFT_PRESS)
                     ? ((s->idx == 0u) ? (LP->n_presets - 1u) : (s->idx - 1u))
                     : ((s->idx + 1u >= LP->n_presets) ? 0u : (s->idx + 1u));
                 apply_preset(s->idx);
@@ -2215,12 +2277,12 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             live_unlock(s);
             return 0u;
         }
-        if (id == KEY_UP_PRESS || id == KEY_DOWN_PRESS) {
+        if (nav == LK_UP_PRESS || nav == LK_DOWN_PRESS) {
             if (s->active_pipe != LIVE_PIPE_OTHER_PP &&
                 LP->n_presets >= 2u && LP->n_presets <= (uint32_t)LIVE_MAX_SLOTS) {
                 s->skip_first_menu = 0u;
                 s->peek_stock = 0u;
-                jump_category_dir(s, id == KEY_DOWN_PRESS ? 1 : -1);
+                jump_category_dir(s, nav == LK_DOWN_PRESS ? 1 : -1);
                 apply_preset(s->idx);
                 draw_banner(s);
                 log_line("preset_cat", s->idx);
@@ -2228,12 +2290,12 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             live_unlock(s);
             return 0u;
         }
-        if (id == KEY_LEFT_REL || id == KEY_RIGHT_REL ||
-            id == KEY_UP_REL || id == KEY_DOWN_REL) {
+        if (nav == LK_LEFT_REL || nav == LK_RIGHT_REL ||
+            nav == LK_UP_REL || nav == LK_DOWN_REL) {
             live_unlock(s);
             return 0u;
         }
-        if (id == KEY_ENTER_PRESS) {
+        if (nav == LK_ENTER_PRESS) {
             s->armed = 0u;
             s->swallow_enter_rel = 1u;
             if (s->peek_stock) {

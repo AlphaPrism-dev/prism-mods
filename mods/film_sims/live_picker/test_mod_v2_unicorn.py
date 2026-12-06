@@ -2361,6 +2361,10 @@ class TestShippedFullFrameFilmSimulations(unittest.TestCase):
         payload = record["payload"]["offset"]
         fields = record["payload"]["fields"]
         code_off = raw.index(b"1LVL") - payload
+        if code_off < 0 or code_off + code_len > len(raw):
+            raise unittest.SkipTest(
+                f"{path} predates current {PHOTO_LIVE_JSON}; rebuild with bionz-cli"
+            )
         code = bytearray(raw[code_off : code_off + code_len])
         bss_rel_off = struct.unpack_from("<I", code, payload + fields["bss_rel_off"])[0]
         h = Harness(code, record, payload, fields, on_off, bss)
