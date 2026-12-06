@@ -33,6 +33,9 @@ if [[ "$TARGET" == "ilce_6400a" ]]; then
 elif [[ "$TARGET" == "ilce_7m3" ]]; then
   target_defs=(-DTARGET_ILCE7M3=1 -mfpu=vfpv3-d16)
   data_flags=(--u16-gamma --no-sabin --no-refadr)
+elif [[ "$TARGET" == "ilce_7c_203" || "$TARGET" == "a7c_203" ]]; then
+  target_defs=(-DTARGET_A7C_203=1)
+  data_flags=(--no-sabin --no-refadr)
 elif [[ "$TARGET" != "ilce_6400" ]]; then
   echo "Unsupported target: $TARGET" >&2; exit 2
 fi

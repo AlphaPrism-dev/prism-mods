@@ -2,8 +2,8 @@
 .thumb
 .section .text
 
-#if defined(TARGET_ILCE7M3)
-/* libbackup.so at 0x040b4000 in the 4.04 im.elf reference layout (QEMU run13 maps capture) */
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+/* libbackup.so at 0x040b4000 in reference layout */
 #define BACKUP_READ_RESUME_VA   0x040b5213
 #elif defined(TARGET_ILCE6400A)
 #define BACKUP_READ_RESUME_VA   0x0405c213
@@ -39,7 +39,7 @@ rlcd_orig_backup_read:
     ldr.w pc, [pc, #0]
     .word BACKUP_READ_RESUME_VA
 
-#ifndef TARGET_ILCE7M3
+#if !defined(TARGET_ILCE7M3) && !defined(TARGET_A7C_203)
 .balign 4
 .global rlcd_get_mount_adapter_type
 .hidden rlcd_get_mount_adapter_type

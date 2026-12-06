@@ -2348,6 +2348,98 @@ class TestUnifiedPhotoMovieRibbon(unittest.TestCase):
         self.assertNotIn("vm_show", new_logs)
 
 
+class TestShippedFullFrameFilmSimulations(unittest.TestCase):
+    """End-to-end Unicorn verification of shipped a7c_203 and a7m3_404 FilmSimulations.mod binaries."""
+
+    def _load_mod(self, path: Path):
+        record = json.loads(PHOTO_LIVE_JSON.read_text())
+        raw = path.read_bytes()
+        magic, version, _flags, _name, code_len, _fnv, bss, on_off, _off_off, _hooks = struct.unpack_from(
+            "<III32s6I", raw
+        )
+        self.assertEqual((magic, version), (0x444F4D53, 2))
+        payload = record["payload"]["offset"]
+        fields = record["payload"]["fields"]
+        code_off = raw.index(b"1LVL") - payload
+        code = bytearray(raw[code_off : code_off + code_len])
+        bss_rel_off = struct.unpack_from("<I", code, payload + fields["bss_rel_off"])[0]
+        h = Harness(code, record, payload, fields, on_off, bss)
+        h.state = payload + bss_rel_off
+        return h, code, payload, fields
+
+    def test_shipped_a7c_203_filmsimulations_mod_photo_and_movie(self):
+        mod_path = ROOT / "mods/ilce_7c_203/FilmSimulations.mod"
+        self.assertTrue(mod_path.is_file(), f"missing {mod_path}")
+        h, code, payload, fields = self._load_mod(mod_path)
+        self.assertEqual(struct.unpack_from("<I", code, payload + fields["n_looks"])[0], 13)
+        self.assertEqual(code[payload + fields["ec_is_u16"]], 0)
+
+        h.oril = (0x64588400, 0x000CA5C4)
+        struct.pack_into("<II", h.page(ORIL_PA), 0xB8, 0x64588400, 0x000CA5C4)
+        for pa in (
+            0x03EC0E84, 0x03EFF90A, 0x044DECDE, 0x044DECF0, 0x044DFC02,
+            0x044DEC38, 0x04544F9A, 0x03EBF190, 0x044DFC6E, 0x044DEC2E,
+        ):
+            h.page(pa)
+            h.page(pa + 0x1000)
+        # Seed stock A0 and CC_TUNING/MOVIE_CC
+        stock_a0 = (1141, -205, 88, -52, 1229, -154, 70, -225, 1179)
+        struct.pack_into("<9h", h.page(0x044DECDE), 0x044DECDE & 0xFFF, *stock_a0)
+        struct.pack_into("<H", h.page(0x044DEC38), 0x044DEC38 & 0xFFF, 0xFFFF)
+        h.page(0x044DEC2E)[0x044DEC2E & 0xFFF] = 0x02
+
+        h.live_life(1)
+        # Select look 1 (Acros) via state.idx at __smod_bss+4 and apply via live_life(2)
+        h.m.mem_write(BASE + h.state + 4, struct.pack("<I", 1))
+        h.live_life(2)
+        a0_after = struct.unpack_from("<9h", h.page(0x044DECDE), 0x044DECDE & 0xFFF)
+        self.assertLess(abs(a0_after[0] - a0_after[6]), 20, "Acros A0 must be monochrome")
+
+        h.live_life(0)
+        a0_restored = struct.unpack_from("<9h", h.page(0x044DECDE), 0x044DECDE & 0xFFF)
+        self.assertEqual(a0_restored, stock_a0)
+
+    def test_shipped_a7m3_404_filmsimulations_mod_u16_ec_and_movie(self):
+        mod_path = ROOT / "mods/ilce_7m3/FilmSimulations.mod"
+        self.assertTrue(mod_path.is_file(), f"missing {mod_path}")
+        h, code, payload, fields = self._load_mod(mod_path)
+        self.assertEqual(struct.unpack_from("<I", code, payload + fields["n_looks"])[0], 13)
+        self.assertEqual(code[payload + fields["ec_is_u16"]], 1)
+
+        h.oril = (0x64696C80, 0x000BCC34)
+        struct.pack_into("<II", h.page(ORIL_PA), 0xB8, 0x64696C80, 0x000BCC34)
+        ec_pa, rec31_pa = 0x03E7F7E2, 0x03E7D90C
+        for pa in (
+            ec_pa, 0x03E80C28, 0x046273C6, 0x046273D8, 0x046282EA,
+            0x04627320, 0x04686235, rec31_pa, 0x04628356, 0x04627316,
+        ):
+            h.page(pa)
+        stock_a0 = (1141, -205, 88, -52, 1229, -154, 70, -225, 1179)
+        struct.pack_into("<9h", h.page(0x046273C6), 0x046273C6 & 0xFFF, *stock_a0)
+        struct.pack_into("<H", h.page(0x04627320), 0x04627320 & 0xFFF, 0xFFFF)
+        h.page(0x04627316)[0x04627316 & 0xFFF] = 0x02
+
+        # Sentinel exponent bytes immediately following the 192-byte u16[96] EC table
+        sentinel = b"\xa5" * 192
+        ec_off = ec_pa & 0xFFF
+        h.page(ec_pa)[ec_off + 192 : ec_off + 384] = sentinel
+        rec_off = rec31_pa & 0xFFF
+        h.page(rec31_pa)[rec_off + 192 : rec_off + 384] = sentinel
+
+        h.live_life(1)
+        h.m.mem_write(BASE + h.state + 4, struct.pack("<I", 1))
+        h.live_life(2)
+        self.assertEqual(bytes(h.page(ec_pa)[ec_off + 192 : ec_off + 384]), sentinel)
+        self.assertEqual(bytes(h.page(rec31_pa)[rec_off + 192 : rec_off + 384]), sentinel)
+        a0_after = struct.unpack_from("<9h", h.page(0x046273C6), 0x046273C6 & 0xFFF)
+        self.assertLess(abs(a0_after[0] - a0_after[6]), 20, "Acros A0 must be monochrome")
+
+        h.live_life(0)
+        self.assertEqual(bytes(h.page(ec_pa)[ec_off + 192 : ec_off + 384]), sentinel)
+        self.assertEqual(bytes(h.page(rec31_pa)[rec_off + 192 : rec_off + 384]), sentinel)
+        self.assertEqual(struct.unpack_from("<9h", h.page(0x046273C6), 0x046273C6 & 0xFFF), stock_a0)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         TestLivePicker.assets = Path(sys.argv[1])

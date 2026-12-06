@@ -28,7 +28,7 @@ done
 mkdir -p "$OUT"
 DIR=mods/rear_lcd_60fps
 BSS=32
-[[ "$TARGET" == "ilce_7m3" ]] && BSS=36
+[[ "$TARGET" == "ilce_7m3" || "$TARGET" == "ilce_7c_203" || "$TARGET" == "a7c_203" ]] && BSS=36
 common=(
   --target=thumbv7-linux-gnueabi
   -mthumb -mcpu=cortex-a5 -mfpu=vfpv3-d16 -mfloat-abi=softfp -mno-movt
@@ -51,6 +51,10 @@ elif [[ "$TARGET" == "ilce_7m3" ]]; then
   target_defs=(-DTARGET_ILCE7M3=1)
   HOOK_TARGET=0x040b5204
   LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7m3.txt
+elif [[ "$TARGET" == "ilce_7c_203" || "$TARGET" == "a7c_203" ]]; then
+  target_defs=(-DTARGET_A7C_203=1)
+  HOOK_TARGET=0x040b5204
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7c_203.txt
 else
   echo "Unsupported target: $TARGET (supported: ilce_6400, ilce_6400a, ilce_7m3)" >&2
   exit 2
