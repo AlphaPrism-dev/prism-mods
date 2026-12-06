@@ -1,16 +1,41 @@
 #!/bin/bash
 # Build ModsUI as a relocatable SMOD v2 (--auto-on) mod for Mod Loader v2.
-# Usage: build_v2_wsl.sh NEW_OUTPUT_DIR
+# Usage: build_v2_wsl.sh NEW_OUTPUT_DIR [--target ilce_6400|ilce_6400_8257|ilce_7c_203]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 OUT=$1
+shift
+TARGET="${MOD_TARGET:-ilce_6400}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --target) TARGET="$2"; shift 2 ;;
+    --target=*) TARGET="${1#*=}"; shift ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
 mkdir -p "$OUT"
 common=(-mthumb -mcpu=cortex-a5 -mfloat-abi=softfp -Os -ffreestanding -fno-builtin -nostdlib
         -nostartfiles -fno-stack-protector -fomit-frame-pointer -Wall -Wextra -Werror
         -fpie -fvisibility=hidden -mgeneral-regs-only)
 
-arm-linux-gnueabi-gcc "${common[@]}" -c mods/mods_ui/mods_ui.c -o "$OUT/mui.o"
-arm-linux-gnueabi-gcc "${common[@]}" -c mods/mods_ui/mods_ui_trampoline.S -o "$OUT/mui_tramp.o"
+target_defs=()
+if [[ "$TARGET" == "ilce_6400" ]]; then
+  HOOK_ADDR=0x06578444
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce6400.txt
+elif [[ "$TARGET" == "ilce_6400_8257" ]]; then
+  target_defs=(-DTARGET_ILCE6400_8257=1)
+  HOOK_ADDR=0x065784b4
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce6400.txt
+elif [[ "$TARGET" == "ilce_7c_203" || "$TARGET" == "a7c_203" ]]; then
+  target_defs=(-DTARGET_A7C_203=1)
+  HOOK_ADDR=0x065da490
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7c_203.txt
+else
+  echo "Unsupported target: $TARGET" >&2; exit 2
+fi
+
+arm-linux-gnueabi-gcc "${common[@]}" ${target_defs[@]+"${target_defs[@]}"} -c mods/mods_ui/mods_ui.c -o "$OUT/mui.o"
+arm-linux-gnueabi-gcc "${common[@]}" ${target_defs[@]+"${target_defs[@]}"} -c mods/mods_ui/mods_ui_trampoline.S -o "$OUT/mui_tramp.o"
 
 for o in "$OUT/mui.o" "$OUT/mui_tramp.o"; do
   if arm-linux-gnueabi-readelf -rW "$o" | grep -E "R_ARM_(ABS32|GOT|TARGET1|PLT32|JUMP_SLOT|GLOB_DAT)"; then
@@ -20,7 +45,7 @@ for o in "$OUT/mui.o" "$OUT/mui_tramp.o"; do
 done
 
 arm-linux-gnueabi-ld --build-id=none -T tools/native_camera/mlv2/mod_v2.ld \
-  "$OUT/mui.o" "$OUT/mui_tramp.o" -o "$OUT/mui.elf"
+  "$OUT/mui_tramp.o" "$OUT/mui.o" -o "$OUT/mui.elf"
 
 if arm-linux-gnueabi-objdump -d "$OUT/mui.elf" | grep -qE "<(memcpy|memset|__aeabi_[a-z]*)>"; then
   echo "Unexpected runtime helper in mui.elf" >&2
