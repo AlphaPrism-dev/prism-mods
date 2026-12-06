@@ -1470,8 +1470,13 @@ static int child_read_rc(void *ctx, uint32_t *rc) {
 /* Caps: `up` loads modules and waits for wlan0 (3 s) and the AP (5 s);
  * the others are a few commands. A blocked driver can make any of them hang,
  * and ws_on() runs on the camera's real-time menu thread: never wait forever. */
+/* A STA `up` gets 20 s of the 30 s, so that a failed attempt and the AP
+ * brought up instead (ap_cold_start) stay within the one 30 s cap. */
+#define WS_UP_CAP_MS       30000u
+#define WS_STA_UP_CAP_MS   20000u
+#define WS_FALLBACK_MIN_MS 8000u     /* below this the AP `up` is not tried */
 static uint32_t ap_cap_ms(const char *action) {
-    if (action[0] == 'u') return 30000u;        /* up */
+    if (action[0] == 'u') return WS_UP_CAP_MS;  /* up (STA: see ap_cold_start) */
     if (action[0] == 'd') return 10000u;        /* down */
     return 4000u;                               /* standby, active */
 }
@@ -1523,7 +1528,7 @@ static void pend_save(void) {
     else (void)sc3(SYS_unlink, (int)AP_PEND_FILE, 0, 0);
 }
 
-static int run_ap(const char *action) {
+static int run_ap_cap(const char *action, uint32_t cap_ms) {
     ws_child_ops ops;
     ws_wlan_ops wo;
     int pid, wait_err = 0;
@@ -1563,7 +1568,7 @@ static int run_ap(const char *action) {
     ops.read_rc = child_read_rc;
     ops.stop = child_stop;
     ops.now_ms = platform_now_cb;            /* the cap is time, whatever a sleep lasts */
-    rc = ws_wait_bounded(&ops, pid, ap_cap_ms(action), 20u, &wait_err);
+    rc = ws_wait_bounded(&ops, pid, cap_ms, 20u, &wait_err);
     /* Killed or lost: a child in D state may outlive the kill. Track the group
      * so nothing new is spawned until it is gone. */
     if (rc == WS_WAIT_TIMED_OUT || rc == WS_WAIT_STOPPED || rc == WS_WAIT_LOST) {
@@ -1574,11 +1579,13 @@ static int run_ap(const char *action) {
     WS_STATE->srv.ap_rc = rc;
     if (rc == WS_WAIT_STOPPED) platform_log("ap_stopped", 0);
     if (wait_err) platform_log("ap_wait_err", (uint32_t)(-wait_err));   /* 10 = ECHILD */
-    if (rc == WS_WAIT_TIMED_OUT) platform_log("ap_timeout", ap_cap_ms(action));
+    if (rc == WS_WAIT_TIMED_OUT) platform_log("ap_timeout", cap_ms);
     if (rc == WS_WAIT_LOST) platform_log("ap_rc_unknown", 0);
     platform_log("ap_rc", rc);
     return (int)rc;     /* ap.sh's code, 124 timed out, 125 unknown, 126 stopped, 255 no fork */
 }
+
+static int run_ap(const char *action) { return run_ap_cap(action, ap_cap_ms(action)); }
 
 static int wlan_mods_loaded(void) {
     int fd = ml_open("/proc/modules", O_RDONLY);
@@ -1653,11 +1660,11 @@ static int pid_is(uint32_t pid, const char *name) {
  * through the driver, which is what must not happen on a dead chip. Only when
  * the pid is still that daemon: a pidfile left by one that died may name a pid
  * reused since, and kill() on a thread id of im.elf would kill the camera. */
-static void kill_pidfile_now(const char *path, const char *name) {
+static void kill_pidfile_now(const char *path, const char *name, const char *alt) {
     char buf[16];
     uint32_t n = 0, pid = 0;
     if (read_file(path, buf, sizeof(buf), &n) == 0 && ws_parse_u32(buf, &pid) == 0 && pid > 1u) {
-        if (pid_is(pid, name)) (void)sc3(SYS_kill, (int)pid, 9 /*SIGKILL*/, 0);
+        if (pid_is(pid, name) || (alt && pid_is(pid, alt))) (void)sc3(SYS_kill, (int)pid, 9 /*SIGKILL*/, 0);
         else platform_log("pidfile_stale", pid);
     }
     (void)sc3(SYS_unlink, (int)path, 0, 0);
@@ -1665,8 +1672,10 @@ static void kill_pidfile_now(const char *path, const char *name) {
 
 static void kill_daemons_cb(void *ctx) {
     (void)ctx;
-    kill_pidfile_now("/tmp_bt/wifisync/wpa.pid", "wpa_supplicant");
-    kill_pidfile_now("/tmp_bt/wifisync/dhcpd.pid", "dhcpd");
+    kill_pidfile_now("/tmp_bt/wifisync/wpa.pid", "wpa_supplicant", 0);
+    kill_pidfile_now("/tmp_bt/wifisync/dhcpd.pid", "dhcpd", 0);
+    /* STA mode's DHCP client (the BusyBox applet runs as udhcpc or busybox). */
+    kill_pidfile_now("/tmp_bt/wifisync/udhcpc.pid", "udhcpc", "busybox");
 }
 
 static void wlan_ops(ws_wlan_ops *o) {
@@ -1772,11 +1781,35 @@ static int ap_cold_start(void) {
     platform_log("wlan_power_on", (uint32_t)(rc == 0));
     if (rc != 0) return 254;
     delay_ms(150);
-    rc = run_ap("up");
+    if (WS_STATE->srv.cfg.mode != WS_MODE_STA) {
+        /* After a STA fallback of this session the effective config can say
+         * mode=sta again (ws_cfg() reloads the card): up_ap brings the AP up
+         * whatever it says, and nothing rewrites that file from here. */
+        rc = run_ap(WS_STATE->srv.sta_fallback ? "up_ap" : "up");
+    } else {
+        uint32_t t0 = platform_now(), used, left;
+        rc = run_ap_cap("up", WS_STA_UP_CAP_MS);
+        /* STA could not join, could not be tried (ap.sh said why) or was cut
+         * at its cap: the normal AP for this ON, so the phone can still reach
+         * the camera. Both calls together stay within WS_UP_CAP_MS: the AP
+         * gets what the STA attempt left. */
+        if (rc != 0 && ws_sta_fallback(&WS_STATE->srv, (uint32_t)rc)) {
+            used = platform_now() - t0;
+            left = used < WS_UP_CAP_MS ? WS_UP_CAP_MS - used : 0u;
+            if (left >= WS_FALLBACK_MIN_MS) rc = run_ap_cap("up_ap", left);
+            else platform_log("sta_fallback_no_time", left);
+        }
+    }
     if (rc == 0) {
         WS_STATE->ap_up = 1;
         kmsg_rebase();
         refresh_active_ip();
+        /* Joined: settings from POST /config or BLE go to the card now, and
+         * an earlier fallback of this session is over. */
+        if (WS_STATE->srv.cfg.mode == WS_MODE_STA) {
+            WS_STATE->srv.sta_fallback = 0;
+            (void)ws_sta_joined(&WS_STATE->srv);
+        }
     }
     WS_STATE->srv.ap_up = WS_STATE->ap_up;
     return rc;
@@ -5228,6 +5261,9 @@ __attribute__((used)) void ws_cfg(int reason) {
     if (!WS_STATE->fsys.ready) return;
     (void)load_config(&cfg);                  /* folder= takes effect at the next ON */
     apply_submenu(&cfg);
+    /* This ON fell back from STA to the AP: the card still says mode=sta,
+     * the session stays AP until OFF (ws_sta_fallback()). */
+    if (WS_STATE->srv.sta_fallback && WS_STATE->srv.cfg.mode != WS_MODE_STA) cfg.mode = WS_MODE_AP;
     write_effective_cfg(&cfg);
     platform_log("cfg_changed", (uint32_t)reason);
     /* AP channel/width changes take effect on the next ON. */

@@ -1637,6 +1637,8 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->standby_deep);
     buf_puts(w, ",\"weak_passphrase\":");
     buf_putu(w, s->weak_passphrase);
+    buf_puts(w, ",\"sta_fallback\":");      /* 0, or the failed STA attempt's ap.sh code */
+    buf_putu(w, s->sta_fallback);
     buf_puts(w, ",\"mode\":\"");
     buf_puts(w, s->cfg.mode == WS_MODE_STA ? "sta" : "ap");
     buf_puts(w, "\",\"ssid\":\"");
@@ -3346,9 +3348,13 @@ int ws_apply_config_json(ws_server *s, const char *body, uint32_t blen,
         return -1;
     }
 
-    cfg_len = ws_format_sta_cfg(&s->cfg, cfg_txt, sizeof(cfg_txt));
-    if (cfg_len > 0 && save_fn) {
-        if (save_fn(s->plat.ctx, cfg_txt, (uint32_t)cfg_len) == 0) saved_sd = 1;
+    /* STA settings are saved to the card only once the camera has joined
+     * that network (ws_sta_joined()): saved first, a typo in them outlived
+     * every power cycle (the card overlay wins over wifisync.cfg at ON). */
+    s->sta_save_pending = s->cfg.mode == WS_MODE_STA ? 1u : 0u;
+    if (s->cfg.mode != WS_MODE_STA) {
+        cfg_len = ws_format_sta_cfg(&s->cfg, cfg_txt, sizeof(cfg_txt));
+        if (cfg_len > 0 && save_fn && save_fn(s->plat.ctx, cfg_txt, (uint32_t)cfg_len) == 0) saved_sd = 1;
     }
     if (apply_fn) (void)apply_fn(s->plat.ctx, &s->cfg);
     cb_log(s, "cfg_mode", s->cfg.mode);
@@ -3372,6 +3378,8 @@ static int handle_config(ws_server *s, ws_conn *c, const char *body, uint32_t bl
     buf_init(&rb, resp, sizeof(resp));
     buf_puts(&rb, "{\"ok\":true,\"saved_sd\":");
     buf_puts(&rb, saved_sd ? "true" : "false");
+    buf_puts(&rb, ",\"save_pending\":");     /* STA: saved once joined */
+    buf_puts(&rb, s->sta_save_pending ? "true" : "false");
     buf_puts(&rb, ",\"mode\":\"");
     buf_puts(&rb, s->cfg.mode == WS_MODE_STA ? "sta" : "ap");
     buf_puts(&rb, "\",\"ssid\":\"");
@@ -3905,9 +3913,37 @@ void ws_ap_watch_reset(ws_server *s) {
     s->ap_next_try_ms = 0;
 }
 
+int ws_sta_fallback(ws_server *s, uint32_t rc) {
+    if (s->cfg.mode != WS_MODE_STA) return 0;
+    if (rc != WS_AP_STA_ASSOC && rc != WS_AP_STA_NO_IP && rc != WS_AP_STA_UNUSABLE &&
+        rc != WS_WAIT_TIMED_OUT) return 0;
+    s->cfg.mode = WS_MODE_AP;
+    s->sta_fallback = rc;
+    s->sta_save_pending = 0;          /* settings that did not join are never saved */
+    ws_memcpy(s->active_ip, "192.168.122.1", 14u);
+    cb_log(s, "sta_fallback_ap", rc);
+    return 1;
+}
+
+int ws_sta_joined(ws_server *s) {
+    char txt[256];
+    int n;
+    int (*save_fn)(void *, const char *, uint32_t) = WS_ONCE(s->plat.save_sta_cfg);
+    if (!s->sta_save_pending || s->cfg.mode != WS_MODE_STA) return 0;
+    s->sta_save_pending = 0;
+    n = ws_format_sta_cfg(&s->cfg, txt, sizeof(txt));
+    if (n <= 0 || !save_fn || save_fn(s->plat.ctx, txt, (uint32_t)n) != 0) {
+        cb_log(s, "sta_save_failed", 0);
+        return -1;
+    }
+    cb_log(s, "sta_saved", (uint32_t)n);
+    return 1;
+}
+
 uint32_t ws_ap_watch(ws_server *s, uint32_t health, uint32_t now_ms, int woke) {
     uint32_t out = 0;
-    int gone = ((health & 13u) != 13u) || (health & 16u);
+    /* STA: operstate down is a lost link wpa_supplicant rejoins, not a lost AP. */
+    int gone = ((health & 13u) != 13u) || ((health & 16u) && s->cfg.mode != WS_MODE_STA);
     if (!gone) {
         ws_ap_watch_reset(s);
         return 0;
