@@ -36,7 +36,7 @@ python3 -m tools.research.pack_mod_v2 \
   --name "Silent Unlock" \
   --on silent_on \
   --off silent_off \
-  --bss 80 \
+  --bss 88 \
   --hook "0x069888a0:2de9f04104464cf2b60000af:silent_unlock_hook" \
   --data-symbol UNLOCK_FEAT_RANGES \
   --data-symbol SILENT_FACTORS \

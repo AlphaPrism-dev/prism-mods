@@ -20,7 +20,7 @@ magic, ver, flags, name, code_size, fnv, bss, on_off, off_off, hooks = struct.un
 assert magic == 0x444F4D53, f"bad magic {magic:#x}"
 assert ver == 2, f"bad ver {ver}"
 assert name.rstrip(b"\0") == b"Silent Unlock", name
-assert bss == 80, f"unexpected bss {bss}"
+assert bss == 88, f"unexpected bss {bss}"
 assert hooks == 1, f"expected 1 hook, got {hooks}"
 assert (flags & 4) != 0, "expected FLAG_RELOC (4)"
 
@@ -37,26 +37,26 @@ assert (hook_entry_off & 1) == 1, f"hook_entry_off must be Thumb: {hook_entry_of
 code_off = hook_off + hooks * 40
 code = mod[code_off : code_off + code_size]
 
-# Verify RLC1 trailer relocates 0x069888ad (libObj.so) and 0x056918b8 (libSysDef.so)
+# Verify RLC1 trailer relocates 0x069888ad & 0x067d4df6 (libObj.so) and 0x056918b8 (libSysDef.so)
 rlc_off = code_off + code_size
 rlc_magic, rlc_libs, rlc_count = struct.unpack_from("<IHH", mod, rlc_off)
 assert rlc_magic == 0x31434C52, f"expected RLC1 trailer, got {rlc_magic:#x}"
-assert rlc_libs == 2 and rlc_count == 2, f"expected 2 libs / 2 words, got {rlc_libs}/{rlc_count}"
+assert rlc_libs == 2 and rlc_count == 3, f"expected 2 libs / 3 words, got {rlc_libs}/{rlc_count}"
 libs = {}
 for i in range(rlc_libs):
     lib_lo, lib_hi, lib_name = struct.unpack_from("<II24s", mod, rlc_off + 8 + i * 32)
     libs[i] = (lib_lo, lib_hi, lib_name.rstrip(b"\0").decode())
 assert {v[2] for v in libs.values()} == {"libObj.so", "libSysDef.so"}, libs
 
-reloc_vals = {}
+reloc_vals: dict[str, set[int]] = {}
 rel_base = rlc_off + 8 + rlc_libs * 32
 for i in range(rlc_count):
     rel_entry = struct.unpack_from("<I", mod, rel_base + i * 4)[0]
     lib_idx = rel_entry >> 24
     word_off = rel_entry & 0xFFFFFF
     val = struct.unpack_from("<I", code, word_off)[0]
-    reloc_vals[libs[lib_idx][2]] = val
-assert reloc_vals == {"libObj.so": 0x069888AD, "libSysDef.so": 0x056918B8}, reloc_vals
+    reloc_vals.setdefault(libs[lib_idx][2], set()).add(val)
+assert reloc_vals == {"libObj.so": {0x069888AD, 0x067D4DF6}, "libSysDef.so": {0x056918B8}}, reloc_vals
 
 BASE = 0x40AB3000
 LIBOBJ_PAGE = 0x06988000
@@ -91,16 +91,20 @@ assert len(ORIG_INH_TBL) == INH_TBL_BYTES_LEN
 UNLOCK_RANGES = [
     (0x00B6, 0x00B6),
     (0x00B8, 0x00C4),
+    (0x0180, 0x0182),
+    (0x0184, 0x0187),
     (0x036D, 0x0376),
     (0x0379, 0x0379),
     (0x037B, 0x0387),
     (0x03E8, 0x03E9),
     (0x041B, 0x041F),
     (0x0509, 0x050A),
+    (0x0769, 0x0769),
+    (0x076B, 0x076B),
     (0x07A2, 0x07B7),
 ]
 UNLOCK_FEATS = [f for lo, hi in UNLOCK_RANGES for f in range(lo, hi + 1)]
-assert len(UNLOCK_FEATS) == 69
+assert len(UNLOCK_FEATS) == 78
 SENTINEL_UNTOUCHED = [0x0118, 0x0146, 0x051B]
 MODE_SENTINEL_UNTOUCHED = [0x113C, 0x0B88]
 
@@ -108,6 +112,13 @@ RESUME_ADDR = 0x069888AC
 OUT_BUF_ADDR = 0x20008000
 SELF_PTR = 0x12345678
 STOP = 0x31000000
+GATE_PAGE = 0x067D4000
+GATE_ADDR = 0x067D4DF0
+GATE_STOCK = bytes.fromhex("40f25143984203d042f2e633984206d12046ab21")
+GATE_PATCH = bytes.fromhex("40f2514398420ae042f2e633984206d12046ab21")
+mprotect_calls: list[tuple[int, int, int]] = []
+cacheflush_calls: list[tuple[int, int]] = []
+mprotect_rc = [0]
 
 # Mock original body at 0x069888AC (after the 12-byte prologue has executed):
 # By then: r4 == self, r0 == 0xc0b6, r1..r3 == args 2..4, [sp,#24] == dst_val, [sp,#28] == out_buf
@@ -157,6 +168,8 @@ def make_machine() -> tuple[uc.Uc, list[str]]:
     m.mem_map(0x20000000, 0x10000)
     m.mem_map(SYSDEF_RW_BASE, SYSDEF_RW_SIZE)
     m.mem_write(INH_REF_TBL_VA, ORIG_INH_TBL)
+    m.mem_map(GATE_PAGE, 0x1000)
+    m.mem_write(GATE_ADDR, GATE_STOCK)
     m.mem_map(STOP, 0x1000)
 
     logs: list[str] = []
@@ -169,6 +182,14 @@ def make_machine() -> tuple[uc.Uc, list[str]]:
             path = bytes(mu.mem_read(a[0], 80)).split(b"\0")[0].decode(errors="replace")
             assert path == "/tmp_bt/mods/silent_shutter_unlock.log", f"unexpected open {path}"
             ret = 4
+        elif nr == 125:  # mprotect
+            assert a[0] == GATE_PAGE and a[1] == 4096 and a[2] in (5, 7), (hex(a[0]), a[1], a[2])
+            mprotect_calls.append((a[0], a[1], a[2]))
+            ret = mprotect_rc[0]
+        elif nr == 0x0F0002:  # __ARM_NR_cacheflush
+            assert a[0] == 0x067D4DF6 and a[1] == 0x067D4DFA and a[2] == 0, [hex(x) for x in a]
+            cacheflush_calls.append((a[0], a[1]))
+            ret = 0
         elif nr == 4:  # write
             assert a[0] == 4
             logs.append(bytes(mu.mem_read(a[1], a[2])).decode())
@@ -176,7 +197,7 @@ def make_machine() -> tuple[uc.Uc, list[str]]:
         elif nr == 6:  # close
             ret = 0
         else:
-            raise AssertionError(f"unexpected syscall {nr}")
+            raise AssertionError(f"unexpected syscall {nr:#x}")
         mu.reg_write(A.UC_ARM_REG_R0, ret & 0xFFFFFFFF)
 
     m.hook_add(uc.UC_HOOK_INTR, intr)
@@ -224,8 +245,8 @@ exp_cleared = 0
 for feat in UNLOCK_FEATS:
     for fac in SILENT_FACTORS:
         mask = 1 << (fac & 31)
-        assert (read_inh_word(m, feat, fac) & mask) != 0, f"expected {fac:#x} set for {feat:#x}"
-        exp_cleared += 1
+        if (read_inh_word(m, feat, fac) & mask) != 0:
+            exp_cleared += 1
 for feat in SENTINEL_UNTOUCHED:
     for fac in SILENT_FACTORS:
         mask = 1 << (fac & 31)
@@ -237,7 +258,7 @@ for fac in SILENT_MODE_FACTORS:
 for fac in MODE_SENTINEL_UNTOUCHED:
     mask = 1 << (fac & 31)
     assert (read_inh_word(m, FEAT_SILENT_SHUTTER, fac) & mask) != 0, f"expected mode sentinel {fac:#x} set for 0x832"
-assert exp_cleared == 69 * 5 + 80, exp_cleared
+assert exp_cleared == 69 * 5 + 36 + 80, exp_cleared
 
 # 1. While OFF, even unlocked pairs fall through to original handler
 ret, out = call_hook(m, 0x9983, 0x451, 0x9A53, 0x100)
@@ -245,7 +266,10 @@ assert ret == 0x3A and out == [SELF_PTR, 0xC0B6, 0x9983, 0x9A53, 0x100], (hex(re
 
 # 2. Toggle ON
 call_life(m, on_off)
-assert f"silent_unlock on=1 bypass=0x00000000 total=0x00000000 inh=0x{exp_cleared:08x}" in logs[-1], logs[-1]
+assert f"silent_unlock on=1 bypass=0x00000000 total=0x00000000 inh=0x{exp_cleared:08x} gate=w" in logs[-1], logs[-1]
+assert bytes(m.mem_read(GATE_ADDR, 20)) == GATE_PATCH, "libObj gate not patched"
+assert mprotect_calls == [(GATE_PAGE, 4096, 7), (GATE_PAGE, 4096, 5)], mprotect_calls
+assert cacheflush_calls == [(0x067D4DF6, 0x067D4DFA)], cacheflush_calls
 inh_cleared = struct.unpack("<I", m.mem_read(BASE + len(code) + 16, 4))[0]
 assert inh_cleared == exp_cleared, f"expected {exp_cleared} cleared bits, got {inh_cleared}"
 
@@ -292,6 +316,14 @@ unlocked_pairs = [
     (0xC0F1, 0xA013),  # ExcMgr Mode Dial -> EXC_SILENT_SHUTTER_MODE
     (0x9A53, 0x9983),  # Picture Profile -> Silent
     (0xA013, 0x9A53),  # EXC_SILENT_SHUTTER_MODE -> PP
+    (0x9983, 0x956F),  # Silent -> Strobe Mode
+    (0x956F, 0x9983),  # Strobe Mode -> Silent
+    (0xA013, 0x956F),  # EXC Silent -> Strobe Mode
+    (0x9983, 0x9F62),  # Silent -> Wireless Flash
+    (0x9983, 0x95FF),  # Silent -> Flash compensation
+    (0x9983, 0x96F0),  # Silent -> Strobe control mode
+    (0x9983, 0x972C),  # Silent -> E-mount red-eye
+    (0x9925, 0xA013),  # FEL -> EXC Silent
 ]
 for sp, dp in unlocked_pairs:
     ret, out = call_hook(m, sp, 0x451, dp, 0x222)
@@ -299,10 +331,9 @@ for sp, dp in unlocked_pairs:
 
 # 4. Stock-preserved pairs fall through to mock original with all 6 args intact
 stock_pairs = [
-    (0x9983, 0x956F),  # Flash (Strobe Mode)
-    (0x9983, 0x9F62),  # Wireless Flash
     (0x9983, 0x95A4),  # Long Exposure NR
     (0x9983, 0x9B50),  # Flickerless
+    (0x9983, 0x956C),  # Hotshoe strobe status (read-only)
     (0x95C8, 0x9754),  # Unrelated pair
 ]
 for sp, dp in stock_pairs:
@@ -311,18 +342,48 @@ for sp, dp in stock_pairs:
         f"stock pair ({sp:#x}, {dp:#x}) failed: {ret:#x} {out}"
     )
 
-# 5. Toggle OFF and verify log records exact bypass count (13) and total count (18), plus inh_cleared reset
+# 5. Toggle OFF and verify log records exact bypass/total counts, inh_cleared reset, and gate=w
 call_life(m, off_off)
 assert (
-    f"silent_unlock on=0 bypass=0x{len(unlocked_pairs):08x} total=0x{len(unlocked_pairs)+len(stock_pairs):08x} inh=0x00000000"
+    f"silent_unlock on=0 bypass=0x{len(unlocked_pairs):08x} total=0x{len(unlocked_pairs)+len(stock_pairs):08x} inh=0x00000000 gate=w"
     in logs[-1]
 ), logs[-1]
 
-# 6. Verify OFF restores fall-through and byte-for-byte original DefInh::sm_refTbl
+# 6. Verify OFF restores fall-through, byte-for-byte DefInh::sm_refTbl, and stock libObj.so gate
 cur_tbl = bytes(m.mem_read(INH_REF_TBL_VA, INH_TBL_BYTES_LEN))
 assert cur_tbl == ORIG_INH_TBL, "DefInh::sm_refTbl was not restored byte-for-byte on OFF"
+assert bytes(m.mem_read(GATE_ADDR, 20)) == GATE_STOCK, "libObj gate was not restored on OFF"
 ret, out = call_hook(m, 0x9983, 0x451, 0x9A53, 0x333)
 assert ret == 0x3A and out == [SELF_PTR, 0xC0B6, 0x9983, 0x9A53, 0x333], (hex(ret), out)
+
+# 7. Gate safety tests: foreign context ('x'), already patched ('a'), and mprotect failure ('p')
+mprotect_calls.clear()
+cacheflush_calls.clear()
+bad_gate = bytearray(GATE_STOCK)
+bad_gate[-1] = 0x00
+m.mem_write(GATE_ADDR, bytes(bad_gate))
+call_life(m, on_off)
+assert bytes(m.mem_read(GATE_ADDR, 20)) == bytes(bad_gate) and logs[-1].rstrip().endswith("gate=x"), logs[-1]
+assert mprotect_calls == [] and cacheflush_calls == []
+call_life(m, off_off)
+assert bytes(m.mem_read(GATE_ADDR, 20)) == bytes(bad_gate) and logs[-1].rstrip().endswith("gate=x"), logs[-1]
+
+m.mem_write(GATE_ADDR, GATE_PATCH)
+call_life(m, on_off)
+assert logs[-1].rstrip().endswith("gate=a"), logs[-1]
+assert mprotect_calls == [] and cacheflush_calls == []
+call_life(m, off_off)
+assert bytes(m.mem_read(GATE_ADDR, 20)) == GATE_STOCK and logs[-1].rstrip().endswith("gate=w"), logs[-1]
+
+mprotect_calls.clear()
+cacheflush_calls.clear()
+mprotect_rc[0] = -13
+call_life(m, on_off)
+assert logs[-1].rstrip().endswith("gate=p"), logs[-1]
+assert bytes(m.mem_read(GATE_ADDR, 20)) == GATE_STOCK
+assert mprotect_calls == [(GATE_PAGE, 4096, 7)] and cacheflush_calls == []
+mprotect_rc[0] = 0
+call_life(m, off_off)
 
 print(
     f"UNICORN SILENT_SHUTTER_UNLOCK PASS: {len(unlocked_pairs)} unlocked, "

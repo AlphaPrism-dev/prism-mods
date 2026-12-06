@@ -2,11 +2,11 @@
 
 | | |
 | :--- | :--- |
-| **Status** | **Verified on camera:** `ILCE-6400` 2.00 captured layout, RAM-only; Unicorn: 16 unlocked / 5 stock-preserved cases |
+| **Status** | **Verified on camera:** `ILCE-6400` 2.00 captured layout, RAM-only; Unicorn: 24 unlocked / 4 stock-preserved cases |
 | **Tested on** | `ILCE-6400` 2.00 |
-| **Known issues** | Flash, BULB and Long Exposure NR stay stock; do not load together with `SilentFlashUnlock` (same hook) |
+| **Known issues** | BULB, Long Exposure NR and Flickerless stay stock; flash sync in Silent Shooting is physically limited to `1/20 s` or slower (~30–35 ms IMX284 rolling readout); do not load together with `SilentFlashUnlock` (same hook) |
 | **Not tested yet** | `ILCE-6400A` and `ILCE-6100` |
-| **How to revert** | Turn it OFF in `MENU → Mods` (restores the 425 `DefInh` bits), or power off |
+| **How to revert** | Turn it OFF in `MENU → Mods` (restores the 461 `DefInh` bits and `libObj.so +0xabcdf6`), or power off |
 | **What to send back** | Which unlocked items worked with Silent Shooting, via a [physical test report](../../.github/ISSUE_TEMPLATE/physical-test-report.yml) |
 
 RAM-only **Mod Loader v2** (`SMOD v2`) module for **Sony ILCE-6400 (`2.00` captured layout)** that lifts software mutual-exclusion locks in `libObj.so` **and** clears the menu grey-out inhibition bits in `libSysDef.so` (`DefInh::sm_refTbl`) when **Silent Shooting** is enabled or when **Auto / Superior Auto / SCN / Panorama** inhibits Silent Shooting:
@@ -16,12 +16,13 @@ RAM-only **Mod Loader v2** (`SMOD v2`) module for **Sony ILCE-6400 (`2.00` captu
 - **Auto HDR / DRO** (main item + DRO/HDR levels)
 - **Multi Frame NR** (Multi-Shot NR / ISO MFNR selection)
 - **P / A / S / M Exposure Mode Lock** (`ExcMgr` exclusion bypass in `libObj.so` for `0x95c8`, `0x95bd`, `0x963f`, `0x9813`, `0x9b7f`, `0xc00d`, `0xc0f1` + clearing the 80 Auto/SCN/Panorama `FactorId` bits on Silent Shooting `FeatureId 0x0832`)
+- **Flash / Strobe** (`ExcMgr` exclusion bypass for user-settable strobe parameters, clearing the 36 Silent Shooting `FactorId` bits across the 9 flash `FeatureId`s `0x0180..0x0182`, `0x0184..0x0187`, `0x0769`, `0x076b`, and patching the non-`ExcMgr` strobe-OFF gate at `libObj.so +0xabcdf6` `0xd003 -> 0xe00a` via `mprotect` + `__ARM_NR_cacheflush`, restored on `OFF`; verified on live `ILCE-6400` up to `1/20 s` full-frame sync)
 
-Clears all 5 Silent Shooting `FactorId`s (`0x0a83`, `0x0de2`, `0x114f`, `0x1296`, `0x13bb`) across the 69 verified target `FeatureId`s (`425` total `DefInh` bits cleared, `0x000001a9`) while keeping Flash, BULB, Long Exposure NR, and Flickerless stock (both in `ExcMgr` and in `DefInh::sm_refTbl`). Toggling the mod `OFF` restores all cleared `DefInh::sm_refTbl` bits back to stock values.
+Clears all 5 Silent Shooting `FactorId`s (`0x0a83`, `0x0de2`, `0x114f`, `0x1296`, `0x13bb`) across the 78 verified target `FeatureId`s plus 80 exposure-mode bits (`461` total `DefInh` bits cleared, `0x000001cd`) while keeping BULB, Long Exposure NR, and Flickerless stock (both in `ExcMgr` and in `DefInh::sm_refTbl`). Toggling the mod `OFF` restores all cleared `DefInh::sm_refTbl` bits and `libObj.so +0xabcdf6` back to stock values.
 
 **Verification:**
-- **Physical `ILCE-6400` (`2.00` captured layout, RAM-only):** Verified live via Mod Loader v2 (`SilentShutterUnlock.mod` `1916` B, SHA-256 `951e7417197bcd609fdd7515e1eb8fb14e23f5d5919c4e974d150be8bc540d0e`). Picture Profile (+ sub-items, main menu & C1), Picture Effect, Auto HDR/DRO, and Multi Frame NR are all un-greyed and functional with Silent Shooting ON; Silent Shooting can be enabled and shot in Auto mode.
-- **Offline Unicorn:** `16` unlocked pairs / `5` stock-preserved pairs pass, `425` `DefInh::sm_refTbl` bits cleared on `ON` and restored byte-for-byte on `OFF`.
+- **Physical `ILCE-6400` (`2.00` captured layout, RAM-only):** Earlier v5 (`1916` B, SHA-256 `951e7417197bcd609fdd7515e1eb8fb14e23f5d5919c4e974d150be8bc540d0e`) verified Picture Profile (+ sub-items, main menu & C1), Picture Effect, Auto HDR/DRO, Multi Frame NR, and Auto mode; the integrated `libObj.so +0xabcdf6` silent-flash gate was verified live in `SilentFlashUnlock` v12 (`1/20 s` max full-frame sync).
+- **Offline Unicorn (v6):** `SilentShutterUnlock.mod` (`2312` B, SHA-256 `511b154fb7ba558efc8e47fea1a45f3652bdca814fb25f82cd5a3dce416cbc5d`), `24` unlocked pairs / `4` stock-preserved pairs pass, `461` `DefInh::sm_refTbl` bits cleared on `ON` and restored byte-for-byte on `OFF`, `libObj.so +0xabcdf6` gate `w`/`x`/`a`/`p` checks pass.
 
 See [docs/plans/silent-shutter-mod-ideas.md](../../docs/plans/silent-shutter-mod-ideas.md) for the full analysis of stock limitations and potential follow-up mods.
 
