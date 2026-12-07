@@ -902,23 +902,6 @@ static void write_b8_and_live_cc(int fd, const volatile struct live_movie_target
     uint8_t idx0 = 0xffu, idx1 = 0xffu;
     if (!read_u8_fd(fd, mt->cc_out0_idx_pa, &idx0)) idx0 = 0xffu;
     if (!read_u8_fd(fd, mt->cc_out1_idx_pa, &idx1)) idx1 = 0xffu;
-    {
-        /* PP8 diagnostic: dump the active buffer's live 3x3 (copy1) before we overwrite it. */
-        uint8_t ab = read_cc_active_buf(fd, mt);
-        uint32_t a_idx_pa = ab ? mt->cc_out1_idx_pa : mt->cc_out0_idx_pa;
-        uint32_t w[5];
-        for (uint32_t k = 0u; k < 5u; k++) w[k] = 0xffffffffu;
-        for (uint32_t k = 0u; k < 5u; k++) {
-            uint32_t pa = a_idx_pa + 0x50u + k * 4u;
-            if (pa & 3u) break;
-            (void)read_u32_fd(fd, pa, &w[k]);
-        }
-        log_line("pp8_buf", ((uint32_t)ab << 16) | ((uint32_t)idx1 << 8) | (uint32_t)idx0);
-        for (uint32_t k = 0u; k < 5u; k++) log_line("pp8_prev", w[k]);
-        uint32_t src_w = 0xffffffffu;
-        (void)read_u32_fd(fd, mt->color_b8_pa & ~3u, &src_w);
-        log_line("pp8_b8src", src_w);
-    }
     const volatile int16_t *m0 = (idx0 == CC_MODE_SGAMUT3CINE) ? mat : 0;
     const volatile int16_t *m1 = (idx1 == CC_MODE_SGAMUT3CINE) ? mat : 0;
     if (!m0 && !m1) {
@@ -950,14 +933,6 @@ static void write_std_live_cc(int fd, const volatile struct live_movie_target_de
     if (!m0 && !m1) {
         log_line("cc_std_miss", ((uint32_t)read_cc_active_buf(fd, mt) << 16) | ((uint32_t)idx1 << 8) | (uint32_t)idx0);
         return;
-    }
-    {
-        uint8_t ab = read_cc_active_buf(fd, mt);
-        uint32_t a_idx_pa = ab ? mt->cc_out1_idx_pa : mt->cc_out0_idx_pa;
-        uint32_t prev = 0u;
-        (void)read_u32_fd(fd, a_idx_pa + 0x50u, &prev);
-        const volatile int16_t *wm = ab ? m1 : m0;
-        log_line("cc_prev", ((prev & 0xffffu) << 16) | (wm ? ((uint32_t)(uint16_t)wm[0]) : 0xffffu));
     }
     write_cc_double_buf(fd, mt, read_cc_active_buf(fd, mt), m0, m1);
     /* Movie Standard (cc idx 4) is derived from A-table slot 4: update the source slot too. */
@@ -2594,11 +2569,6 @@ uint32_t live_touch_dispatch(uint32_t kind, int32_t px, int32_t py, int32_t rx, 
             find_osd_maps(s);
             sync_pipeline(s, 1);
             draw_banner(s);
-            {
-                uint32_t pp_raw = 0xffffffffu;
-                (void)read_hw_pipeline(s, &pp_raw);
-                log_line("pp_raw", pp_raw);
-            }
             log_line("touch_summon", s->idx);
             live_unlock(s);
             return 1u;
