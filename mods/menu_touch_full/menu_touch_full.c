@@ -316,18 +316,29 @@ struct mt_full_state {
     int32_t press_y;
     uint32_t press_valid;
     struct mt_full_event events[MT_EVENT_CAP];
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+    uint32_t tp_obj;
+    uint32_t tp_saved;
+#endif
 };
 
 #ifdef MT_SMOD_V2
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 #define MT_STATE ((volatile struct mt_full_state *)__smod_bss)
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+_Static_assert(sizeof(struct mt_full_state) == 640u, "MTF2 state layout");
+#else
 _Static_assert(sizeof(struct mt_full_state) == 632u, "MTF2 state layout");
+#endif
 #else
 #define MT_STATE ((volatile struct mt_full_state *)MT_STATE_ADDR)
 #endif
 
 extern uint32_t mt_original_release(void *, void *) __attribute__((visibility("hidden")));
 extern uint32_t mt_original_press(void *, void *) __attribute__((visibility("hidden")));
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+extern uint32_t mt_original_tp_set(void *, int, int) __attribute__((visibility("hidden")));
+#endif
 
 static uint32_t rd32(uint32_t addr, unsigned off) {
     return *(const volatile uint32_t *)(addr + off);
@@ -478,6 +489,12 @@ static void handle_popup_touch(volatile struct mt_full_state *s, uint32_t menu,
         return;
     }
 
+    if (has_press && s->press_x <= 56 && dx >= 48 && iabs(dx) > 2 * iabs(dy)) {
+        push_async_event(event_id_1501(MT_KEY_MENU_LO), 4u);
+        record_event(s, MT_ACT_POPUP_CANCEL, 1u, x, y, view, 0u, rd8(popup, MT_POPUP_CUR_ROW));
+        return;
+    }
+
     if (has_press && iabs(dy) >= 36 && iabs(dy) > iabs(dx)) {
         uint32_t dir = dy < 0 ? 1u : 0u;
 #ifdef MT_POPUP_BY_KEYS
@@ -606,6 +623,11 @@ static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system,
     int (*inherited_mode)(uint32_t) = (void *)MT_WGT_INH_MODE;
     int (*popup_open)(uint32_t) = (void *)MT_POPUP_OPEN;
     if (rd8(menu, 0x21u) != 2u || inherited_mode(menu) > 2) {
+        /* A Sony sub-screen is open above PAS_MenuListTab: left-edge swipe right ascends 1 level. */
+        if (s->enabled >= 2u && has_press && s->press_x <= 56 && dx >= 48 && iabs(dx) > 2 * iabs(dy)) {
+            push_async_event(event_id_1501(MT_KEY_MENU_LO), 4u);
+            record_event(s, MT_ACT_SWIPE_PAGE, 3u, x, y, 0u, 0u, 0u);
+        }
         return;
     }
 
@@ -644,6 +666,9 @@ static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system,
 
     struct mt_point pt = {(float)x, (float)y};
     int is_swipe = has_press && iabs(dx) >= 48 && iabs(dx) > 2 * iabs(dy);
+    if (is_swipe && s->press_x <= 56 && dx >= 48) {
+        return; /* left-edge back-swipe stays put at top-level PAS_MenuListTab */
+    }
 
     /* Tab taps need only the real root: they work with tab-bar focus (menu+MT_TAB_BAR_FOCUS) and in tabs whose
      * content is not a plain setting tree (My Menu, Mods). Rows/pages/swipe keep the full checks below. */
@@ -703,6 +728,29 @@ static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system,
     uint32_t tab_node = 0;
     if (indexed_child(root, tab_sel, &tab_node) != 1 || !tab_node ||
         rd32(tab_node, 0u) != MT_VT_SETTING_NODE) {
+#ifdef MT_NAV_BY_KEYS
+        uint32_t cur_row = rd32(menu, MT_TAB_ROW);
+        if (is_swipe) {
+            push_keys(dx < 0 ? MT_KEY_RIGHT_LO : MT_KEY_LEFT_LO, 1u);
+            record_event(s, MT_ACT_SWIPE_PAGE, dx < 0 ? 1u : 2u, x, y, tab_sel, 0u, cur_row + 1u);
+            return;
+        }
+        if (cur_row < MT_MAX_ROWS) {
+            for (unsigned r = 0; r < MT_MAX_ROWS; r++) {
+                if (is_hit(menu + MT_TAB_ROWS + r * MT_TAB_ROW_STRIDE, &pt)) {
+                    if (r != cur_row) {
+                        push_keys(r > cur_row ? MT_KEY_DOWN_LO : MT_KEY_UP_LO,
+                                  r > cur_row ? r - cur_row : cur_row - r);
+                        record_event(s, MT_ACT_ROW_SELECT, r + 1u, x, y, tab_sel, 0u, cur_row + 1u);
+                    } else {
+                        push_async_event(event_id_1501(MT_KEY_ENTER_LO), 4u);
+                        record_event(s, MT_ACT_ROW_ENTER, r + 1u, x, y, tab_sel, 0u, cur_row + 1u);
+                    }
+                    return;
+                }
+            }
+        }
+#endif
         return;
     }
 
@@ -929,6 +977,19 @@ uint32_t mt_full_release(void *system, void *message) {
  * reverted. Until the magic is published (and after it is cleared) both hooks only forward to
  * the original functions. The mapping is never freed, so a thread still inside a hook after
  * OFF keeps executing valid code. */
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+uint32_t mt_tp_set_hook(void *tp, int enable, int mask) {
+    volatile struct mt_full_state *s = MT_STATE;
+    s->tp_obj = (uint32_t)tp;
+    s->tp_saved = ((uint32_t)(enable & 0xff)) | (((uint32_t)(mask & 0xff)) << 8);
+    if (s->magic == MT_FULL_MAGIC && s->version == MT_FULL_VERSION && s->enabled) {
+        enable = 1;
+        if (mask == 0) mask = 1;
+    }
+    return mt_original_tp_set(tp, enable, mask);
+}
+#endif
+
 void mt_life(int on) {
     volatile struct mt_full_state *s = MT_STATE;
     if (on) {
@@ -940,10 +1001,20 @@ void mt_life(int on) {
         s->enabled = 2u;
         __sync_synchronize();
         s->magic = MT_FULL_MAGIC;
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+        if (s->tp_obj != 0u) {
+            mt_original_tp_set((void *)s->tp_obj, 1, 1);
+        }
+#endif
     } else {
         s->enabled = 0u;
         __sync_synchronize();
         s->magic = 0u;
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+        if (s->tp_obj != 0u) {
+            mt_original_tp_set((void *)s->tp_obj, (int)(s->tp_saved & 0xffu), (int)((s->tp_saved >> 8) & 0xffu));
+        }
+#endif
     }
     __sync_synchronize();
 }
