@@ -324,7 +324,9 @@ static uint32_t preflight(long fd) {
         if (!expect_eq(fd, b + OFF_QUAL, 13u)) return idx + 3;
         if (!expect_eq(fd, b + OFF_TGT_S, 0u)) return idx + 4;
         if (!expect_hd_idr(fd, b + OFF_IDR_SL, HD_ROWS[i].idr_sl_stock, HD_ROWS[i].n_short)) return idx + 5;
-        if (!expect_any(fd, b + OFF_PROF, HD_ROWS[i].prof_stock, W_PROF_L51)) return idx + 6;
+        uint32_t prof_cur = 0;
+        if (phys_read_u32(fd, b + OFF_PROF, &prof_cur)) return idx + 6;
+        if (prof_cur != HD_ROWS[i].prof_stock && prof_cur != W_PROF_L51 && prof_cur != 0x02337A01u) return idx + 6;
         if (!expect_any(fd, b + OFF_TGT_V, W50_TGT_V, W100_TGT_V)) return idx + 7;
         if (!expect_any(fd, b + OFF_PEAK_S, W50_PEAK_S, W100_PEAK_S)) return idx + 8;
         if (!expect_any(fd, b + OFF_PEAK_V, W50_PEAK_V, W100_PEAK_V)) return idx + 9;
@@ -342,12 +344,17 @@ static uint32_t preflight(long fd) {
         if (!expect_eq(fd, b + OFF_TGT_S, 0u)) return idx + 4;
         if (!expect_eq(fd, b + OFF_PEAK_S, W100_PEAK_S)) return idx + 5;
         if (!expect_eq(fd, b + OFF_CPB_S, W100_CPB_S)) return idx + 6;
-        if (!expect_eq(fd, b + OFF_PROF, W_PROF_L51)) return idx + 7;
+        uint32_t prof_cur = 0;
+        if (phys_read_u32(fd, b + OFF_PROF, &prof_cur)) return idx + 7;
+        if (prof_cur != W_PROF_L51 && prof_cur != 0x01336E01u && prof_cur != 0x02337A01u) return idx + 7;
         if (!expect_k4(fd, b + OFF_TGT_V, 0)) return idx + 8;
         if (!expect_k4(fd, b + OFF_PEAK_V, 1)) return idx + 9;
         if (!expect_k4(fd, b + OFF_CPB_V, 2)) return idx + 10;
-        if (!expect_mn(fd, b + OFF_MN, K4_MN_STOCK[i], K4_N_SHORT)) return idx + 11;
-        if (!expect_any(fd, b + OFF_IDR_SL, K4_IDRSL_STOCK[i], gop_idr(K4_IDRSL_STOCK[i], K4_N_SHORT, 1))) return idx + 12;
+        uint32_t mn_cur = 0, idr_cur = 0;
+        if (phys_read_u32(fd, b + OFF_MN, &mn_cur) || phys_read_u32(fd, b + OFF_IDR_SL, &idr_cur)) return idx + 11;
+        if (mn_cur != 0x00010001u && !expect_mn(fd, b + OFF_MN, K4_MN_STOCK[i], K4_N_SHORT)) return idx + 11;
+        if ((idr_cur & 0xFFFFu) != 1u &&
+            !expect_any(fd, b + OFF_IDR_SL, K4_IDRSL_STOCK[i], gop_idr(K4_IDRSL_STOCK[i], K4_N_SHORT, 1))) return idx + 12;
     }
     return 0u;
 }
@@ -403,7 +410,12 @@ static void commit(long fd, acc_t *a, int hd, int tier, int sl8, int gop) {
         put(fd, a, b + OFF_PEAK_V, hd ? W100_PEAK_V : W50_PEAK_V);
         put(fd, a, b + OFF_CPB_S, hd ? W100_CPB_S : W50_CPB_S);
         put(fd, a, b + OFF_CPB_V, hd ? W100_CPB_V : W50_CPB_V);
-        put(fd, a, b + OFF_PROF, hd ? W_PROF_L51 : HD_ROWS[i].prof_stock);
+        uint32_t prof_cur = 0;
+        uint32_t prof_want = hd ? W_PROF_L51 : HD_ROWS[i].prof_stock;
+        if (!phys_read_u32(fd, b + OFF_PROF, &prof_cur) && (prof_cur & 0xFFFFu) != 0x6401u) {
+            prof_want = (prof_cur & 0xFF00FFFFu) | ((hd ? 0x33u : ((HD_ROWS[i].prof_stock >> 16) & 0xFFu)) << 16);
+        }
+        put(fd, a, b + OFF_PROF, prof_want);
         uint32_t idr = sl8 ? hd_slices8(HD_ROWS[i].idr_sl_stock) : HD_ROWS[i].idr_sl_stock;
         put(fd, a, b + OFF_IDR_SL, gop_idr(idr, HD_ROWS[i].n_short, gop));
         put(fd, a, b + OFF_MN, gop_mn(HD_ROWS[i].mn_stock, HD_ROWS[i].n_short, gop));

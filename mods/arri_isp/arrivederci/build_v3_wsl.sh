@@ -65,4 +65,4 @@ fi
 arm-linux-gnueabi-ld --build-id=none -T tools/native_camera/mlv2/mod_v2.ld "$OUT/arrivederci.o" -o "$OUT/arrivederci.elf"
 arm-linux-gnueabi-nm -n "$OUT/arrivederci.elf" > "$OUT/arrivederci.sym"
 python3 -m tools.research.pack_mod_v2 --elf "$OUT/arrivederci.elf" --name Arrivederci \
-  --on arri_life --off arri_life --out "$OUT/Arrivederci.mod" | tee "$OUT/pack.json"
+  --on arri_life --off arri_life --excl-group 1 --out "$OUT/Arrivederci.mod" | tee "$OUT/pack.json"

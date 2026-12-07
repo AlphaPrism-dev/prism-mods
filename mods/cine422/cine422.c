@@ -433,7 +433,12 @@ static int preflight_video(long fd) {
         uint32_t rpa = CINE_ROW_BASE_PA + h->row * CINE_ROW_STRIDE;
         uint32_t cpa = CINE_CH_HD_BASE_PA + k * CINE_CH_STRIDE;
         const uint8_t *stk = h->is_l42 ? PROF_HD_L42 : PROF_HD_L41;
-        if (!preflight_bytes(fd, rpa + OFF_PROF6, stk, PROF_422_10B, 6u)) return -1;
+        static const uint8_t PROF_HD_L51[6] = {0x64u, 0x33u, 0x01u, 0x00u, 0x05u, 0x07u};
+        static const uint8_t PROF_422_10B_L42[6] = {0x7Au, 0x2Au, 0x02u, 0x01u, 0x04u, 0x06u};
+        static const uint8_t PROF_422_10B_L41[6] = {0x7Au, 0x29u, 0x02u, 0x01u, 0x04u, 0x06u};
+        const uint8_t *p422_stk = h->is_l42 ? PROF_422_10B_L42 : PROF_422_10B_L41;
+        if (!preflight_bytes(fd, rpa + OFF_PROF6, stk, PROF_422_10B, 6u) &&
+            !preflight_bytes(fd, rpa + OFF_PROF6, PROF_HD_L51, p422_stk, 6u)) return -1;
         if (!preflight_bytes(fd, cpa, CH_STK, CH_422_10B, 6u)) return -1;
         uint32_t tv = 0, pv = 0, cv = 0, mn = 0, idr = 0;
         if (read_u32_pa(fd, rpa + OFF_TGT_V, &tv) || read_u32_pa(fd, rpa + OFF_PEAK_V, &pv) ||
@@ -442,8 +447,10 @@ static int preflight_video(long fd) {
         int ok_b = (tv == W50_TGT_V && pv == W50_PEAK_V && cv == W50_CPB_V) ||
                    (tv == W100_TGT_V && pv == W100_PEAK_V && cv == W100_CPB_V);
         int ok_g = 0;
+        uint32_t idr_sl8 = (h->idr_stock & 0x00FFFFFFu) | 0x08000000u;
         for (uint8_t g = 0; g < 3u; g++) {
-            if (mn == gop_mn(h->mn_stock, h->n_short, g, 0) && idr == gop_idr(h->idr_stock, h->n_short, g)) ok_g = 1;
+            if (mn == gop_mn(h->mn_stock, h->n_short, g, 0) &&
+                (idr == gop_idr(h->idr_stock, h->n_short, g) || idr == gop_idr(idr_sl8, h->n_short, g))) ok_g = 1;
         }
         if (!ok_b || !ok_g) return -1;
     }
@@ -620,17 +627,35 @@ static int scale_dcv_table(uint8_t *buf, int i) {
     return 0;
 }
 
+static int dcv_stat_of(long nr, long arg, uint32_t id[4]) {
+    uint32_t st[26];
+    if (sc3(nr, arg, (long)st, 0) < 0) return -1;
+    id[0] = st[0]; id[1] = st[1]; id[2] = st[24]; id[3] = st[25];
+    return 0;
+}
+
+static int dcv_own_mount(int i) {
+    uint32_t a[4], b[4];
+    if (dcv_stat_of(195 /* stat64 */, (long)dcv_src(i), a)) return 0;
+    if (dcv_stat_of(195 /* stat64 */, (long)dcv_dst(i), b)) return 0;
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
 static char dcv_apply_one(int i, int on, uint8_t *buf) {
     uint32_t h = 0;
     if (vfs_read(dcv_dst(i), buf, dcv_sz(i))) return 'r';
     h = fnv1a(buf, dcv_sz(i));
     if (on) {
-        if (h == dcv_cor_fnv(i)) { ST->dcv_mask |= 1u << i; return 'a'; }
+        if (h == dcv_cor_fnv(i)) {
+            if (!dcv_own_mount(i)) return 'f';
+            ST->dcv_mask |= 1u << i;
+            return 'a';
+        }
         if (h != dcv_stk_fnv(i)) return 'x';
         if (scale_dcv_table(buf, i) || fnv1a(buf, dcv_sz(i)) != dcv_cor_fnv(i)) return 'v';
         if (vfs_write(dcv_src(i), buf, dcv_sz(i))) return 'w';
         if (sc5(21 /* mount */, (long)dcv_src(i), (long)dcv_dst(i), 0, 4096 /* MS_BIND */, 0) < 0) return 'e';
-        if (vfs_read(dcv_dst(i), buf, dcv_sz(i)) || fnv1a(buf, dcv_sz(i)) != dcv_cor_fnv(i)) {
+        if (vfs_read(dcv_dst(i), buf, dcv_sz(i)) || fnv1a(buf, dcv_sz(i)) != dcv_cor_fnv(i) || !dcv_own_mount(i)) {
             sc3(52 /* umount2 */, (long)dcv_dst(i), 2, 0);
             return 'v';
         }
@@ -639,6 +664,7 @@ static char dcv_apply_one(int i, int on, uint8_t *buf) {
     } else {
         if (h == dcv_stk_fnv(i)) { ST->dcv_mask &= ~(1u << i); return 's'; }
         if (h != dcv_cor_fnv(i)) return 'x';
+        if (!dcv_own_mount(i)) return 'f';
         sc3(52 /* umount2 */, (long)dcv_dst(i), 2, 0);
         if (vfs_read(dcv_dst(i), buf, dcv_sz(i)) || fnv1a(buf, dcv_sz(i)) != dcv_stk_fnv(i)) return 'v';
         ST->dcv_mask &= ~(1u << i);
