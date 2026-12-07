@@ -489,12 +489,6 @@ static void handle_popup_touch(volatile struct mt_full_state *s, uint32_t menu,
         return;
     }
 
-    if (has_press && s->press_x <= 56 && dx >= 48 && iabs(dx) > 2 * iabs(dy)) {
-        push_async_event(event_id_1501(MT_KEY_MENU_LO), 4u);
-        record_event(s, MT_ACT_POPUP_CANCEL, 1u, x, y, view, 0u, rd8(popup, MT_POPUP_CUR_ROW));
-        return;
-    }
-
     if (has_press && iabs(dy) >= 36 && iabs(dy) > iabs(dx)) {
         uint32_t dir = dy < 0 ? 1u : 0u;
 #ifdef MT_POPUP_BY_KEYS
@@ -613,11 +607,6 @@ static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system,
     int (*inherited_mode)(uint32_t) = (void *)MT_WGT_INH_MODE;
     int (*popup_open)(uint32_t) = (void *)MT_POPUP_OPEN;
     if (rd8(menu, 0x21u) != 2u || inherited_mode(menu) > 2) {
-        /* A Sony sub-screen is open above PAS_MenuListTab: left-edge swipe right ascends 1 level. */
-        if (s->enabled >= 2u && has_press && s->press_x <= 56 && dx >= 48 && iabs(dx) > 2 * iabs(dy)) {
-            push_async_event(event_id_1501(MT_KEY_MENU_LO), 4u);
-            record_event(s, MT_ACT_SWIPE_PAGE, 3u, x, y, 0u, 0u, 0u);
-        }
         return;
     }
 
@@ -656,9 +645,6 @@ static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system,
 
     struct mt_point pt = {(float)x, (float)y};
     int is_swipe = has_press && iabs(dx) >= 48 && iabs(dx) > 2 * iabs(dy);
-    if (is_swipe && s->press_x <= 56 && dx >= 48) {
-        return; /* left-edge back-swipe stays put at top-level PAS_MenuListTab */
-    }
 
     /* Tab taps need only the real root: they work with tab-bar focus (menu+MT_TAB_BAR_FOCUS) and in tabs whose
      * content is not a plain setting tree (My Menu, Mods). Rows/pages/swipe keep the full checks below. */
