@@ -178,8 +178,8 @@
 #define MT_OP_NEW            0x05e20c44u
 #define MT_EV_CTOR           0x065b82e9u
 #define MT_EVMGR_PUSH        0x065b9895u
-#define MT_VT_MENU_TAB       0x16158548u
-#define MT_VT_VIEW_SETTING   0x160fb578u
+#define MT_VT_MENU_TAB       0x16158540u
+#define MT_VT_VIEW_SETTING   0x160fb570u
 #define MT_MENU_BINDING      0x15de690du
 #define MT_MENU_REFRESH      0x15de7689u
 #define MT_MENU_MAIN_STATE   0x15de59d5u
@@ -460,7 +460,7 @@ static void handle_popup_touch(volatile struct mt_full_state *s, uint32_t menu,
     uint32_t popup = menu + MT_TAB_POPUP;
     uint32_t pnode = rd32(popup, MT_POPUP_PNODE);
     MTD(38, pnode, pnode ? rd32(pnode, 0u) : 0u);
-#ifdef TARGET_ILCE7M3
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
     /* Every popup has its own CmnViewSettingNode subclass (e.g. CmnViewSettingNodeStillImageSize at
      * CautionConfig +0x954d50), so accept any vtable in CautionConfig's data segment around the base one. */
     uint32_t vt_base = MT_VT_SETTING_NODE;
@@ -544,8 +544,8 @@ static void handle_popup_touch(volatile struct mt_full_state *s, uint32_t menu,
         }
     }
 
-#ifdef TARGET_ILCE7M3
-    /* 4.04: the panel/title/box hit boxes cover nearly the whole screen, so taps beside the list never
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+    /* 4.04 / a7C 2.03: the panel/title/box hit boxes cover nearly the whole screen, so taps beside the list never
      * counted as outside. Any tap that is not on an option row or the scrollbar closes the popup. */
     MTD(42, (is_hit(popup + MT_POPUP_PANEL, &pt) << 2) | (is_hit(popup + MT_POPUP_TITLE, &pt) << 1) |
             is_hit(popup + MT_POPUP_BOX_EXTRA, &pt), (x << 16) | (uint16_t)y);
