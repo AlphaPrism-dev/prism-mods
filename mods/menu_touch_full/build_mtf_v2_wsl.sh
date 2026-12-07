@@ -49,6 +49,11 @@ elif [[ "$TARGET" == "ilce_6400" ]]; then
   HOOK_REL=0x06309d48
   HOOK_PRS=0x06309e54
   LAYOUT=tools/native_camera/mlv2/reference_layout_ilce6400.txt
+elif [[ "$TARGET" == "ilce_6100" || "$TARGET" == "a6100" ]]; then
+  target_defs=(-DTARGET_A6100=1)
+  HOOK_REL=0x06309d48
+  HOOK_PRS=0x06309e54
+  LAYOUT=tools/native_camera/mlv2/reference_layout_a6100.txt
 else
   echo "Unsupported target: $TARGET" >&2; exit 2
 fi

@@ -22,6 +22,8 @@ mt_original_release:
     .word 0x068a6de5
 #elif defined(TARGET_A7C_203)
     .word 0x0633004d
+#elif defined(TARGET_A6100)
+    .word 0x06309d55   /* libObj.so + 0x5f1d54 (ILCE-6100 1.00) */
 #else
     .word 0x06309d55
 #endif
@@ -46,6 +48,8 @@ mt_original_press:
     .word 0x068a6ef1
 #elif defined(TARGET_A7C_203)
     .word 0x06330159
+#elif defined(TARGET_A6100)
+    .word 0x06309e61   /* libObj.so + 0x5f1e60 (ILCE-6100 1.00) */
 #else
     .word 0x06309e61
 #endif

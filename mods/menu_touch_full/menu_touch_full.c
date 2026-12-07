@@ -195,6 +195,35 @@
 #define MT_NODE_SEL_INDEX    0x16ec7529u
 #define MT_NODE_IDX_CHILD    0x16ec74cdu
 #define MT_NODE_SET_SEL_IDX  0x16ec79edu
+#elif defined(TARGET_A6100)
+/* ILCE-6100 FW 1.00 (reference_layout_a6100.txt). */
+#define MT_SYS_GET_INST      0x06308d31u
+#define MT_GET_POS           0x06309019u
+#define MT_WGT_LOOKUP        0x062e27dfu
+#define MT_WGT_IS_HIT        0x06305081u
+#define MT_WGT_INH_MODE      0x0631e815u
+#define MT_VIEW_MGR_SLOT     0x0713ddacu
+#define MT_EVMGR_SLOT        0x0713dc70u
+#define MT_OP_NEW            0x05e15974u
+#define MT_EV_CTOR           0x06558f7du
+#define MT_EVMGR_PUSH        0x0655a529u
+#define MT_VT_MENU_TAB       0x15f201d8u
+#define MT_VT_VIEW_SETTING   0x15ec9278u
+#define MT_MENU_BINDING      0x15b929e9u
+#define MT_MENU_REFRESH      0x15b936c9u
+#define MT_MENU_MAIN_STATE   0x15b91aedu
+#define MT_MENU_ENTER_SEL    0x15b935fdu
+#define MT_POPUP_OPEN        0x15b97119u
+#define MT_POPUP_CANCEL      0x15b92e05u
+#define MT_POPUP_UP          0x15b92905u
+#define MT_POPUP_DOWN        0x15b9292fu
+#define MT_POPUP_SET_ROW     0x15b984c9u
+#define MT_POPUP_CONFIRM     0x15b97943u
+#define MT_POPUP_APPLY       0x157f964bu
+#define MT_VT_SETTING_NODE   0x16ebb400u
+#define MT_NODE_SEL_INDEX    0x16bc8013u
+#define MT_NODE_IDX_CHILD    0x16bc7fc3u
+#define MT_NODE_SET_SEL_IDX  0x16bc84d7u
 #else
 #define MT_SYS_GET_INST      0x06308d31u
 #define MT_GET_POS           0x06309019u
@@ -413,7 +442,7 @@ static inline uint32_t event_id_1501(uint16_t lo) {
 }
 
 static void push_async_event(uint32_t event_id, uint8_t ev_type) {
-#if defined(TARGET_ILCE6400_8257) || defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203) || defined(TARGET_ILCE7RM4A)
+#if defined(TARGET_ILCE6400_8257) || defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203) || defined(TARGET_ILCE7RM4A) || defined(TARGET_A6100)
     uint32_t mgr = rd32(MT_EVMGR_SLOT, 0u);
 #else
     uint32_t mgr = rd32(rd32(MT_EVMGR_SLOT, 0u), 0u);

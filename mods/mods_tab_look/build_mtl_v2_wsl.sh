@@ -50,6 +50,10 @@ elif [[ "$TARGET" == "ilce_7rm4a" ]]; then
   target_defs=(-DTARGET_ILCE7RM4A=1)
   HOOK_ADDR=0x069adbde
   LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7rm4a.txt
+elif [[ "$TARGET" == "ilce_6100" || "$TARGET" == "a6100" ]]; then
+  # ILCE-6100 1.00: alcor lookup at libObj.so + 0x79d4b6 (0x064b54b6 in reference_layout_a6100.txt).
+  HOOK_ADDR=0x064b54b6
+  LAYOUT=tools/native_camera/mlv2/reference_layout_a6100.txt
 else
   echo "Unsupported target: $TARGET" >&2; exit 2
 fi

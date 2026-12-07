@@ -23,9 +23,15 @@ common=(-mthumb -mcpu=cortex-a5 -mfloat-abi=softfp -Os -ffreestanding -fno-built
 target_defs=()
 if [[ "$TARGET" == "ilce_6400" ]]; then
   HOOK_ADDR=0x069888a0
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce6400.txt
 elif [[ "$TARGET" == "ilce_6400_8257" ]]; then
   target_defs=(-DTARGET_ILCE6400_8257=1)
   HOOK_ADDR=0x06988920
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce6400.txt
+elif [[ "$TARGET" == "ilce_6100" || "$TARGET" == "a6100" ]]; then
+  target_defs=(-DTARGET_A6100=1)
+  HOOK_ADDR=0x06988c30
+  LAYOUT=tools/native_camera/mlv2/reference_layout_a6100.txt
 else
   echo "Unsupported target: $TARGET" >&2; exit 2
 fi
@@ -61,5 +67,5 @@ python3 -m tools.research.pack_mod_v2 \
   --data-symbol UNLOCK_FEAT_RANGES \
   --data-symbol SILENT_FACTORS \
   --data-symbol SILENT_MODE_FACTOR_RANGES \
-  --reloc-layout tools/native_camera/mlv2/reference_layout_ilce6400.txt \
+  --reloc-layout "$LAYOUT" \
   --out "$OUT/SilentShutterUnlock.mod" | tee "$OUT/pack.json"
