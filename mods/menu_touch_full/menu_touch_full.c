@@ -219,7 +219,7 @@
 #define MT_POPUP_DOWN        0x15b9292fu
 #define MT_POPUP_SET_ROW     0x15b984c9u
 #define MT_POPUP_CONFIRM     0x15b97943u
-#define MT_POPUP_APPLY       0x157f964bu
+#define MT_POPUP_APPLY       0x157f964du
 #define MT_VT_SETTING_NODE   0x16ebb400u
 #define MT_NODE_SEL_INDEX    0x16bc8013u
 #define MT_NODE_IDX_CHILD    0x16bc7fc3u
