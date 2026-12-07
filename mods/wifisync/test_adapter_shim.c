@@ -1956,12 +1956,13 @@ static void t_camera_profiles(void) {
     const ws_camera_profile *p7m3 = profile_by_id("ilce7m3-fw404-8276");
     /* Fsys family B, offline proof only (docs/WIFISYNC_PORTING.md). */
     const ws_camera_profile *p7c = profile_by_id("ilce7c-fw200-8260");
+    const ws_camera_profile *p7c203 = profile_by_id("ilce7c-fw203-8276");
     const ws_camera_profile *pzve10 = profile_by_id("zve10-fw202-8276");
     int ok;
     /* The generated table: nine bodies and builds, every capture site the
      * 12 bytes the trampolines replay, ids unique, and no two profiles with
      * the same fingerprints on the same body. */
-    ok = WS_CAMERA_PROFILE_COUNT == 9u;
+    ok = WS_CAMERA_PROFILE_COUNT == 10u;
     for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
         const ws_camera_profile *c = &ws_camera_profiles[i];
         uint32_t h = fnv_bytes(ws_con_put_orig, sizeof(ws_con_put_orig));
@@ -1974,11 +1975,11 @@ static void t_camera_profiles(void) {
                   c->body_code != ws_camera_profiles[k].body_code);
     }
     chk("profile_table_nine_builds_one_trampoline_shape", ok && g_profile_8257_found);
-    chk("profile_ids_of_the_nine_builds",
-        p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && pzve10 &&
+    chk("profile_ids_of_the_ten_builds",
+        p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && p7c203 && pzve10 &&
         p8257->has_suspend == 1u && p8260->has_suspend == 1u && p6400a->has_suspend == 1u &&
         p6100->has_suspend == 1u && p6600->has_suspend == 1u && p7rm3a->has_suspend == 1u &&
-        p7m3->has_suspend == 1u && p7c->has_suspend == 1u && pzve10->has_suspend == 1u);
+        p7m3->has_suspend == 1u && p7c->has_suspend == 1u && p7c203->has_suspend == 1u && pzve10->has_suspend == 1u);
     /* The ILCE-7C and ZV-E10 have their own im.elf, so their own suspend sections. */
     chk("profile_7c_and_zve10_suspend_sections_are_their_own",
         p7c && pzve10 && p8260 &&
@@ -2013,7 +2014,7 @@ static void t_camera_profiles(void) {
         camera_id_of(p6400a) == 0xA67AF9EFu && camera_id_of(p6100) == 0xA6442AD5u &&
         camera_id_of(p6600) == 0xA6442D46u && camera_id_of(p7rm3a) == 0xA6E7A869u &&
         camera_id_of(p7m3) == 0xA6E50571u && camera_id_of(p7c) == 0xA6C9765Cu &&
-        camera_id_of(pzve10) == 0xA6EAD6CEu);
+        camera_id_of(p7c203) == 0xA6F88B94u && camera_id_of(pzve10) == 0xA6EAD6CEu);
     /* One camera_id per profile: the phone maps it to a body. */
     {
         uint32_t distinct = 1, radio = 1;
@@ -2030,12 +2031,12 @@ static void t_camera_profiles(void) {
         chk("profile_camera_ids_distinct", distinct);
         chk("profile_radio_files", radio);
     }
-    chk("profile_body_codes", p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && pzve10 &&
+    chk("profile_body_codes", p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && p7c203 && pzve10 &&
                               p8257->body_code == 38111u && p8260->body_code == 38111u &&
                               p6400a->body_code == 38117u && p6100->body_code == 38115u &&
                               p6600->body_code == 38114u && p7rm3a->body_code == 37161u &&
                               p7m3->body_code == 37114u && p7c->body_code == 39119u &&
-                              pzve10->body_code == 30110u);
+                              p7c203->body_code == 39119u && pzve10->body_code == 30110u);
     /* WL_REG_ON: the ILCE-6400's group 9, bit 18 on every body but the ILCE-7C
      * (group 7, bit 5, its updater's factory presets) and the ZV-E10 (not known:
      * ON refused there). */
@@ -2043,10 +2044,12 @@ static void t_camera_profiles(void) {
         uint32_t pins = 1;
         for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
             const ws_camera_profile *c = &ws_camera_profiles[i];
-            if (c == p7c || c == pzve10) continue;
+            if (c == p7c || c == p7c203 || c == pzve10) continue;
             if (c->wl_reg_group != 9u || c->wl_reg_bit != 18u) pins = 0;
         }
-        chk("profile_wl_reg_on_pins", pins && p7c && pzve10 && p7c->wl_reg_group == 7u && p7c->wl_reg_bit == 5u &&
+        chk("profile_wl_reg_on_pins", pins && p7c && p7c203 && pzve10 &&
+                                      p7c->wl_reg_group == 7u && p7c->wl_reg_bit == 5u &&
+                                      p7c203->wl_reg_group == 7u && p7c203->wl_reg_bit == 5u &&
                                       pzve10->wl_reg_group == WS_WL_REG_UNKNOWN &&
                                       pzve10->wl_reg_bit == WS_WL_REG_UNKNOWN);
     }
