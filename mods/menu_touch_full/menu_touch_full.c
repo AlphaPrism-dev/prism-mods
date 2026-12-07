@@ -586,16 +586,6 @@ static void push_keys(unsigned lo, unsigned n) {
     }
 }
 
-/* Page count of tab i (1-based), 0 when it is not a plain setting tree (My Menu, Mods). */
-static unsigned tab_pages(uint32_t root, unsigned i) {
-    int (*indexed_child)(uint32_t, unsigned, uint32_t *) = (void *)MT_NODE_IDX_CHILD;
-    uint32_t tn = 0;
-    if (indexed_child(root, i, &tn) != 1 || !tn || rd32(tn, 0u) != MT_VT_SETTING_NODE) {
-        return 0u;
-    }
-    unsigned n = rd32(tn, 8u);
-    return (n >= 1u && n <= MT_MAX_PAGES) ? n : 0u;
-}
 #endif
 
 static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system, uint32_t mouse) {
@@ -673,50 +663,41 @@ static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system,
     /* Tab taps need only the real root: they work with tab-bar focus (menu+MT_TAB_BAR_FOCUS) and in tabs whose
      * content is not a plain setting tree (My Menu, Mods). Rows/pages/swipe keep the full checks below. */
     if (!is_swipe) {
+        struct mt_point tab_pt = pt;
+        if (y >= 0 && y <= 64) {
+            tab_pt.y = 32.0f; /* generous vertical band for top tab bar */
+        }
         for (unsigned i = 0; i < tabs; i++) {
-            if (is_hit(menu + MT_TAB_BOXES + i * 0x220u, &pt)) {
+            uint32_t box = menu + MT_TAB_BOXES + i * 0x220u;
+            if (is_hit(box, &pt) || (y >= 0 && y <= 64 && is_hit(box, &tab_pt))) {
+                unsigned target = i + 1u;
 #ifdef MT_NAV_BY_KEYS
-                if (i + 1u != tab_sel && !rd8(menu, MT_TAB_BAR_FOCUS)) {
-                    unsigned target = i + 1u, ok = 1u, steps = 0u, cur_pages = tab_pages(root, tab_sel), pg = 0u;
-                    uint32_t tn = 0;
-                    if (!cur_pages || indexed_child(root, tab_sel, &tn) != 1 || selected_index(tn, &pg) != 1 ||
-                        pg < 1u || pg > cur_pages) {
-                        ok = 0u;
+                /* Pure async key navigation via tab bar: avoids cross-thread sync_refresh()
+                 * on My Menu (tab 6) / Mods (tab 7) and jumps any tab in <= 13 key events. */
+                if (target != tab_sel) {
+                    if (!rd8(menu, MT_TAB_BAR_FOCUS)) {
+                        uint32_t cur_row = rd32(menu, MT_TAB_ROW);
+                        push_keys(MT_KEY_UP_LO, (cur_row < MT_MAX_ROWS ? cur_row : 0u) + 1u);
                     }
-                    if (ok && target > tab_sel) {
-                        steps = cur_pages - pg + 1u;
-                        for (unsigned t = tab_sel + 1u; t < target; t++) {
-                            unsigned n = tab_pages(root, t);
-                            if (!n) { ok = 0u; break; }
-                            steps += n;
-                        }
-                    } else if (ok) {
-                        unsigned n = tab_pages(root, target);
-                        steps = pg - 1u + n;
-                        if (!n) ok = 0u;
-                        for (unsigned t = target + 1u; ok && t < tab_sel; t++) {
-                            unsigned m = tab_pages(root, t);
-                            if (!m) { ok = 0u; break; }
-                            steps += m;
-                        }
-                    }
-                    MTD(50, (target << 8) | tab_sel, (ok << 16) | steps);
-                    if (ok) {
-                        push_keys(target > tab_sel ? MT_KEY_RIGHT_LO : MT_KEY_LEFT_LO, steps);
-                        record_event(s, MT_ACT_TAB, target, x, y, tab_sel, steps, 0u);
-                        { MTD(9, x, y); return; }
-                    }
+                    push_keys(target > tab_sel ? MT_KEY_RIGHT_LO : MT_KEY_LEFT_LO,
+                              target > tab_sel ? target - tab_sel : tab_sel - target);
+                    push_keys(MT_KEY_DOWN_LO, 1u);
+                } else if (rd8(menu, MT_TAB_BAR_FOCUS)) {
+                    push_keys(MT_KEY_DOWN_LO, 1u);
                 }
-#endif
-                if (i + 1u != tab_sel) {
-                    if (set_selected_index(root, i + 1u) == 1) {
+                record_event(s, MT_ACT_TAB, target, x, y, tab_sel, 0u, 0u);
+                return;
+#else
+                if (target != tab_sel) {
+                    if (set_selected_index(root, target) == 1) {
                         sync_refresh(menu);
                     } else {
                         s->last_err = 1u;
                     }
                 }
-                record_event(s, MT_ACT_TAB, i + 1u, x, y, tab_sel, 0u, 0u);
+                record_event(s, MT_ACT_TAB, target, x, y, tab_sel, 0u, 0u);
                 return;
+#endif
             }
         }
     }
