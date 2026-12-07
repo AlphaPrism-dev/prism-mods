@@ -93,6 +93,7 @@ int raise(int sig) {
 #define PP_COLOR_SGAMUT3CINE 11u
 #define CC_MODE_A0           0u
 #define CC_MODE_A1           1u
+#define CC_MODE_A4           4u
 #define CC_MODE_B2           17u
 #define CC_MODE_SGAMUT3CINE  23u
 
@@ -786,7 +787,8 @@ static int has_pp8_target(const volatile struct live_state *s) {
            pa_in_range(mt->movie_cc_pa);
 }
 
-static uint8_t detect_hw_pipeline(const volatile struct live_state *s) {
+static uint8_t read_hw_pipeline(const volatile struct live_state *s, uint32_t *raw_out) {
+    if (raw_out) *raw_out = 0xffffffffu;
     const volatile struct live_movie_target_desc *mt = active_movie_target(s);
     if (!mt || !pa_in_range(mt->pp_mode_pa) || !pa_in_range(mt->pp_color_mode_pa) ||
         !pa_in_range(mt->pp_gamma_type_pa) || !pa_in_range(mt->record31_ec_pa) ||
@@ -816,9 +818,16 @@ static uint8_t detect_hw_pipeline(const volatile struct live_state *s) {
     }
     sc3(6, fd, 0, 0);
     if (!ok) return s->active_pipe <= LIVE_PIPE_OTHER_PP ? s->active_pipe : LIVE_PIPE_STD;
+    if (raw_out) {
+        *raw_out = ((pp_mode & 0xffffu) << 16) | ((pp_color & 0xffu) << 8) | (uint32_t)pp_gamma;
+    }
     if (pp_mode == 0u) return LIVE_PIPE_STD;
     if (pp_gamma == PP_GAMMA_SLOG3 && pp_color == PP_COLOR_SGAMUT3CINE) return LIVE_PIPE_PP8;
     return LIVE_PIPE_OTHER_PP;
+}
+
+static uint8_t detect_hw_pipeline(const volatile struct live_state *s) {
+    return read_hw_pipeline(s, 0);
 }
 
 static uint8_t detect_pipeline(const volatile struct live_state *s) {
@@ -835,6 +844,18 @@ static void write_movie_lutmode_active(int fd, volatile struct live_state *s, ui
 }
 
 static void write_cc_buf(int fd, uint32_t idx_pa, uint32_t copy2_pa, const volatile int16_t *mat) {
+    int16_t strided[18];
+    for (int r = 0; r < 3; r++) {
+        strided[r * 6 + 0] = mat[r * 3 + 0];
+        strided[r * 6 + 1] = mat[r * 3 + 1];
+        strided[r * 6 + 2] = mat[r * 3 + 2];
+        strided[r * 6 + 3] = 0;
+        strided[r * 6 + 4] = 0;
+        strided[r * 6 + 5] = 0;
+    }
+    if (idx_pa >= 0xd4u && pa_in_range(idx_pa - 0xd4u)) {
+        write_table(fd, idx_pa - 0xd4u, 18, 2, strided);
+    }
     write_table(fd, idx_pa + 0x50u, 9, 2, mat);
     write_table(fd, copy2_pa, 9, 2, mat);
 }
@@ -875,9 +896,29 @@ static void write_b8_and_live_cc(int fd, const volatile struct live_movie_target
     uint8_t idx0 = 0xffu, idx1 = 0xffu;
     if (!read_u8_fd(fd, mt->cc_out0_idx_pa, &idx0)) idx0 = 0xffu;
     if (!read_u8_fd(fd, mt->cc_out1_idx_pa, &idx1)) idx1 = 0xffu;
+    {
+        /* PP8 diagnostic: dump the active buffer's live 3x3 (copy1) before we overwrite it. */
+        uint8_t ab = read_cc_active_buf(fd, mt);
+        uint32_t a_idx_pa = ab ? mt->cc_out1_idx_pa : mt->cc_out0_idx_pa;
+        uint32_t w[5];
+        for (uint32_t k = 0u; k < 5u; k++) w[k] = 0xffffffffu;
+        for (uint32_t k = 0u; k < 5u; k++) {
+            uint32_t pa = a_idx_pa + 0x50u + k * 4u;
+            if (pa & 3u) break;
+            (void)read_u32_fd(fd, pa, &w[k]);
+        }
+        log_line("pp8_buf", ((uint32_t)ab << 16) | ((uint32_t)idx1 << 8) | (uint32_t)idx0);
+        for (uint32_t k = 0u; k < 5u; k++) log_line("pp8_prev", w[k]);
+        uint32_t src_w = 0xffffffffu;
+        (void)read_u32_fd(fd, mt->color_b8_pa & ~3u, &src_w);
+        log_line("pp8_b8src", src_w);
+    }
     const volatile int16_t *m0 = (idx0 == CC_MODE_SGAMUT3CINE) ? mat : 0;
     const volatile int16_t *m1 = (idx1 == CC_MODE_SGAMUT3CINE) ? mat : 0;
-    if (!m0 && !m1) return;
+    if (!m0 && !m1) {
+        log_line("cc_b8_miss", ((uint32_t)read_cc_active_buf(fd, mt) << 16) | ((uint32_t)idx1 << 8) | (uint32_t)idx0);
+        return;
+    }
     write_cc_double_buf(fd, mt, read_cc_active_buf(fd, mt), m0, m1);
     log_line("cc_b8_live", ((uint32_t)(m1 != 0) << 1) | (uint32_t)(m0 != 0));
 }
@@ -885,13 +926,13 @@ static void write_b8_and_live_cc(int fd, const volatile struct live_movie_target
 static const volatile int16_t *std_mat_for_cc_idx(uint8_t idx, const volatile int16_t *a0,
                                                    const volatile int16_t *a1,
                                                    const volatile int16_t *b2) {
-    if (idx == CC_MODE_A0) return a0;
+    if (idx == CC_MODE_A0 || idx == CC_MODE_A4) return a0;
     if (idx == CC_MODE_A1) return a1;
     if (idx == CC_MODE_B2) return b2;
     return 0;
 }
 
-static void write_std_live_cc(int fd, const volatile struct live_movie_target_desc *mt,
+static void write_std_live_cc(int fd, const volatile struct live_movie_target_desc *mt, uint32_t a0_src_pa,
                               const volatile int16_t *a0, const volatile int16_t *a1,
                               const volatile int16_t *b2) {
     if (!cc_pair_valid(mt)) return;
@@ -900,8 +941,21 @@ static void write_std_live_cc(int fd, const volatile struct live_movie_target_de
     if (!read_u8_fd(fd, mt->cc_out1_idx_pa, &idx1)) idx1 = 0xffu;
     const volatile int16_t *m0 = std_mat_for_cc_idx(idx0, a0, a1, b2);
     const volatile int16_t *m1 = std_mat_for_cc_idx(idx1, a0, a1, b2);
-    if (!m0 && !m1) return;
+    if (!m0 && !m1) {
+        log_line("cc_std_miss", ((uint32_t)read_cc_active_buf(fd, mt) << 16) | ((uint32_t)idx1 << 8) | (uint32_t)idx0);
+        return;
+    }
+    {
+        uint8_t ab = read_cc_active_buf(fd, mt);
+        uint32_t a_idx_pa = ab ? mt->cc_out1_idx_pa : mt->cc_out0_idx_pa;
+        uint32_t prev = 0u;
+        (void)read_u32_fd(fd, a_idx_pa + 0x50u, &prev);
+        const volatile int16_t *wm = ab ? m1 : m0;
+        log_line("cc_prev", ((prev & 0xffffu) << 16) | (wm ? ((uint32_t)(uint16_t)wm[0]) : 0xffffu));
+    }
     write_cc_double_buf(fd, mt, read_cc_active_buf(fd, mt), m0, m1);
+    /* Movie Standard (cc idx 4) is derived from A-table slot 4: update the source slot too. */
+    if (m0 && idx0 == CC_MODE_A4 && a0_src_pa) write_table(fd, a0_src_pa + 4u * 18u, 9, 2, m0);
     log_line("cc_std_live", ((uint32_t)idx1 << 8) | (uint32_t)idx0);
 }
 
@@ -1025,7 +1079,7 @@ static void restore_std_tables(int fd, volatile struct live_state *s) {
     write_table(fd, b2_pa, 9, 2, b2_st);
     write_refadr(fd, ref_pa, cc_pa, 0, 0, cc_off);
     const volatile struct live_movie_target_desc *mt = active_movie_target(s);
-    write_std_live_cc(fd, mt, a0_st, a1_st, b2_st);
+    write_std_live_cc(fd, mt, a0_pa, a0_st, a1_st, b2_st);
     if (mt && pa_in_range(mt->movie_cc_pa) && s->movie_cc_stock_valid) {
         write_movie_lutmode(fd, mt->movie_cc_pa, s->movie_cc_stock_b0, s->movie_cc_stock_b2);
     }
@@ -1164,7 +1218,7 @@ static void apply_preset(uint32_t idx) {
         write_table(fd, a1_pa, 9, 2, a1_st);
         write_table(fd, b2_pa, 9, 2, b2_st);
         write_refadr(fd, ref_pa, cc_pa, 0, 0, cc_off);
-        write_std_live_cc(fd, mt, a0_st, a1_st, b2_st);
+        write_std_live_cc(fd, mt, a0_pa, a0_st, a1_st, b2_st);
         if (mt && pa_in_range(mt->movie_cc_pa) && s->movie_cc_stock_valid) {
             write_movie_lutmode(fd, mt->movie_cc_pa, s->movie_cc_stock_b0, s->movie_cc_stock_b2);
         }
@@ -1179,7 +1233,7 @@ static void apply_preset(uint32_t idx) {
         write_table(fd, a0_pa, 9, 2, a0_sim);
         write_table(fd, a1_pa, 9, 2, a1_sim);
         write_table(fd, b2_pa, 9, 2, b2_sim);
-        write_std_live_cc(fd, mt, a0_sim, a1_sim, b2_sim);
+        write_std_live_cc(fd, mt, a0_pa, a0_sim, a1_sim, b2_sim);
         int8_t li = LP->lut_idx[idx];
         int refadr_on = (li >= 0 && (uint32_t)li < (uint32_t)LIVE_MAX_LOOKS) ? 1 : 0;
         const volatile uint8_t *lut_ptr = refadr_on ? (eb ? eb->refadr[li] : LP->refadr[li]) : 0;
@@ -2534,6 +2588,11 @@ uint32_t live_touch_dispatch(uint32_t kind, int32_t px, int32_t py, int32_t rx, 
             find_osd_maps(s);
             sync_pipeline(s, 1);
             draw_banner(s);
+            {
+                uint32_t pp_raw = 0xffffffffu;
+                (void)read_hw_pipeline(s, &pp_raw);
+                log_line("pp_raw", pp_raw);
+            }
             log_line("touch_summon", s->idx);
             live_unlock(s);
             return 1u;
