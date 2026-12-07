@@ -892,6 +892,12 @@ static int cc_pair_valid(const volatile struct live_movie_target_desc *mt) {
 static void write_b8_and_live_cc(int fd, const volatile struct live_movie_target_desc *mt,
                                  const volatile int16_t *mat) {
     write_table(fd, mt->color_b8_pa, 9, 2, mat);
+    if (mt->color_b8_pa == 0x044DFC6Eu) {
+        /* ILCE-7C FW 2.03: the live S-Gamut3.Cine cc_out relaxes toward B-table slot 6
+         * (color_b8_pa - 2*18), not slot 8. Drive that slot too; stock restores its original. */
+        static const int16_t b6_stock_a7c[9] = {1229, -50, -155, -17, 1060, -19, 35, -209, 1198};
+        write_table(fd, mt->color_b8_pa - 36u, 9, 2, mat == LP->b8_stock ? b6_stock_a7c : mat);
+    }
     if (!cc_pair_valid(mt)) return;
     uint8_t idx0 = 0xffu, idx1 = 0xffu;
     if (!read_u8_fd(fd, mt->cc_out0_idx_pa, &idx0)) idx0 = 0xffu;
