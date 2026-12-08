@@ -30,4 +30,6 @@ PIN_MLV2   = "cffd3500fd1dd25d0fd14438c0d820dd71c07e17f57e91a1a008f95096ea425e"
   `viewUnified2.so` and `libtestcmd.so` from the extracted 4.04 firmware, which are not in the repository.
 - The repository's `core.c` is deliberately left unchanged. It does not build the pack core byte for byte, and
   other bodies' tests expect `Active`.
-- Status: Unicorn and host only. Not yet run on the camera (E0867).
+- Status: checked in Unicorn and on the host. The v4 pack ran on the owner's camera (E0867); the reported
+  issues from those runs are Film Sims 3D ERR 22, now fixed in the source but not yet run on the camera, and
+  movie mode.

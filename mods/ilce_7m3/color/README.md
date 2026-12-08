@@ -59,7 +59,7 @@ on the host, use `banner/preview_compose.py`.
   - SHM `proto_ver` is 1;
   - the CODE header is `ZPCH`, protocol 1.
 - Anything else still refuses and logs `foreign_kit`, `kit_proto`, `kit_diff_words` and `kit_diff_maxbits`.
-- Verified in Unicorn only.
+- The owner saw ERR 22 in v3 and v4 on the camera. This recovery is verified in Unicorn only.
 
 ## Known gap: movie mode
 
