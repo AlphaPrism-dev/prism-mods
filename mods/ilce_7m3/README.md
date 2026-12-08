@@ -43,3 +43,13 @@
 - Did `Hello A7M3`, `Menu Touch Full`, and `Arrivederci` toggle ON/OFF cleanly?
 - Did pulling the battery restore the stock 6-tab menu?
 - Attach `mods/ilce_7m3/a7m3_ram_test_log.json` (contains no serial numbers).
+
+## Pack v4, colour mods and phone loader (E0867)
+- [`pack_v4/`](pack_v4/README.md): builds v4 from the v3 USB-to-RAM pack:
+  - `OFF`/`ON` labels for action mods;
+  - colour mods in an exclusive **Color** folder;
+  - Cine422, Film Sims 3D and Recipe Lab.
+- [`color/`](color/README.md): Film Sims 3D and Recipe Lab sources (GPL-3.0, see `color/NOTICE.md`), with the
+  shared banner and the ERR 22 fix.
+- [`apps/android/a7m3_ram_loader`](../../apps/android/a7m3_ram_loader/README.md): Android USB-OTG loader. No APK
+  is published; build it yourself.
