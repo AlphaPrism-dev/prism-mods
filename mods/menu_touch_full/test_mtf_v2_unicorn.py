@@ -40,7 +40,7 @@ ORIG_REL = bytes.fromhex("2de9f04788b04ff014080122")
 ORIG_PRS = bytes.fromhex("2de9f04788b04ff014090122")
 PHYSICAL_SYSTEM = 0x956F0
 STACK, STOP, MSG, LIVE_CB = 0x50000000, 0x5F000000, 0x52000000, 0x54000000
-STATE_BYTES = 632
+STATE_BYTES = 640 if (IS_A7M3 or IS_A7C_203) else 632
 
 
 def check(cond, msg):
@@ -59,7 +59,12 @@ for i in range(hook_count):
     orig = mod[68 + 40 * i + 8:68 + 40 * i + 8 + size]
     tmpl = mod[68 + 40 * i + 24:68 + 40 * i + 24 + size]
     hooks.append((t, orig, tmpl, fix))
-check([(h[0], h[1]) for h in hooks] == [(HOOK_REL, ORIG_REL), (HOOK_PRS, ORIG_PRS)],
+expected_hooks = [(HOOK_REL, ORIG_REL), (HOOK_PRS, ORIG_PRS)]
+if IS_A7M3:
+    expected_hooks.append((0x069F0A44, bytes.fromhex('2de9f04190b004af06460d46')))
+elif IS_A7C_203:
+    expected_hooks.append((0x06481544, bytes.fromhex('2de9f04190b004af06460d46')))
+check([(h[0], h[1]) for h in hooks] == expected_hooks,
       "hook targets and original bytes equal the verified v1 prologues")
 code = mod[68 + 40 * hook_count:68 + 40 * hook_count + code_size]
 tail = mod[68 + 40 * hook_count + code_size:]
@@ -85,6 +90,10 @@ class Loaded:
         m.mem_map(GET_SYSTEM & ~0xFFF, 0x1000)
         m.mem_map(WGT_LOOKUP & ~0xFFF, 0x1000)
         m.mem_map(FW, 0x1000)
+        if IS_A7M3:
+            m.mem_map(0x069F0000, 0x1000)
+        elif IS_A7C_203:
+            m.mem_map(0x06481000, 0x1000)
         # Firmware continuation after each replayed prologue: check the replayed registers, then
         # add sp,#0x20; movs r0,#0x5a (rel) / #0x6b (prs); pop.w {r4-r10,pc}
         for target, orig in ((HOOK_REL, ORIG_REL), (HOOK_PRS, ORIG_PRS)):

@@ -93,6 +93,7 @@ int raise(int sig) {
 #define PP_COLOR_SGAMUT3CINE 11u
 #define CC_MODE_A0           0u
 #define CC_MODE_A1           1u
+#define CC_MODE_A4           4u
 #define CC_MODE_B2           17u
 #define CC_MODE_SGAMUT3CINE  23u
 
@@ -244,24 +245,85 @@ static void live_unlock(volatile struct live_state *s) {
     __atomic_store_n(&s->lock, 0u, __ATOMIC_RELEASE);
 }
 
-static int is_picker_event(uint32_t id) {
+enum live_nav_key {
+    LK_NONE = 0,
+    LK_ENTER_PRESS,
+    LK_ENTER_REL,
+    LK_UP_PRESS,
+    LK_UP_REL,
+    LK_DOWN_PRESS,
+    LK_DOWN_REL,
+    LK_RIGHT_PRESS,
+    LK_RIGHT_REL,
+    LK_LEFT_PRESS,
+    LK_LEFT_REL,
+    LK_MENU_EVENT,
+};
+
+static uint32_t active_oril_b8(const volatile struct live_state *s) {
+    if (LP->tgt_magic == LIVE_TARGETS_MAGIC && LP->n_targets > 0u && LP->n_targets <= LIVE_MAX_TARGETS && s->target_idx < LP->n_targets) {
+        return LP->targets[s->target_idx].oril_b8;
+    }
+    return LP->oril_b8;
+}
+
+static enum live_nav_key classify_nav_key(uint32_t oril_b8, uint32_t id) {
+    if (oril_b8 == 0x64696C80u) { /* ILCE-7M3 FW 4.04 */
+        switch (id) {
+            case 0x15010062u: return LK_ENTER_PRESS;
+            case 0x15010061u: return LK_ENTER_REL;
+            case 0x15010072u: return LK_UP_PRESS;
+            case 0x15010071u: return LK_UP_REL;
+            case 0x15010082u: return LK_DOWN_PRESS;
+            case 0x15010081u: return LK_DOWN_REL;
+            case 0x15010092u: return LK_RIGHT_PRESS;
+            case 0x15010091u: return LK_RIGHT_REL;
+            case 0x150100a2u: return LK_LEFT_PRESS;
+            case 0x150100a1u: return LK_LEFT_REL;
+            case 0x15010112u: return LK_MENU_EVENT;
+            default: return LK_NONE;
+        }
+    }
+    if (oril_b8 == 0x64588400u) { /* ILCE-7C FW 2.03 */
+        switch (id) {
+            case 0x15010042u: return LK_ENTER_PRESS;
+            case 0x15010041u: return LK_ENTER_REL;
+            case 0x15010052u: return LK_UP_PRESS;
+            case 0x15010051u: return LK_UP_REL;
+            case 0x15010062u: return LK_DOWN_PRESS;
+            case 0x15010061u: return LK_DOWN_REL;
+            case 0x15010072u: return LK_RIGHT_PRESS;
+            case 0x15010071u: return LK_RIGHT_REL;
+            case 0x15010082u: return LK_LEFT_PRESS;
+            case 0x15010081u: return LK_LEFT_REL;
+            case 0x150100f2u: return LK_MENU_EVENT;
+            default: return LK_NONE;
+        }
+    }
+    switch (id) {
+        case KEY_ENTER_PRESS: return LK_ENTER_PRESS;
+        case KEY_ENTER_REL:   return LK_ENTER_REL;
+        case KEY_UP_PRESS:    return LK_UP_PRESS;
+        case KEY_UP_REL:      return LK_UP_REL;
+        case KEY_DOWN_PRESS:  return LK_DOWN_PRESS;
+        case KEY_DOWN_REL:    return LK_DOWN_REL;
+        case KEY_RIGHT_PRESS: return LK_RIGHT_PRESS;
+        case KEY_RIGHT_REL:   return LK_RIGHT_REL;
+        case KEY_LEFT_PRESS:  return LK_LEFT_PRESS;
+        case KEY_LEFT_REL:    return LK_LEFT_REL;
+        case KEY_MENU_EVENT:  return LK_MENU_EVENT;
+        default:              return LK_NONE;
+    }
+}
+
+static int is_picker_event(const volatile struct live_state *s, uint32_t id) {
+    if (classify_nav_key(active_oril_b8(s), id) != LK_NONE) return 1;
     switch (id) {
         case KEY_POWER_OFF:
         case KEY_PLAYBACK:
         case KEY_PLAYBACK_RETURN:
         case KEY_S1_PRESS:
         case KEY_S2_PRESS:
-        case KEY_MENU_EVENT:
-        case KEY_LEFT_PRESS:
-        case KEY_LEFT_REL:
-        case KEY_RIGHT_PRESS:
-        case KEY_RIGHT_REL:
-        case KEY_UP_PRESS:
-        case KEY_UP_REL:
-        case KEY_DOWN_PRESS:
-        case KEY_DOWN_REL:
-        case KEY_ENTER_PRESS:
-        case KEY_ENTER_REL:
         case 0x15070300u:
         case 0x15070190u:
             return 1;
@@ -725,7 +787,8 @@ static int has_pp8_target(const volatile struct live_state *s) {
            pa_in_range(mt->movie_cc_pa);
 }
 
-static uint8_t detect_hw_pipeline(const volatile struct live_state *s) {
+static uint8_t read_hw_pipeline(const volatile struct live_state *s, uint32_t *raw_out) {
+    if (raw_out) *raw_out = 0xffffffffu;
     const volatile struct live_movie_target_desc *mt = active_movie_target(s);
     if (!mt || !pa_in_range(mt->pp_mode_pa) || !pa_in_range(mt->pp_color_mode_pa) ||
         !pa_in_range(mt->pp_gamma_type_pa) || !pa_in_range(mt->record31_ec_pa) ||
@@ -755,9 +818,16 @@ static uint8_t detect_hw_pipeline(const volatile struct live_state *s) {
     }
     sc3(6, fd, 0, 0);
     if (!ok) return s->active_pipe <= LIVE_PIPE_OTHER_PP ? s->active_pipe : LIVE_PIPE_STD;
+    if (raw_out) {
+        *raw_out = ((pp_mode & 0xffffu) << 16) | ((pp_color & 0xffu) << 8) | (uint32_t)pp_gamma;
+    }
     if (pp_mode == 0u) return LIVE_PIPE_STD;
     if (pp_gamma == PP_GAMMA_SLOG3 && pp_color == PP_COLOR_SGAMUT3CINE) return LIVE_PIPE_PP8;
     return LIVE_PIPE_OTHER_PP;
+}
+
+static uint8_t detect_hw_pipeline(const volatile struct live_state *s) {
+    return read_hw_pipeline(s, 0);
 }
 
 static uint8_t detect_pipeline(const volatile struct live_state *s) {
@@ -774,6 +844,18 @@ static void write_movie_lutmode_active(int fd, volatile struct live_state *s, ui
 }
 
 static void write_cc_buf(int fd, uint32_t idx_pa, uint32_t copy2_pa, const volatile int16_t *mat) {
+    int16_t strided[18];
+    for (int r = 0; r < 3; r++) {
+        strided[r * 6 + 0] = mat[r * 3 + 0];
+        strided[r * 6 + 1] = mat[r * 3 + 1];
+        strided[r * 6 + 2] = mat[r * 3 + 2];
+        strided[r * 6 + 3] = 0;
+        strided[r * 6 + 4] = 0;
+        strided[r * 6 + 5] = 0;
+    }
+    if (idx_pa >= 0xd4u && pa_in_range(idx_pa - 0xd4u)) {
+        write_table(fd, idx_pa - 0xd4u, 18, 2, strided);
+    }
     write_table(fd, idx_pa + 0x50u, 9, 2, mat);
     write_table(fd, copy2_pa, 9, 2, mat);
 }
@@ -810,13 +892,22 @@ static int cc_pair_valid(const volatile struct live_movie_target_desc *mt) {
 static void write_b8_and_live_cc(int fd, const volatile struct live_movie_target_desc *mt,
                                  const volatile int16_t *mat) {
     write_table(fd, mt->color_b8_pa, 9, 2, mat);
+    if (mt->color_b8_pa == 0x044DFC6Eu) {
+        /* ILCE-7C FW 2.03: the live S-Gamut3.Cine cc_out relaxes toward B-table slot 6
+         * (color_b8_pa - 2*18), not slot 8. Drive that slot too; stock restores its original. */
+        static const int16_t b6_stock_a7c[9] = {1229, -50, -155, -17, 1060, -19, 35, -209, 1198};
+        write_table(fd, mt->color_b8_pa - 36u, 9, 2, mat == LP->b8_stock ? b6_stock_a7c : mat);
+    }
     if (!cc_pair_valid(mt)) return;
     uint8_t idx0 = 0xffu, idx1 = 0xffu;
     if (!read_u8_fd(fd, mt->cc_out0_idx_pa, &idx0)) idx0 = 0xffu;
     if (!read_u8_fd(fd, mt->cc_out1_idx_pa, &idx1)) idx1 = 0xffu;
     const volatile int16_t *m0 = (idx0 == CC_MODE_SGAMUT3CINE) ? mat : 0;
     const volatile int16_t *m1 = (idx1 == CC_MODE_SGAMUT3CINE) ? mat : 0;
-    if (!m0 && !m1) return;
+    if (!m0 && !m1) {
+        log_line("cc_b8_miss", ((uint32_t)read_cc_active_buf(fd, mt) << 16) | ((uint32_t)idx1 << 8) | (uint32_t)idx0);
+        return;
+    }
     write_cc_double_buf(fd, mt, read_cc_active_buf(fd, mt), m0, m1);
     log_line("cc_b8_live", ((uint32_t)(m1 != 0) << 1) | (uint32_t)(m0 != 0));
 }
@@ -824,13 +915,13 @@ static void write_b8_and_live_cc(int fd, const volatile struct live_movie_target
 static const volatile int16_t *std_mat_for_cc_idx(uint8_t idx, const volatile int16_t *a0,
                                                    const volatile int16_t *a1,
                                                    const volatile int16_t *b2) {
-    if (idx == CC_MODE_A0) return a0;
+    if (idx == CC_MODE_A0 || idx == CC_MODE_A4) return a0;
     if (idx == CC_MODE_A1) return a1;
     if (idx == CC_MODE_B2) return b2;
     return 0;
 }
 
-static void write_std_live_cc(int fd, const volatile struct live_movie_target_desc *mt,
+static void write_std_live_cc(int fd, const volatile struct live_movie_target_desc *mt, uint32_t a0_src_pa,
                               const volatile int16_t *a0, const volatile int16_t *a1,
                               const volatile int16_t *b2) {
     if (!cc_pair_valid(mt)) return;
@@ -839,8 +930,13 @@ static void write_std_live_cc(int fd, const volatile struct live_movie_target_de
     if (!read_u8_fd(fd, mt->cc_out1_idx_pa, &idx1)) idx1 = 0xffu;
     const volatile int16_t *m0 = std_mat_for_cc_idx(idx0, a0, a1, b2);
     const volatile int16_t *m1 = std_mat_for_cc_idx(idx1, a0, a1, b2);
-    if (!m0 && !m1) return;
+    if (!m0 && !m1) {
+        log_line("cc_std_miss", ((uint32_t)read_cc_active_buf(fd, mt) << 16) | ((uint32_t)idx1 << 8) | (uint32_t)idx0);
+        return;
+    }
     write_cc_double_buf(fd, mt, read_cc_active_buf(fd, mt), m0, m1);
+    /* Movie Standard (cc idx 4) is derived from A-table slot 4: update the source slot too. */
+    if (m0 && idx0 == CC_MODE_A4 && a0_src_pa) write_table(fd, a0_src_pa + 4u * 18u, 9, 2, m0);
     log_line("cc_std_live", ((uint32_t)idx1 << 8) | (uint32_t)idx0);
 }
 
@@ -964,7 +1060,7 @@ static void restore_std_tables(int fd, volatile struct live_state *s) {
     write_table(fd, b2_pa, 9, 2, b2_st);
     write_refadr(fd, ref_pa, cc_pa, 0, 0, cc_off);
     const volatile struct live_movie_target_desc *mt = active_movie_target(s);
-    write_std_live_cc(fd, mt, a0_st, a1_st, b2_st);
+    write_std_live_cc(fd, mt, a0_pa, a0_st, a1_st, b2_st);
     if (mt && pa_in_range(mt->movie_cc_pa) && s->movie_cc_stock_valid) {
         write_movie_lutmode(fd, mt->movie_cc_pa, s->movie_cc_stock_b0, s->movie_cc_stock_b2);
     }
@@ -1103,7 +1199,7 @@ static void apply_preset(uint32_t idx) {
         write_table(fd, a1_pa, 9, 2, a1_st);
         write_table(fd, b2_pa, 9, 2, b2_st);
         write_refadr(fd, ref_pa, cc_pa, 0, 0, cc_off);
-        write_std_live_cc(fd, mt, a0_st, a1_st, b2_st);
+        write_std_live_cc(fd, mt, a0_pa, a0_st, a1_st, b2_st);
         if (mt && pa_in_range(mt->movie_cc_pa) && s->movie_cc_stock_valid) {
             write_movie_lutmode(fd, mt->movie_cc_pa, s->movie_cc_stock_b0, s->movie_cc_stock_b2);
         }
@@ -1118,7 +1214,7 @@ static void apply_preset(uint32_t idx) {
         write_table(fd, a0_pa, 9, 2, a0_sim);
         write_table(fd, a1_pa, 9, 2, a1_sim);
         write_table(fd, b2_pa, 9, 2, b2_sim);
-        write_std_live_cc(fd, mt, a0_sim, a1_sim, b2_sim);
+        write_std_live_cc(fd, mt, a0_pa, a0_sim, a1_sim, b2_sim);
         int8_t li = LP->lut_idx[idx];
         int refadr_on = (li >= 0 && (uint32_t)li < (uint32_t)LIVE_MAX_LOOKS) ? 1 : 0;
         const volatile uint8_t *lut_ptr = refadr_on ? (eb ? eb->refadr[li] : LP->refadr[li]) : 0;
@@ -2003,7 +2099,8 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
     volatile struct live_state *s = LIVE_STATE;
     if (ev && __atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) == LIVE_MAGIC) {
         uint32_t id = *(const volatile uint32_t *)((uintptr_t)ev + 4u);
-        if (!is_picker_event(id)) {
+        enum live_nav_key nav = classify_nav_key(active_oril_b8(s), id);
+        if (!is_picker_event(s, id)) {
             return live_original_event_push(mgr, ev, notify);
         }
         live_lock(s);
@@ -2094,7 +2191,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
                 return live_original_event_push(mgr, ev, notify);
             }
             if (s->armed == 0u && s->menu_hidden &&
-                (id == KEY_MENU_EVENT || id == KEY_S1_PRESS || id == KEY_S2_PRESS || id == KEY_PLAYBACK_RETURN)) {
+                (nav == LK_MENU_EVENT || id == KEY_S1_PRESS || id == KEY_S2_PRESS || id == KEY_PLAYBACK_RETURN)) {
                 s->menu_hidden = 0u;
                 find_osd_maps(s);
                 if (sync_pipeline(s, s->idx != 0u ? 1 : 0)) {
@@ -2105,7 +2202,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
                 live_unlock(s);
                 return live_original_event_push(mgr, ev, notify);
             }
-            if (s->armed == 0u && !s->menu_hidden && id == KEY_MENU_EVENT) {
+            if (s->armed == 0u && !s->menu_hidden && nav == LK_MENU_EVENT) {
                 s->menu_hidden = 1u;
                 clear_banner(s);
                 log_line("menu_disarm", s->idx);
@@ -2151,7 +2248,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
                     render_all_targets(s, 3);
                 }
             }
-            if (s->swallow_enter_rel && id == KEY_ENTER_REL) {
+            if (s->swallow_enter_rel && nav == LK_ENTER_REL) {
                 s->swallow_enter_rel = 0u;
                 live_unlock(s);
                 return 0u;
@@ -2171,7 +2268,7 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             live_unlock(s);
             return live_original_event_push(mgr, ev, notify);
         }
-        if (id == KEY_MENU_EVENT) {
+        if (nav == LK_MENU_EVENT) {
             if (s->skip_first_menu) {
                 s->skip_first_menu = 0u;
                 live_unlock(s);
@@ -2200,12 +2297,12 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             live_unlock(s);
             return live_original_event_push(mgr, ev, notify);
         }
-        if (id == KEY_LEFT_PRESS || id == KEY_RIGHT_PRESS) {
+        if (nav == LK_LEFT_PRESS || nav == LK_RIGHT_PRESS) {
             if (s->active_pipe != LIVE_PIPE_OTHER_PP &&
                 LP->n_presets >= 2u && LP->n_presets <= (uint32_t)LIVE_MAX_SLOTS) {
                 s->skip_first_menu = 0u;
                 s->peek_stock = 0u;
-                s->idx = (id == KEY_LEFT_PRESS)
+                s->idx = (nav == LK_LEFT_PRESS)
                     ? ((s->idx == 0u) ? (LP->n_presets - 1u) : (s->idx - 1u))
                     : ((s->idx + 1u >= LP->n_presets) ? 0u : (s->idx + 1u));
                 apply_preset(s->idx);
@@ -2215,12 +2312,12 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             live_unlock(s);
             return 0u;
         }
-        if (id == KEY_UP_PRESS || id == KEY_DOWN_PRESS) {
+        if (nav == LK_UP_PRESS || nav == LK_DOWN_PRESS) {
             if (s->active_pipe != LIVE_PIPE_OTHER_PP &&
                 LP->n_presets >= 2u && LP->n_presets <= (uint32_t)LIVE_MAX_SLOTS) {
                 s->skip_first_menu = 0u;
                 s->peek_stock = 0u;
-                jump_category_dir(s, id == KEY_DOWN_PRESS ? 1 : -1);
+                jump_category_dir(s, nav == LK_DOWN_PRESS ? 1 : -1);
                 apply_preset(s->idx);
                 draw_banner(s);
                 log_line("preset_cat", s->idx);
@@ -2228,12 +2325,12 @@ __attribute__((section(".text.arri_life"), used)) uint32_t live_event_push(void 
             live_unlock(s);
             return 0u;
         }
-        if (id == KEY_LEFT_REL || id == KEY_RIGHT_REL ||
-            id == KEY_UP_REL || id == KEY_DOWN_REL) {
+        if (nav == LK_LEFT_REL || nav == LK_RIGHT_REL ||
+            nav == LK_UP_REL || nav == LK_DOWN_REL) {
             live_unlock(s);
             return 0u;
         }
-        if (id == KEY_ENTER_PRESS) {
+        if (nav == LK_ENTER_PRESS) {
             s->armed = 0u;
             s->swallow_enter_rel = 1u;
             if (s->peek_stock) {

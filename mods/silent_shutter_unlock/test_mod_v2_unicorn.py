@@ -26,6 +26,7 @@ SYSDEF_PATHS = {
         / "lib"
         / "libSysDef.so"
     ),
+    "ilce_7c_203": ROOT / "artifacts" / "ilce7c-203" / "libSysDef.so",
 }
 
 TARGETS = {
@@ -37,6 +38,16 @@ TARGETS = {
         "gate_va": 0x067D4DF6,
         "gate_addr": 0x067D4DF0,
         "gate_page": 0x067D4000,
+        "orig_bytes": bytes.fromhex("2de9f04104464cf2b60000af"),
+        "exc_r0": 0xC0B6,
+        "sysdef_rw_base": 0x05691000,
+        "sysdef_rw_size": 0x160000,
+        "inh_ref_tbl_va": 0x056918B8,
+        "inh_tbl_file_off": 0x188B8,
+        "inh_num_feat": 2190,
+        "inh_words_per_feat": 160,
+        "real_expected_total": 69 * 5 + 36 + 80,
+        "real_sentinels": [0x0118, 0x0146, 0x051B],
     },
     0x06988920: {
         "name": "ilce_6400_8257",
@@ -46,6 +57,35 @@ TARGETS = {
         "gate_va": 0x067D4E76,
         "gate_addr": 0x067D4E70,
         "gate_page": 0x067D4000,
+        "orig_bytes": bytes.fromhex("2de9f04104464cf2b60000af"),
+        "exc_r0": 0xC0B6,
+        "sysdef_rw_base": 0x05691000,
+        "sysdef_rw_size": 0x160000,
+        "inh_ref_tbl_va": 0x056918B8,
+        "inh_tbl_file_off": 0x188B8,
+        "inh_num_feat": 2190,
+        "inh_words_per_feat": 160,
+        "real_expected_total": 69 * 5 + 36 + 80,
+        "real_sentinels": [0x0118, 0x0146, 0x051B],
+    },
+    0x069A3D80: {
+        "name": "ilce_7c_203",
+        "libobj_page": 0x069A3000,
+        "resume_thumb": 0x069A3D8D,
+        "resume_addr": 0x069A3D8C,
+        "gate_va": 0x06865E34,
+        "gate_addr": 0x06865E2E,
+        "gate_page": 0x06865000,
+        "orig_bytes": bytes.fromhex("2de9f04104464cf23a0000af"),
+        "exc_r0": 0xC03A,
+        "sysdef_rw_base": 0x05692000,
+        "sysdef_rw_size": 0x310000,
+        "inh_ref_tbl_va": 0x05692E98,
+        "inh_tbl_file_off": 0x19E98,
+        "inh_num_feat": 3936,
+        "inh_words_per_feat": 200,
+        "real_expected_total": 261 + 80,
+        "real_sentinels": [0x0146, 0x051B],
     },
 }
 
@@ -109,20 +149,26 @@ MOCK_ORIG_CODE = (
 )
 
 
-def load_inh_table(target_name: str) -> tuple[bytes, bool]:
+def load_inh_table(tgt: dict) -> tuple[bytes, bool]:
+    tbl_off = tgt["inh_tbl_file_off"]
+    words_per_feat = tgt["inh_words_per_feat"]
+    tbl_len = tgt["inh_num_feat"] * words_per_feat * 4
     if os.environ.get("SILENT_TEST_SYNTHETIC") != "1":
-        other = "ilce_6400" if target_name == "ilce_6400_8257" else "ilce_6400_8257"
-        for key in (target_name, other):
+        name = tgt["name"]
+        keys = [name]
+        if name in ("ilce_6400", "ilce_6400_8257"):
+            keys.append("ilce_6400" if name == "ilce_6400_8257" else "ilce_6400_8257")
+        for key in keys:
             p = SYSDEF_PATHS[key]
             if p.is_file():
-                tbl = p.read_bytes()[INH_TBL_FILE_OFF : INH_TBL_FILE_OFF + INH_TBL_BYTES_LEN]
-                assert len(tbl) == INH_TBL_BYTES_LEN
+                tbl = p.read_bytes()[tbl_off : tbl_off + tbl_len]
+                assert len(tbl) == tbl_len
                 return tbl, True
 
-    buf = bytearray(INH_TBL_BYTES_LEN)
+    buf = bytearray(tbl_len)
 
     def set_bit(feat: int, fac: int) -> None:
-        off = (feat * INH_WORDS_PER_FEAT + (fac >> 5)) * 4
+        off = (feat * words_per_feat + (fac >> 5)) * 4
         w = struct.unpack_from("<I", buf, off)[0]
         struct.pack_into("<I", buf, off, w | (1 << (fac & 31)))
 
@@ -154,7 +200,7 @@ def run_for_build(build_dir: Path) -> None:
     assert target_va in TARGETS, f"unexpected target_va {target_va:#x}"
     tgt = TARGETS[target_va]
     assert orig_len == 12, f"unexpected orig_len {orig_len}"
-    assert orig_bytes[:orig_len] == bytes.fromhex("2de9f04104464cf2b60000af"), orig_bytes.hex()
+    assert orig_bytes[:orig_len] == tgt["orig_bytes"], orig_bytes.hex()
     hook_entry_off = struct.unpack_from("<I", tmpl_bytes, fix_off)[0]
     assert (hook_entry_off & 1) == 1, f"hook_entry_off must be Thumb: {hook_entry_off:#x}"
 
@@ -179,12 +225,17 @@ def run_for_build(build_dir: Path) -> None:
         word_off = rel_entry & 0xFFFFFF
         val = struct.unpack_from("<I", code, word_off)[0]
         reloc_vals.setdefault(libs[lib_idx][2], set()).add(val)
+    inh_ref_tbl_va = tgt["inh_ref_tbl_va"]
+    inh_words_per_feat = tgt["inh_words_per_feat"]
+    inh_tbl_bytes_len = tgt["inh_num_feat"] * inh_words_per_feat * 4
+    exc_r0 = tgt["exc_r0"]
+
     assert reloc_vals == {
         "libObj.so": {tgt["resume_thumb"], tgt["gate_va"]},
-        "libSysDef.so": {INH_REF_TBL_VA},
+        "libSysDef.so": {inh_ref_tbl_va},
     }, reloc_vals
 
-    orig_inh_tbl, is_real_sysdef = load_inh_table(tgt["name"])
+    orig_inh_tbl, is_real_sysdef = load_inh_table(tgt)
     gate_page = tgt["gate_page"]
     gate_addr = tgt["gate_addr"]
     gate_va = tgt["gate_va"]
@@ -202,11 +253,12 @@ def run_for_build(build_dir: Path) -> None:
     patched_tmpl = bytearray(tmpl_bytes[:orig_len])
     struct.pack_into("<I", patched_tmpl, fix_off, BASE + hook_entry_off)
     m.mem_write(target_va, bytes(patched_tmpl))
-    m.mem_write(tgt["resume_addr"], MOCK_ORIG_CODE)
+    mock_code = bytearray(MOCK_ORIG_CODE)
+    m.mem_write(tgt["resume_addr"], bytes(mock_code))
 
     m.mem_map(0x20000000, 0x10000)
-    m.mem_map(SYSDEF_RW_BASE, SYSDEF_RW_SIZE)
-    m.mem_write(INH_REF_TBL_VA, orig_inh_tbl)
+    m.mem_map(tgt["sysdef_rw_base"], tgt["sysdef_rw_size"])
+    m.mem_write(inh_ref_tbl_va, orig_inh_tbl)
     m.mem_map(gate_page, 0x1000)
     m.mem_write(gate_addr, GATE_STOCK)
     m.mem_map(STOP, 0x1000)
@@ -263,11 +315,11 @@ def run_for_build(build_dir: Path) -> None:
         return ret, out
 
     def read_inh_word(feat: int, fac: int) -> int:
-        addr = INH_REF_TBL_VA + (feat * INH_WORDS_PER_FEAT + (fac >> 5)) * 4
+        addr = inh_ref_tbl_va + (feat * inh_words_per_feat + (fac >> 5)) * 4
         return struct.unpack("<I", m.mem_read(addr, 4))[0]
 
     def orig_inh_word(feat: int, fac: int) -> int:
-        return struct.unpack_from("<I", orig_inh_tbl, (feat * INH_WORDS_PER_FEAT + (fac >> 5)) * 4)[0]
+        return struct.unpack_from("<I", orig_inh_tbl, (feat * inh_words_per_feat + (fac >> 5)) * 4)[0]
 
     # 0. Before ON: verify target bits are set in DefInh::sm_refTbl
     exp_cleared = 0
@@ -276,7 +328,8 @@ def run_for_build(build_dir: Path) -> None:
             mask = 1 << (fac & 31)
             if (read_inh_word(feat, fac) & mask) != 0:
                 exp_cleared += 1
-    for feat in SENTINEL_UNTOUCHED:
+    sentinels = tgt["real_sentinels"] if is_real_sysdef else SENTINEL_UNTOUCHED
+    for feat in sentinels:
         for fac in SILENT_FACTORS:
             mask = 1 << (fac & 31)
             assert (read_inh_word(feat, fac) & mask) != 0, f"expected sentinel {fac:#x} set for {feat:#x}"
@@ -287,12 +340,12 @@ def run_for_build(build_dir: Path) -> None:
     for fac in MODE_SENTINEL_UNTOUCHED:
         mask = 1 << (fac & 31)
         assert (read_inh_word(FEAT_SILENT_SHUTTER, fac) & mask) != 0, f"expected mode sentinel {fac:#x} set for 0x832"
-    expected_total = (69 * 5 + 36 + 80) if is_real_sysdef else (len(UNLOCK_FEATS) * 5 + 80)
+    expected_total = tgt["real_expected_total"] if is_real_sysdef else (len(UNLOCK_FEATS) * 5 + 80)
     assert exp_cleared == expected_total, (exp_cleared, expected_total, is_real_sysdef)
 
     # 1. While OFF, even unlocked pairs fall through to original handler
     ret, out = call_hook(0x9983, 0x451, 0x9A53, 0x100)
-    assert ret == 0x3A and out == [SELF_PTR, 0xC0B6, 0x9983, 0x9A53, 0x100], (hex(ret), out)
+    assert ret == 0x3A and out == [SELF_PTR, exc_r0, 0x9983, 0x9A53, 0x100], (hex(ret), out)
 
     # 2. Toggle ON
     call_life(on_off)
@@ -307,7 +360,7 @@ def run_for_build(build_dir: Path) -> None:
         for fac in SILENT_FACTORS:
             got = read_inh_word(feat, fac)
             assert (got & (1 << (fac & 31))) == 0, f"feat {feat:#x} factor {fac:#x} still set"
-    for feat in SENTINEL_UNTOUCHED:
+    for feat in sentinels:
         for fac in SILENT_FACTORS:
             got = read_inh_word(feat, fac)
             exp = orig_inh_word(feat, fac)
@@ -365,7 +418,7 @@ def run_for_build(build_dir: Path) -> None:
     ]
     for sp, dp in stock_pairs:
         ret, out = call_hook(sp, 0x451, dp, 0x777)
-        assert ret == 0x3A and out == [SELF_PTR, 0xC0B6, sp, dp, 0x777], (
+        assert ret == 0x3A and out == [SELF_PTR, exc_r0, sp, dp, 0x777], (
             f"stock pair ({sp:#x}, {dp:#x}) failed: {ret:#x} {out}"
         )
 
@@ -377,11 +430,11 @@ def run_for_build(build_dir: Path) -> None:
     ), logs[-1]
 
     # 6. Verify OFF restores fall-through, byte-for-byte DefInh::sm_refTbl, and stock libObj.so gate
-    cur_tbl = bytes(m.mem_read(INH_REF_TBL_VA, INH_TBL_BYTES_LEN))
+    cur_tbl = bytes(m.mem_read(inh_ref_tbl_va, inh_tbl_bytes_len))
     assert cur_tbl == orig_inh_tbl, "DefInh::sm_refTbl was not restored byte-for-byte on OFF"
     assert bytes(m.mem_read(gate_addr, 20)) == GATE_STOCK, "libObj gate was not restored on OFF"
     ret, out = call_hook(0x9983, 0x451, 0x9A53, 0x333)
-    assert ret == 0x3A and out == [SELF_PTR, 0xC0B6, 0x9983, 0x9A53, 0x333], (hex(ret), out)
+    assert ret == 0x3A and out == [SELF_PTR, exc_r0, 0x9983, 0x9A53, 0x333], (hex(ret), out)
 
     # 7. Gate safety tests: foreign context ('x'), already patched ('a'), and mprotect failure ('p')
     mprotect_calls.clear()

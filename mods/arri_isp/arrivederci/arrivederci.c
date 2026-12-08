@@ -53,6 +53,10 @@
 #define GAMMA_PA      0x03ebf190u
 #define GAMMA_ELEM_SZ 4
 #define ARRI_NO_SABIN 1
+#elif defined(TARGET_A6100)
+#define GAMMA_PA      0x03e536bcu
+#define GAMMA_ELEM_SZ 4
+#define ARRI_NO_SABIN 1
 #else
 /* ILCE-6400 captured 8.2.6.0 (`av-cam.bin` dd8f8d0c...): the default build, byte-identical to the
  * one E0555 validated on the camera. Note: BM-1.4 records that the CC_TUNING/REFADR0 words here

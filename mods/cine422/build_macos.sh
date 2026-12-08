@@ -1,12 +1,32 @@
 #!/bin/bash
 # Build Cine422.mod (SMOD v2 + SMNU submenu) on macOS.
-# Usage: build_macos.sh OUTPUT_DIR [extra clang -D flags, e.g. -DTARGET_ILCE6400_8257=1]
+# Usage: build_macos.sh OUTPUT_DIR [--target ilce_6400|ilce_6400_8257|ilce_7c_203|ilce_7m3] [extra clang -D flags]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 OUT=$1
 shift
+TARGET=ilce_6400
+if [[ "${1:-}" == "--target" ]]; then TARGET=$2; shift 2; fi
 EXTRA=("$@")
+items=(--submenu-item "Video Mode:0:4K 10b 420|4K 10b 422 I|4K 8b 422|6K-1080 10b|Stock 420"
+       --submenu-item "4K Bitrate:2:Stock 100M|150 Mbps|200 Mbps|240 Mbps"
+       --submenu-item "GOP:0:Short no-B|Short|Stock"
+       --submenu-item "Debayer:0:Soft 50%|Stock"
+       --submenu-item "Movie NR:0:Off|Stock")
+if [[ "$TARGET" == "ilce_6400_8257" ]]; then
+  EXTRA=(-DTARGET_ILCE6400_8257=1 ${EXTRA[@]+"${EXTRA[@]}"})
+elif [[ "$TARGET" == "ilce_7c_203" ]]; then
+  EXTRA=(-DTARGET_ILCE7C_203=1 ${EXTRA[@]+"${EXTRA[@]}"})
+elif [[ "$TARGET" == "ilce_7m3" ]]; then
+  EXTRA=(-DTARGET_ILCE7M3=1 ${EXTRA[@]+"${EXTRA[@]}"})
+  items=(--submenu-item "Video Mode:0:4K 422|HD 422 unc|Stock 420"
+         --submenu-item "4K Bitrate:0:Stock 100M|150 Mbps|200 Mbps|240 Mbps"
+         --submenu-item "GOP:0:Short no-B|Short|Stock"
+         --submenu-item "Debayer:0:Soft 50%|Stock")
+elif [[ "$TARGET" != "ilce_6400" ]]; then
+  echo "Unsupported target: $TARGET" >&2; exit 2
+fi
 
 LLVM=/opt/homebrew/opt/llvm@22/bin
 LLD=/opt/homebrew/opt/lld@22/bin
@@ -54,10 +74,6 @@ PY=./venv/bin/python
   --bss 128 \
   --submenu-bss-off 4 \
   --submenu-cfg cine_cfg \
-  --submenu-item "Video Mode:0:4K 10b 420|4K 10b 422 I|4K 8b 422|6K-1080 10b|Stock 420" \
-  --submenu-item "4K Bitrate:2:Stock 100M|150 Mbps|200 Mbps|240 Mbps" \
-  --submenu-item "GOP:0:Short no-B|Short|Stock" \
-  --submenu-item "Debayer:0:Soft 50%|Stock" \
-  --submenu-item "Movie NR:0:Off|Stock" \
+  "${items[@]}" \
   --out "$OUT/Cine422.mod" | tee "$OUT/pack_cine422.json"
 shasum -a 256 "$OUT/Cine422.mod"
