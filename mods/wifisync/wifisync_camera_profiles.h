@@ -23,9 +23,10 @@
     WS_CAPTURE_TRAMPOLINE 3, 0x079ae024, 0x079adf25 ; \
     WS_CAPTURE_TRAMPOLINE 4, 0x079bd9d8, 0x079bd8d9 ; \
     WS_CAPTURE_TRAMPOLINE 5, 0x079e15c0, 0x079e14c1 ; \
-    WS_CAPTURE_TRAMPOLINE 6, 0x0799b180, 0x0799b081 ; \
-    WS_CAPTURE_TRAMPOLINE 7, 0x0798eb10, 0x0798ea11 ; \
-    WS_CAPTURE_TRAMPOLINE 8, 0x079e184c, 0x079e174d
+    WS_CAPTURE_TRAMPOLINE 6, 0x079e1774, 0x079e1675 ; \
+    WS_CAPTURE_TRAMPOLINE 7, 0x0799b180, 0x0799b081 ; \
+    WS_CAPTURE_TRAMPOLINE 8, 0x0798eb10, 0x0798ea11 ; \
+    WS_CAPTURE_TRAMPOLINE 9, 0x079e184c, 0x079e174d
 /* Offsets of the trampolines from ws_capture_hooks, in table order. */
 #define WS_CAPTURE_OFFSETS \
     .word ws_capture_hook_0 - ws_capture_hooks ; \
@@ -36,11 +37,12 @@
     .word ws_capture_hook_5 - ws_capture_hooks ; \
     .word ws_capture_hook_6 - ws_capture_hooks ; \
     .word ws_capture_hook_7 - ws_capture_hooks ; \
-    .word ws_capture_hook_8 - ws_capture_hooks
+    .word ws_capture_hook_8 - ws_capture_hooks ; \
+    .word ws_capture_hook_9 - ws_capture_hooks
 #else
 #include <stdint.h>
 
-#define WS_CAMERA_PROFILE_COUNT 9u
+#define WS_CAMERA_PROFILE_COUNT 10u
 
 /* The byte ranges of a suspend-hook section, in this order. */
 #define WS_HOOK_FN        0u   /* the function that writes /sys/power/state */
@@ -232,7 +234,28 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
         { 0x00008f48u,   12u, 0x5477u, 0x3604u },   /* open_plt */
         { 0x00009100u,   12u, 0xb1b9u, 0xe126u },   /* close_plt */
       }, 0x00015160u, 0x000151ecu } },
-    /* 6. ilce7m3-fw404-8276: ILCE-7M3 FW 4.04, Sony CE Linux 8.2.7.6 */
+    /* 6. ilce7c-fw203-8276: ILCE-7C FW 2.03, Sony CE Linux 8.2.7.6 */
+    { "ilce7c-fw203-8276", "ilce_7c_203", "8.2.7.6", "ILCE-7C", "2.03",
+      "2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt",
+      0x8b94u, 0xa6f8u, 39119u, 7u, 5u,   /* WL_REG_ON group 7, bit 5 */
+      { 13020716u, 0x2df7u, 0xf666u },   /* libmpr.so */
+      { 428492u, 0xd18au, 0x6ad1u },   /* libInfraFsys.so */
+      { 0x0089d668u, 12u, 0xb16fu, 0x955cu },   /* ConPutWriteStill */
+      {
+        { 0x0001e57cu,  6u, 0x23ddu, 0xff26u },   /* Fsys_Open */
+        { 0x00019088u,  6u, 0x8b36u, 0x99beu },   /* Fsys_Read */
+        { 0x00018fc0u,  8u, 0x0e8cu, 0xa0fdu },   /* Fsys_Close */
+        { 0x0001b004u,  6u, 0x3b2cu, 0x536eu },   /* Fsys_Stat */
+        { 0x00019e88u,  6u, 0x8eccu, 0xebefu },   /* Fsys_FindFirst */
+        { 0x0001a074u,  6u, 0x7f31u, 0x44f9u },   /* Fsys_FindNext */
+      },
+      1u, { 0xc9b3u, 0xed01u, {   /* im.elf 23240 bytes, SHA-256 ed01c9b3896febbe... */
+        { 0x00009548u,   92u, 0xc62au, 0x89cbu },   /* suspend_fn */
+        { 0x0000c22eu,   17u, 0x4459u, 0xed5eu },   /* path */
+        { 0x0000912cu,   12u, 0x20e9u, 0x6951u },   /* open_plt */
+        { 0x000090e4u,   12u, 0xb1b9u, 0xe126u },   /* close_plt */
+      }, 0x000151e8u, 0x000151d0u } },
+    /* 7. ilce7m3-fw404-8276: ILCE-7M3 FW 4.04, Sony CE Linux 8.2.7.6 */
     { "ilce7m3-fw404-8276", "ilce_7m3", "8.2.7.6", "ILCE-7M3", "4.04",
       "high/bcm4339_H_14.txt",
       0x0571u, 0xa6e5u, 37114u, 9u, 18u,   /* WL_REG_ON group 9, bit 18 */
@@ -253,7 +276,7 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
         { 0x0000912cu,   12u, 0x20e9u, 0x6951u },   /* open_plt */
         { 0x000090e4u,   12u, 0xb1b9u, 0xe126u },   /* close_plt */
       }, 0x000151e8u, 0x000151d0u } },
-    /* 7. ilce7rm3a-fwunk-8260: ILCE-7RM3A, menu version unknown, Sony CE Linux 8.2.6.0 (camera dump) */
+    /* 8. ilce7rm3a-fwunk-8260: ILCE-7RM3A, menu version unknown, Sony CE Linux 8.2.6.0 (camera dump) */
     { "ilce7rm3a-fwunk-8260", "ilce_7rm3a", "8.2.6.0", "ILCE-7RM3A", "unknown",
       "high/bcm4339_H_14.txt",
       0xa869u, 0xa6e7u, 37161u, 9u, 18u,   /* WL_REG_ON group 9, bit 18 */
@@ -274,7 +297,7 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
         { 0x00008e6cu,   12u, 0x950du, 0x379au },   /* open_plt */
         { 0x00009024u,   12u, 0x2f4eu, 0xfcd3u },   /* close_plt */
       }, 0x00014c20u, 0x00014cacu } },
-    /* 8. zve10-fw202-8276: ZV-E10 FW 2.02, Sony CE Linux 8.2.7.6 (camera dump) */
+    /* 9. zve10-fw202-8276: ZV-E10 FW 2.02, Sony CE Linux 8.2.7.6 (camera dump) */
     { "zve10-fw202-8276", "zv_e10", "8.2.7.6", "ZV-E10", "2.02",
       "2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt",
       0xd6ceu, 0xa6eau, 30110u, 255u, 255u,   /* WL_REG_ON not known: ON refused */

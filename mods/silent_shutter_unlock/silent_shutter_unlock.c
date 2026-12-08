@@ -25,7 +25,11 @@
  */
 #include <stdint.h>
 
+#ifdef TARGET_A7C_203
+#define DEF_INH_WORDS_PER_FEAT         200u
+#else
 #define DEF_INH_WORDS_PER_FEAT         160u
+#endif
 #define FEAT_SILENT_SHUTTER            0x0832u
 
 #define PARAM_SILENT_SHUTTER_MODE      0x9983u

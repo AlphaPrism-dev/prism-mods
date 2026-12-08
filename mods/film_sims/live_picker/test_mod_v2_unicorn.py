@@ -2361,6 +2361,10 @@ class TestShippedFullFrameFilmSimulations(unittest.TestCase):
         payload = record["payload"]["offset"]
         fields = record["payload"]["fields"]
         code_off = raw.index(b"1LVL") - payload
+        if code_off < 0 or code_off + code_len > len(raw):
+            raise unittest.SkipTest(
+                f"{path} predates current {PHOTO_LIVE_JSON}; rebuild with bionz-cli"
+            )
         code = bytearray(raw[code_off : code_off + code_len])
         bss_rel_off = struct.unpack_from("<I", code, payload + fields["bss_rel_off"])[0]
         h = Harness(code, record, payload, fields, on_off, bss)
@@ -2433,6 +2437,7 @@ class TestShippedFullFrameFilmSimulations(unittest.TestCase):
         h, code, payload, fields = self._load_mod(mod_path)
         self.assertEqual(struct.unpack_from("<I", code, payload + fields["n_looks"])[0], 13)
         self.assertEqual(code[payload + fields["ec_is_u16"]], 1)
+        self.assertEqual(struct.unpack_from("<I", code, payload + fields["movie_targets"] + 40)[0], 0x0468D498)
 
         h.oril = (0x64696C80, 0x000BCC34)
         struct.pack_into("<II", h.page(ORIL_PA), 0xB8, 0x64696C80, 0x000BCC34)
@@ -2463,6 +2468,7 @@ class TestShippedFullFrameFilmSimulations(unittest.TestCase):
         write_pa(0x04628356, struct.pack("<9h", *stock_b8))
         write_pa(0x04627320, struct.pack("<H", 0xFFFF))
         write_pa(0x04627316, bytes([0x02]))
+        write_pa(0x0468D498, bytes([1]))
         for idx_pa, cp2_pa in ((0x043AB8A0, 0x043ABDCE), (0x043AC9E4, 0x043ACF12)):
             write_pa(idx_pa, bytes([0x00]))
             write_pa(idx_pa + 0x50, struct.pack("<9h", *stock_a0))
@@ -2487,6 +2493,7 @@ class TestShippedFullFrameFilmSimulations(unittest.TestCase):
         write_pa(0x045FF904, struct.pack("<I", 1))
         write_pa(0x045FF908, struct.pack("<I", 11))
         write_pa(0x045FF929, bytes([12]))
+        write_pa(0x0468D498, bytes([0]))
         write_pa(0x043AB8A0, bytes([0x17]))
         write_pa(0x043AC9E4, bytes([0x17]))
         h.live_life(1)

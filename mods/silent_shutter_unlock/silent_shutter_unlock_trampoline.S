@@ -2,10 +2,17 @@
 #define SILENT_RESUME_VA   0x0698892d
 #define SILENT_INH_TBL_VA  0x056918b8
 #define SILENT_STROBE_VA   0x067d4e76
+#define SILENT_EXC_R0      0xc0b6
+#elif defined(TARGET_A7C_203)
+#define SILENT_RESUME_VA   0x069a3d8d
+#define SILENT_INH_TBL_VA  0x05692e98
+#define SILENT_STROBE_VA   0x06865e34
+#define SILENT_EXC_R0      0xc03a
 #else
 #define SILENT_RESUME_VA   0x069888ad
 #define SILENT_INH_TBL_VA  0x056918b8
 #define SILENT_STROBE_VA   0x067d4df6
+#define SILENT_EXC_R0      0xc0b6
 #endif
 
 .syntax unified
@@ -19,7 +26,7 @@
 silent_orig_check:
     push.w {r4, r5, r6, r7, r8, lr}
     mov r4, r0
-    movw r0, #0xc0b6
+    movw r0, #SILENT_EXC_R0
     add r7, sp, #0
     ldr.w pc, [pc, #0]
     .word SILENT_RESUME_VA
