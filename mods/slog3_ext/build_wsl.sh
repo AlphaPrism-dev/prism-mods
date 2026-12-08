@@ -43,5 +43,6 @@ python3 -m tools.research.pack_mod_v2 \
   --name "S-Log3 Ext" \
   --on sl_on --off sl_off \
   --bss 16 \
+  --excl-group 1 \
   --out "$OUT/SLog3Ext.mod" | tee "$OUT/pack_slog3_ext.json"
 sha256sum "$OUT/SLog3Ext.mod"
