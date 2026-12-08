@@ -2408,35 +2408,67 @@ class TestShippedFullFrameFilmSimulations(unittest.TestCase):
             write_pa(idx_pa + 0x50, struct.pack("<9h", *stock_a0))
             write_pa(cp2_pa, struct.pack("<9h", *stock_a0))
 
-        # 1. STD (PP Off): live_life(1) arms and applies look 1 (Acros)
+        stock_b6 = (1229, -50, -155, -17, 1060, -19, 35, -209, 1198)
+        write_pa(0x044DFC4A, struct.pack("<9h", *stock_b6))
+
+        def call_touch(kind: int, x: int, y: int, sx: int, sy: int) -> int:
+            raw_cb = h.files["/tmp_bt/mods/.live_touch_cb"]
+            _magic, cb = struct.unpack("<II", raw_cb[:8])
+            A = h.A
+            sp = STACK + 0xF000
+            h.m.mem_write(sp - 4, struct.pack("<i", sy))
+            for reg, val in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3),
+                                (kind, x, y, sx)):
+                h.m.reg_write(reg, val)
+            h.m.reg_write(A.UC_ARM_REG_SP, sp - 4)
+            h.m.reg_write(A.UC_ARM_REG_LR, STOP | 1)
+            h.m.emu_start(cb | 1, STOP, count=1500000)
+            return h.m.reg_read(A.UC_ARM_REG_R0)
+
+        # 1. STD (PP Off): live_life(1) starts collapsed (live_auto), exit MENU, tap badge + swipe -> Acros (slot 1)
         h.live_life(1)
+        if "live_auto " in "".join(h.log):
+            h.event(KEY_MENU_EVENT)
+            self.assertEqual(call_touch(0, 40, 454, 40, 454), 1)
+            self.assertEqual(call_touch(1, 40, 454, 40, 454), 1)
+            self.assertEqual(call_touch(1, 400, 244, 300, 244), 1)
         a0_after = struct.unpack_from("<9h", h.page(0x044DECDE), 0x044DECDE & 0xFFF)
         self.assertLess(abs(a0_after[0] - a0_after[6]), 20, "Acros A0 must be monochrome")
         for cp_pa in (0x04457EA0 + 0x50, 0x044584A2, 0x04459120 + 0x50, 0x04459722):
             self.assertEqual(struct.unpack_from("<9h", h.page(cp_pa), cp_pa & 0xFFF), a0_after)
+        # Copy 0 strided block (idx_pa - 0xd4) row 0 matches a0_after[0..3]
+        self.assertEqual(struct.unpack_from("<3h", h.page(0x04457EA0 - 0xD4), (0x04457EA0 - 0xD4) & 0xFFF), a0_after[:3])
 
-        # 2. Switch to PP8 (pp_mode=1, pp_color=11, pp_gamma=12, cc_out idx=0x17) -> auto-PP8 + B8 live cc_out
+        # 2. Switch to PP8 (pp_mode=1, pp_color=11, pp_gamma=12, cc_out idx=0x17) -> auto-PP8 + B8/B6 live cc_out
         write_pa(0x044B62E8, struct.pack("<I", 1))
         write_pa(0x044B62EC, struct.pack("<I", 11))
         write_pa(0x044B630D, bytes([12]))
         write_pa(0x04457EA0, bytes([0x17]))
         write_pa(0x04459120, bytes([0x17]))
-        h.live_life(1)
+        if "live_auto " in "".join(h.log):
+            # Trigger pipeline sync + swipe to PP8 slot 1 (Acros)
+            call_touch(1, 400, 244, 300, 244)
+            call_touch(1, 400, 244, 300, 244)
+        else:
+            h.live_life(1)
         b8_after = struct.unpack_from("<9h", h.page(0x044DFC6E), 0x044DFC6E & 0xFFF)
+        b6_after = struct.unpack_from("<9h", h.page(0x044DFC4A), 0x044DFC4A & 0xFFF)
         self.assertNotEqual(b8_after, stock_b8)
+        self.assertEqual(b6_after, b8_after)
         for cp_pa in (0x04457EA0 + 0x50, 0x044584A2, 0x04459120 + 0x50, 0x04459722):
             self.assertEqual(struct.unpack_from("<9h", h.page(cp_pa), cp_pa & 0xFFF), b8_after)
 
         h.live_life(0)
         self.assertEqual(struct.unpack_from("<9h", h.page(0x044DECDE), 0x044DECDE & 0xFFF), stock_a0)
         self.assertEqual(struct.unpack_from("<9h", h.page(0x044DFC6E), 0x044DFC6E & 0xFFF), stock_b8)
+        self.assertEqual(struct.unpack_from("<9h", h.page(0x044DFC4A), 0x044DFC4A & 0xFFF), stock_b6)
 
     def test_shipped_a7m3_404_filmsimulations_mod_u16_ec_and_movie(self):
         mod_path = ROOT / "mods/ilce_7m3/FilmSimulations.mod"
         self.assertTrue(mod_path.is_file(), f"missing {mod_path}")
         h, code, payload, fields = self._load_mod(mod_path)
         self.assertEqual(struct.unpack_from("<I", code, payload + fields["n_looks"])[0], 13)
-        self.assertEqual(code[payload + fields["ec_is_u16"]], 1)
+        self.assertEqual(code[payload + fields["tgt_ec_is_u16"]] if code[payload + fields["tgt_magic"] : payload + fields["tgt_magic"] + 4] == b"1TVL" else code[payload + fields["ec_is_u16"]], 1)
         self.assertEqual(struct.unpack_from("<I", code, payload + fields["movie_targets"] + 40)[0], 0x0468D498)
 
         h.oril = (0x64696C80, 0x000BCC34)
@@ -2481,7 +2513,26 @@ class TestShippedFullFrameFilmSimulations(unittest.TestCase):
         rec_off = rec31_pa & 0xFFF
         h.page(rec31_pa)[rec_off + 192 : rec_off + 384] = sentinel
 
+        def call_touch(kind: int, x: int, y: int, sx: int, sy: int) -> int:
+            raw_cb = h.files["/tmp_bt/mods/.live_touch_cb"]
+            _magic, cb = struct.unpack("<II", raw_cb[:8])
+            A = h.A
+            sp = STACK + 0xF000
+            h.m.mem_write(sp - 4, struct.pack("<i", sy))
+            for reg, val in zip((A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3),
+                                (kind, x, y, sx)):
+                h.m.reg_write(reg, val)
+            h.m.reg_write(A.UC_ARM_REG_SP, sp - 4)
+            h.m.reg_write(A.UC_ARM_REG_LR, STOP | 1)
+            h.m.emu_start(cb | 1, STOP, count=1500000)
+            return h.m.reg_read(A.UC_ARM_REG_R0)
+
         h.live_life(1)
+        if "live_auto " in "".join(h.log):
+            h.event(KEY_MENU_EVENT)
+            self.assertEqual(call_touch(0, 40, 454, 40, 454), 1)
+            self.assertEqual(call_touch(1, 40, 454, 40, 454), 1)
+            self.assertEqual(call_touch(1, 400, 244, 300, 244), 1)
         self.assertEqual(bytes(h.page(ec_pa)[ec_off + 192 : ec_off + 384]), sentinel)
         self.assertEqual(bytes(h.page(rec31_pa)[rec_off + 192 : rec_off + 384]), sentinel)
         a0_after = struct.unpack_from("<9h", h.page(0x046273C6), 0x046273C6 & 0xFFF)
@@ -2496,7 +2547,11 @@ class TestShippedFullFrameFilmSimulations(unittest.TestCase):
         write_pa(0x0468D498, bytes([0]))
         write_pa(0x043AB8A0, bytes([0x17]))
         write_pa(0x043AC9E4, bytes([0x17]))
-        h.live_life(1)
+        if "live_auto " in "".join(h.log):
+            call_touch(1, 400, 244, 300, 244)
+            call_touch(1, 400, 244, 300, 244)
+        else:
+            h.live_life(1)
         b8_after = struct.unpack_from("<9h", h.page(0x04628356), 0x04628356 & 0xFFF)
         self.assertNotEqual(b8_after, stock_b8)
         for cp_pa in (0x043AB8A0 + 0x50, 0x043ABDCE, 0x043AC9E4 + 0x50, 0x043ACF12):

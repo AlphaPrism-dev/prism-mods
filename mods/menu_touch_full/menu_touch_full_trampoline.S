@@ -50,4 +50,24 @@ mt_original_press:
     .word 0x06309e61
 #endif
 
+
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+.balign 4
+.global mt_original_tp_set
+.hidden mt_original_tp_set
+.thumb_func
+mt_original_tp_set:
+    stmdb sp!, {r4, r5, r6, r7, r8, lr}
+    sub sp, #0x40
+    add r7, sp, #0x10
+    mov r6, r0
+    mov r5, r1
+    ldr.w pc, [pc, #0]
+#ifdef TARGET_ILCE7M3
+    .word 0x069f0a51
+#elif defined(TARGET_A7C_203)
+    .word 0x06481551
+#endif
+#endif
+
 .section .note.GNU-stack,"",%progbits
