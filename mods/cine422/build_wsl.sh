@@ -32,6 +32,12 @@ if [[ "$TARGET" == "ilce_7m3" ]]; then
          --submenu-item "Debayer:0:Soft 50%|Stock")
 elif [[ "$TARGET" == "ilce_7c_203" ]]; then
   EXTRA=(-DTARGET_ILCE7C_203=1 ${EXTRA[@]+"${EXTRA[@]}"})
+elif [[ "$TARGET" == "ilce_6100" || "$TARGET" == "a6100" ]]; then
+  EXTRA=(-DTARGET_A6100=1 ${EXTRA[@]+"${EXTRA[@]}"})
+  items=(--submenu-item "Video Mode:0:4K 10b 420|4K 10b 422 I|4K 8b 422|Stock 420"
+         --submenu-item "4K Bitrate:2:Stock 100M|150 Mbps|200 Mbps|240 Mbps"
+         --submenu-item "GOP:0:Short no-B|Short|Stock"
+         --submenu-item "Debayer:0:Soft 50%|Stock")
 elif [[ "$TARGET" != "ilce_6400" ]]; then
   echo "Unsupported target: $TARGET" >&2; exit 2
 fi

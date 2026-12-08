@@ -1,0 +1,50 @@
+{
+  "target": "ILCE-6100",
+  "firmware": "1.00",
+  "files": {
+    "Arrivederci.mod": {
+      "bytes": 1692,
+      "sha256": "7c2a3a84d4fff7987f20dfba98d133f3f224544c046d6d933328beb5ee9e9f64"
+    },
+    "BitrateBoost.mod": {
+      "bytes": 4580,
+      "sha256": "f9cb9d2f9fa7b0dc3b7089b44acde8987de03e11240463d4c6a601d9b60ab0e5"
+    },
+    "Cine422.mod": {
+      "bytes": 5816,
+      "sha256": "c32d5af1ab707387693c4732653307437294bcc7c93f6b10986fd083e699af12"
+    },
+    "DcvSoft.mod": {
+      "bytes": 2344,
+      "sha256": "481713ef0cf26278024125bd6a6a093a398564972813caed7a6595a55dca49c0"
+    },
+    "MenuTouchFull.mod": {
+      "bytes": 3708,
+      "sha256": "210cc2e34d291fa2c919d673affabc525236b6b0b47720d8486c61a5ee9bb3bb"
+    },
+    "ModsTabLook.mod": {
+      "bytes": 2000,
+      "sha256": "07a684c6c29e08b4001708b92cc10c4847a05ec8247f60859de5e8b110e05f15"
+    },
+    "PhotonBin6MP.mod": {
+      "bytes": 6612,
+      "sha256": "f759afcf97c3ce381420e5c82a451979a54c971aeed81269558f402add7e2db4"
+    },
+    "PictureProfileUnlock.mod": {
+      "bytes": 1392,
+      "sha256": "1a6f104d46fa67e1825849ebdb079380016a504b9c9dae5bff5d2d4366967cbd"
+    },
+    "RearLcd60fps.mod": {
+      "bytes": 768,
+      "sha256": "b028feb0efb7fa1f37f19d875978a99f6d6b1b2d5c4704cec51defdcec86ada3"
+    },
+    "SLog3Ext.mod": {
+      "bytes": 1592,
+      "sha256": "36565babf502de5a94a582463678bad756caf2d97340023e39825250b9aa281c"
+    },
+    "SilentShutterUnlock.mod": {
+      "bytes": 2312,
+      "sha256": "cc14a443607132c69ba73cab00f8f27cbe465a02417416e9ef8b85784918dc4b"
+    }
+  }
+}

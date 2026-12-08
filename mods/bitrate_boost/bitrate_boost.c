@@ -68,6 +68,13 @@
 #ifndef BB_ROW_BASE_PA
 #define BB_ROW_BASE_PA      0x03E34054u /* config_start_param_avc row 0 */
 #endif
+#elif defined(TARGET_A6100)
+#define ORIL_DATA_VA_EXP    0x644F1000u /* ILCE-6100 1.00 av-cam.bin 58b2118d... */
+#define ORIL_DATA_SZ_EXP    0x000D0798u
+
+#ifndef BB_ROW_BASE_PA
+#define BB_ROW_BASE_PA      0x03E36C50u /* config_start_param_avc row 0 */
+#endif
 #else
 #define ORIL_DATA_VA_EXP    0x644D3380u /* 8.2.5.7 av-cam.bin 90d515cf... */
 #define ORIL_DATA_SZ_EXP    0x000CEE64u

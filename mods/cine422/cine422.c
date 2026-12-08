@@ -65,6 +65,17 @@
 #define CINE_CH_4K_BASE_PA  0x03E389F4u /* 4K create_ch rows 0..5, stride 0x28 */
 #define CINE_CH_HD_BASE_PA  0x03E38B84u /* HD create_ch rows 10..14, stride 0x28 */
 #define CINE_CH_STRIDE      0x28u
+#elif defined(TARGET_A6100)
+#define ORIL_DATA_VA_EXP    0x644F1000u /* ILCE-6100 1.00 av-cam.bin 58b2118d... */
+#define ORIL_DATA_SZ_EXP    0x000D0798u
+#define CINE_NO_NR          1
+#ifndef CINE_ROW_BASE_PA
+#define CINE_ROW_BASE_PA    0x03E36C50u /* config_start_param_avc row 0 */
+#endif
+#define CINE_ROW_STRIDE     0x64u
+#define CINE_CH_4K_BASE_PA  0x03E3B5F0u /* 4K create_ch rows 0..5, stride 0x28 */
+#define CINE_CH_HD_BASE_PA  0x03E3B780u /* HD create_ch rows 10..14, stride 0x28 */
+#define CINE_CH_STRIDE      0x28u
 #else
 #define ORIL_DATA_VA_EXP    0x644F1000u /* camera av-cam.bin dd8f8d0c... */
 #define ORIL_DATA_SZ_EXP    0x000D0798u
@@ -373,6 +384,9 @@ static const hd1080_site_t HD1080_SITES[HD_SITE_N] = {
      {0x84,0xf8,0x20,0x60,0x84,0xf8,0x21,0x60,0xe3,0x61,0x02,0x23,0x84,0xf8,0x22,0x60,0x84,0xf8,0x23,0x30,0xd5,0xf8,0xb0,0x77,0x00,0x2f},
      {0x26,0x62,0xd5,0xf8,0xb0,0x77,0x00,0x2f,0x08,0xbf,0x5b,0x00,0xe3,0x61,0x02,0x23,0x84,0xf8,0x23,0x30,0x00,0x2f,0x00,0xbf,0x00,0xbf}},
 };
+#elif defined(TARGET_A6100)
+#define HD_SITE_N   0u
+#define HD_SITE_IND 0u
 #elif defined(TARGET_ILCE7M3)
 /* 1080p 24/25/30p comp=0 uncompressed 4:2:2 (ILCE-7M3 4.04, E0822): YC mode pool/comp words (runtime
  * data, checked live), VFX src/dst formats, AIC enables, SAIC port counts, IMOLA input_image_chroma = 1,
@@ -494,9 +508,11 @@ static int preflight_video(long fd) {
         }
         if (!ok_b || !ok_g) return -1;
     }
+#if !defined(TARGET_A6100)
     /* Verify 6K->1080p APL0 bypass sites only when mode matches 6K->1080p or already patched */
     if (!preflight_bytes(fd, HD1080_SITES[HD_SITE_IND].pa, HD1080_SITES[HD_SITE_IND].stock,
                          HD1080_SITES[HD_SITE_IND].patched, HD1080_SITES[HD_SITE_IND].len)) return -1;
+#endif
     return 0;
 }
 
@@ -510,6 +526,22 @@ static int apply_video(long fd, int on, uint8_t mode, uint8_t tier, uint8_t gop)
     uint8_t use_gop = on ? (gop < 3u ? gop : 0u) : 2u;
     const uint8_t *prof_4k = want_hd_10b ? PROF_422_10B : PROF_4K_STK;
     const uint8_t *ch_4k   = want_hd_10b ? CH_422_10B : CH_STK;
+#elif defined(TARGET_A6100)
+    int want_hd_10b = (on && mode < 3u);
+    int k4_all_i = (on && mode == 1u);
+    int k4_no_b = (on && (mode == 0u || mode == 2u));
+    uint8_t use_tier = !on ? 0u
+                     : (mode == 1u || mode == 2u) ? 0u
+                     : (tier < 4u ? tier : 0u);
+    uint8_t use_gop = on ? (gop < 3u ? gop : 0u) : 2u;
+    const uint8_t *prof_4k = (!on || mode >= 3u) ? PROF_4K_STK
+                           : (mode == 0u)        ? PROF_4K_10B_420
+                           : (mode == 1u)        ? PROF_4K_10B_422_I
+                                                 : PROF_4K_8B_422;
+    const uint8_t *ch_4k   = (!on || mode >= 3u) ? CH_STK
+                           : (mode == 0u)        ? CH_4K_10B_420
+                           : (mode == 1u)        ? CH_4K_10B_422_I
+                                                 : CH_4K_8B_422;
 #else
     int want_hd_10b = (on && mode < 4u);
     int want_6k1080 = (on && mode == 3u);
@@ -531,6 +563,7 @@ static int apply_video(long fd, int on, uint8_t mode, uint8_t tier, uint8_t gop)
                                                  : CH_422_10B;
 #endif
 
+#if !defined(TARGET_A6100)
     /* 1. 6K->1080p APL0 bypass sites (preflight & touch only when entering or leaving 6K->1080p) */
     int is_6k1080_active = !preflight_bytes(fd, HD1080_SITES[HD_SITE_IND].pa, HD1080_SITES[HD_SITE_IND].stock,
                                             HD1080_SITES[HD_SITE_IND].stock, HD1080_SITES[HD_SITE_IND].len);
@@ -544,6 +577,7 @@ static int apply_video(long fd, int on, uint8_t mode, uint8_t tier, uint8_t gop)
             if (write_bytes_pa(fd, HD1080_SITES[i].pa, want, HD1080_SITES[i].len) < 0) return -1;
         }
     }
+#endif
 
     /* 2. 4K rows 0..5 */
     for (uint32_t r = 0; r < 6u; r++) {

@@ -8,6 +8,11 @@
 #define SILENT_INH_TBL_VA  0x05692e98
 #define SILENT_STROBE_VA   0x06865e34
 #define SILENT_EXC_R0      0xc03a
+#elif defined(TARGET_A6100)
+#define SILENT_RESUME_VA   0x06988c3d
+#define SILENT_INH_TBL_VA  0x056918b8
+#define SILENT_STROBE_VA   0x067d4dfe
+#define SILENT_EXC_R0      0xc0b6
 #else
 #define SILENT_RESUME_VA   0x069888ad
 #define SILENT_INH_TBL_VA  0x056918b8
