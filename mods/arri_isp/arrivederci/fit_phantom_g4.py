@@ -96,6 +96,13 @@ def q10_row_normalized(mat: np.ndarray) -> np.ndarray:
     return q
 
 
+def q10_unnormalized(mat: np.ndarray) -> np.ndarray:
+    """Round 3x3 matrix to Q10 int16 preserving gentle per-channel RGB/WB gains."""
+    q = np.round(mat * 1024.0).astype(int)
+    assert np.all((q >= -32768) & (q <= 32767))
+    return q
+
+
 def forward_hw(
     x_lin: np.ndarray,
     K: np.ndarray,
@@ -230,24 +237,42 @@ def fit_linear_matrix(
     X: np.ndarray,
     W: np.ndarray,
     lam: float = 0.015,
+    allow_wb_shift: bool = False,
+    wb_limit: float = 0.14,
 ) -> tuple[np.ndarray, int]:
-    """Levenberg-Marquardt optimization of 3x3 linear matrix K in CIELAB space."""
+    """Levenberg-Marquardt optimization of 3x3 linear matrix K in CIELAB space.
+
+    When allow_wb_shift=True, adds 2 luma-preserving per-channel RGB gain DOFs
+    (g_r, g_b in [exp(-wb_limit), exp(+wb_limit)], g_g solving BT.709 Y == 1.0)
+    so warm/cool looks absorb global color balance in linear RGB before gamma,
+    freeing the 5x9x9 YCbCr 3D LUT for local hue/saturation accuracy.
+    """
     ref_rgb = np.clip(cube.sample(np.clip(slog3_encode(X), 0.0, 1.0)), 0.0, 1.0)
     ref_lab = lab709(ref_rgb)
     sqrt_w = np.sqrt(W)[:, None]
 
     off_idx = [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)]
+    kr, kb = a6400_profile.ycc_kr_kb
+    kg = 1.0 - kr - kb
 
     def k_from(p: np.ndarray) -> np.ndarray:
         K = np.zeros((3, 3), dtype=np.float64)
-        for v, (r, c) in zip(p, off_idx):
+        for v, (r, c) in zip(p[:6], off_idx):
             K[r, c] = v
         for r in range(3):
             K[r, r] = 1.0 - K[r].sum()
+        if allow_wb_shift:
+            dr = float(np.clip(p[6], -wb_limit, wb_limit))
+            db = float(np.clip(p[7], -wb_limit, wb_limit))
+            gr = float(np.exp(dr))
+            gb = float(np.exp(db))
+            gg = float(np.clip((1.0 - kr * gr - kb * gb) / kg, 0.85, 1.15))
+            K = np.diag([gr, gg, gb]) @ K
         return K
 
     def p_from(K: np.ndarray) -> np.ndarray:
-        return np.array([K[r, c] for r, c in off_idx], dtype=np.float64)
+        base = np.array([K[r, c] for r, c in off_idx], dtype=np.float64)
+        return np.concatenate([base, [0.0, 0.0]]) if allow_wb_shift else base
 
     p_anchor = p_from(M_SG3C_TO_709)
 
@@ -255,6 +280,12 @@ def fit_linear_matrix(
         K = k_from(p)
         pred = forward_hw(X, K, gamma_norm, knot_lin, None)
         d = (lab709(pred) - ref_lab) * sqrt_w
+        if allow_wb_shift:
+            reg_mat = np.sqrt(lam) * 100.0 * (p[:6] - p_anchor[:6])
+            # Gentle pull toward neutral WB + soft wall outside wb_limit
+            wb_excess = np.maximum(np.abs(p[6:8]) - wb_limit, 0.0)
+            reg_wb = np.concatenate([np.sqrt(lam * 0.25) * 40.0 * p[6:8], 500.0 * wb_excess])
+            return np.concatenate([d.ravel(), reg_mat, reg_wb])
         reg = np.sqrt(lam) * 100.0 * (p - p_anchor)
         return np.concatenate([d.ravel(), reg])
 
@@ -494,7 +525,7 @@ def render_raw_validation_plates(
 
 
 def load_v5_baseline() -> tuple[np.ndarray, np.ndarray, np.ndarray, list[int], list[int]]:
-    blob = (ROOT / "mods/arri_isp/arrivederci/Arrivederci.mod").read_bytes()
+    blob = (ROOT / "mods/arri_isp/arrivederci/Arrivederci_v5_baseline.mod").read_bytes()
     code_size = struct.unpack_from("<I", blob, 44)[0]
     code = blob[68 : 68 + code_size]
     g_v5_u32 = list(struct.unpack_from("<96I", code, 0x0910))

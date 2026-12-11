@@ -1,13 +1,29 @@
-# Arrivederci — ARRI Classic look mod
+# Arrivederci — Live-View Cinema Preset Selector & ARRI ISP Look Mod
 
 | | |
 | :--- | :--- |
-| **Status** | **Verified on camera:** `ILCE-6400` 2.00, Mod Loader v2 ([E0555](../../../docs/evidence/0555-arrivederci-menu-exit-recompute-and-cc8-refill.md), [E0556](../../../docs/evidence/0556-arrivederci-classic-fitted-matrix.md)). **Emulator only:** `ILCE-6400A` 1.01 ([`mods/ilce_6400a/`](../../ilce_6400a/README.md)) |
-| **Tested on** | `ILCE-6400` 2.00, 2026-11-16 and 2026-11-17 |
-| **Known issues** | The color matrix is saved by Sony's backup at power-off and survives a battery pull (see [persistence](#color-matrix-persistence-reversible-by-design)) |
-| **Not tested yet** | `ILCE-6400A` and `ILCE-6100` on a camera |
-| **How to revert** | Turn it **OFF before power-off**. If it was ON at power-off: ON, OFF, a Color Mode round trip, then a normal power-off (verified 2026-11-16) |
-| **What to send back** | The `color=` line ON/OFF reports and a still or clip pair, via a [physical test report](../../../.github/ISSUE_TEMPLATE/physical-test-report.yml) |
+| **Status** | **Verified on camera:** `ILCE-6400` 2.00, Mod Loader v2 (2026-12-10; Live-View 8-preset selector + universal ESRAM/DRAM OSD + live CC/3D LUT commit; earlier v2/v3 history in [E0555](../../../docs/evidence/0555-arrivederci-menu-exit-recompute-and-cc8-refill.md), [E0556](../../../docs/evidence/0556-arrivederci-classic-fitted-matrix.md)). **Emulator only:** `ILCE-6400A` 1.01 ([`mods/ilce_6400a/`](../../ilce_6400a/README.md)) |
+| **Current binary** | `mods/arri_isp/arrivederci/Arrivederci.mod` (`23,552 B`, SMOD v2 `ACTION`, 2 hooks, `--name "Arrivederci"`). Previous single-toggle v5 binary archived as `Arrivederci_v5_baseline.mod` (`129,444 B`, SHA-256 `46c41981…`) |
+| **Presets (8)** | `0: STOCK (OFF)`, `1: NEUTRAL G4`, `2: ICEBLUE G4`, `3: JAMAICA G4`, `4: TUNGSTEN G4`, `5: UTOPIA G4` (Phantom A7sIII G4 LUTs; IceBlue/Tungsten/Utopia use luma-preserving linear RGB/WB matrix shift), `6: ARRI CLASSIC` (v5 baseline), `7: S-CINETONE` |
+| **Live-View UI** | Opens directly into Live View (even from Gallery via in-place `MENU -> S1_PRESS+S1_REL` rewrite), suppresses Sony's stock HUD via `GraphicsEngine::renderFrame` hook (`0x0630B400`), renders a responsive bottom carousel dock on the active `RenderTargetOGL -> BMP[0..1]` OSD plane (ESRAM `/dev/mem`, DRAM `/dev/stream`, LCD & EVF) with strict fail-safe, and restores stock HUD in 1 frame on `OK` / `S1` / `MENU` / `REC` / `PLAY` |
+| **Live ISP commit** | Writes 96-knot EC gamma (`0x03E5363C`), B8 3×3 matrix (`0x0444B1D4`) + both non-backed-up live CC copies (`0x043CC4B0`, `0x043CCA0A`), and `5×9×9` YCbCr 3D LUT (`0x04490025`, `CC_TUNING_PA 0x0442D8B8`) + 1620-B eSRAM bank pack & `CC+0xb0` / stage `+0x18` upload trigger |
+| **How to revert** | Select **`0: STOCK (OFF)`** before power-off (B8 is saved by Sony's `/setting/Backup.bin` at power-off; see [persistence](#color-matrix-persistence-reversible-by-design)) |
+
+### Building & Verifying Main `Arrivederci.mod`
+
+```powershell
+# Fit 8 presets (Phantom G4 + v5 ARRI Classic + S-Cinetone, --no-sabin)
+python mods/arri_isp/arrivederci/fit_presets.py --phantom-dir "<phantom-luts-dir>" --no-sabin --out artifacts/tests/arrivederci-live-presets-v3
+# Build SMOD v2 ACTION binary in WSL
+wsl.exe --exec bash mods/arri_isp/arrivederci/build_live_wsl.sh artifacts/tests/arrivederci-live-build-v10 artifacts/tests/arrivederci-live-presets-v3
+# Verify in Cortex-A5 Unicorn + 3-scenario full-system sony-a6400 QEMU
+python mods/arri_isp/arrivederci/test_live_unicorn.py artifacts/tests/arrivederci-live-build-v10
+wsl.exe --exec bash mods/arri_isp/arrivederci/test_live_qemu.sh artifacts/tests/arrivederci-live-build-v10
+```
+
+---
+
+## Historical Notes (v1–v5 Single-Toggle Architecture)
 
 **Status: usable as part of modset v2 (2026-11-17; Mod Loader v2, fitted Classic matrix, E0556).** Earlier status: functional (verified on the camera, 2026-11-16). With PP Gamma S-Log3 and Color
 Mode S-Gamut3.Cine:
@@ -80,34 +96,3 @@ python mods/arri_isp/arrivederci/test_mod_unicorn.py artifacts/tests/arrivederci
 Not included yet: the 5×9×9 YCbCr 3D LUT layer (no Movie target located). Encoder range and
 scale are unmeasured. A fully restart-reversible color layer would need a non-backed matrix
 source at recompute time; see E0505, "GOT-redirect feasibility".
-
-### Firmware data provenance (8.2.6.0 capture, checked against 8.2.5.7)
-
-`make_data.py` reads the 8.2.6.0 gamma blocks (`record31-stock.bin` and
-`record31-arri-classic-rec709.bin`, SHA-256 pinned at the top of the script) and the 8.2.6.0
-B8 matrix. A `-DTARGET_A6400_8257` build moves the physical addresses
-(`GAMMA_PA 0x03e3c9d8`, `CC_TUNING_PA 0x0442d8b8`, `REFADR0_PA 0x04490025`, no B8) and runs
-`make_data.py --target a6400_8257`, which aborts unless the 96 record-31 stock EC words at PA
-`0x03E3C9D8` of the packaged 8.2.5.7 `av-cam.bin` (SHA-256 `90d515cf…125e`) equal `GAMMA_STOCK`
-and `COLOR_STOCK` equals the recorded 8.2.5.7 stock B8 (E0802).
-
-Correction (E9277): earlier text said the 8.2.5.7 stock words differ, so `swap()` would report
-`x`. Measured: the record-31 stock EC on 8.2.5.7 is byte-identical to the 8.2.6.0 table (0 of 96
-words differ), so the content compare would accept it. The unproven part is an on-guest swap on
-8.2.5.7, and `COLOR_PA` stays unset (no B8 write) until one is recorded. `GAMMA_ARRI` and
-`COLOR_ARRI` are the look itself, not build data. Use the default build on the captured image.
-
-### ILCE-6400 8.2.5.7 package (tone curve only)
-
-`build_v3_wsl.sh NEW_DIR --from-v5-mod --target ilce_6400_8257` builds
-[`mods/ilce_6400_8257/Arrivederci.mod`](../../ilce_6400_8257/Arrivederci.mod) (1,692 B, SHA-256
-`a34256b8…ca13`, reproducible). It swaps record 31 only: no B8, no sabin mounts, no CC tuning or
-`RefAdr` write, so nothing it writes is saved by Sony's backup. The updater's factory `Backup.bin`
-holds the 8.2.5.7 color-mode block (stock B8 at file offset 188032, CC tuning words at `+0x150`
-and `+0x15A`) and not the record-31 words. Checked offline in Unicorn and in the packaged 8.2.5.7
-QEMU boot (ON, OFF, ON from the Mods tab); not run on a camera. The 8.2.5.7 B8 address
-(`0x0442E8F8`, E9246) stays out of the build: writing it would bring back the backup persistence.
-
-`build_v3_wsl.sh` now compiles a copy of `arrivederci.c` placed next to the generated header:
-compiled in place, `#include "arrivederci_data.h"` found the tracked v5 header first. The default
-build is unchanged (its generated header equals the tracked one).
