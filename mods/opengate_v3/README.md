@@ -2,7 +2,8 @@
 
 Unified `SMOD v2` + `SMNU` + `RLC1` Path A (Anamorphic 3:2 + Live `tkhd` DAR) Open Gate mod for Sony `ILCE-6400` FW 2.00 (`8.2.6.0` captured and `8.2.5.7` retail/QEMU).
 
-- **Release binary (camera `8.2.6.0`):** `mods/opengate_v3/OpenGate.mod` (`8,408 B`, SHA-256 `d75325fd856d03377e1e06f4c33ad138a4aa8953a4ed710583b3834d8846acdd`)
+- **Release binary (camera `8.2.6.0`):** `mods/opengate_v3/OpenGate.mod` (`8,408 B`, SHA-256 `d75325fd856d03377e1e06f4c33ad138a4aa8953a4ed710583b3834d8846acdd`, published under GitHub Releases)
+- **Porting guide (`ILCE-7M3` / `ILCE-7C` / `ZV-E10`):** See **[`PORTING.md`](PORTING.md)** for the 4-step recipe and exact Thumb-2 byte signatures.
 - **Hardware verified:**
   - **4K `5.1K OpenGate` (`5063×3376 → 3840×2160` + `tkhd 3840×2560` 3:2 DAR):** `C0335.MP4` (`48/48` unique frames @ `23.976 fps`, zero `S-Ele Refresh` stutter, `0.000000 px` L/R seam, zero bottom wrap) & `C0336.MP4` (`72` frames, `DAR = 3:2`).
   - **HD `1080p M10` (`1920×1080` + `tkhd 1920×1280` 3:2 DAR):** `C0295.MP4` & `C0298.MP4` (zero tear, taller 3:2 vertical FOV).

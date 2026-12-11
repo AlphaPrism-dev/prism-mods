@@ -23,6 +23,17 @@ wsl.exe --exec bash mods/arri_isp/arrivederci/test_live_qemu.sh artifacts/tests/
 
 ---
 
+## Porting Live-View UI (`arrivederci_live.c`) to Other BIONZ X Bodies (`ILCE-7M3`, `ILCE-7C`, `ZV-E10`)
+
+Earlier single-toggle `Arrivederci` presets are already mapped in [`mods/ilce_7m3/`](../../ilce_7m3/README.md), [`mods/ilce_7c_203/`](../../ilce_7c_203/), and [`mods/zv_e10_202/`](../../zv_e10_202/README.md). To port the full **8-preset Live-View carousel UI** (`arrivederci_live.c`) to a new body:
+
+1. **Hook addresses (`build_live_wsl.sh`):** Update the two `im.elf` / `lib` hooks (`GraphicsEngine::renderFrame` and the `MENU -> S1_PRESS+S1_REL` rewrite) using the target body's `--reloc-layout`.
+2. **OSD framebuffer target:** Update the `RenderTargetOGL -> BMP[0..1]` / ESRAM vs DRAM plane pointers for the body's `im.elf` UI layout.
+3. **`av-cam.bin` ISP targets:** Replace the `ORIL` header pins (`AVCAM_PHYS_BASE`, `ORIL_DATA_VA_EXP`, `ORIL_DATA_SZ_EXP`) and the per-body PAs for EC record 31 gamma, B8 color matrix + both live CC copies, `5×9×9` 3D LUT + `CC_TUNING_PA`, and eSRAM upload trigger.
+4. **Verify offline first:** Run `test_live_unicorn.py` against the target libraries before testing on hardware.
+
+---
+
 ## Historical Notes (v1–v5 Single-Toggle Architecture)
 
 **Status: usable as part of modset v2 (2026-11-17; Mod Loader v2, fitted Classic matrix, E0556).** Earlier status: functional (verified on the camera, 2026-11-16). With PP Gamma S-Log3 and Color
