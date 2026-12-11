@@ -12,6 +12,13 @@ RAM-only `SMOD v2` mod with an `SMNU` submenu (`MENU -> Mods -> Cine422 >`) comb
 | `Debayer` | `Soft 50%` / `Stock` | Scales `/usr/sabin/dcv_psf_table_movie*.bin` deconvolution kernels by `1/2` via tmpfs bind-mounts (leaves non-matching files untouched). |
 | `Movie NR` | `Off` / `Stock` | Disables `CAMNRMOV` block 1 with the `CamShadow` Backup-redirect guard (writes nothing to Backup or flash). |
 
+## OpenGate.mod Compatibility
+
+`Cine422.mod` has **zero PA/RAM overlaps and zero hook overlaps** with `OpenGate.mod` (`mods/opengate_v3/README.md`) and `Arrivederci.mod`. Both can be enabled together:
+
+- **4K Open Gate (`5.1K OpenGate`):** Works simultaneously with `4K 10b 420` (up to `240 Mbps`), `4K 10b 422 I` (All-Intra up to `200 Mbps`), and `4K 8b 422` (`100M`), plus `GOP`, `Debayer`, and `Movie NR`.
+- **HD Open Gate (`1080p M10`):** Works simultaneously with `Cine422`'s HD 1080p 10-bit 4:2:2 @ 100M upgrade in modes 0..2. Use `6K-1080 10b` only when `OpenGate HD Gate` is `OFF`.
+
 ## Safety & Build
 
 - Target-locked to camera `av-cam.bin` (`dd8f8d0c...`, `ORIL_DATA_VA = 0x644F1000`, `ORIL_DATA_SZ = 0x000D0798`).
