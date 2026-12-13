@@ -1,8 +1,16 @@
-# Holy Grail for AlphaPrism
+# Holy Grail
 
-**v1.0.0-preview.2 · Sony A7 III target · Offline preview**
+Holy Grail is a time-lapse controller for Sony cameras. A Holy Grail time-lapse adjusts exposure between frames so a sequence can stay well exposed through a sunrise or sunset, when a fixed exposure would leave part of it too bright or too dark.
 
-Holy Grail follows changing light through sunrise and sunset using the Timelapse+ VIEW v1.8.48 TLP Auto controller. It keeps aperture fixed, extends shutter before raising ISO at dusk, and lowers ISO before shortening shutter at dawn. Choose fixed or adaptive cadence, a shutter ceiling, an ISO ceiling, a night exposure target and highlight protection.
+I own a Timelapse+ VIEW intervalometer and have used and loved it for years. Holy Grail's automatic exposure ramping comes from the excellent open-source VIEW firmware. Unfortunately, Timelapse+ no longer sells the VIEW. I'm thrilled about making this way of shooting available again, this time directly on Sony cameras. [VIEW source](https://github.com/timelapseplus/VIEW/tree/v1.8.48) · [VIEW hardware](https://timelapseplus.com/timelapse-plus-view-intervelometer)
+
+I use the excellent LRTimelapse desktop software to edit these sequences, and I'm building Holy Grail for that workflow. Timelapse+ also makes STUDIO, a Lightroom plug-in for time-lapse editing. [LRTimelapse visual workflow](https://lrtimelapse.com/workflow/visual-workflow/) · [Timelapse+ STUDIO](https://timelapseplus.com/)
+
+## Current preview
+
+**v1.0.0-preview.2** includes the exposure controller, an offline simulator, and an AlphaPrism SMOD v2 menu preview. The Sony A7 III (ILCE-7M3, firmware 4.04) is the first target. In-camera shooting still needs a supported AlphaPrism capture and metering adapter.
+
+The C port of VIEW v1.8.48's TLP Auto controller keeps aperture fixed, extends shutter duration before raising ISO at dusk, and lowers ISO before shortening shutter duration at dawn. Choose fixed or adaptive cadence, a shutter ceiling, an ISO ceiling, a night exposure target, and highlight protection.
 
 [Download the offline simulator](https://github.com/jebagu/prism-mods/releases/download/holy-grail-v1.0.0-preview.2/Holy-Grail.html), then open the file in a recent browser. Switch between sunrise and sunset, add passing clouds, and scrub through the planned exposures. Export the frame diagnostics as CSV or use **Source & license** to obtain the source that built the page.
 
@@ -22,7 +30,7 @@ Holy Grail follows changing light through sunrise and sunset using the Timelapse
 | A7 III via libgphoto2 PC Remote | Experimental tethered adapter, exercised with a camera double |
 | LRTimelapse | Manual-exposure JPEG tags verified. Desktop import, Wizard activation and Sony ARW output await validation |
 
-The menu arms the preview controller. Stock AlphaPrism cannot drive the capture sequence from the menu today. Build the SMOD only for offline evaluation. Use the [camera and editor workflow](docs/WORKFLOW.md) for the coordinated hardware plan.
+Build the SMOD for offline evaluation. The bench plan covers the coordinated A7 III and LRTimelapse tests. [Camera and editor workflow](docs/WORKFLOW.md)
 
 ## Build and test
 
