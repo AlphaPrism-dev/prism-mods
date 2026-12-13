@@ -6,15 +6,11 @@ Sony used to offer a Time-lapse app with sunrise and sunset modes through PlayMe
 
 The A7 III's built-in interval shooting offers auto-exposure tracking. The missing control is a configurable shutter and ISO ramp while shooting in manual exposure mode, with aperture fixed and limits I can set before the shoot. [Sony A7 III interval shooting guide](https://helpguide.sony.net/ilc/1720/v1/en/contents/TP0002287116.html)
 
-I own a Timelapse+ VIEW intervalometer and have used and loved it for years. Overdrive's automatic exposure ramping comes from the excellent open-source VIEW firmware. Unfortunately, Timelapse+ no longer sells the VIEW. I'm thrilled about making this way of shooting available again, this time directly on Sony cameras. [VIEW source](https://github.com/timelapseplus/VIEW/tree/v1.8.48) · [VIEW hardware](https://timelapseplus.com/timelapse-plus-view-intervelometer)
-
-Timelapse+ also makes STUDIO, a Lightroom plug-in for editing time-lapses and smoothing out exposure changes. LRTimelapse is another option for the same job, and it's the desktop software I use for my sequences. [Timelapse+ STUDIO](https://timelapseplus.com/) · [LRTimelapse visual workflow](https://lrtimelapse.com/workflow/visual-workflow/)
-
 ## Current preview
 
 **v1.0.0-preview.3** includes the exposure controller, an offline simulator, and an AlphaPrism SMOD v2 menu preview. The Sony A7 III (ILCE-7M3, firmware 4.04) is the first target. In-camera shooting still needs a supported AlphaPrism capture and metering adapter.
 
-The C port of VIEW v1.8.48's TLP Auto controller keeps aperture fixed, extends shutter duration before raising ISO at dusk, and lowers ISO before shortening shutter duration at dawn. Choose fixed or adaptive cadence, a shutter ceiling, an ISO ceiling, a night exposure target, and highlight protection.
+The controller keeps aperture fixed, extends shutter duration before raising ISO at dusk, and lowers ISO before shortening shutter duration at dawn. Choose fixed or adaptive cadence, a shutter ceiling, an ISO ceiling, a night exposure target, and highlight protection.
 
 [Download the offline simulator](https://github.com/jebagu/prism-mods/releases/download/time-lapse-overdrive-v1.0.0-preview.3/Time-Lapse-Overdrive.html), then open the file in a recent browser. Switch between sunrise and sunset, add passing clouds, and scrub through the planned exposures. Export the frame diagnostics as CSV or use **Source & license** to obtain the source that built the page.
 
@@ -32,9 +28,8 @@ The C port of VIEW v1.8.48's TLP Auto controller keeps aperture fixed, extends s
 | Sony A7 III (ILCE-7M3, firmware 4.04) | First hardware target. Requires a supported AlphaPrism capture and metering service |
 | Other Sony models | Future targets pending device and capture validation |
 | A7 III via libgphoto2 PC Remote | Experimental tethered adapter, exercised with a camera double |
-| LRTimelapse | Manual-exposure JPEG tags verified. Desktop import, Wizard activation and Sony ARW output await validation |
 
-Build the SMOD for offline evaluation. The bench plan covers the coordinated A7 III and LRTimelapse tests. [Camera and editor workflow](docs/WORKFLOW.md)
+Build the SMOD for offline evaluation. [Camera and editor workflow](docs/WORKFLOW.md)
 
 ## Build and test
 
@@ -78,4 +73,18 @@ Linux may need browser system libraries via `python -m playwright install --with
 
 Run `make test arm ui` with the pinned SDK. For a change to ramp behavior, show the VIEW comparison and the intended difference. For a device claim, include the verified firmware identity, test environment and recovery path. Keep default tests hermetic. Keep generated builds, Sony firmware and personal captures out of the contribution. [AlphaPrism standards](https://github.com/AlphaPrism-dev/.github/tree/main/standards)
 
-The next milestone is an AlphaPrism-supported A7 III capture adapter, followed by a short RAW bench sequence and LRTimelapse import. The VIEW-derived module and simulator are AGPL-3.0-only and retain the MIT notice from jpeg-lum. [License](LICENSE) · [Attribution and distribution](NOTICE.md)
+The next milestone is an AlphaPrism-supported A7 III capture adapter, followed by a short RAW bench sequence and a desktop import test.
+
+## Credit to Timelapse+ VIEW
+
+The Timelapse+ VIEW got me interested in time-lapse photography. I own one and have loved using it for years. Overdrive's automatic exposure ramping comes from a C port of the TLP Auto controller in the open-source VIEW firmware. I'm thrilled at the prospect of bringing this way of shooting directly to Sony cameras. [VIEW source](https://github.com/timelapseplus/VIEW/tree/v1.8.48)
+
+Timelapse+ no longer sells the VIEW hardware. The team still makes STUDIO, a Lightroom plug-in for editing time-lapses and smoothing exposure changes. [VIEW hardware](https://timelapseplus.com/timelapse-plus-view-intervelometer) · [Timelapse+ STUDIO](https://timelapseplus.com/)
+
+The VIEW-derived module and simulator are AGPL-3.0-only and retain the MIT notice from jpeg-lum. [License](LICENSE) · [Attribution and distribution](NOTICE.md)
+
+## Related software
+
+LRTimelapse is a standalone desktop app for post-processing time-lapse frames. I use it to process the RAW frames from my sequences. It can smooth exposure changes and reduce flicker before rendering. [LRTimelapse](https://lrtimelapse.com/) · [Standalone workflow](https://lrtimelapse.com/workflow/internal-workflow/)
+
+Testing desktop import and Holy Grail Wizard activation with real Sony RAW files is part of the planned bench test. [Camera and editor workflow](docs/WORKFLOW.md)
