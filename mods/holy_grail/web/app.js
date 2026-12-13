@@ -145,6 +145,6 @@ $("reset").onclick=()=>{cfg=defaults.slice();sunrise=false;$("cloud").checked=fa
 $("export").onclick=()=>{
  const keys=Object.keys(rows[0]).filter(k=>!["day","cloud"].includes(k));
  const csv=[keys.join(","),...rows.map(r=>keys.map(k=>fix(r[k])).join(","))].join("\r\n")+"\r\n";
- const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));a.download="Holy-Grail-"+(sunrise?"sunrise":"sunset")+"-"+(cfg[0]?"adaptive":"fixed")+".csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)
+ const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));a.download="Time-Lapse-Overdrive-"+(sunrise?"sunrise":"sunset")+"-"+(cfg[0]?"adaptive":"fixed")+".csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)
 };
 window.onresize=()=>show(position);simulate();

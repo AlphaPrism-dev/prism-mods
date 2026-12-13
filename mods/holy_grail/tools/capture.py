@@ -1,4 +1,4 @@
-"""Holy Grail external camera host. Default is a synthetic JPEG sequence.
+"""Time Lapse Overdrive external camera host. Default is a synthetic JPEG sequence.
 --usb is explicit and must be paired with --card-raw. No camera file is deleted.
 """
 from pathlib import Path
@@ -151,7 +151,7 @@ class Synthetic:
         im=line.resize((480,320))
         stamp=(datetime.datetime(2026,1,1,6 if self.rising else 17)+datetime.timedelta(milliseconds=ss["due"])).strftime('%Y:%m:%d %H:%M:%S')
         shutter=Fraction(h.us(s),1000000).limit_denominator(1000000)
-        exif=piexif.dump({"0th":{271:b"Holy Grail",272:b"Simulated test chart",306:stamp.encode()},
+        exif=piexif.dump({"0th":{271:b"Time Lapse Overdrive",272:b"Simulated test chart",306:stamp.encode()},
             "Exif":{33434:(shutter.numerator,shutter.denominator),33437:(4,1),34850:1,34855:h.iso(i),
                     36867:stamp.encode(),41986:1,41987:1}})
         buf=io.BytesIO();im.save(buf,format="JPEG",quality=92,exif=exif)

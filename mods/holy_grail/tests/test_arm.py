@@ -16,6 +16,7 @@ class Board:
         data=(ROOT/'build/GRAIL.mod').read_bytes()
         magic,v,flags,name,size,digest,bss,on,off,unused=struct.unpack_from('<III32s6I',data)
         assert magic.to_bytes(4,'little')==b'SMOD' and v==2 and flags&32 and unused==0
+        assert name.rstrip(b'\0')==b'Time Lapse Overdrive'
         code=data[68:68+size]
         self.code_bytes,self.reserved_bytes=size,bss
         assert fnv(code)==digest

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
- * Holy Grail v1. Single sequence, synchronous, host owns the camera and clock.
+ * Time Lapse Overdrive. Single sequence, synchronous, host owns the camera and clock.
  * All commands and callbacks must run serially. Units are milliseconds and EV.
  */
 #ifndef GRAIL_H

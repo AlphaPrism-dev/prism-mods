@@ -1,6 +1,6 @@
 # Sources and licensing
 
-Holy Grail v1.0.0-preview.2, 13 December 2026. Independent contribution. The VIEW-derived controller and its hosts are distributed under the GNU Affero General Public License version 3 only. Preserve the notices and provide corresponding source to recipients of builds. The standalone HTML includes that source and the notices. [AGPL-3.0 license](LICENSE)
+Time Lapse Overdrive v1.0.0-preview.3, 13 December 2026. Independent contribution. The VIEW-derived controller and its hosts are distributed under the GNU Affero General Public License version 3 only. Preserve the notices and provide corresponding source to recipients of builds. The standalone HTML includes that source and the notices. [AGPL-3.0 license](LICENSE)
 
 The reference files under reference/intervalometer are unchanged copies of [Timelapse+ VIEW v1.8.48](https://github.com/timelapseplus/VIEW/tree/v1.8.48/intervalometer) by Timelapse+ and contributors, commit 0e22252d09d656295d6381aae490e6a656525af2. The offline parity test pins the SHA-256 of each file. The original project's AGPL license accompanies them. Modified work dated 13 December 2026 includes a C translation of the TLP Auto controller in src/grail.c based on exposure.js, time-value.js and interpolate.js, the automatic cadence formula in intervalometer.js, and a locked-aperture exposure allocator informed by camera/camera.js. See docs/ENGINEERING.md for changes.
 

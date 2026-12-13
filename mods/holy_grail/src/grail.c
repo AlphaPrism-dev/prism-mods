@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
- * Holy Grail 1.0, 2026-12-13. TLP Auto C port, see NOTICE.md.
+ * Time Lapse Overdrive. TLP Auto C port, see NOTICE.md.
  * No allocation, system calls, camera addresses, timers, or polling loops.
  */
 #include "grail.h"

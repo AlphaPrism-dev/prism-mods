@@ -10,8 +10,9 @@ with sync_playwright() as p:
         page=ctx.new_page()
         errors=[]
         page.on('pageerror',lambda e:errors.append(str(e)))
-        page.goto((ROOT/'build/Holy-Grail.html').as_uri())
+        page.goto((ROOT/'build/Time-Lapse-Overdrive.html').as_uri())
         assert not errors,errors
+        assert page.get_by_role('heading',level=1).inner_text()=='Time Lapse Overdrive'
         page.screenshot(path=ROOT/f'build/lab-{width}.png',full_page=True)
         assert page.locator('#frame').inner_text().endswith('/ 900')
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
@@ -39,9 +40,11 @@ with sync_playwright() as p:
         page.locator('#play').click()
         page.wait_for_function("document.getElementById('frame').innerText==='60 / 60'",timeout=5000)
         with page.expect_download() as d: page.locator('#export').click()
+        assert d.value.suggested_filename=='Time-Lapse-Overdrive-sunset-fixed.csv'
         records=list(csv.DictReader(io.StringIO(d.value.path().read_text())))
         assert len(records)==60 and records[0]['frame']=='1'
         with page.expect_download() as d: page.locator('#src').click()
+        assert d.value.suggested_filename=='Time-Lapse-Overdrive-source.zip'
         with zipfile.ZipFile(d.value.path()) as z: assert 'holy_grail/src/grail.c' in z.namelist() and z.testzip() is None
         page.locator('#reset').click()
         assert page.locator('#frame').inner_text().endswith('/ 900')

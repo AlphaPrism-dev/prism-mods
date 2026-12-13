@@ -1,4 +1,4 @@
-name: Holy Grail
+name: Time Lapse Overdrive
 
 on:
   push:
@@ -51,8 +51,8 @@ jobs:
       - name: Save the offline simulator and UI screenshots
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: holy-grail-simulator
+          name: time-lapse-overdrive-simulator
           path: |
-            mods/holy_grail/build/Holy-Grail.html
+            mods/holy_grail/build/Time-Lapse-Overdrive.html
             mods/holy_grail/build/lab-*.png
           if-no-files-found: error

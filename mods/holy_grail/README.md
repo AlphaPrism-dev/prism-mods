@@ -1,20 +1,24 @@
-# Holy Grail
+# Time Lapse Overdrive
 
-Holy Grail is a time-lapse controller for Sony cameras. A Holy Grail time-lapse adjusts exposure between frames so a sequence can stay well exposed through a sunrise or sunset, when a fixed exposure would leave part of it too bright or too dark.
+Time Lapse Overdrive is a Holy Grail time-lapse controller for Sony cameras. A Holy Grail time-lapse adjusts exposure between frames so a sequence can stay well exposed through a sunrise or sunset, when a fixed exposure would leave part of it too bright or too dark.
 
-I own a Timelapse+ VIEW intervalometer and have used and loved it for years. Holy Grail's automatic exposure ramping comes from the excellent open-source VIEW firmware. Unfortunately, Timelapse+ no longer sells the VIEW. I'm thrilled about making this way of shooting available again, this time directly on Sony cameras. [VIEW source](https://github.com/timelapseplus/VIEW/tree/v1.8.48) · [VIEW hardware](https://timelapseplus.com/timelapse-plus-view-intervelometer)
+Sony used to offer a Time-lapse app with sunrise and sunset modes through PlayMemories Camera Apps on older A7 bodies such as the A7 II. The A7 III came without support for that platform, and Sony ended app downloads on August 31, 2025. Installed copies still work on compatible cameras. Sony's shutdown notice left the reason for retiring the service unstated. [Sony's Time-lapse app](https://www.sony.com/electronics/support/articles/00021763) · [PlayMemories shutdown notice](https://www.sony.com/electronics/support/articles/00289030)
+
+The A7 III's built-in interval shooting offers auto-exposure tracking. The missing control is a configurable shutter and ISO ramp while shooting in manual exposure mode, with aperture fixed and limits I can set before the shoot. [Sony A7 III interval shooting guide](https://helpguide.sony.net/ilc/1720/v1/en/contents/TP0002287116.html)
+
+I own a Timelapse+ VIEW intervalometer and have used and loved it for years. Overdrive's automatic exposure ramping comes from the excellent open-source VIEW firmware. Unfortunately, Timelapse+ no longer sells the VIEW. I'm thrilled about making this way of shooting available again, this time directly on Sony cameras. [VIEW source](https://github.com/timelapseplus/VIEW/tree/v1.8.48) · [VIEW hardware](https://timelapseplus.com/timelapse-plus-view-intervelometer)
 
 Timelapse+ also makes STUDIO, a Lightroom plug-in for editing time-lapses and smoothing out exposure changes. LRTimelapse is another option for the same job, and it's the desktop software I use for my sequences. [Timelapse+ STUDIO](https://timelapseplus.com/) · [LRTimelapse visual workflow](https://lrtimelapse.com/workflow/visual-workflow/)
 
 ## Current preview
 
-**v1.0.0-preview.2** includes the exposure controller, an offline simulator, and an AlphaPrism SMOD v2 menu preview. The Sony A7 III (ILCE-7M3, firmware 4.04) is the first target. In-camera shooting still needs a supported AlphaPrism capture and metering adapter.
+**v1.0.0-preview.3** includes the exposure controller, an offline simulator, and an AlphaPrism SMOD v2 menu preview. The Sony A7 III (ILCE-7M3, firmware 4.04) is the first target. In-camera shooting still needs a supported AlphaPrism capture and metering adapter.
 
 The C port of VIEW v1.8.48's TLP Auto controller keeps aperture fixed, extends shutter duration before raising ISO at dusk, and lowers ISO before shortening shutter duration at dawn. Choose fixed or adaptive cadence, a shutter ceiling, an ISO ceiling, a night exposure target, and highlight protection.
 
-[Download the offline simulator](https://github.com/jebagu/prism-mods/releases/download/holy-grail-v1.0.0-preview.2/Holy-Grail.html), then open the file in a recent browser. Switch between sunrise and sunset, add passing clouds, and scrub through the planned exposures. Export the frame diagnostics as CSV or use **Source & license** to obtain the source that built the page.
+[Download the offline simulator](https://github.com/jebagu/prism-mods/releases/download/time-lapse-overdrive-v1.0.0-preview.3/Time-Lapse-Overdrive.html), then open the file in a recent browser. Switch between sunrise and sunset, add passing clouds, and scrub through the planned exposures. Export the frame diagnostics as CSV or use **Source & license** to obtain the source that built the page.
 
-![Holy Grail simulator on desktop with a sunset exposure plot](docs/simulator-desktop.webp)
+![Time Lapse Overdrive on desktop with a sunset exposure plot](docs/simulator-desktop.webp)
 
 [390 px mobile screenshot](docs/simulator-mobile.webp)
 
@@ -43,7 +47,7 @@ python -m pip install -r requirements.txt
 make test
 ```
 
-Open `build/Holy-Grail.html` to run the local build. The default capture tool generates JPEGs and a diagnostic CSV in a fresh directory.
+Open `build/Time-Lapse-Overdrive.html` to run the local build. The default capture tool generates JPEGs and a diagnostic CSV in a fresh directory.
 
 ```sh
 python tools/capture.py --out ./build/example-take --mode adaptive --frames 120 --max-shutter 4

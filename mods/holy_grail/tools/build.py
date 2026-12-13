@@ -40,7 +40,7 @@ def arm():
         options+=["--submenu-item",f'{name}:{dflt}:{"|".join(values)}']
     run(sys.executable,"-m","tools.research.pack_mod_v2",
         "--elf",elf.resolve(),"--out",(B/"GRAIL.mod").resolve(),
-        "--name","Holy Grail Lab","--on","hg_on","--off","hg_off","--bss","12288",
+        "--name","Time Lapse Overdrive","--on","hg_on","--off","hg_off","--bss","12288",
         "--submenu-bss-off","0","--submenu-cfg","hg_cfg_changed",*options,cwd=loader)
 def web():
     import base64, io, zipfile
@@ -60,7 +60,7 @@ def web():
             z.writestr(entry,f.read_bytes(),compress_type=zipfile.ZIP_DEFLATED)
     html=html.replace("@@SOURCE@@",base64.b64encode(stream.getvalue()).decode())
     html=html.replace("@@WASM@@",base64.b64encode((B/"grail.wasm").read_bytes()).decode())
-    (B/"Holy-Grail.html").write_text(html)
+    (B/"Time-Lapse-Overdrive.html").write_text(html)
 
 if __name__=='__main__':
     p=argparse.ArgumentParser()
