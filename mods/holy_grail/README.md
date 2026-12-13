@@ -4,6 +4,8 @@ Time Lapse Overdrive is a Holy Grail time-lapse controller for Sony cameras. A H
 
 [![Watch on YouTube](https://i.ytimg.com/vi/6umcTzLKNuA/hqdefault.jpg)](https://youtu.be/6umcTzLKNuA)
 
+[Example day to night time lapse using these techniques](https://youtu.be/6umcTzLKNuA)
+
 Sony used to offer a Time-lapse app with sunrise and sunset modes through PlayMemories Camera Apps on older A7 bodies such as the A7 II. The A7 III came without support for that platform, and Sony ended app downloads on August 31, 2025. Installed copies still work on compatible cameras. Sony's shutdown notice left the reason for retiring the service unstated. [Sony's Time-lapse app](https://www.sony.com/electronics/support/articles/00021763) · [PlayMemories shutdown notice](https://www.sony.com/electronics/support/articles/00289030)
 
 The A7 III's built-in interval shooting offers auto-exposure tracking. The missing control is a configurable shutter and ISO ramp while shooting in manual exposure mode, with aperture fixed and limits I can set before the shoot. [Sony A7 III interval shooting guide](https://helpguide.sony.net/ilc/1720/v1/en/contents/TP0002287116.html)
