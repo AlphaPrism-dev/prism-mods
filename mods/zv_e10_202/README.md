@@ -10,6 +10,7 @@ This directory holds the SMOD v2 packages built for Sony **ZV-E10** firmware `2.
 | `SLog3Ext.mod` | `S-Log3 Ext` | `1,656` | `1e5acadc33056c8b836e98f5d5d687134ec5a6e3a66cf4a5c5b995dff019d74d` | Offline Unicorn against retail `av-cam.bin` (11/11 pass) |
 | `Arrivederci.mod` | `Arrivederci` | `129,728` | `c495480b008583bab7ff036c7851aca2a4b4ff77c856d3d4ea4e3d721652cbc7` | Offline Unicorn (`ALL ARRIVEDERCI v5 CHECKS PASSED`, 10/10) |
 | `DcvSoft.mod` | `DCV Soft 50%` | `2,340` | `c02662e2d3ebcf2fd5e5a6fc3addb71537956a71ebab096a9e963bd8c07a963b` | Offline Unicorn against extracted ZV-E10 `/usr/sabin/dcv_psf_table_movie*.bin` (21/21 pass) |
+| `Cine422.mod` | `Cine422` | `7,772` | `4a75da25d45b9a368f9943825629d2c2b047d433799e133f53f220f499a8ec18` | Offline Unicorn against retail `av-cam.bin`, `Backup.bin`, and `/usr/sabin/dcv_psf_table_movie*.bin` (all 4 Video Modes, Bitrate, GOP, DCV Soft 50%, Movie NR, 100% stock restore on OFF) |
 
 ## Target Addresses (`ORIL` base `0x635C6000`, `DATA VA 0x64560700`, `DATA SZ 0x000D7A20`)
 
@@ -19,6 +20,7 @@ This directory holds the SMOD v2 packages built for Sony **ZV-E10** firmware `2.
 - **`SLog3Ext` (`-DTARGET_ZVE10=1`):** `REC31_VA = 0x63EA7A18u`, `SLOT63_PA = 0x045F5D24u`, `REC_FNV_EXP = 0x0F64E280u`
 - **`Arrivederci` (`-DTARGET_ZVE10=1`, `make_data.py --from-v5-mod --zve10`):** `GAMMA_PA = 0x03ea7a18u`, `COLOR_PA = 0x044b6f96u` (`+0x1190`), `COLOR_WB_PA = 0x044b6138u` (`+0x332`, 27 `int16`s), `CC_TUNING_PA = 0x044b5f5eu`, `REFADR0_PA = 0x0451c6d1u`
 - **`DcvSoft`:** Identical `/usr/sabin/dcv_psf_table_movie{,_4k,_bayer}.bin` payloads & FNV-1a (`0xc895f1e0`, `0xf7a5de6e`, `0x3075f916`) extracted from ZV-E10 `nflasha15`
+- **`Cine422` (`-DTARGET_ZVE10=1`):** `CINE_ROW_BASE_PA = 0x03E8A620u`, `CINE_CH_4K_BASE_PA = 0x03E8EFC0u`, `CINE_CH_HD_BASE_PA = 0x03E8F150u`, `HD1080_SITES` (`0x043bb698`/`0x043bb6e0`/`0x043bb704`, `0x039253ac`, `0x0368c976`, `0x039fa568`), plus full `MovieNR` (`0x0463CB48u` / `0x643C4540u` / `0x045D1338u` / `0x043BD430u`, Backup `0x03CB88u` / `0x051554u`) and `DCV Soft 50%`
 
 ## Notes & Caveats
 
