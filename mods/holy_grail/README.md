@@ -4,7 +4,7 @@ Holy Grail is a time-lapse controller for Sony cameras. A Holy Grail time-lapse 
 
 I own a Timelapse+ VIEW intervalometer and have used and loved it for years. Holy Grail's automatic exposure ramping comes from the excellent open-source VIEW firmware. Unfortunately, Timelapse+ no longer sells the VIEW. I'm thrilled about making this way of shooting available again, this time directly on Sony cameras. [VIEW source](https://github.com/timelapseplus/VIEW/tree/v1.8.48) · [VIEW hardware](https://timelapseplus.com/timelapse-plus-view-intervelometer)
 
-I use the excellent LRTimelapse desktop software to edit these sequences, and I'm building Holy Grail for that workflow. Timelapse+ also makes STUDIO, a Lightroom plug-in for time-lapse editing. [LRTimelapse visual workflow](https://lrtimelapse.com/workflow/visual-workflow/) · [Timelapse+ STUDIO](https://timelapseplus.com/)
+Timelapse+ also makes STUDIO, a Lightroom plug-in for editing time-lapses and smoothing out exposure changes. LRTimelapse is another option for the same job, and it's the desktop software I use for my sequences. [Timelapse+ STUDIO](https://timelapseplus.com/) · [LRTimelapse visual workflow](https://lrtimelapse.com/workflow/visual-workflow/)
 
 ## Current preview
 
