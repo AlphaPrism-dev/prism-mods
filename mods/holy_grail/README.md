@@ -1,0 +1,69 @@
+# Holy Grail for AlphaPrism
+
+**v1.0.0-preview.2 · Sony A7 III target · Offline preview**
+
+Holy Grail follows changing light through sunrise and sunset using the Timelapse+ VIEW v1.8.48 TLP Auto controller. It keeps aperture fixed, extends shutter before raising ISO at dusk, and lowers ISO before shortening shutter at dawn. Choose fixed or adaptive cadence, a shutter ceiling, an ISO ceiling, a night exposure target and highlight protection.
+
+[Download the offline simulator](https://github.com/jebagu/prism-mods/releases/download/holy-grail-v1.0.0-preview.2/Holy-Grail.html), then open the file in a recent browser. Switch between sunrise and sunset, add passing clouds, and scrub through the planned exposures. Export the frame diagnostics as CSV or use **Source & license** to obtain the source that built the page.
+
+![Holy Grail simulator on desktop with a sunset exposure plot](docs/simulator-desktop.webp)
+
+[390 px mobile screenshot](docs/simulator-mobile.webp)
+
+## Compatibility
+
+| Environment | Verified capability |
+| --- | --- |
+| macOS ARM64 | Native controller, VIEW comparison, and synthetic JPEG sequences |
+| Chromium at 1200 px and 390 px | Offline simulator, both cadence modes, shutter limits, playback, CSV and source export |
+| Cortex-A5-targeted ARM code in Unicorn | SMOD v2 menu format, lifecycle, and controller execution with simulated camera inputs |
+| Sony A7 III (ILCE-7M3, firmware 4.04) | First hardware target. Requires a supported AlphaPrism capture and metering service |
+| Other Sony models | Future targets pending device and capture validation |
+| A7 III via libgphoto2 PC Remote | Experimental tethered adapter, exercised with a camera double |
+| LRTimelapse | Manual-exposure JPEG tags verified. Desktop import, Wizard activation and Sony ARW output await validation |
+
+The menu arms the preview controller. Stock AlphaPrism cannot drive the capture sequence from the menu today. Build the SMOD only for offline evaluation. Use the [camera and editor workflow](docs/WORKFLOW.md) for the coordinated hardware plan.
+
+## Build and test
+
+From `mods/holy_grail`, use Python 3.11 or newer, Node.js 20 or newer, Make and a C compiler. On Windows, use WSL.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+make test
+```
+
+Open `build/Holy-Grail.html` to run the local build. The default capture tool generates JPEGs and a diagnostic CSV in a fresh directory.
+
+```sh
+python tools/capture.py --out ./build/example-take --mode adaptive --frames 120 --max-shutter 4
+```
+
+For ARM tests, clone [prism-loader](https://github.com/AlphaPrism-dev/prism-loader) separately and check out `f94f1ae80071ed44ddba8186c97ad03eb6429185`. Point `PRISM_LOADER` to that checkout.
+
+```sh
+make arm
+python -m pip install -r requirements-ui.txt
+python -m playwright install --only-shell chromium
+make ui
+```
+
+Linux may need browser system libraries via `python -m playwright install --with-deps --only-shell chromium`. Set `CHROMIUM` to an existing compatible executable when using an installed browser. A restricted local environment may prevent Unicorn or Chromium from launching. GitHub Actions runs the same test targets on Linux.
+
+## Architecture and evidence
+
+`src/grail.c` provides the continuous VIEW controller, exposure allocation and serialized capture state. The same source compiles into the native host library, WebAssembly simulator and an ARM SMOD v2 evaluation module. External hosts supply time, settings, captures and metering. The embedded controller uses fixed-size state and takes no camera or library dependencies. [Engineering notes and host contract](docs/ENGINEERING.md)
+
+- The clean handoff verified all 160 file checksums. The original ARM module rebuilt with the supplied SHA-256 and passed its baseline tests.
+- 23 native tests cover the capture lifecycle, exposure limits, long runs, clouds, highlights, missing previews, delayed processing and restoration.
+- 28,800 observations across 16 sequences agreed with the unmodified VIEW JavaScript. The maximum absolute difference across five controller values was `7.105427357601002e-14`.
+- Four 900-frame ARM simulations matched the native implementation. A dense histogram at full history also ran inside the state, stack and instruction budgets.
+- The browser tested both viewport sizes and both shooting modes. ExifTool independently read 120 handoff JPEGs with manual exposure, fixed f/4 and six shutter speeds.
+
+## Contribute
+
+Run `make test arm ui` with the pinned SDK. For a change to ramp behavior, show the VIEW comparison and the intended difference. For a device claim, include the verified firmware identity, test environment and recovery path. Keep default tests hermetic. Keep generated builds, Sony firmware and personal captures out of the contribution. [AlphaPrism standards](https://github.com/AlphaPrism-dev/.github/tree/main/standards)
+
+The next milestone is an AlphaPrism-supported A7 III capture adapter, followed by a short RAW bench sequence and LRTimelapse import. The VIEW-derived module and simulator are AGPL-3.0-only and retain the MIT notice from jpeg-lum. [License](LICENSE) · [Attribution and distribution](NOTICE.md)
