@@ -3140,7 +3140,10 @@ static int wait_event(ws_server *s, ws_conn *c, uint32_t since) {
     uint32_t start_head = s->q.head;
     uint32_t start_events = s->events;
     int woke = 0;
-    while (waited < WS_EVENT_TIMEOUT_MS) {
+    /* A photo queued after the client's head answers at once; a since ahead
+     * of head (the count restarted) waits as before. */
+    if (since < start_head) woke = 1;
+    while (!woke && waited < WS_EVENT_TIMEOUT_MS) {
         int r = c->wait ? c->wait(c->ctx, WS_EVENT_SLICE_MS) : 0;
         if (r < 0) return -1;
         if (cb_stop(s))
@@ -3461,7 +3464,7 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
         return send_error(c, 200, "OK", "{\"service\":\"wifisync\",\"protocol\":1}");
     }
     if (ws_streq(method, "GET") && ws_strneq(target, "/events", 7)) {
-        uint32_t since = 0;
+        uint32_t since = s->q.head;     /* a bare /events waits for the next photo */
         const char *q = target;
         while (*q && *q != '?') q++;
         if (*q == '?') {

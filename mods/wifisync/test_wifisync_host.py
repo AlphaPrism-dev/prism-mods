@@ -233,6 +233,42 @@ def main() -> int:
             lambda: int(client.status()["next_index"]) > base and
             int(client.status()["queue_head"]) > int(st["queue_head"]), timeout=15)))
 
+        # --- /events since: a head behind the queue answers at once -------
+        # A photo queued just before the poll must not wait out the 20 s.
+        head = int(client.status()["queue_head"])
+        t0 = time.monotonic()
+        behind = client.wait_event(head - 1, timeout=20)
+        took = time.monotonic() - t0
+        check("events_since_behind_returns_at_once",
+              took < 2.0 and behind.get("woke") is True, f"{took:.2f} s {behind!r}")
+        # A bare /events and a since ahead of head (the count restarted) still
+        # wait for the next photo. One at a time: the server has one worker,
+        # so nothing else is answered while a poll is open.
+        for key, path in (("bare", "/events"), ("since_ahead", f"/events?since={head + 1000}")):
+            st = client.status()
+            nxt = int(st["next_index"]) + 1
+            got: dict = {}
+
+            def poll_raw(path: str = path, got: dict = got) -> None:
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                    conn.request("GET", path)
+                    got["r"] = json.loads(conn.getresponse().read())
+                    conn.close()
+                except Exception as exc:  # noqa: BLE001
+                    got["err"] = repr(exc)
+
+            t = threading.Thread(target=poll_raw)
+            t.start()
+            time.sleep(1.5)
+            check(f"events_{key}_waits", not got, repr(got))
+            make_photo(card, nxt, "ARW", 160000)
+            t.join(timeout=25)
+            check(f"events_{key}_woke", bool(got.get("r", {}).get("woke")), repr(got))
+            check(f"events_{key}_photo_queued", bool(wait_until(
+                lambda: int(client.status()["next_index"]) > nxt and
+                int(client.status()["queue_head"]) > int(st["queue_head"]), timeout=15)))
+
         # --- late ARW sibling of an already queued JPG --------------------
         # The JPG is seen by a scan first; the ARW of the same stem lands later
         # and must still supersede it. The camera gets the resync from its
