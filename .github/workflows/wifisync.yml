@@ -1,0 +1,70 @@
+name: WiFiSync
+
+# Builds WiFiSync and runs its host and Unicorn checks on every change to
+# mods/wifisync/. Building still needs prism-research's tools/ and src/
+# (see #6), so the job checks prism-research out beside this repo and
+# copies tools/ in. A copy, not a symlink: wifisync_embed.py and
+# wifisync_camera_header.py find the repository root with
+# Path(__file__).resolve(), which would follow a symlink back into
+# prism-research and read its frozen mods/wifisync/ instead of this tree.
+
+on:
+  pull_request:
+    paths:
+      - "mods/wifisync/**"
+      - ".github/workflows/wifisync.yml"
+  push:
+    branches: [main]
+    paths:
+      - "mods/wifisync/**"
+      - ".github/workflows/wifisync.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  wifisync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYTHONPATH: ${{ github.workspace }}/prism-research
+    steps:
+      - name: Check out prism-mods
+        uses: actions/checkout@v7.0.1
+
+      - name: Check out prism-research (tools/, src/, requirements.txt)
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: AlphaPrism-dev/prism-research
+          path: prism-research
+          sparse-checkout: |
+            tools
+            src
+            project_paths.py
+            requirements.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Copy prism-research tools/ into this tree
+        run: cp -r prism-research/tools tools
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.15.2"
+
+      - name: Install the ARMv7 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi libc6-dev-armel-cross
+
+      - name: Install Python test dependencies
+        run: python -m pip install --disable-pip-version-check -r prism-research/requirements.txt
+
+      - name: Build WiFiSync.mod
+        run: bash mods/wifisync/build_wsl.sh "$RUNNER_TEMP/wifisync-build"
+
+      - name: Host checks
+        run: python mods/wifisync/test_wifisync_host.py
+
+      - name: Unicorn checks (no firmware on the runner, so profile checks skip)
+        run: python mods/wifisync/test_wifisync_unicorn.py "$RUNNER_TEMP/wifisync-build" --allow-skip
