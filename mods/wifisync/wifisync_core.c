@@ -1969,7 +1969,7 @@ static int stream_file(ws_server *s, ws_conn *c, ws_sfile *f, uint32_t *served,
             if (rc != 0) {
                 fs_close_(s, h);
                 if (rc == WS_STOPPED) log_http(s, "client_gone", f->id);
-                else s->errors++;
+                else { s->errors++; log_http(s, "serve_skip_fail", f->id); }
                 return -1;
             }
         }
@@ -1993,7 +1993,7 @@ static int stream_file(ws_server *s, ws_conn *c, ws_sfile *f, uint32_t *served,
                     p0 = p1;
                 }
                 s->xfer_reads++;
-                if (n <= 0) { fs_close_(s, h); s->errors++; return -1; }
+                if (n <= 0) { fs_close_(s, h); s->errors++; log_http(s, "serve_read_fail", f->id); return -1; }
                 if (stream_crc) crc_acc = ws_crc32_update(s, crc_acc, io, (uint32_t)n);
                 {
                     uint32_t p1 = cb_now(s);
@@ -2345,6 +2345,7 @@ static int preview_stream(ws_server *s, ws_conn *c, const ws_sfile *f, uint32_t 
         if (n <= 0) {                       /* headers are out: only the close can signal it */
             fs_close_(s, h);
             s->errors++;
+            log_http(s, "preview_read_fail", f->id);
             return -1;
         }
         if (c->send(c->ctx, io, (uint32_t)n) != 0) {
