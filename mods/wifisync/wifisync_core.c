@@ -2947,6 +2947,7 @@ static int serve_cinfo(ws_server *s, ws_conn *c, const char *rel) {
         if (rc == WS_STOPPED) return -1;
         if (rc != 0) {
             s->errors++;
+            log_http(s, "cinfo_crc_fail", 0);
             return send_error(c, 503, "Service Unavailable", "{\"error\":\"read_failed\"}");
         }
         if (!ccrc_keep(s, key, path, sz, stamp, crc))

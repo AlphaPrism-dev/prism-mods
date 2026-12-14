@@ -2486,6 +2486,19 @@ static void run_catalog_file_checks(void) {
         conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
         k = conn_ops(&c);
         chk("cinfo_crc1_changed_not_kept", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "\"crc32\":null}"));
+        /* ... and a ?crc=1 read that fails: 503 read_failed, counted and logged. */
+        {
+            uint32_t errors0 = g_srv.errors;
+            g_read_chunk = 512;
+            g_read_fail_at = 1000;
+            g_cap_n = 0;
+            conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG?crc=1 HTTP/1.1\r\n\r\n");
+            k = conn_ops(&c);
+            chk("cinfo_crc1_read_fail_logged", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "503") &&
+                                               g_srv.errors == errors0 + 1u && logged("cinfo_crc_fail", 0));
+            g_read_chunk = 0;
+            g_read_fail_at = 0;
+        }
     }
 
     /* Names: case folded, everything else refused before Fsys sees it. */
