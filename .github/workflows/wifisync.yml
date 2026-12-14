@@ -7,6 +7,9 @@ name: WiFiSync
 # wifisync_camera_header.py find the repository root with
 # Path(__file__).resolve(), which would follow a symlink back into
 # prism-research and read its frozen mods/wifisync/ instead of this tree.
+# For the same reason tests/test_wifisync_adapter_shim.py (imported by
+# test_wifisync_host.py) is copied in: it compiles the shim from
+# <its own repo root>/mods/wifisync.
 
 on:
   pull_request:
@@ -42,10 +45,14 @@ jobs:
             src
             project_paths.py
             requirements.txt
+            tests/test_wifisync_adapter_shim.py
           sparse-checkout-cone-mode: false
 
-      - name: Copy prism-research tools/ into this tree
-        run: cp -r prism-research/tools tools
+      - name: Copy prism-research tools/ and the adapter shim test into this tree
+        run: |
+          cp -r prism-research/tools tools
+          mkdir -p tests
+          cp prism-research/tests/test_wifisync_adapter_shim.py tests/
 
       - name: Set up Python
         uses: actions/setup-python@v7.1.0
