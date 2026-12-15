@@ -52,12 +52,12 @@ struct rear_lcd_60fps_state {
     uint32_t last_adapter;
     uint32_t last_orig_val;
     uint32_t toggle_seq;
-#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203) || defined(RLCD_UNIVERSAL)
     uint32_t all_reads;
 #endif
 };
 
-#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203) || defined(RLCD_UNIVERSAL)
 _Static_assert(sizeof(struct rear_lcd_60fps_state) == 36u, "state size must match --bss 36");
 #else
 _Static_assert(sizeof(struct rear_lcd_60fps_state) == 32u, "state size must match --bss 32");
@@ -86,7 +86,7 @@ static inline uint32_t target_bk4_id(void) {
 __attribute__((visibility("default")))
 int rlcd_hook_backup_read(uint32_t id, void *buf) {
     int rc = rlcd_orig_backup_read(id, buf);
-#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203) || defined(RLCD_UNIVERSAL)
     R_STATE->all_reads++;
 #endif
     if (rc == 0 && buf != (void *)0 && id == target_bk4_id()) {
@@ -102,11 +102,22 @@ int rlcd_hook_backup_read(uint32_t id, void *buf) {
     return rc;
 }
 
+#ifdef RLCD_UNIVERSAL
+extern uint32_t rlcd_get_mount_word __attribute__((visibility("hidden")));
+extern uint32_t rlcd_get_panel_word __attribute__((visibility("hidden")));
+extern uint32_t rlcd_set_fps_word __attribute__((visibility("hidden")));
+#endif
+
 static void apply_live_if_rear_lcd(volatile struct rear_lcd_60fps_state *st) {
 #if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
     (void)st;   /* no live apply (helpers not identified) */
     return;
 #else
+#ifdef RLCD_UNIVERSAL
+    if (!rlcd_get_mount_word || !rlcd_get_panel_word || !rlcd_set_fps_word) {
+        return;
+    }
+#endif
     uint32_t adp = rlcd_get_mount_adapter_type() & 0xffu;
     int dev = rlcd_get_panel_out_device();
     st->last_adapter = adp;

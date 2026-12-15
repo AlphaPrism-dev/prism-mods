@@ -58,7 +58,11 @@ prologues (`0x06309d48`, `0x06309e54`). The v1 source path is unchanged: a rebui
 command still yields the shipped code (FNV `0xbf967582`).
 
 ```powershell
-wsl.exe --exec bash mods/menu_touch_full/build_mtf_v2_wsl.sh artifacts/tests/NEW_MTF_V2_BUILD
+# Preferred: unified builder (same universal output, byte-identical to the legacy script)
+python -m tools.build_mod menu_touch_full --target universal --install
+# Legacy equivalent (--target universal carries the ILCE-6400 +0x48 aux word so the
+# universal entry does not match ILCE-6100, which shares the ORIL B8/BC words; E9106):
+wsl.exe --exec bash mods/menu_touch_full/build_mtf_v2_wsl.sh artifacts/tests/NEW_MTF_V2_BUILD --target universal
 .\venv\Scripts\python.exe mods/menu_touch_full/test_mtf_v2_unicorn.py artifacts/tests/NEW_MTF_V2_BUILD
 ```
 

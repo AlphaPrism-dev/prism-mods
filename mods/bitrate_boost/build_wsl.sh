@@ -1,6 +1,6 @@
 #!/bin/bash
-# Build BitrateBoost.mod (SMOD v2 + SMNU submenu) for the ILCE-6400 FW 2.00 public-updater build (8.2.5.7).
-# Usage: build_wsl.sh OUTPUT_DIR [extra gcc -D flags, e.g. -DBB_ROW_BASE_PA=0x03E2464Cu for a wrong-address mutant]
+# Build BitrateBoost.mod (SMOD v2 + SMNU submenu + optional TGT1 universal).
+# Usage: build_wsl.sh OUTPUT_DIR [--target universal|ilce_6400_8257|...] [extra gcc -D flags]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -15,6 +15,11 @@ fi
 
 OUT=$1
 shift
+TARGET=""
+if [[ "${1:-}" == "--target" ]]; then
+  TARGET="$2"
+  shift 2
+fi
 EXTRA=("$@")
 mkdir -p "$OUT"
 MD=mods/bitrate_boost
@@ -25,6 +30,29 @@ common=(-mthumb -mcpu=cortex-a5 -mno-unaligned-access -mfpu=vfpv3-d16 -mfloat-ab
 if [[ -d /usr/arm-linux-gnueabi/bin ]]; then
   common+=(-B/usr/arm-linux-gnueabi/bin)
 fi
+
+BSS=64
+TGT_ARGS=()
+if [[ "$TARGET" == "universal" ]]; then
+  EXTRA=(-DBB_UNIVERSAL=1 ${EXTRA[@]+"${EXTRA[@]}"})
+  BSS=56
+  python3 - "$OUT/targets.json" <<'PYEOF'
+import json, sys
+from pathlib import Path
+orils = [
+    (0x644D3380, 0x000CEE64),
+    (0x64560700, 0x000D7A20),
+    (0x64588400, 0x000CA5C4),
+    (0x64696C80, 0x000BCC34),
+    (0x645B1A00, 0x000C8B1C),
+    (0x644F1000, 0x000D0798),
+]
+targets = [{"oril_b8": b8, "oril_bc": bc, "hooks": [], "word_patches": []} for b8, bc in orils]
+Path(sys.argv[1]).write_text(json.dumps({"bss_idx_off": 52, "targets": targets}, indent=2) + "\n")
+PYEOF
+  TGT_ARGS=(--targets-json "$OUT/targets.json")
+fi
+
 arm-linux-gnueabi-gcc "${common[@]}" "${EXTRA[@]}" -c "$MD/bitrate_boost.c" -o "$OUT/bitrate_boost.o"
 if arm-linux-gnueabi-readelf -rW "$OUT/bitrate_boost.o" | grep -E "R_ARM_(ABS32|GOT|TARGET1|PLT32|JUMP_SLOT|GLOB_DAT)"; then
   echo "bitrate_boost.o has absolute or GOT relocations; not position-independent" >&2
@@ -42,12 +70,13 @@ python3 -m tools.research.pack_mod_v2 \
   --elf "$OUT/bitrate_boost.elf" \
   --name "Bitrate Boost" \
   --on bb_on --off bb_off \
-  --bss 64 \
+  --bss "$BSS" \
   --submenu-bss-off 4 \
   --submenu-cfg bb_cfg \
   --submenu-item "HD 24-60p:0:100 Mbps|Stock 50 Mbps" \
   --submenu-item "4K 24-30p:0:Stock 100 Mbps|150 Mbps|200 Mbps|240 Mbps" \
   --submenu-item "HD Slices:0:Stock (4)|8 (as 120p)" \
   --submenu-item "GOP:0:Stock|Short|Short no-B" \
+  "${TGT_ARGS[@]}" \
   --out "$OUT/BitrateBoost.mod" | tee "$OUT/pack_bitrate_boost.json"
 sha256sum "$OUT/BitrateBoost.mod"

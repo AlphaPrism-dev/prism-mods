@@ -7,7 +7,7 @@ if [[ $# -ne 2 ]]; then
 fi
 source_dir=$(cd "$(dirname "$0")" && pwd)
 preset_dir=$(cd "$2" && pwd)
-mkdir "$1"
+mkdir -p "$1"
 out=$(cd "$1" && pwd)
 common=(-std=c11 -Wall -Wextra -Werror -Os)
 cc "${common[@]}" "$source_dir/arri_stage.c" "$source_dir/test_arri_stage.c" -o "$out/test_arri_stage"
