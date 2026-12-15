@@ -261,7 +261,9 @@ up() {
     wl -i "$IFACE" wme 1 >/dev/null 2>&1 || true
     wl -i "$IFACE" ampdu_rts 0 >/dev/null 2>&1 || true
     wl -i "$IFACE" mpc 0 >/dev/null 2>&1 || true
-    set_bw_cap "$width"
+    # `width` is the AP's: as a station the network's AP picks the width,
+    # so only undo a narrowing of ours (an earlier AP `up`, modules loaded).
+    set_bw_cap 80
     wl -i "$IFACE" PM 0 >/dev/null 2>&1 || wl -i "$IFACE" pm 0 >/dev/null 2>&1 || true
     [ -n "$country" ] && wl -i "$IFACE" country "$country" 2>>"$LOG"
     {
