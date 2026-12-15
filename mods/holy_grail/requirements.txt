@@ -1,0 +1,6 @@
+# Build and test dependencies for Python 3.11+
+ziglang==0.13.0
+pyelftools==0.32
+unicorn==2.1.4
+Pillow==13.0.0
+piexif==1.1.3

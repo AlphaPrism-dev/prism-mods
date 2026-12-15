@@ -1,0 +1,10 @@
+/build/
+.venv/
+__pycache__/
+*.pyc
+*.mod
+*.o
+*.elf
+*.so
+*.wasm
+.DS_Store

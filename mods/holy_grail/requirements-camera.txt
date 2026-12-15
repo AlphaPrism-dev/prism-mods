@@ -1,0 +1,2 @@
+-r requirements.txt
+gphoto2==2.6.4

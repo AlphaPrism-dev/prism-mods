@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Time Lapse Overdrive · A7 III exposure lab</title>
+<style>
+:root{color-scheme:dark;--paper:#121417;--surface:#1a1d21;--edge:#33373e;--muted:#a9b0ba;--bright:#f6f6f4;--tint:#ffb561;--blue:#8cd2e6}
+*{box-sizing:border-box}body{margin:0;background:#101215;color:var(--bright);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1280px;padding:26px 36px;margin:auto}
+header,.row,.controls,.brand,.transport,.smallrow,.charthead{display:flex;align-items:center;gap:12px}header,.smallrow,.charthead{justify-content:space-between}header{padding-bottom:22px}
+h1,h2,p{margin:0}h1{font-size:24px;letter-spacing:-1px;font-weight:620}h2{font-size:18px;font-weight:550;letter-spacing:-.45px}.brand svg{color:var(--tint);width:42px}
+.mini,.eyebrow,.metric label,.status,.hint{font-size:11px;color:var(--muted);letter-spacing:.075em;text-transform:uppercase}.eyebrow{font-weight:600}
+button,select{font:inherit;cursor:pointer;color:#e5e6e9;background:#282c32;border:1px solid #3b4046;border-radius:7px;padding:9px 12px}button:hover,select:hover{border-color:#848890}button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid var(--tint);outline-offset:3px}button:disabled{opacity:.4;cursor:default}button{font-weight:540}
+#export{background:#ffb965;color:#1b1611;border-color:#ffb965;display:flex;align-items:center;gap:9px}
+.grid{display:grid;gap:20px;grid-template-columns:minmax(0,1fr) 310px;align-items:start}.left{min-width:0}
+.monitor,aside,.chart{border-radius:14px;border:1px solid var(--edge);overflow:hidden;background:var(--surface)}
+.sky{width:100%;min-width:0;position:relative;isolation:isolate;aspect-ratio:2.52;min-height:218px;background:#36333e}
+#photo{width:100%;height:100%;position:absolute;inset:0;z-index:-2}
+.sky:before{content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(#0006,transparent 35%,transparent 60%,#0009)}.osd{position:absolute;inset:17px 21px;display:flex;flex-direction:column;justify-content:space-between;text-shadow:0 1px 3px #0007}
+.mono,.clock,#frame,.metric strong,#point{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+.clock{font-size:15px}.status{color:white;display:flex;align-items:center;gap:7px;text-transform:uppercase;font-weight:600}.lamp{display:inline-block;height:7px;width:7px;background:var(--tint);border-radius:50%}
+#sceneName{font-size:23px;letter-spacing:-.6px;font-weight:500}#issue{color:#ffd394;font-size:12px;text-align:right}.hud{display:grid;grid-template-columns:repeat(4,1fr);gap:0;padding:18px 2px}.metric{padding:0 20px;border-right:1px solid var(--edge)}.metric:last-child{border:0}.metric strong{display:block;font-size:21px;font-weight:500;margin-top:4px;line-height:1.2;white-space:nowrap;letter-spacing:-.65px}
+.transport{padding:13px 18px;border-top:1px solid var(--edge);gap:10px}.transport button{padding:0;height:34px;width:34px;border:0;background:transparent;display:grid;place-items:center}.transport #play{background:#eceeea;color:#121419;border-radius:50%}.transport #play svg{width:18px}
+.transport button svg{width:15px}input{accent-color:var(--tint);min-width:0;flex:1;cursor:pointer}.transport #frame{font-size:12px;white-space:nowrap}aside{padding:20px}.reset{color:var(--tint);border:0;background:none;padding:4px;font-size:12px}
+.controlset{margin-top:17px;border-top:1px solid var(--edge);padding-top:17px}
+.pair{background:#101215;padding:3px;border-radius:8px;display:flex;gap:3px;margin-top:8px}.pair button{border:0;flex:1;background:transparent;padding:8px;color:var(--muted);font-size:13px}.pair button[aria-pressed=true]{color:#fff;background:#373b41;box-shadow:0 1px 3px #0004}.pair button:hover{color:white}.scene button[aria-pressed=true]{color:#ffbd75}
+label.field,.switchrow{display:flex;align-items:center;justify-content:space-between;gap:9px;min-height:44px;font-size:13px}label.field select{background:#24272b;width:112px;padding:7px}.field:has(:disabled){opacity:.45}select:disabled{cursor:default}.switchrow input{flex:none;width:17px;height:17px}
+p.note{font-size:12px;color:var(--muted);line-height:1.6}.subtext{color:var(--muted);font-size:12px;margin-top:12px}#notice{margin:8px 0;color:#ffba92}
+.chart{margin-top:17px;padding:16px 20px 12px}.legend{display:flex;gap:13px;align-items:center;font-size:11px;color:#c7cbd2}.legend i{display:inline-block;width:13px;height:2px;vertical-align:middle;margin-right:6px}
+#plot{width:100%;height:170px;display:block;cursor:crosshair;touch-action:pan-y}#point{font-size:12px;color:var(--tint)}
+footer{display:flex;align-items:flex-start;justify-content:space-between;gap:18px;margin:19px 1px 4px;color:var(--muted);font-size:12px}a{color:#ddd;text-underline-offset:3px}footer a{white-space:nowrap}
+details {margin:14px 0 0;border-top:1px solid var(--edge);padding-top:13px}summary{cursor:pointer;color:#e0e3e6;font-size:13px}
+details p{margin:10px 0 0}#duration{font-size:12px;color:var(--muted)}[hidden]{display:none!important}
+@media(max-width:950px){main{padding:19px 18px}.grid{grid-template-columns:minmax(0,1fr) 270px;gap:12px}.metric{padding:0 10px}.metric strong{font-size:18px}.charthead{flex-wrap:wrap;gap:5px}.chart{padding:14px}.osd{inset:14px}}
+@media(max-width:770px){main{padding:14px 12px}.grid{display:flex;flex-direction:column}.left,aside{width:100%}header{padding-bottom:15px}.brand{gap:8px}.brand svg{width:32px}h1{font-size:21px}header .mini{font-size:9px;letter-spacing:.03em}#export{padding:9px;font-size:12px}#export svg{display:none}
+.metric strong{font-size:16px}.metric{padding:0 8px}.metric label{font-size:9px}.hud{padding:13px 1px}.chart{margin-top:12px}.transport{padding:11px;gap:5px}.transport button{width:29px}#frame{font-size:11px!important}.sky{min-height:202px}footer{flex-wrap:wrap;gap:8px}
+aside{padding:16px}.controlset{margin-top:12px;padding-top:12px}.osd{inset:12px}.status{font-size:10px}#sceneName{font-size:19px}#plot{height:146px}.charthead h2{font-size:16px}}
+</style></head>
+<body><main>
+<header><div class="brand"><svg viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M3 25h38M10 25a12 12 0 0 1 24 0M22 3v5m-15 1 4 4m26-4-4 4M9 31h26m-20 6h14"/></svg><div><h1>Time Lapse Overdrive</h1><div class="mini">AlphaPrism · A7 III · Simulation</div></div></div>
+<button id="export"><svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M10 1v11m-5-5 5 5 5-5M3 13v4h14v-4"/></svg>Export CSV</button></header>
+<div class="grid"><div class="left">
+<div class="monitor"><div class="sky"><canvas id="photo" aria-label="Illustrated Bosphorus sky at the selected exposure"></canvas>
+<div class="osd"><div class="smallrow"><span class="status"><i class="lamp"></i><span id="status">Simulated frame</span></span><span id="clock" class="clock"></span></div>
+<div class="smallrow"><div><div class="status">Bosphorus · M · f/4</div><div id="sceneName"></div></div><div id="issue"></div></div></div></div>
+<div class="hud" id="hud"><div class="metric"><label>Shutter</label><strong id="shutter"></strong></div><div class="metric"><label>ISO</label><strong id="iso"></strong></div><div class="metric"><label>Interval</label><strong id="interval"></strong></div><div class="metric"><label>Frame EV</label><strong id="ev"></strong></div></div>
+<div class="transport"><button id="prev" aria-label="Previous frame"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M1 2h2v12H1zM14 2v12L4 8Z"/></svg></button>
+<button id="play" aria-label="Play sequence"></button>
+<button id="next" aria-label="Next frame"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M13 2h2v12h-2zM2 2v12L12 8Z"/></svg></button>
+<input type="range" min="1" max="900" value="451" id="scrub" aria-label="Frame"><span id="frame"></span></div></div>
+<div class="chart"><div class="charthead"><h2>Exposure change</h2><div class="legend"><span><i style="background:#ffb561"></i>VIEW ramp</span><span><i style="background:#8cd2e6"></i>Camera steps</span></div></div>
+<canvas id="plot" aria-label="Changes in camera exposure and continuous ramp by time"></canvas>
+<div class="smallrow"><span id="point"></span><span id="duration"></span></div></div>
+</div>
+<aside><div class="smallrow"><h2>Sequence</h2><button class="reset" id="reset">Reset</button></div>
+<div class="pair scene" id="scene"><button>Sunset</button><button>Sunrise</button></div>
+<label class="switchrow">Simulate passing clouds<input type="checkbox" id="cloud"></label>
+<div class="controlset"><div class="eyebrow">Interval mode</div><div class="pair" id="modes"><button>Fixed</button><button>Adaptive</button></div><div id="times"></div><div id="timing" class="note subtext"></div></div>
+<div class="controlset"><div class="eyebrow">Exposure limits</div><div id="safety"></div><div id="notice" role="alert"></div>
+<p class="note" id="start"></p></div>
+<details><summary>LRTimelapse workflow</summary><p class="note">Shoot a RAW sequence in manual mode. Hold the aperture, focus and white balance steady. Import the originals in LRTimelapse, set keyframes, run the Holy Grail Wizard when exposure changes are present, then review Visual Previews and Visual Deflicker. The CSV is a diagnostic record only.</p></details>
+</aside></div>
+<footer><span>Illustrated test scene · Elapsed shooting time · No camera connection<br>VIEW v1.8.48 controller port · AGPL v3 · v1.0.0-preview.3</span><a id="src" download="Time-Lapse-Overdrive-source.zip">Source &amp; license</a></footer>
+</main>
+<script>
+const menu=@@MENU@@;
+const binary="@@WASM@@",sourceZip="@@SOURCE@@";
+@@APP@@
+</script></body></html>
