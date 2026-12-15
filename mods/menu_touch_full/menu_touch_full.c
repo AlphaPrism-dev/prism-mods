@@ -35,7 +35,311 @@
 #define MT_MAX_ROWS 6u
 
 /* Reference-layout addresses (relocated at load time via RLC1 /proc/self/maps). */
-#ifdef TARGET_ILCE6400A
+#ifdef MT_UNIVERSAL
+#define MT_TARGET_COUNT 6u
+#define MT_FLAG_POPUP_BY_KEYS (1u << 0)
+#define MT_FLAG_NAV_BY_KEYS   (1u << 1)
+#define MT_FLAG_HAS_TP_SET    (1u << 2)
+#define MT_FLAG_EVMGR_DIRECT  (1u << 3)
+#define MT_FLAG_VT_RANGE      (1u << 4)
+#define MT_FLAG_TAB_7M3       (1u << 5)
+
+extern uint32_t mt_base_libobj __attribute__((visibility("hidden")));
+extern uint32_t mt_base_viewu2 __attribute__((visibility("hidden")));
+extern uint32_t mt_base_caution __attribute__((visibility("hidden")));
+
+struct mt_target_desc {
+    uint32_t flags;
+    uint16_t key_enter_lo;
+    uint16_t key_menu_lo;
+    uint16_t key_up_lo;
+    uint16_t key_down_lo;
+    uint16_t key_right_lo;
+    uint16_t key_left_lo;
+    uint32_t off_sys_get_inst;
+    uint32_t off_get_pos;
+    uint32_t off_wgt_lookup;
+    uint32_t off_wgt_is_hit;
+    uint32_t off_wgt_inh_mode;
+    uint32_t off_view_mgr_slot;
+    uint32_t off_evmgr_slot;
+    uint32_t off_op_new;
+    uint32_t off_ev_ctor;
+    uint32_t off_evmgr_push;
+    uint32_t off_vt_menu_tab;
+    uint32_t off_vt_view_setting;
+    uint32_t off_menu_binding;
+    uint32_t off_menu_refresh;
+    uint32_t off_menu_main_state;
+    uint32_t off_menu_enter_sel;
+    uint32_t off_popup_open;
+    uint32_t off_popup_cancel;
+    uint32_t off_popup_up;
+    uint32_t off_popup_down;
+    uint32_t off_popup_set_row;
+    uint32_t off_popup_confirm;
+    uint32_t off_popup_apply;
+    uint32_t off_vt_setting_node;
+    uint32_t off_node_sel_index;
+    uint32_t off_node_idx_child;
+    uint32_t off_node_set_sel_idx;
+};
+
+static const struct mt_target_desc mt_targets[MT_TARGET_COUNT] = {
+    {
+        /* ilce_6400 */
+        .flags = 0u,
+        .key_enter_lo = 0x0052u, .key_menu_lo = 0x0102u, .key_up_lo = 0x0000u, .key_down_lo = 0x0000u, .key_right_lo = 0x0000u, .key_left_lo = 0x0000u,
+        .off_sys_get_inst = 0x5f0d31u,
+        .off_get_pos = 0x5f1019u,
+        .off_wgt_lookup = 0x5ca7dfu,
+        .off_wgt_is_hit = 0x5ed081u,
+        .off_wgt_inh_mode = 0x606815u,
+        .off_view_mgr_slot = 0x14257ecu,
+        .off_evmgr_slot = 0x1371984u,
+        .off_op_new = 0xfd974u,
+        .off_ev_ctor = 0xfce20u,
+        .off_evmgr_push = 0x100d5du,
+        .off_vt_menu_tab = 0x9391d0u,
+        .off_vt_view_setting = 0x8e2270u,
+        .off_menu_binding = 0x5ab431u,
+        .off_menu_refresh = 0x5ac111u,
+        .off_menu_main_state = 0x5aa535u,
+        .off_menu_enter_sel = 0x5ac045u,
+        .off_popup_open = 0x5afb61u,
+        .off_popup_cancel = 0x5ab84du,
+        .off_popup_up = 0x5ab34du,
+        .off_popup_down = 0x5ab377u,
+        .off_popup_set_row = 0x5b0f11u,
+        .off_popup_confirm = 0x5b038bu,
+        .off_popup_apply = 0x212ca5u,
+        .off_vt_setting_node = 0xab93e8u,
+        .off_node_sel_index = 0x7c6c17u,
+        .off_node_idx_child = 0x7c6bc7u,
+        .off_node_set_sel_idx = 0x7c70dbu,
+    },
+    {
+        /* ilce_6400_8257 */
+        .flags = MT_FLAG_EVMGR_DIRECT,
+        .key_enter_lo = 0x0052u, .key_menu_lo = 0x0102u, .key_up_lo = 0x0000u, .key_down_lo = 0x0000u, .key_right_lo = 0x0000u, .key_left_lo = 0x0000u,
+        .off_sys_get_inst = 0x5f0da9u,
+        .off_get_pos = 0x5f1091u,
+        .off_wgt_lookup = 0x5ca857u,
+        .off_wgt_is_hit = 0x5ed0f9u,
+        .off_wgt_inh_mode = 0x60688du,
+        .off_view_mgr_slot = 0x1424eacu,
+        .off_evmgr_slot = 0x1424d70u,
+        .off_op_new = 0xfd974u,
+        .off_ev_ctor = 0x840fedu,
+        .off_evmgr_push = 0x842599u,
+        .off_vt_menu_tab = 0x9391d0u,
+        .off_vt_view_setting = 0x8e2270u,
+        .off_menu_binding = 0x5ab431u,
+        .off_menu_refresh = 0x5ac111u,
+        .off_menu_main_state = 0x5aa535u,
+        .off_menu_enter_sel = 0x5ac045u,
+        .off_popup_open = 0x5afb61u,
+        .off_popup_cancel = 0x5ab84du,
+        .off_popup_up = 0x5ab34du,
+        .off_popup_down = 0x5ab377u,
+        .off_popup_set_row = 0x5b0f11u,
+        .off_popup_confirm = 0x5b038bu,
+        .off_popup_apply = 0x212ca5u,
+        .off_vt_setting_node = 0xab9400u,
+        .off_node_sel_index = 0x7c6c17u,
+        .off_node_idx_child = 0x7c6bc7u,
+        .off_node_set_sel_idx = 0x7c70dbu,
+    },
+    {
+        /* ilce_6400a */
+        .flags = 0u,
+        .key_enter_lo = 0x0052u, .key_menu_lo = 0x0102u, .key_up_lo = 0x0000u, .key_down_lo = 0x0000u, .key_right_lo = 0x0000u, .key_left_lo = 0x0000u,
+        .off_sys_get_inst = 0x5d7e7du,
+        .off_get_pos = 0x5d8165u,
+        .off_wgt_lookup = 0x5b2e1bu,
+        .off_wgt_is_hit = 0x5d41cdu,
+        .off_wgt_inh_mode = 0x5d4a69u,
+        .off_view_mgr_slot = 0x1405a98u,
+        .off_evmgr_slot = 0x1357874u,
+        .off_op_new = 0xfb48cu,
+        .off_ev_ctor = 0xfa938u,
+        .off_evmgr_push = 0x836c49u,
+        .off_vt_menu_tab = 0x93a5b8u,
+        .off_vt_view_setting = 0x8e3860u,
+        .off_menu_binding = 0x5af681u,
+        .off_menu_refresh = 0x5b0361u,
+        .off_menu_main_state = 0x5ae785u,
+        .off_menu_enter_sel = 0x5b0295u,
+        .off_popup_open = 0x5b3db1u,
+        .off_popup_cancel = 0x5afa9du,
+        .off_popup_up = 0x5af59du,
+        .off_popup_down = 0x5af5c7u,
+        .off_popup_set_row = 0x5b5161u,
+        .off_popup_confirm = 0x5b45dbu,
+        .off_popup_apply = 0x2156adu,
+        .off_vt_setting_node = 0xab9428u,
+        .off_node_sel_index = 0x7c6c03u,
+        .off_node_idx_child = 0x7c6ba7u,
+        .off_node_set_sel_idx = 0x7c70c7u,
+    },
+    {
+        /* ilce_7c_203 */
+        .flags = MT_FLAG_POPUP_BY_KEYS | MT_FLAG_NAV_BY_KEYS | MT_FLAG_HAS_TP_SET | MT_FLAG_VT_RANGE | MT_FLAG_EVMGR_DIRECT,
+        .key_enter_lo = 0x0042u, .key_menu_lo = 0x00f2u, .key_up_lo = 0x0052u, .key_down_lo = 0x0062u, .key_right_lo = 0x0072u, .key_left_lo = 0x0082u,
+        .off_sys_get_inst = 0x617025u,
+        .off_get_pos = 0x61730du,
+        .off_wgt_lookup = 0x5f05efu,
+        .off_wgt_is_hit = 0x613375u,
+        .off_wgt_inh_mode = 0x613c11u,
+        .off_view_mgr_slot = 0x148d34cu,
+        .off_evmgr_slot = 0x148d210u,
+        .off_op_new = 0x108c44u,
+        .off_ev_ctor = 0x8a02e9u,
+        .off_evmgr_push = 0x8a1895u,
+        .off_vt_menu_tab = 0xb72540u,
+        .off_vt_view_setting = 0xb15570u,
+        .off_menu_binding = 0x80090du,
+        .off_menu_refresh = 0x801689u,
+        .off_menu_main_state = 0x7ff9d5u,
+        .off_menu_enter_sel = 0x8015bdu,
+        .off_popup_open = 0x7e8fc1u,
+        .off_popup_cancel = 0x800db9u,
+        .off_popup_up = 0x800827u,
+        .off_popup_down = 0x800851u,
+        .off_popup_set_row = 0x7ea371u,
+        .off_popup_confirm = 0x7e97ebu,
+        .off_popup_apply = 0x2ebc21u,
+        .off_vt_setting_node = 0xea8fd8u,
+        .off_node_sel_index = 0xac7529u,
+        .off_node_idx_child = 0xac74cdu,
+        .off_node_set_sel_idx = 0xac79edu,
+    },
+    {
+        /* ilce_7m3 */
+        .flags = MT_FLAG_POPUP_BY_KEYS | MT_FLAG_NAV_BY_KEYS | MT_FLAG_HAS_TP_SET | MT_FLAG_VT_RANGE | MT_FLAG_EVMGR_DIRECT | MT_FLAG_TAB_7M3,
+        .key_enter_lo = 0x0062u, .key_menu_lo = 0x0112u, .key_up_lo = 0x0072u, .key_down_lo = 0x0082u, .key_right_lo = 0x0092u, .key_left_lo = 0x00a2u,
+        .off_sys_get_inst = 0x5e5dc1u,
+        .off_get_pos = 0x5e60a9u,
+        .off_wgt_lookup = 0x5bc42fu,
+        .off_wgt_is_hit = 0x5e2111u,
+        .off_wgt_inh_mode = 0x5e29adu,
+        .off_view_mgr_slot = 0x13289f4u,
+        .off_evmgr_slot = 0x13288b8u,
+        .off_op_new = 0x100a54u,
+        .off_ev_ctor = 0x8629ddu,
+        .off_evmgr_push = 0x863f89u,
+        .off_vt_menu_tab = 0x8d5498u,
+        .off_vt_view_setting = 0x87b600u,
+        .off_menu_binding = 0x582661u,
+        .off_menu_refresh = 0x58308du,
+        .off_menu_main_state = 0x581779u,
+        .off_menu_enter_sel = 0x582fd1u,
+        .off_popup_open = 0x54ec61u,
+        .off_popup_cancel = 0x58207fu,
+        .off_popup_up = 0x58257bu,
+        .off_popup_down = 0x5825a5u,
+        .off_popup_set_row = 0x57ffe9u,
+        .off_popup_confirm = 0x57f473u,
+        .off_popup_apply = 0x21f1d5u,
+        .off_vt_setting_node = 0x918ec8u,
+        .off_node_sel_index = 0x682995u,
+        .off_node_idx_child = 0x682939u,
+        .off_node_set_sel_idx = 0x682e59u,
+    },
+    {
+        /* ilce_7rm4a */
+        .flags = MT_FLAG_EVMGR_DIRECT,
+        .key_enter_lo = 0x0052u, .key_menu_lo = 0x0102u, .key_up_lo = 0x0000u, .key_down_lo = 0x0000u, .key_right_lo = 0x0000u, .key_left_lo = 0x0000u,
+        .off_sys_get_inst = 0x624ecdu,
+        .off_get_pos = 0x6251b5u,
+        .off_wgt_lookup = 0x5fd38fu,
+        .off_wgt_is_hit = 0x62121du,
+        .off_wgt_inh_mode = 0x63a9b5u,
+        .off_view_mgr_slot = 0x1471284u,
+        .off_evmgr_slot = 0x1471148u,
+        .off_op_new = 0x109cb0u,
+        .off_ev_ctor = 0x8acc2du,
+        .off_evmgr_push = 0x8ae1d9u,
+        .off_vt_menu_tab = 0xa52470u,
+        .off_vt_view_setting = 0x9fa3a0u,
+        .off_menu_binding = 0x6e2031u,
+        .off_menu_refresh = 0x6e2db9u,
+        .off_menu_main_state = 0x6e10f9u,
+        .off_menu_enter_sel = 0x6e2cedu,
+        .off_popup_open = 0x6e7f41u,
+        .off_popup_cancel = 0x6e24e5u,
+        .off_popup_up = 0x6e1f4bu,
+        .off_popup_down = 0x6e1f75u,
+        .off_popup_set_row = 0x6e92f1u,
+        .off_popup_confirm = 0x6e876bu,
+        .off_popup_apply = 0x27d8e9u,
+        .off_vt_setting_node = 0xde8a70u,
+        .off_node_sel_index = 0xa324f9u,
+        .off_node_idx_child = 0xa324a9u,
+        .off_node_set_sel_idx = 0xa329bdu,
+    }
+};
+
+static inline const struct mt_target_desc *mt_tgt(void);
+static inline uint32_t mt_libobj(uint32_t off) { return mt_base_libobj + off; }
+static inline uint32_t mt_viewu2(uint32_t off) { return mt_base_viewu2 + off; }
+static inline uint32_t mt_caution(uint32_t off) { return mt_base_caution + off; }
+
+#define MT_SYS_GET_INST      mt_libobj(mt_tgt()->off_sys_get_inst)
+#define MT_GET_POS           mt_libobj(mt_tgt()->off_get_pos)
+#define MT_WGT_LOOKUP        mt_libobj(mt_tgt()->off_wgt_lookup)
+#define MT_WGT_IS_HIT        mt_libobj(mt_tgt()->off_wgt_is_hit)
+#define MT_WGT_INH_MODE      mt_libobj(mt_tgt()->off_wgt_inh_mode)
+#define MT_VIEW_MGR_SLOT     mt_libobj(mt_tgt()->off_view_mgr_slot)
+#define MT_EVMGR_SLOT        mt_libobj(mt_tgt()->off_evmgr_slot)
+#define MT_OP_NEW            mt_libobj(mt_tgt()->off_op_new)
+#define MT_EV_CTOR           mt_libobj(mt_tgt()->off_ev_ctor)
+#define MT_EVMGR_PUSH        mt_libobj(mt_tgt()->off_evmgr_push)
+#define MT_VT_MENU_TAB       mt_viewu2(mt_tgt()->off_vt_menu_tab)
+#define MT_VT_VIEW_SETTING   mt_viewu2(mt_tgt()->off_vt_view_setting)
+#define MT_MENU_BINDING      mt_viewu2(mt_tgt()->off_menu_binding)
+#define MT_MENU_REFRESH      mt_viewu2(mt_tgt()->off_menu_refresh)
+#define MT_MENU_MAIN_STATE   mt_viewu2(mt_tgt()->off_menu_main_state)
+#define MT_MENU_ENTER_SEL    mt_viewu2(mt_tgt()->off_menu_enter_sel)
+#define MT_POPUP_OPEN        mt_viewu2(mt_tgt()->off_popup_open)
+#define MT_POPUP_CANCEL      mt_viewu2(mt_tgt()->off_popup_cancel)
+#define MT_POPUP_UP          mt_viewu2(mt_tgt()->off_popup_up)
+#define MT_POPUP_DOWN        mt_viewu2(mt_tgt()->off_popup_down)
+#define MT_POPUP_SET_ROW     mt_viewu2(mt_tgt()->off_popup_set_row)
+#define MT_POPUP_CONFIRM     mt_viewu2(mt_tgt()->off_popup_confirm)
+#define MT_POPUP_APPLY       mt_viewu2(mt_tgt()->off_popup_apply)
+#define MT_VT_SETTING_NODE   mt_caution(mt_tgt()->off_vt_setting_node)
+#define MT_NODE_SEL_INDEX    mt_caution(mt_tgt()->off_node_sel_index)
+#define MT_NODE_IDX_CHILD    mt_caution(mt_tgt()->off_node_idx_child)
+#define MT_NODE_SET_SEL_IDX  mt_caution(mt_tgt()->off_node_set_sel_idx)
+#define MT_KEY_ENTER_LO      (mt_tgt()->key_enter_lo)
+#define MT_KEY_MENU_LO       (mt_tgt()->key_menu_lo)
+#define MT_KEY_UP_LO         (mt_tgt()->key_up_lo)
+#define MT_KEY_DOWN_LO       (mt_tgt()->key_down_lo)
+#define MT_KEY_RIGHT_LO      (mt_tgt()->key_right_lo)
+#define MT_KEY_LEFT_LO       (mt_tgt()->key_left_lo)
+#define MT_HAS_FLAG(f)       ((mt_tgt()->flags & (f)) != 0u)
+#define MT_TAB_POPUP         (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0xf7c8u : 0xfb20u)
+#define MT_TAB_ROOT          (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x181acu : 0x186acu)
+#define MT_TAB_BOXES         (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x0b80u : 0x0b9cu)
+#define MT_TAB_BAR_FOCUS     (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x01bcu : 0x01d8u)
+#define MT_TAB_ROW           (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x01dcu : 0x01f8u)
+#define MT_TAB_POPUP_ROW     (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x01e0u : 0x01fcu)
+#define MT_TAB_PAGE_DOTS     (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x161b4u : 0x166b4u)
+#define MT_TAB_ROWS          (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x9298u : 0x9350u)
+#define MT_TAB_ROW_STRIDE    (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x10a8u : 0x1118u)
+#define MT_POPUP_PNODE       (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x6310u : 0x6490u)
+#define MT_POPUP_VIS_CNT     (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x6300u : 0x6480u)
+#define MT_POPUP_TOP         (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x630cu : 0x648cu)
+#define MT_POPUP_CUR_ROW     (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x630du : 0x648du)
+#define MT_POPUP_ROW1        (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x1050u : 0x1070u)
+#define MT_POPUP_ROW1_STRIDE (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x0370u : 0x0398u)
+#define MT_POPUP_ROW2        (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x3578u : 0x36a8u)
+#define MT_POPUP_PANEL       (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x02f8u : 0x064cu)
+#define MT_POPUP_TITLE       (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x5f80u : 0x60d8u)
+#define MT_POPUP_BOX_EXTRA   (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x5ad4u : 0x5c04u)
+#define MT_POPUP_SCROLLBAR   (MT_HAS_FLAG(MT_FLAG_TAB_7M3) ? 0x2670u : 0x2780u)
+#elif defined(TARGET_ILCE6400A)
 #define MT_SYS_GET_INST      0x06599e7du
 #define MT_GET_POS           0x0659a165u
 #define MT_WGT_LOOKUP        0x06574e1bu
@@ -263,6 +567,7 @@
 #define MT_NODE_SET_SEL_IDX  0x169260dbu
 #endif
 
+#ifndef MT_UNIVERSAL
 #ifndef MT_KEY_ENTER_LO
 #define MT_KEY_ENTER_LO      0x0052u
 #define MT_KEY_MENU_LO       0x0102u
@@ -311,6 +616,7 @@
 #define MT_POPUP_BOX_EXTRA   0x5c04u
 #define MT_POPUP_SCROLLBAR   0x2780u
 #endif
+#endif /* !MT_UNIVERSAL */
 
 struct mt_point {
     float x;
@@ -345,19 +651,33 @@ struct mt_full_state {
     int32_t press_y;
     uint32_t press_valid;
     struct mt_full_event events[MT_EVENT_CAP];
-#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203) || defined(MT_UNIVERSAL)
     uint32_t tp_obj;
     uint32_t tp_saved;
+#endif
+#ifdef MT_SMOD_V2
+    uint32_t touch_cb; /* cached FilmSimulations live_touch_dispatch address (get_live_touch_cb);
+                        * absent in the legacy fixed-address variant, whose state size is exact */
+#endif
+#ifdef MT_UNIVERSAL
+    uint32_t target_idx; /* TGT1 bss_idx_off = 644 */
 #endif
 };
 
 #ifdef MT_SMOD_V2
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 #define MT_STATE ((volatile struct mt_full_state *)__smod_bss)
-#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
-_Static_assert(sizeof(struct mt_full_state) == 640u, "MTF2 state layout");
+#if defined(MT_UNIVERSAL)
+_Static_assert(sizeof(struct mt_full_state) == 648u, "MTF2 universal state layout");
+_Static_assert(__builtin_offsetof(struct mt_full_state, target_idx) == 644u, "MTF2 target_idx offset");
+static inline const struct mt_target_desc *mt_tgt(void) {
+    uint32_t idx = MT_STATE->target_idx;
+    return &mt_targets[idx < MT_TARGET_COUNT ? idx : 0u];
+}
+#elif defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+_Static_assert(sizeof(struct mt_full_state) == 644u, "MTF2 state layout");
 #else
-_Static_assert(sizeof(struct mt_full_state) == 632u, "MTF2 state layout");
+_Static_assert(sizeof(struct mt_full_state) == 636u, "MTF2 state layout");
 #endif
 #else
 #define MT_STATE ((volatile struct mt_full_state *)MT_STATE_ADDR)
@@ -365,7 +685,7 @@ _Static_assert(sizeof(struct mt_full_state) == 632u, "MTF2 state layout");
 
 extern uint32_t mt_original_release(void *, void *) __attribute__((visibility("hidden")));
 extern uint32_t mt_original_press(void *, void *) __attribute__((visibility("hidden")));
-#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203) || defined(MT_UNIVERSAL)
 extern uint32_t mt_original_tp_set(void *, int, int) __attribute__((visibility("hidden")));
 #endif
 
@@ -462,7 +782,9 @@ static inline uint32_t event_id_1501(uint16_t lo) {
 }
 
 static void push_async_event(uint32_t event_id, uint8_t ev_type) {
-#if defined(TARGET_ILCE6400_8257) || defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203) || defined(TARGET_ILCE7RM4A) || defined(TARGET_A6100)
+#if defined(MT_UNIVERSAL)
+    uint32_t mgr = MT_HAS_FLAG(MT_FLAG_EVMGR_DIRECT) ? rd32(MT_EVMGR_SLOT, 0u) : rd32(rd32(MT_EVMGR_SLOT, 0u), 0u);
+#elif defined(TARGET_ILCE6400_8257) || defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203) || defined(TARGET_ILCE7RM4A) || defined(TARGET_A6100)
     uint32_t mgr = rd32(MT_EVMGR_SLOT, 0u);
 #else
     uint32_t mgr = rd32(rd32(MT_EVMGR_SLOT, 0u), 0u);
@@ -489,18 +811,28 @@ static void handle_popup_touch(volatile struct mt_full_state *s, uint32_t menu,
     uint32_t popup = menu + MT_TAB_POPUP;
     uint32_t pnode = rd32(popup, MT_POPUP_PNODE);
     MTD(38, pnode, pnode ? rd32(pnode, 0u) : 0u);
-#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
-    /* Every popup has its own CmnViewSettingNode subclass (e.g. CmnViewSettingNodeStillImageSize at
-     * CautionConfig +0x954d50), so accept any vtable in CautionConfig's data segment around the base one. */
+#if defined(MT_UNIVERSAL)
+    if (!pnode) {
+        return;
+    }
+    if (MT_HAS_FLAG(MT_FLAG_VT_RANGE)) {
+        if ((uint32_t)(rd32(pnode, 0u) - MT_VT_SETTING_NODE + 0x20000u) >= 0xc0000u) {
+            return;
+        }
+    } else if (rd32(pnode, 0u) != MT_VT_SETTING_NODE) {
+        return;
+    }
+#elif defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
     uint32_t vt_base = MT_VT_SETTING_NODE;
-    __asm__("" : "+r"(vt_base)); /* keep the literal intact so the SMOD reloc table can rebase it */
+    __asm__("" : "+r"(vt_base));
     if (!pnode || (uint32_t)(rd32(pnode, 0u) - vt_base + 0x20000u) >= 0xc0000u) {
         return;
+    }
 #else
     if (!pnode || rd32(pnode, 0u) != MT_VT_SETTING_NODE) {
         return;
-#endif
     }
+#endif
 
     int (*is_hit)(uint32_t, const struct mt_point *) = (void *)MT_WGT_IS_HIT;
     void (*cancel_popup)(uint32_t) = (void *)MT_POPUP_CANCEL;
@@ -520,7 +852,15 @@ static void handle_popup_touch(volatile struct mt_full_state *s, uint32_t menu,
 
     if (has_press && iabs(dy) >= 36 && iabs(dy) > iabs(dx)) {
         uint32_t dir = dy < 0 ? 1u : 0u;
-#ifdef MT_POPUP_BY_KEYS
+#if defined(MT_UNIVERSAL)
+        if (MT_HAS_FLAG(MT_FLAG_POPUP_BY_KEYS)) {
+            push_async_event(event_id_1501(dir ? MT_KEY_DOWN_LO : MT_KEY_UP_LO), 4u);
+        } else if (dir) {
+            popup_down(menu);
+        } else {
+            popup_up(menu);
+        }
+#elif defined(MT_POPUP_BY_KEYS)
         (void)popup_up; (void)popup_down;
         push_async_event(event_id_1501(dir ? MT_KEY_DOWN_LO : MT_KEY_UP_LO), 4u);
 #else
@@ -544,7 +884,29 @@ static void handle_popup_touch(volatile struct mt_full_state *s, uint32_t menu,
         }
         if (is_hit(popup + MT_POPUP_ROW1 + r * MT_POPUP_ROW1_STRIDE, &pt) ||
             is_hit(popup + MT_POPUP_ROW2 + r * 0x220u, &pt)) {
-#ifdef MT_POPUP_BY_KEYS
+#if defined(MT_UNIVERSAL)
+            if (MT_HAS_FLAG(MT_FLAG_POPUP_BY_KEYS)) {
+                unsigned cur = rd8(popup, MT_POPUP_CUR_ROW);
+                MTD(40, (top << 16) | (cur << 8) | r, (total << 8) | vis_cnt);
+                if (cur < vis_cnt) {
+                    unsigned n;
+                    if (r > cur) {
+                        for (n = cur; n < r; n++) push_async_event(event_id_1501(MT_KEY_DOWN_LO), 4u);
+                    } else {
+                        for (n = r; n < cur; n++) push_async_event(event_id_1501(MT_KEY_UP_LO), 4u);
+                    }
+                    push_async_event(event_id_1501(MT_KEY_ENTER_LO), 4u);
+                }
+            } else {
+                set_popup_row(popup, r);
+                *(volatile uint32_t *)(menu + MT_TAB_POPUP_ROW) = top + r;
+                if (view) {
+                    apply_popup(view);
+                } else {
+                    confirm_popup(popup);
+                }
+            }
+#elif defined(MT_POPUP_BY_KEYS)
             (void)set_popup_row; (void)apply_popup; (void)confirm_popup;
             {
                 unsigned cur = rd8(popup, MT_POPUP_CUR_ROW);
@@ -573,9 +935,25 @@ static void handle_popup_touch(volatile struct mt_full_state *s, uint32_t menu,
         }
     }
 
+#if defined(MT_UNIVERSAL)
+    int outside_popup;
+    if (MT_HAS_FLAG(MT_FLAG_POPUP_BY_KEYS)) {
+        outside_popup = !is_hit(popup + MT_POPUP_SCROLLBAR, &pt);
+    } else {
+        outside_popup = (!is_hit(popup + MT_POPUP_PANEL, &pt) || x < 80 || x > 560 || y < 32 || y > 456) &&
+                        !is_hit(popup + MT_POPUP_TITLE, &pt) && !is_hit(popup + MT_POPUP_BOX_EXTRA, &pt) &&
+                        !is_hit(popup + MT_POPUP_SCROLLBAR, &pt);
+    }
+    if (outside_popup) {
+        if (MT_HAS_FLAG(MT_FLAG_POPUP_BY_KEYS) || view) {
+            push_async_event(event_id_1501(MT_KEY_MENU_LO), 4u);
+        } else {
+            cancel_popup(menu);
+        }
+        record_event(s, MT_ACT_POPUP_CANCEL, 0u, x, y, view, 0u, rd8(popup, MT_POPUP_CUR_ROW));
+    }
+#else
 #if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
-    /* 4.04 / a7C 2.03: the panel/title/box hit boxes cover nearly the whole screen, so taps beside the list never
-     * counted as outside. Any tap that is not on an option row or the scrollbar closes the popup. */
     MTD(42, (is_hit(popup + MT_POPUP_PANEL, &pt) << 2) | (is_hit(popup + MT_POPUP_TITLE, &pt) << 1) |
             is_hit(popup + MT_POPUP_BOX_EXTRA, &pt), (x << 16) | (uint16_t)y);
     if (!is_hit(popup + MT_POPUP_SCROLLBAR, &pt)) {
@@ -597,9 +975,10 @@ static void handle_popup_touch(volatile struct mt_full_state *s, uint32_t menu,
 #endif
         record_event(s, MT_ACT_POPUP_CANCEL, 0u, x, y, view, 0u, rd8(popup, MT_POPUP_CUR_ROW));
     }
+#endif
 }
 
-#ifdef MT_NAV_BY_KEYS
+#if defined(MT_NAV_BY_KEYS) || defined(MT_UNIVERSAL)
 static void push_keys(unsigned lo, unsigned n) {
     if (n > 40u) {
         n = 40u;
@@ -686,9 +1065,29 @@ static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system,
             uint32_t box = menu + MT_TAB_BOXES + i * 0x220u;
             if (is_hit(box, &pt) || (y >= 0 && y <= 64 && is_hit(box, &tab_pt))) {
                 unsigned target = i + 1u;
-#ifdef MT_NAV_BY_KEYS
-                /* Pure async key navigation via tab bar: avoids cross-thread sync_refresh()
-                 * on My Menu (tab 6) / Mods (tab 7) and jumps any tab in <= 13 key events. */
+#if defined(MT_UNIVERSAL)
+                if (MT_HAS_FLAG(MT_FLAG_NAV_BY_KEYS)) {
+                    if (target != tab_sel) {
+                        if (!rd8(menu, MT_TAB_BAR_FOCUS)) {
+                            uint32_t cur_row = rd32(menu, MT_TAB_ROW);
+                            push_keys(MT_KEY_UP_LO, (cur_row < MT_MAX_ROWS ? cur_row : 0u) + 1u);
+                        }
+                        push_keys(target > tab_sel ? MT_KEY_RIGHT_LO : MT_KEY_LEFT_LO,
+                                  target > tab_sel ? target - tab_sel : tab_sel - target);
+                        push_keys(MT_KEY_DOWN_LO, 1u);
+                    } else if (rd8(menu, MT_TAB_BAR_FOCUS)) {
+                        push_keys(MT_KEY_DOWN_LO, 1u);
+                    }
+                } else if (target != tab_sel) {
+                    if (set_selected_index(root, target) == 1) {
+                        sync_refresh(menu);
+                    } else {
+                        s->last_err = 1u;
+                    }
+                }
+                record_event(s, MT_ACT_TAB, target, x, y, tab_sel, 0u, 0u);
+                return;
+#elif defined(MT_NAV_BY_KEYS)
                 if (target != tab_sel) {
                     if (!rd8(menu, MT_TAB_BAR_FOCUS)) {
                         uint32_t cur_row = rd32(menu, MT_TAB_ROW);
@@ -724,7 +1123,10 @@ static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system,
     uint32_t tab_node = 0;
     if (indexed_child(root, tab_sel, &tab_node) != 1 || !tab_node ||
         rd32(tab_node, 0u) != MT_VT_SETTING_NODE) {
-#ifdef MT_NAV_BY_KEYS
+#if defined(MT_NAV_BY_KEYS) || defined(MT_UNIVERSAL)
+#if defined(MT_UNIVERSAL)
+        if (MT_HAS_FLAG(MT_FLAG_NAV_BY_KEYS)) {
+#endif
         uint32_t cur_row = rd32(menu, MT_TAB_ROW);
         if (is_swipe) {
             push_keys(dx < 0 ? MT_KEY_RIGHT_LO : MT_KEY_LEFT_LO, 1u);
@@ -746,6 +1148,9 @@ static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system,
                 }
             }
         }
+#if defined(MT_UNIVERSAL)
+        }
+#endif
 #endif
         return;
     }
@@ -768,7 +1173,13 @@ static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system,
 
     /* Horizontal swipe: left = next page/tab, right = prev page/tab */
     if (is_swipe) {
-#ifdef MT_NAV_BY_KEYS
+#if defined(MT_UNIVERSAL)
+        if (MT_HAS_FLAG(MT_FLAG_NAV_BY_KEYS)) {
+            push_keys(dx < 0 ? MT_KEY_RIGHT_LO : MT_KEY_LEFT_LO, 1u);
+            record_event(s, MT_ACT_SWIPE_PAGE, dx < 0 ? 1u : 2u, x, y, tab_sel, page_sel, row_sel);
+            { MTD(14, x, y); return; }
+        }
+#elif defined(MT_NAV_BY_KEYS)
         push_keys(dx < 0 ? MT_KEY_RIGHT_LO : MT_KEY_LEFT_LO, 1u);
         record_event(s, MT_ACT_SWIPE_PAGE, dx < 0 ? 1u : 2u, x, y, tab_sel, page_sel, row_sel);
         { MTD(14, x, y); return; }
@@ -793,7 +1204,14 @@ static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system,
 
     for (unsigned p = 0; p < pages; p++) {
         if (is_hit(menu + MT_TAB_PAGE_DOTS + p * 0x220u, &pt)) {
-#ifdef MT_NAV_BY_KEYS
+#if defined(MT_UNIVERSAL)
+            if (MT_HAS_FLAG(MT_FLAG_NAV_BY_KEYS)) {
+                if (p + 1u != page_sel) {
+                    push_keys(p + 1u > page_sel ? MT_KEY_RIGHT_LO : MT_KEY_LEFT_LO,
+                              p + 1u > page_sel ? p + 1u - page_sel : page_sel - p - 1u);
+                }
+            } else if (p + 1u != page_sel) {
+#elif defined(MT_NAV_BY_KEYS)
             if (p + 1u != page_sel) {
                 push_keys(p + 1u > page_sel ? MT_KEY_RIGHT_LO : MT_KEY_LEFT_LO,
                           p + 1u > page_sel ? p + 1u - page_sel : page_sel - p - 1u);
@@ -816,7 +1234,16 @@ static void handle_menu_touch(volatile struct mt_full_state *s, uint32_t system,
     for (unsigned r = 0; r < rows; r++) {
         if (is_hit(menu + MT_TAB_ROWS + r * MT_TAB_ROW_STRIDE, &pt)) {
             if (r + 1u != row_sel) {
-#ifdef MT_NAV_BY_KEYS
+#if defined(MT_UNIVERSAL)
+                if (MT_HAS_FLAG(MT_FLAG_NAV_BY_KEYS)) {
+                    push_keys(r + 1u > row_sel ? MT_KEY_DOWN_LO : MT_KEY_UP_LO,
+                              r + 1u > row_sel ? r + 1u - row_sel : row_sel - r - 1u);
+                } else if (set_selected_index(page_node, r + 1u) == 1) {
+                    sync_refresh(menu);
+                } else {
+                    s->last_err = 3u;
+                }
+#elif defined(MT_NAV_BY_KEYS)
                 push_keys(r + 1u > row_sel ? MT_KEY_DOWN_LO : MT_KEY_UP_LO,
                           r + 1u > row_sel ? r + 1u - row_sel : row_sel - r - 1u);
 #else
@@ -888,6 +1315,26 @@ static live_touch_cb_t read_live_touch_cb(void) {
     return (live_touch_cb_t)(uintptr_t)rec[1];
 }
 
+/* Cached callback resolution (thread-contention audit): read_live_touch_cb does an open/read/close
+ * of /tmp_bt/mods/.live_touch_cb on the Sony input thread for every touch press and release.
+ * Resolve once per ON and reuse: MLv2 never unmaps a loaded mod, and FilmSimulations' dispatch
+ * checks its own magic and returns 0 while it is OFF, so a cached pointer stays valid (and
+ * behaviour-identical) across its OFF/ON toggles — the same pointer value is re-published on
+ * re-ON. The cache is cleared in mt_life and re-resolved on the next touch if FilmSimulations
+ * loads after us. The legacy fixed-address variant (no MT_SMOD_V2) keeps the per-touch read:
+ * its state lives in camera memory at an exact size, with no room for the cache field. */
+static live_touch_cb_t get_live_touch_cb(volatile struct mt_full_state *s) {
+#ifdef MT_SMOD_V2
+    if (s->touch_cb) return (live_touch_cb_t)(uintptr_t)s->touch_cb;
+    live_touch_cb_t cb = read_live_touch_cb();
+    if (cb) s->touch_cb = (uint32_t)(uintptr_t)cb;
+    return cb;
+#else
+    (void)s;
+    return read_live_touch_cb();
+#endif
+}
+
 uint32_t mt_full_press(void *system, void *message) {
     volatile struct mt_full_state *s = MT_STATE;
     if (s->magic != MT_FULL_MAGIC || s->version != MT_FULL_VERSION) {
@@ -897,7 +1344,7 @@ uint32_t mt_full_press(void *system, void *message) {
     if (s->enabled && system && message && (uint32_t)system == primary_widget_system()) {
         unsigned mouse = ((const uint8_t *)message)[0x14];
         if (mouse < 4u && !is_menu_active()) {
-            live_touch_cb_t cb = read_live_touch_cb();
+            live_touch_cb_t cb = get_live_touch_cb(s);
             if (cb) {
                 int16_t px = 0, py = 0;
                 void (*get_pos)(uint32_t, unsigned, int16_t *, int16_t *) = (void *)MT_GET_POS;
@@ -942,7 +1389,7 @@ uint32_t mt_full_release(void *system, void *message) {
         int32_t py = s->press_y;
         s->press_valid = 0u;
         if (mouse < 4u && !is_menu_active()) {
-            live_touch_cb_t cb = read_live_touch_cb();
+            live_touch_cb_t cb = get_live_touch_cb(s);
             if (cb) {
                 int16_t rx = 0, ry = 0;
                 void (*get_pos)(uint32_t, unsigned, int16_t *, int16_t *) = (void *)MT_GET_POS;
@@ -973,7 +1420,7 @@ uint32_t mt_full_release(void *system, void *message) {
  * reverted. Until the magic is published (and after it is cleared) both hooks only forward to
  * the original functions. The mapping is never freed, so a thread still inside a hook after
  * OFF keeps executing valid code. */
-#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203) || defined(MT_UNIVERSAL)
 uint32_t mt_tp_set_hook(void *tp, int enable, int mask) {
     volatile struct mt_full_state *s = MT_STATE;
     s->tp_obj = (uint32_t)tp;
@@ -994,6 +1441,7 @@ void mt_life(int on) {
         s->version = MT_FULL_VERSION;
         s->capacity = MT_EVENT_CAP;
         s->press_valid = 0u;
+        s->touch_cb = 0u; /* re-resolve lazily on the next touch */
         s->enabled = 2u;
         __sync_synchronize();
         s->magic = MT_FULL_MAGIC;
@@ -1004,6 +1452,7 @@ void mt_life(int on) {
 #endif
     } else {
         s->enabled = 0u;
+        s->touch_cb = 0u;
         __sync_synchronize();
         s->magic = 0u;
 #if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)

@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 OUT=$1
-mkdir "$OUT" "$OUT/host" "$OUT/arm"
+mkdir -p "$OUT" "$OUT/host" "$OUT/arm"
 D=mods/codec10
 WARN=(-Wall -Wextra -Werror -O3 -std=gnu11)
 

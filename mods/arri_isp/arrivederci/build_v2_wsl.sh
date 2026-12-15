@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 OUT=$1
-mkdir "$OUT"
+mkdir -p "$OUT"
 python3 mods/arri_isp/arrivederci/make_data.py "$OUT/arrivederci_data.h"
 arm-linux-gnueabi-gcc -mthumb -mcpu=cortex-a5 -mfloat-abi=softfp -Os -ffreestanding -fno-builtin \
   -nostdlib -nostartfiles -fno-stack-protector -fomit-frame-pointer -Wall -Wextra -Werror \

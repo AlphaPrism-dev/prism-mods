@@ -139,52 +139,92 @@ def run_suite(mod_bytes: bytes, target_id: str, bias_backup: int = 0, bias_view:
     )
     assert magic == 0x444F4D53 and ver == 2, (hex(magic), ver)
     assert name.rstrip(b"\0") == b"Rear LCD 60fps", name
-    assert bss == 32, bss
-    assert hooks == 1, hooks
-    assert (flags & 4) != 0, "expected SMOD_V2_FLAG_RELOC"
-
     hook_off = 68
-    target_va, orig_len, fix_off, orig_bytes, tmpl_bytes = struct.unpack_from(
-        "<IBB2x16s16s", mod_bytes, hook_off
-    )
-    assert target_va == cfg["hook_va"], (hex(target_va), hex(cfg["hook_va"]))
-    assert orig_len == 14, orig_len
-    assert orig_bytes[:orig_len] == ORIG_BACKUP_READ_14B, orig_bytes[:orig_len].hex()
-    hook_entry_off = struct.unpack_from("<I", tmpl_bytes, fix_off)[0]
-    assert (hook_entry_off & 1) == 1
-
     code_off = hook_off + hooks * 40
     code = bytearray(mod_bytes[code_off : code_off + code_size])
 
-    rlc_off = code_off + code_size
-    rlc_magic, rlc_libs, rlc_count = struct.unpack_from("<IHH", mod_bytes, rlc_off)
-    assert rlc_magic == 0x31434C52, hex(rlc_magic)
-    assert rlc_libs == 2 and rlc_count == 4, (rlc_libs, rlc_count)
+    if flags & 64:  # SMOD_V2_FLAG_TARGETS (TGT1)
+        assert bss == 36, bss
+        assert hooks == 0, hooks
+        tgt_off = code_off + code_size
+        t_magic, t_cnt, _, _bss_idx, _ = struct.unpack_from("<IHHII", mod_bytes, tgt_off)
+        assert t_magic == 0x31544754, hex(t_magic)
+        pos = tgt_off + 16
+        oril_want = 0x644F1000 if target_id == "ilce_6400" else 0x644F5B80
+        backup_base = ((cfg["hook_va"] - 0x1204) + bias_backup) & 0xFFFFFFFF
+        view_base = ((cfg["adp_va"] & ~0xFFFFFF) if target_id == "ilce_6400" else 0x12F46000)
+        if target_id == "ilce_6400":
+            view_base = (0x155E6000 + bias_view) & 0xFFFFFFFF
+        else:
+            view_base = (0x12F46000 + bias_view) & 0xFFFFFFFF
+        lib_bases = {"libbackup.so": backup_base, "viewUnified2.so": view_base}
+        matched = False
+        for _ in range(t_cnt):
+            ob8, obc, nh, nw, _ = struct.unpack_from("<IIBBH", mod_bytes, pos)
+            pos += 12
+            sel_hooks = []
+            for _ in range(nh):
+                lraw, loff, plen, foff, _, orig_b, tmpl_b = struct.unpack_from("<24sIBBH16s16s", mod_bytes, pos)
+                pos += 64
+                sel_hooks.append((lraw.rstrip(b"\0").decode(), loff, plen, foff, orig_b, tmpl_b))
+            sel_words = []
+            for _ in range(nw):
+                coff, lraw, val = struct.unpack_from("<I24sI", mod_bytes, pos)
+                pos += 32
+                sel_words.append((coff, lraw.rstrip(b"\0").decode(), val))
+            if ob8 == oril_want:
+                matched = True
+                assert len(sel_hooks) == 1
+                lname, loff, orig_len, fix_off, orig_bytes, tmpl_bytes = sel_hooks[0]
+                assert lname == "libbackup.so" and loff == 0x1204
+                assert orig_len == 14 and orig_bytes[:orig_len] == ORIG_BACKUP_READ_14B
+                hook_entry_off = struct.unpack_from("<I", tmpl_bytes, fix_off)[0]
+                assert (hook_entry_off & 1) == 1
+                for coff, wlib, val in sel_words:
+                    struct.pack_into("<I", code, coff, (val + (lib_bases[wlib] if wlib else 0)) & 0xFFFFFFFF)
+        assert matched, f"target {target_id} ({oril_want:#x}) not found in TGT1"
+    else:
+        assert bss == 32, bss
+        assert hooks == 1, hooks
+        assert (flags & 4) != 0, "expected SMOD_V2_FLAG_RELOC"
+        target_va, orig_len, fix_off, orig_bytes, tmpl_bytes = struct.unpack_from(
+            "<IBB2x16s16s", mod_bytes, hook_off
+        )
+        assert target_va == cfg["hook_va"], (hex(target_va), hex(cfg["hook_va"]))
+        assert orig_len == 14, orig_len
+        assert orig_bytes[:orig_len] == ORIG_BACKUP_READ_14B, orig_bytes[:orig_len].hex()
+        hook_entry_off = struct.unpack_from("<I", tmpl_bytes, fix_off)[0]
+        assert (hook_entry_off & 1) == 1
 
-    libs = {}
-    for i in range(rlc_libs):
-        lo, hi, lname = struct.unpack_from("<II24s", mod_bytes, rlc_off + 8 + i * 32)
-        libs[i] = (lo, hi, lname.rstrip(b"\0").decode())
-    assert {v[2] for v in libs.values()} == {"libbackup.so", "viewUnified2.so"}, libs
+        rlc_off = code_off + code_size
+        rlc_magic, rlc_libs, rlc_count = struct.unpack_from("<IHH", mod_bytes, rlc_off)
+        assert rlc_magic == 0x31434C52, hex(rlc_magic)
+        assert rlc_libs == 2 and rlc_count == 4, (rlc_libs, rlc_count)
 
-    lib_biases = {"libbackup.so": bias_backup, "viewUnified2.so": bias_view}
-    seen_words = []
-    rel_base = rlc_off + 8 + rlc_libs * 32
-    for i in range(rlc_count):
-        entry = struct.unpack_from("<I", mod_bytes, rel_base + i * 4)[0]
-        li = entry >> 24
-        woff = entry & 0xFFFFFF
-        orig_w = struct.unpack_from("<I", code, woff)[0]
-        seen_words.append((libs[li][2], orig_w))
-        struct.pack_into("<I", code, woff, (orig_w + lib_biases[libs[li][2]]) & 0xFFFFFFFF)
+        libs = {}
+        for i in range(rlc_libs):
+            lo, hi, lname = struct.unpack_from("<II24s", mod_bytes, rlc_off + 8 + i * 32)
+            libs[i] = (lo, hi, lname.rstrip(b"\0").decode())
+        assert {v[2] for v in libs.values()} == {"libbackup.so", "viewUnified2.so"}, libs
 
-    expected_words = {
-        ("libbackup.so", cfg["resume_va"]),
-        ("viewUnified2.so", cfg["adp_va"]),
-        ("viewUnified2.so", cfg["dev_va"]),
-        ("viewUnified2.so", cfg["set_va"]),
-    }
-    assert set(seen_words) == expected_words, (seen_words, expected_words)
+        lib_biases = {"libbackup.so": bias_backup, "viewUnified2.so": bias_view}
+        seen_words = []
+        rel_base = rlc_off + 8 + rlc_libs * 32
+        for i in range(rlc_count):
+            entry = struct.unpack_from("<I", mod_bytes, rel_base + i * 4)[0]
+            li = entry >> 24
+            woff = entry & 0xFFFFFF
+            orig_w = struct.unpack_from("<I", code, woff)[0]
+            seen_words.append((libs[li][2], orig_w))
+            struct.pack_into("<I", code, woff, (orig_w + lib_biases[libs[li][2]]) & 0xFFFFFFFF)
+
+        expected_words = {
+            ("libbackup.so", cfg["resume_va"]),
+            ("viewUnified2.so", cfg["adp_va"]),
+            ("viewUnified2.so", cfg["dev_va"]),
+            ("viewUnified2.so", cfg["set_va"]),
+        }
+        assert set(seen_words) == expected_words, (seen_words, expected_words)
 
     MOD_BASE = 0x41200000
     STACK_BASE = 0x20000000

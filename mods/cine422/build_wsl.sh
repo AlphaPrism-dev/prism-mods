@@ -24,7 +24,10 @@ items=(--submenu-item "Video Mode:0:4K 10b 420|4K 10b 422 I|4K 8b 422|6K-1080 10
        --submenu-item "GOP:0:Short no-B|Short|Stock"
        --submenu-item "Debayer:0:Soft 50%|Stock"
        --submenu-item "Movie NR:0:Off|Stock")
-if [[ "$TARGET" == "ilce_7m3" ]]; then
+TGT_ARGS=()
+if [[ "$TARGET" == "universal" ]]; then
+  EXTRA=(-DCINE_UNIVERSAL=1 ${EXTRA[@]+"${EXTRA[@]}"})
+elif [[ "$TARGET" == "ilce_7m3" ]]; then
   EXTRA=(-DTARGET_ILCE7M3=1 ${EXTRA[@]+"${EXTRA[@]}"})
   items=(--submenu-item "Video Mode:0:4K 422|HD 422 unc|Stock 420"
          --submenu-item "4K Bitrate:0:Stock 100M|150 Mbps|200 Mbps|240 Mbps"
@@ -63,6 +66,22 @@ if arm-linux-gnueabi-objdump -d "$OUT/cine422.elf" | grep -qE "<(memcpy|memset|_
 fi
 arm-linux-gnueabi-objdump -d "$OUT/cine422.elf" > "$OUT/cine422.dis"
 arm-linux-gnueabi-nm -n "$OUT/cine422.elf" > "$OUT/cine422.sym"
+if [[ "$TARGET" == "universal" ]]; then
+  python3 - "$OUT/targets.json" <<'PYEOF'
+import json, sys
+from pathlib import Path
+orils = [
+    (0x644F1000, 0x000D0798),
+    (0x644D3380, 0x000CEE64),
+    (0x64588400, 0x000CA5C4),
+    (0x64696C80, 0x000BCC34),
+    (0x645B1A00, 0x000C8B1C),
+]
+targets = [{"oril_b8": b8, "oril_bc": bc, "hooks": [], "word_patches": []} for b8, bc in orils]
+Path(sys.argv[1]).write_text(json.dumps({"bss_idx_off": 40, "targets": targets}, indent=2) + "\n")
+PYEOF
+  TGT_ARGS=(--targets-json "$OUT/targets.json")
+fi
 python3 -m tools.research.pack_mod_v2 \
   --elf "$OUT/cine422.elf" \
   --name "Cine422" \
@@ -71,5 +90,6 @@ python3 -m tools.research.pack_mod_v2 \
   --submenu-bss-off 4 \
   --submenu-cfg cine_cfg \
   "${items[@]}" \
+  "${TGT_ARGS[@]}" \
   --out "$OUT/Cine422.mod" | tee "$OUT/pack_cine422.json"
 sha256sum "$OUT/Cine422.mod"

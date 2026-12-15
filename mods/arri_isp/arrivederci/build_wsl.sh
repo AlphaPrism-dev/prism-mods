@@ -13,7 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../../.."
 OUT=$1
 EXTRA_DEFS=${EXTRA_DEFS:-}
-mkdir "$OUT"
+mkdir -p "$OUT"
 MAKE_DATA_ARGS=()
 case "$EXTRA_DEFS" in
   *-DTARGET_A6400_8257*) MAKE_DATA_ARGS=(--target a6400_8257) ;;

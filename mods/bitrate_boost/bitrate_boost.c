@@ -47,7 +47,25 @@
 #define ORIL_MAGIC_0        0xEA00000Au
 #define ORIL_MAGIC_1        0x4C49524Fu /* "ORIL" */
 #define ORIL_VERSION        0x00000004u
-#if defined(TARGET_ZVE10)
+#if defined(BB_UNIVERSAL)
+struct bb_target_desc {
+    uint32_t oril_b8;
+    uint32_t oril_bc;
+    uint32_t row_base_pa;
+};
+static const struct bb_target_desc bb_targets[6] = {
+    {0x644D3380u, 0x000CEE64u, 0x03E24648u}, /* ilce_6400_8257 */
+    {0x64560700u, 0x000D7A20u, 0x03E8A620u}, /* zv_e10 */
+    {0x64588400u, 0x000CA5C4u, 0x03EA59A8u}, /* ilce_7c_203 */
+    {0x64696C80u, 0x000BCC34u, 0x03E34054u}, /* ilce_7m3_404 */
+    {0x645B1A00u, 0x000C8B1Cu, 0x03E96244u}, /* ilce_7rm4a_113 */
+    {0x644F1000u, 0x000D0798u, 0x03E36C50u}, /* ilce_6100 */
+};
+static inline const struct bb_target_desc *bb_tgt(void);
+#define ORIL_DATA_VA_EXP (bb_tgt()->oril_b8)
+#define ORIL_DATA_SZ_EXP (bb_tgt()->oril_bc)
+#define BB_ROW_BASE_PA   (bb_tgt()->row_base_pa)
+#elif defined(TARGET_ZVE10)
 #define ORIL_DATA_VA_EXP    0x64560700u /* ZV-E10 2.02/2.03 av-cam.bin */
 #define ORIL_DATA_SZ_EXP    0x000D7A20u
 
@@ -162,10 +180,20 @@ struct bb_bss_state {
     uint32_t k4_applied;      /* 4K tier index 0..3 */
     uint32_t sl_applied;      /* 1 = HD slices 8 */
     uint32_t gop_applied;     /* 0 stock, 1 short, 2 short no-B */
+#ifdef BB_UNIVERSAL
+    uint32_t target_idx;      /* TGT1 bss_idx_off = 52, --bss 56 */
+#endif
 };
 
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 #define BB_BSS ((struct bb_bss_state *)__smod_bss)
+#ifdef BB_UNIVERSAL
+_Static_assert(__builtin_offsetof(struct bb_bss_state, target_idx) == 52u, "BB target_idx");
+static inline const struct bb_target_desc *bb_tgt(void) {
+    uint32_t idx = BB_BSS->target_idx;
+    return &bb_targets[idx < 6u ? idx : 0u];
+}
+#endif
 
 /* ---- Raw Linux ARM EABI syscalls (freestanding) ---- */
 static long sc3(long n, long a, long b, long c) {

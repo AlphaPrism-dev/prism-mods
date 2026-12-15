@@ -52,7 +52,14 @@ rlcd_orig_backup_read:
     mov.w r2, #-1
     nop
     ldr.w pc, [pc, #0]
+#ifdef RLCD_UNIVERSAL
+.global rlcd_resume_word
+.hidden rlcd_resume_word
+rlcd_resume_word:
+    .word 0
+#else
     .word BACKUP_READ_RESUME_VA
+#endif
 
 #if !defined(TARGET_ILCE7M3) && !defined(TARGET_A7C_203)
 .balign 4
@@ -61,7 +68,14 @@ rlcd_orig_backup_read:
 .thumb_func
 rlcd_get_mount_adapter_type:
     ldr.w pc, [pc, #0]
+#ifdef RLCD_UNIVERSAL
+.global rlcd_get_mount_word
+.hidden rlcd_get_mount_word
+rlcd_get_mount_word:
+    .word 0
+#else
     .word GET_MOUNT_ADAPTER_VA
+#endif
 
 .balign 4
 .global rlcd_get_panel_out_device
@@ -69,7 +83,14 @@ rlcd_get_mount_adapter_type:
 .thumb_func
 rlcd_get_panel_out_device:
     ldr.w pc, [pc, #0]
+#ifdef RLCD_UNIVERSAL
+.global rlcd_get_panel_word
+.hidden rlcd_get_panel_word
+rlcd_get_panel_word:
+    .word 0
+#else
     .word GET_PANEL_OUT_DEV_VA
+#endif
 
 .balign 4
 .global rlcd_set_ee_fps_no_adapter
@@ -77,7 +98,14 @@ rlcd_get_panel_out_device:
 .thumb_func
 rlcd_set_ee_fps_no_adapter:
     ldr.w pc, [pc, #0]
+#ifdef RLCD_UNIVERSAL
+.global rlcd_set_fps_word
+.hidden rlcd_set_fps_word
+rlcd_set_fps_word:
+    .word 0
+#else
     .word SET_EE_FPS_NO_ADP_VA
+#endif
 #endif
 
 .section .note.GNU-stack,"",%progbits

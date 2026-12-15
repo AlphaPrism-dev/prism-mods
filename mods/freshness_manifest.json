@@ -1,0 +1,147 @@
+{
+  "schema": "bionzx-mod-freshness/v1",
+  "mods": [
+    {
+      "mod_path": "mods/menu_touch_full/MenuTouchFull.mod",
+      "mod_sha256": "01e64ae70e8ae82ad8fa87ef6db35abdb86203891de3e211b2d43d149352c821",
+      "sources": {
+        "mods/menu_touch_full/menu_touch_full.c": "39a7a31286e66e2caca31be530e87379cefda2fb2e4c4f32c60d8dc98d32d7df",
+        "mods/menu_touch_full/menu_touch_full_trampoline.S": "896c525e9e681345143a606ec59bb9d02a3e516bca8234fa5b44a5233c2ba638",
+        "mods/menu_touch_full/build_mtf_v2_wsl.sh": "0019c0ca010ce1180054076fdf720d58805005ec6831fe2c2ffecae8c498dbdd",
+        "mods/menu_touch_full/targets.json": "2e624a080e901e4de61e0c5dfac0990dcbcfe8296aca998e51f6cd10dbb361fe"
+      },
+      "rebuild_cmd": "python -m tools.build_mod menu_touch_full --target universal --install"
+    },
+    {
+      "mod_path": "mods/mods_tab_look/ModsTabLook.mod",
+      "mod_sha256": "fe6d3f59fe8d63bea17e7aa0929113396adef8339599ceae7355de170d2511cb",
+      "sources": {
+        "tools/native_camera/mods_tab_look.c": "004035f396c1a886e0fe82b440203c70f909f2dd53ab766526ec18a5223b9710",
+        "tools/native_camera/mods_tab_look_trampoline.S": "5e9f98415ac0f6dfb1e91cbd14e4715d833186b95d3729c2c433e6be975df939",
+        "mods/mods_tab_look/build_mtl_v2_wsl.sh": "c668e92245d84df04e6358b77984ee0efa91ece2de6e0f9114931517823e230e"
+      },
+      "rebuild_cmd": "bash mods/mods_tab_look/build_mtl_v2_wsl.sh <out> --target universal"
+    },
+    {
+      "mod_path": "mods/rear_lcd_60fps/RearLcd60fps.mod",
+      "mod_sha256": "8ab10fe3bb779748919b770af066138e0a83f5b9ec4dfc5c723a37b7a1bb03ed",
+      "sources": {
+        "mods/rear_lcd_60fps/rear_lcd_60fps.c": "6e89624fc1739f06b92c8320f6842c6bb9146da8bc2b4b2731b7528cd301ff8b",
+        "mods/rear_lcd_60fps/rear_lcd_60fps_trampoline.S": "127c6ffe2d33957634ed5d2f4ef2f6ba2cff0dcbade26a21b8bb0b62d5b9b3f8",
+        "mods/rear_lcd_60fps/build_v2_wsl.sh": "82127458a471ba2c8a44ee4ce3e60613c9596390924c993a21ae8cbb3d772b93"
+      },
+      "rebuild_cmd": "bash mods/rear_lcd_60fps/build_v2_wsl.sh <out> --target universal"
+    },
+    {
+      "mod_path": "mods/bitrate_boost/BitrateBoost.mod",
+      "mod_sha256": "856cde20554c74dd015286e170920eb69f0cb5cf6c4bd598d6de560e4d25e592",
+      "sources": {
+        "mods/bitrate_boost/bitrate_boost.c": "de6f68a5f2e7270551a3261735d89a1fc417a62ad5d1447a9e4dfd672f3e4b21",
+        "mods/bitrate_boost/build_wsl.sh": "86c835cbfc7f989aee242c33c2ff716ff7c267abb0c020e9c0ef8a7039f648d1"
+      },
+      "rebuild_cmd": "bash mods/bitrate_boost/build_wsl.sh <out> --target universal"
+    },
+    {
+      "mod_path": "mods/slog3_ext/SLog3Ext.mod",
+      "mod_sha256": "50172a02e9fd821db0a5e729bf81b678fcdd1d401d9762c15ac2a354ea7f7953",
+      "sources": {
+        "mods/slog3_ext/slog3_ext.c": "df1a316b1f66fb9e63f4421efe8d373dee3ae2a7214364345505f76cb5fed285",
+        "mods/slog3_ext/build_wsl.sh": "3a0cf830d6dd9374b4d82380df7d181216bff60a8873f6b9e6df19206430ad89"
+      },
+      "rebuild_cmd": "bash mods/slog3_ext/build_wsl.sh <out> --target universal"
+    },
+    {
+      "mod_path": "mods/movie_nr/MovieNR.mod",
+      "mod_sha256": "e175867cf32d9f09dc1fa745b4d612f6372db5739816364bf040c02d920ba4ed",
+      "sources": {
+        "mods/movie_nr/movie_nr.c": "79f83751220bc663e61099ed71aafedb80e0ace26ca2634c4a686d7fe234fff7",
+        "mods/movie_nr/build_wsl.sh": "be0da9a0b9c02012f3dab3c20d97ccf26b0bad21158ab76146127305515271ca"
+      },
+      "rebuild_cmd": "bash mods/movie_nr/build_wsl.sh <out> --target universal"
+    },
+    {
+      "mod_path": "mods/cine422/Cine422.mod",
+      "mod_sha256": "16bc99839d16ca97ae7f32e4ba55640c00aecd0db79c4ae9f7a3a84d0d59d09b",
+      "sources": {
+        "mods/cine422/cine422.c": "537e31f613a0ffd422b2252e6a5b75002fd12c37469836a1969f9f20c2e11482",
+        "mods/cine422/build_wsl.sh": "452d7466f488c2315dedf2169bdaade9abd4796337f0c95cfd7baefa5285586a"
+      },
+      "rebuild_cmd": "bash mods/cine422/build_wsl.sh <out> --target universal"
+    },
+    {
+      "mod_path": "mods/film_sims/FilmSimulations.mod",
+      "mod_sha256": "77156d52307be7262d0a1a05372b76c87a44b052edc88fcf3a5d0e002c9d6fee",
+      "sources": {
+        "mods/film_sims/live_picker/film_sim_live_template.c": "1e2df19b6c6e8d92889cd6cb4c3f808f6b060f4f126aba782269660da40e7809",
+        "mods/film_sims/live_picker/film_sim_live_trampoline.S": "f8412a8b6db014b5784a04c57af3ad412fa2c79c134cfed63fb6338538b6d789",
+        "apps/isp-studio/crates/bionz-preset/src/lib.rs": "e74fae03be60684524d048a6552cf0bb4626283bec086b8a061540fbb6e79c79",
+        "apps/isp-studio/crates/bionz-preset/src/smod_v2.rs": "ce98b69994a00c95f657650471f07e93699a389c15b06defe2363e858a1920e9",
+        "apps/isp-studio/crates/bionz-cli/src/main.rs": "474557e76d7d486993f87e206a5da037751593c69c1c57646968fa5a921478cb"
+      },
+      "rebuild_cmd": "cargo run --release --manifest-path apps/isp-studio/Cargo.toml -p bionz-cli -- live-mod mods/film_sims/presets --target a6400 --targets a6400,a6400_8257,a7c_203,a7m3_404,a7rm4a_113,a6100 -o mods/film_sims/FilmSimulations.mod"
+    },
+    {
+      "mod_path": "mods/film_sims/film_post_mod/FilmPost.mod",
+      "mod_sha256": "df84952ea5b695c176c00d9b960cc665efeda9140fa8d03459596dfcaca75d27",
+      "sources": {
+        "mods/film_sims/film_post_mod/film_post_mod.c": "878f58df67df47201398ca94a4909026179f3aebfead00d2eaf9aabb5826be3a",
+        "mods/film_sims/film_post_mod/film_post_trampoline.S": "006767671aad26cc81e7edfd77a9ea3b9f86f4a016c29d3f5dca6ae2ab877fc1"
+      },
+      "rebuild_cmd": "bash mods/film_sims/film_post_mod/build_macos.sh <out> --target universal"
+    },
+    {
+      "mod_path": "mods/dcv_soft/DcvSoft.mod",
+      "mod_sha256": "899c276cbf2f59256e2c36dfba48d7ba216800943c0f61b289c0b8c8d70fe279",
+      "sources": {
+        "mods/dcv_soft/dcv_soft.c": "a0de9dd3ac25fd592d2dff0567b336b8e6fa137a211b11316c20475fb28863ba",
+        "mods/dcv_soft/build_wsl.sh": "dc3cece44d141ec932ead6247bf3d194ca7b2d7077860f8b0ac0461d2159874e",
+        "mods/dcv_soft/targets.json": "90247bd676d7007f290b27e43dc24971ca5c69b55d96af64392a6cee1c23918f"
+      },
+      "rebuild_cmd": "python -m tools.build_mod dcv_soft --target universal --install"
+    },
+    {
+      "mod_path": "mods/mods_ui/ModsUI.mod",
+      "mod_sha256": "62e3a6a6eb2c0b3429451e7b6753c773dd42eb55d54883931a6d6db9f4ea4722",
+      "sources": {
+        "mods/mods_ui/mods_ui.c": "ddc4ee6497479fd2f9599fe8588b546a41859830dd387c1a81f88cf832bb83d8",
+        "mods/mods_ui/mods_ui_trampoline.S": "0ebb2e22e0ecbe4dbbea492fea5d8bd56442a7e01f078611b8ed36bf754ceced",
+        "mods/mods_ui/modsui_font.h": "44c9803091b7a864c1286a448218682e58b8844ae9bacf22b4995e0090781b3b",
+        "mods/mods_ui/targets.json": "3729e1834ca23a42c9e91b52cea0d4682d279c2f59b0398a99f7988ca55ea856"
+      },
+      "rebuild_cmd": "python -m tools.build_mod mods_ui --target ilce_6400 --install"
+    },
+    {
+      "mod_path": "mods/ilce_6400_8257/ModsUI.mod",
+      "mod_sha256": "ec1cef2eb9504bb37887186aa0c2e71d0ade65b37f51f0694a056a907d93620e",
+      "sources": {
+        "mods/mods_ui/mods_ui.c": "ddc4ee6497479fd2f9599fe8588b546a41859830dd387c1a81f88cf832bb83d8",
+        "mods/mods_ui/mods_ui_trampoline.S": "0ebb2e22e0ecbe4dbbea492fea5d8bd56442a7e01f078611b8ed36bf754ceced",
+        "mods/mods_ui/modsui_font.h": "44c9803091b7a864c1286a448218682e58b8844ae9bacf22b4995e0090781b3b",
+        "mods/mods_ui/targets.json": "3729e1834ca23a42c9e91b52cea0d4682d279c2f59b0398a99f7988ca55ea856"
+      },
+      "rebuild_cmd": "python -m tools.build_mod mods_ui --target ilce_6400_8257 --install"
+    },
+    {
+      "mod_path": "mods/ilce_7c_203/ModsUI.mod",
+      "mod_sha256": "89400b9180b66f7772178e04633c65696f0b5f3d973c4fbfac26aa0af04720a1",
+      "sources": {
+        "mods/mods_ui/mods_ui.c": "ddc4ee6497479fd2f9599fe8588b546a41859830dd387c1a81f88cf832bb83d8",
+        "mods/mods_ui/mods_ui_trampoline.S": "0ebb2e22e0ecbe4dbbea492fea5d8bd56442a7e01f078611b8ed36bf754ceced",
+        "mods/mods_ui/modsui_font.h": "44c9803091b7a864c1286a448218682e58b8844ae9bacf22b4995e0090781b3b",
+        "mods/mods_ui/targets.json": "3729e1834ca23a42c9e91b52cea0d4682d279c2f59b0398a99f7988ca55ea856"
+      },
+      "rebuild_cmd": "python -m tools.build_mod mods_ui --target ilce_7c_203 --install"
+    },
+    {
+      "mod_path": "mods/ilce_7rm4a/ModsUI.mod",
+      "mod_sha256": "32dfbc78c73d4037e2dcfe6050f6bc71730effa2c902daa3d5b25e9871c9203e",
+      "sources": {
+        "mods/mods_ui/mods_ui.c": "ddc4ee6497479fd2f9599fe8588b546a41859830dd387c1a81f88cf832bb83d8",
+        "mods/mods_ui/mods_ui_trampoline.S": "0ebb2e22e0ecbe4dbbea492fea5d8bd56442a7e01f078611b8ed36bf754ceced",
+        "mods/mods_ui/modsui_font.h": "44c9803091b7a864c1286a448218682e58b8844ae9bacf22b4995e0090781b3b",
+        "mods/mods_ui/targets.json": "3729e1834ca23a42c9e91b52cea0d4682d279c2f59b0398a99f7988ca55ea856"
+      },
+      "rebuild_cmd": "python -m tools.build_mod mods_ui --target ilce_7rm4a --install"
+    }
+  ]
+}

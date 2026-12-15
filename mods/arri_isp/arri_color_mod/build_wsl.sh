@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 OUT=$1; PRESET=${2:-rec709}
-mkdir "$OUT"
+mkdir -p "$OUT"
 python3 mods/arri_isp/arri_color_mod/make_data.py "$PRESET" "$OUT/arri_color_data.h"
 arm-linux-gnueabi-gcc -mthumb -mcpu=cortex-a5 -mfloat-abi=softfp -Os -ffreestanding -fno-builtin \
   -nostdlib -nostartfiles -fno-pic -fno-stack-protector -fomit-frame-pointer -Wall -Wextra -Werror \

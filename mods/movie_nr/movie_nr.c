@@ -55,7 +55,50 @@
 #define ORIL_MAGIC_1        0x4C49524Fu /* "ORIL" */
 #define ORIL_VERSION        0x00000004u
 
-#if defined(TARGET_ZVE10)
+#if defined(NR_UNIVERSAL)
+#define NR_WORK_LEN         0x3100u
+#define VA2PA               0x60000000u
+#define S2_SW_OFF           0x0A60u
+#define S2_THR_LT_TABLES    2u
+#define CS_ID_NTSC          0x0003002Eu
+#define CS_ID_PAL           0x000300D7u
+#define BK_RAM_PA           0x02E80000u
+
+struct nr_target_desc {
+    uint32_t oril_b8;
+    uint32_t oril_bc;
+    uint32_t got_slot_pa;
+    uint32_t work_va;
+    uint32_t s2_thr_words;
+    uint32_t cs_ptr_nr_pa;
+    uint32_t cs_id_ntsc_pa;
+    uint32_t cs_id_pal_pa;
+    uint32_t cs_is_pal_pa;
+    uint32_t bk_live_ntsc_off;
+    uint32_t bk_live_pal_off;
+};
+
+static const struct nr_target_desc nr_targets[5] = {
+    {0x644D3380u, 0x000CEE64u, 0x045A6B04u, 0x64338B70u, 24u, 0x04542568u, 0x04541FFCu, 0x045422ACu, 0x0448FBB4u, 0x00036448u, 0x0004ADD4u}, /* ilce_6400_8257 */
+    {0x64560700u, 0x000D7A20u, 0x0463CB48u, 0x643C4540u, 24u, 0x045D1338u, 0x045D0DC4u, 0x045D1078u, 0x043BD430u, 0x0003CB88u, 0x00051554u}, /* zv_e10 */
+    {0x64588400u, 0x000CA5C4u, 0x046574ECu, 0x643EC99Cu, 24u, 0x045FB0F0u, 0x045FAB7Cu, 0x045FAE30u, 0x04544D29u, 0x00038348u, 0x0004CD14u}, /* ilce_7c_203 */
+    {0x64696C80u, 0x000BCC34u, 0x047581CCu, 0x64341BF8u, 24u, 0x047080CCu, 0x04707B68u, 0x04707E1Cu, 0x04685DC4u, 0x000353A4u, 0x00049D30u}, /* ilce_7m3_404 */
+    {0x645B1A00u, 0x000C8B1Cu, 0x0467EFF4u, 0x6441ED1Cu, 20u, 0x04623888u, 0x04623314u, 0x046235C8u, 0x0456D7CBu, 0x0003C5A8u, 0x00050F34u}, /* ilce_7rm4a_113 */
+};
+static const uint16_t s2_thr_off[6] = {0x1B00u, 0x1B10u, 0x1B20u, 0x1B30u, 0x1B40u, 0x2FA0u};
+static inline const struct nr_target_desc *nr_tgt(void);
+#define ORIL_DATA_VA_EXP (nr_tgt()->oril_b8)
+#define ORIL_DATA_SZ_EXP (nr_tgt()->oril_bc)
+#define NR_GOT_SLOT_PA   (nr_tgt()->got_slot_pa)
+#define NR_WORK_VA       (nr_tgt()->work_va)
+#define S2_THR_WORDS     (nr_tgt()->s2_thr_words)
+#define CS_PTR_NR_PA     (nr_tgt()->cs_ptr_nr_pa)
+#define CS_ID_NTSC_PA    (nr_tgt()->cs_id_ntsc_pa)
+#define CS_ID_PAL_PA     (nr_tgt()->cs_id_pal_pa)
+#define CS_IS_PAL_PA     (nr_tgt()->cs_is_pal_pa)
+#define BK_LIVE_NTSC_OFF (nr_tgt()->bk_live_ntsc_off)
+#define BK_LIVE_PAL_OFF  (nr_tgt()->bk_live_pal_off)
+#elif defined(TARGET_ZVE10)
 /* ZV-E10 30110_05.2025031501 (FW 2.02/2.03) av-cam.bin bc6cba98... */
 #define ORIL_DATA_VA_EXP    0x64560700u
 #define ORIL_DATA_SZ_EXP    0x000D7A20u
@@ -145,6 +188,42 @@ static const uint16_t s2_thr_off[6] = {0x1B00u, 0x1B10u, 0x1B20u, 0x1B30u, 0x1B4
 #define BK_RAM_PA           0x02E80000u /* Backup RAM image (Backup.bin layout) */
 #define BK_LIVE_NTSC_OFF    0x000353A4u /* live data of 0x3002E */
 #define BK_LIVE_PAL_OFF     0x00049D30u /* live data of 0x300D7 */
+#elif defined(TARGET_ILCE7RM4A_113)
+/* ILCE-7RM4A 1.13 av-cam.bin 44e0c17b... (static analysis, no camera dump):
+ * GOT base 0x6467A51C (= ORIL data end); the NR slot is GOT +0x4AD8, loaded by ~30 functions of the
+ * NR module (0x639B9xxx..0x639C2xxx), e.g. NR::CalcOnOff's byte 0..5 copy at 0x639C004E. */
+#define ORIL_DATA_VA_EXP    0x645B1A00u
+#define ORIL_DATA_SZ_EXP    0x000C8B1Cu
+
+#ifndef NR_GOT_SLOT_PA
+#define NR_GOT_SLOT_PA      0x0467EFF4u /* GOT slot read by NR::CalcOnOff & CAMNRSTL */
+#endif
+#define NR_WORK_VA          0x6441ED1Cu /* expected slot value (= CamShadow pointer 131) */
+#define NR_WORK_LEN         0x3100u     /* 12,544 B: size of Backup property 0x3002E / 0x300D7 */
+#define VA2PA               0x60000000u
+
+/* block 2 (CAMNRSTL on/off 0x639BD164, ApiIdx 1/2): switches +0xA60..+0xA65, then five gates
+ * (bank + 0xD80/0xD88/0xD90/0xD98/0xDA0) * 2. The 8.2.5.7 sixth gate +0x2FA0 is not read here
+ * (no NR-module access to +0x2FA0 in 1.13), so it is not written either. */
+#define S2_SW_OFF           0x0A60u     /* switches +0xA60..+0xA65 (+0xA66/0xA67 kept) */
+#define S2_THR_WORDS        20u         /* 5 tables x 8 halfwords */
+static const uint16_t s2_thr_off[5] = {0x1B00u, 0x1B10u, 0x1B20u, 0x1B30u, 0x1B40u};
+#define S2_THR_LT_TABLES    2u          /* first two "q < t" gates: off = 0; rest "q >= t": off = 0xFFFF */
+
+/* CamShadow: index 131 of its id (0x64623108/0x646233BC) and pointer (0x6462367C) tables; GOT
+ * +0xA424/+0x6734/+0xAB08; the selector 0x639314DC reads the PAL byte 0x6456D7CB. All 169
+ * non-empty pointer entries are spaced by their BK4 property sizes (NR: exactly 0x3100). */
+#ifndef CS_PTR_NR_PA
+#define CS_PTR_NR_PA        0x04623888u /* pointer table 0x6462367C + 131*4 */
+#endif
+#define CS_ID_NTSC_PA       0x04623314u /* id table 0x64623108 + 131*4 = 0x0003002E */
+#define CS_ID_PAL_PA        0x046235C8u /* id table 0x646233BC + 131*4 = 0x000300D7 */
+#define CS_ID_NTSC          0x0003002Eu
+#define CS_ID_PAL           0x000300D7u
+#define CS_IS_PAL_PA        0x0456D7CBu /* byte: 0 NTSC, 1 PAL (selects the id table) */
+#define BK_RAM_PA           0x02E80000u /* Backup RAM image (BK4 layout, magic word 0x02E80000) */
+#define BK_LIVE_NTSC_OFF    0x0003C5A8u /* live data of 0x3002E (all 28 1.13 BK4 presets) */
+#define BK_LIVE_PAL_OFF     0x00050F34u /* live data of 0x300D7 (all 28 1.13 BK4 presets) */
 #else
 #define ORIL_DATA_VA_EXP    0x644D3380u /* 8.2.5.7 av-cam.bin 90d515cf... */
 #define ORIL_DATA_SZ_EXP    0x000CEE64u
@@ -189,13 +268,26 @@ struct nr_bss_state {
     uint32_t dirty;           /* 1 = saved words valid and not all written back yet (never re-saved while 1) */
     uint32_t s2_sw0;          /* block 2: stock +0xA60..+0xA63 */
     uint32_t s2_sw4;          /* block 2: stock +0xA64..+0xA67 */
-    uint32_t s2_thr[S2_THR_WORDS]; /* block 2: stock gate tables */
+    uint32_t s2_thr[24];      /* block 2: stock gate tables (S2_THR_WORDS used; 24 keeps opt at 140) */
     uint32_t s2_pad;
     uint8_t  opt[4];          /* submenu values (offset 140): [0] Movie NR 0 Off / 1 Stock, [1] 2nd NR block 0 Stock / 1 Off */
+#ifdef NR_UNIVERSAL
+    uint32_t target_idx;      /* TGT1 bss_idx_off = 144, --bss 148 */
+#endif
 };
 
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 #define NR_BSS ((struct nr_bss_state *)__smod_bss)
+_Static_assert(__builtin_offsetof(struct nr_bss_state, opt) == 140, "--submenu-bss-off 140");
+#ifdef NR_UNIVERSAL
+_Static_assert(__builtin_offsetof(struct nr_bss_state, target_idx) == 144, "NR target_idx");
+static inline const struct nr_target_desc *nr_tgt(void) {
+    uint32_t idx = NR_BSS->target_idx;
+    return &nr_targets[idx < 5u ? idx : 0u];
+}
+#else
+_Static_assert(S2_THR_WORDS <= 24u, "s2_thr storage");
+#endif
 
 static long sc3(long n, long a, long b, long c) {
     register long r0 __asm__("r0") = a, r1 __asm__("r1") = b, r2 __asm__("r2") = c;
@@ -235,8 +327,16 @@ static void lb_hex(lbuf_t *l, uint32_t v) {
 static void lb_flush(const lbuf_t *l) {
     long fd = sc3(5 /* open */, (long)"/tmp_bt/mods/movie_nr.log", 01 | 0100 | 02000, 0644);
     if (fd >= 0) {
-        sc3(4 /* write */, fd, (long)l->b, (long)l->n);
-        sc3(6 /* close */, fd, 0, 0);
+        if (sc3(19 /* lseek */, fd, 0, 2 /* SEEK_END */) >= 65536) {
+            static const char note[] = "[log] truncated at 64 KiB\n";
+            sc3(6 /* close */, fd, 0, 0);
+            fd = sc3(5 /* open */, (long)"/tmp_bt/mods/movie_nr.log", 01 | 0100 | 01000 /* O_TRUNC */, 0644);
+            if (fd >= 0) sc3(4 /* write */, fd, (long)note, (long)sizeof(note) - 1);
+        }
+        if (fd >= 0) {
+            sc3(4 /* write */, fd, (long)l->b, (long)l->n);
+            sc3(6 /* close */, fd, 0, 0);
+        }
     }
 }
 

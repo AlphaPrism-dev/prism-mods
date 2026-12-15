@@ -1,6 +1,25 @@
+/* Position-independent ARM Thumb trampoline for MenuTouchFull (SMOD v2 / TGT1). */
 .syntax unified
 .thumb
 .section .text
+
+#ifdef MT_UNIVERSAL
+.balign 4
+.global mt_base_libobj
+.hidden mt_base_libobj
+mt_base_libobj:
+    .word 0
+
+.global mt_base_viewu2
+.hidden mt_base_viewu2
+mt_base_viewu2:
+    .word 0
+
+.global mt_base_caution
+.hidden mt_base_caution
+mt_base_caution:
+    .word 0
+#endif
 
 .balign 4
 .global mt_original_release
@@ -12,7 +31,12 @@ mt_original_release:
     mov.w r8, #0x14
     movs r2, #1
     ldr.w pc, [pc, #0]
-#ifdef TARGET_ILCE6400A
+#ifdef MT_UNIVERSAL
+.global mt_resume_rel_word
+.hidden mt_resume_rel_word
+mt_resume_rel_word:
+    .word 0
+#elif defined(TARGET_ILCE6400A)
     .word 0x0659aea5
 #elif defined(TARGET_ILCE6400_8257)
     .word 0x06309dcd
@@ -38,7 +62,12 @@ mt_original_press:
     mov.w r9, #0x14
     movs r2, #1
     ldr.w pc, [pc, #0]
-#ifdef TARGET_ILCE6400A
+#ifdef MT_UNIVERSAL
+.global mt_resume_prs_word
+.hidden mt_resume_prs_word
+mt_resume_prs_word:
+    .word 0
+#elif defined(TARGET_ILCE6400A)
     .word 0x0659afb1
 #elif defined(TARGET_ILCE6400_8257)
     .word 0x06309ed9
@@ -55,7 +84,7 @@ mt_original_press:
 #endif
 
 
-#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
+#if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203) || defined(MT_UNIVERSAL)
 .balign 4
 .global mt_original_tp_set
 .hidden mt_original_tp_set
@@ -67,7 +96,12 @@ mt_original_tp_set:
     mov r6, r0
     mov r5, r1
     ldr.w pc, [pc, #0]
-#ifdef TARGET_ILCE7M3
+#ifdef MT_UNIVERSAL
+.global mt_resume_tp_set_word
+.hidden mt_resume_tp_set_word
+mt_resume_tp_set_word:
+    .word 0
+#elif defined(TARGET_ILCE7M3)
     .word 0x069f0a51
 #elif defined(TARGET_A7C_203)
     .word 0x06481551
