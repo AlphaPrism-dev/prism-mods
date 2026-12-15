@@ -64,8 +64,45 @@ static void shim_found_pin(struct ws_found *f, ws_pin_camera *cam);
 #define WS_FOUND_CONPUT(f, j)  shim_found_conput(f, j)
 #define WS_FOUND_SUSPEND(f)    shim_found_suspend(f)
 #define WS_FOUND_PIN(f, cam)   shim_found_pin(f, cam)
+/* Sony's drive table (g_fsys) for sd_drive(): the shim's own copy, with the
+ * SD card (/dev/mmca) on A: unless a check mounts something else. */
+static const volatile uint8_t *shim_sd_table(uint32_t *addr, uint32_t *len);
+#define WS_SD_TABLE(addr, len) shim_sd_table(addr, len)
 
 #include "wifisync_mod.c"
+
+/* g_fsys as libInfraFsys.so 8.2.6.0 has it: 32,424 bytes at a camera address,
+ * 26 record pointers, then six 0x1498-byte records from +0x120. */
+#define SHIM_GFSYS_ADDR 0x04CD6998u
+#define SHIM_GFSYS_LEN  0x7EA8u
+static uint8_t shim_gfsys[SHIM_GFSYS_LEN];
+static int shim_sd_set, shim_sd_absent;
+static void shim_sd_clear(void) {
+    memset(shim_gfsys, 0, sizeof(shim_gfsys));
+    shim_sd_set = 1;
+}
+/* Mount `device` on `letter` in record `slot` (0..5), as Fsys_Mount leaves it. */
+static void shim_sd_mount(char letter, uint32_t slot, const char *device) {
+    uint32_t off = 0x120u + slot * 0x1498u, p = SHIM_GFSYS_ADDR + off, k = (uint32_t)(letter - 'A');
+    shim_sd_set = 1;
+    memset(shim_gfsys + off, 0, 0x1498u);
+    shim_gfsys[off + FSYS_REC_LETTER] = (uint8_t)letter;
+    memcpy(shim_gfsys + off + FSYS_REC_DEVICE, device, strlen(device) + 1u);
+    shim_gfsys[off + FSYS_REC_DEVLEN] = (uint8_t)strlen(device);
+    shim_gfsys[4u * k] = (uint8_t)p; shim_gfsys[4u * k + 1u] = (uint8_t)(p >> 8);
+    shim_gfsys[4u * k + 2u] = (uint8_t)(p >> 16); shim_gfsys[4u * k + 3u] = (uint8_t)(p >> 24);
+}
+static void shim_sd_default(void) {
+    shim_sd_clear();
+    shim_sd_absent = 0;
+    shim_sd_mount('A', 0, "/dev/mmca");
+}
+static const volatile uint8_t *shim_sd_table(uint32_t *addr, uint32_t *len) {
+    if (!shim_sd_set) shim_sd_default();
+    *addr = shim_sd_absent ? 0u : SHIM_GFSYS_ADDR;
+    *len = shim_sd_absent ? 0u : SHIM_GFSYS_LEN;
+    return shim_sd_absent ? 0 : shim_gfsys;
+}
 
 /* The SMOD v2 bss the loader maps after the code. */
 __typeof__(__smod_bss[0]) __smod_bss[(sizeof(struct ws_mod_state) + 64u) / sizeof(__smod_bss[0])]
@@ -194,9 +231,12 @@ static void chk(const char *name, int cond) {
 static int  g_ff_file;                 /* 1: Fsys_Open works and Fsys_Read gives bytes */
 static void (*g_ff_on_read)(void);     /* called once, inside the first Fsys_Read */
 static uint32_t g_ff_opens;            /* Fsys_Open calls */
+static char g_ff_paths[512];           /* the paths Fsys_Open was given, one per line */
 static int ff_open(const char *path, uint32_t *handle, int flags) {
-    (void)path; (void)flags;
+    size_t n = strlen(g_ff_paths);
+    (void)flags;
     g_ff_opens++;
+    snprintf(g_ff_paths + n, sizeof(g_ff_paths) - n, "%s\n", path);
     if (!g_ff_file) return -1;
     *handle = 77u;
     return 0;
@@ -416,6 +456,7 @@ static void fresh(void) {
     g_ff_text = 0;
     g_ff_on_read = 0;
     g_ff_opens = 0;
+    g_ff_paths[0] = 0;
     g_ff_entries = g_ff_pos = g_ff_nexts = g_ff_next_ms = g_ff_next_hook = g_ff_stat_ms = 0;
     g_ff_photos = g_ff_hit_ms = 0;
     g_ff_empty = 0;
@@ -3058,6 +3099,167 @@ static void isp_body(const char *target, const char *build) {
     shim_file_put("/dev/mem", "");
     g_isp_n = 0;
 }
+/* The SD card's Fsys drive: found by its device name in Sony's drive table,
+ * whatever its letter, and with no card nothing reaches Fsys (sd_drive(),
+ * sd_path()). The write of ws_sta.cfg goes to the card's letter or nowhere. */
+static char g_sd_seen[96];              /* the last path Fsys was given */
+static uint32_t g_sd_calls, g_sd_writes, g_sd_flags;
+static void (*g_sd_on_open)(void);
+static int sd_ff_open(const char *path, uint32_t *handle, int flags) {
+    g_sd_calls++;
+    g_sd_flags = (uint32_t)flags;
+    snprintf(g_sd_seen, sizeof(g_sd_seen), "%s", path);
+    if (g_sd_on_open) g_sd_on_open();
+    *handle = 78u;
+    return 0;
+}
+static int sd_ff_stat(const char *path, void *st) {
+    g_sd_calls++;
+    snprintf(g_sd_seen, sizeof(g_sd_seen), "%s", path);
+    memset(st, 0, 32);
+    return 0;
+}
+static int sd_ff_first(const char *pat, uint32_t attr, void *fi) {
+    (void)attr; (void)fi;
+    g_sd_calls++;
+    snprintf(g_sd_seen, sizeof(g_sd_seen), "%s", pat);
+    return FF_NO_ENTRY;
+}
+static int sd_ff_write(int h, const void *buf, int32_t len) {
+    (void)h; (void)buf;
+    g_sd_writes++;
+    return len;
+}
+static void sd_flash_takes_b(void) {     /* the card leaves B: and internal flash is there instead */
+    shim_sd_clear();
+    shim_sd_mount('B', 1, "/dev/nflasha23");
+}
+static void t_sd_drive(void) {
+    uint32_t why = 99u, code = 0, size = 0, stamp = 0, p;
+    char out[80];
+    void *h = 0;
+    static const char sta[] = "mode=sta\n";
+    shim_sd_clear();                                 /* a camera, E0222: the card first */
+    shim_sd_mount('A', 0, "/dev/mmca");
+    shim_sd_mount('B', 2, "/dev/nflasha23");
+    chk("sd_drive_a_when_the_card_is_a", sd_drive_scan(shim_gfsys, SHIM_GFSYS_ADDR, SHIM_GFSYS_LEN, &why) == 'A' && why == 0u);
+    shim_sd_clear();                                 /* the 8.2.6.0 emulator run: internal flash first */
+    shim_sd_mount('A', 1, "/dev/nflasha23");
+    shim_sd_mount('B', 3, "/dev/mmca");
+    chk("sd_drive_b_when_flash_is_a", sd_drive_scan(shim_gfsys, SHIM_GFSYS_ADDR, SHIM_GFSYS_LEN, &why) == 'B' && why == 0u);
+    chk("sd_path_puts_the_cards_letter", sd_path("A:/DCIM/*", out, sizeof(out)) == 0 && !strcmp(out, "B:/DCIM/*"));
+    chk("sd_path_refuses_other_paths", sd_path("B:/DCIM/*", out, sizeof(out)) == -1 && out[0] == 0 &&
+        sd_path("/tmp_bt/x", out, sizeof(out)) == -1 && sd_path("A:/DCIM/100MSDCF/DSC00001.JPG", out, 8) == -1 && out[0] == 0);
+    WS_STATE->fsys.open = sd_ff_open; WS_STATE->fsys.stat = sd_ff_stat; WS_STATE->fsys.find_first = sd_ff_first;
+    WS_STATE->fsys.find_next = ff_next; WS_STATE->fsys.close = ff_close; WS_STATE->fsys.write = sd_ff_write;
+    WS_STATE->fsys.ready = 1;
+    g_sd_calls = 0;
+    (void)fsys_walk("A:/DCIM/*", 4u, 0xFFFFFFFFu, newest_each, out, &code);
+    chk("walk_lists_the_cards_drive", g_sd_calls == 1u && !strcmp(g_sd_seen, "B:/DCIM/*"));
+    (void)wfs_open(0, "A:/DCIM/100MSDCF/DSC00001.JPG", &h);
+    chk("open_reads_the_cards_drive", g_sd_calls == 2u && !strcmp(g_sd_seen, "B:/DCIM/100MSDCF/DSC00001.JPG") && g_sd_flags == 1u);
+    (void)fsys_cat_stat(0, "A:/DCIM/100MSDCF/DSC00001.JPG", &size, &stamp);
+    chk("stat_reads_the_cards_drive", g_sd_calls == 3u && !strcmp(g_sd_seen, "B:/DCIM/100MSDCF/DSC00001.JPG"));
+    g_sd_writes = 0;
+    chk("sta_cfg_written_on_the_cards_drive", platform_save_sta_cfg(0, sta, sizeof(sta) - 1u) == 0 &&
+        !strcmp(g_sd_seen, "B:/mods/ws_sta.cfg") && g_sd_writes == 1u);
+    g_sd_on_open = sd_flash_takes_b;                 /* the letter changes hands after the open */
+    g_sd_writes = 0;
+    chk("sta_cfg_not_written_when_the_card_left", platform_save_sta_cfg(0, sta, sizeof(sta) - 1u) == -1 &&
+        g_sd_writes == 0u && shim_log_has("sta_cfg_no_sd_drive"));
+    g_sd_on_open = 0;
+    /* No card (internal flash alone, on either letter): nothing reaches Fsys. */
+    for (p = 0; p < 2u; p++) {
+        shim_sd_clear();
+        shim_sd_mount(p ? 'B' : 'A', 1, "/dev/nflasha23");
+        g_sd_calls = g_sd_writes = 0;
+        code = 0;
+        chk(p ? "no_card_flash_on_b_nothing_reaches_fsys" : "no_card_flash_on_a_nothing_reaches_fsys",
+            sd_drive() == 0u && fsys_walk("A:/DCIM/*", 4u, 0xFFFFFFFFu, newest_each, out, &code) == WS_WALK_FAILED &&
+            code == WS_FSYS_NOT_MOUNTED && wfs_open(0, "A:/mods/wifisync.cfg", &h) == -2 &&
+            wfs_stat(0, "A:/DCIM/100MSDCF/DSC00001.JPG", &size, &stamp) == -1 &&
+            platform_save_sta_cfg(0, sta, sizeof(sta) - 1u) == -1 && g_sd_calls == 0u && g_sd_writes == 0u &&
+            shim_log_has("sd_drive_none"));
+    }
+    shim_sd_clear();
+    chk("sd_drive_none_without_a_mounted_drive", sd_drive_scan(shim_gfsys, SHIM_GFSYS_ADDR, SHIM_GFSYS_LEN, &why) == 0u && why == WS_SD_NO_DRIVE);
+    shim_sd_mount('A', 0, "/dev/mmca");
+    shim_sd_mount('C', 4, "/dev/mmca");
+    chk("sd_drive_none_with_two_cards", sd_drive_scan(shim_gfsys, SHIM_GFSYS_ADDR, SHIM_GFSYS_LEN, &why) == 0u && why == WS_SD_TWO_DRIVES);
+    shim_sd_clear();
+    shim_sd_mount('A', 0, "/dev/mmca10");            /* a longer name is another device */
+    chk("sd_drive_none_for_a_longer_device_name", sd_drive_scan(shim_gfsys, SHIM_GFSYS_ADDR, SHIM_GFSYS_LEN, &why) == 0u);
+    shim_sd_default();
+    shim_gfsys[0x120u + FSYS_REC_LETTER] = 'B';      /* the record is not the letter's own */
+    chk("sd_drive_none_when_the_record_names_another_letter", sd_drive_scan(shim_gfsys, SHIM_GFSYS_ADDR, SHIM_GFSYS_LEN, &why) == 0u);
+    shim_sd_default();
+    shim_gfsys[1] ^= 0x80u;                          /* a pointer that is not a record of the table */
+    chk("sd_drive_none_for_a_pointer_outside_the_table", sd_drive_scan(shim_gfsys, SHIM_GFSYS_ADDR, SHIM_GFSYS_LEN, &why) == 0u);
+    shim_sd_default();
+    chk("sd_drive_none_without_the_table", sd_drive_scan(0, 0u, 0u, &why) == 0u && why == WS_SD_NO_TABLE &&
+        sd_drive_scan(shim_gfsys, SHIM_GFSYS_ADDR, FSYS_TABLE_BYTES, &why) == 0u && why == WS_SD_NO_TABLE);
+    shim_sd_absent = 1;
+    chk("no_table_no_card_path", sd_path("A:/DCIM/*", out, sizeof(out)) == -1 && shim_log_has("sd_drive_none"));
+    shim_sd_default();
+    chk("sd_drive_a_again", sd_drive() == 'A' && sd_path("A:/DCIM/*", out, sizeof(out)) == 0 && !strcmp(out, "A:/DCIM/*"));
+    /* Only a libInfraFsys.so whose drive table was read is looked up; every
+     * other profile (Fsys family B among them) keeps the card on A: as before. */
+    {
+        uint32_t i, ok = 1u;
+        for (i = 0; i < WS_CAMERA_PROFILE_N; i++) {
+            const ws_camera_profile *cp = &ws_camera_profiles[i];
+            uint32_t want = !strcmp(cp->id, "ilce6400-fw200-8260") || !strcmp(cp->id, "ilce6100-fwunk-8260") ||
+                            !strcmp(cp->id, "ilce6600-fw110-8260") || !strcmp(cp->id, "ilce7rm3a-fwunk-8260");
+            if (sd_table_known(&cp->fsys) != want) {
+                printf("  sd_table_known %s: %u\n", cp->id, (unsigned)!want);
+                ok = 0;
+            }
+        }
+        chk("sd_table_known_only_for_the_8260_library", ok);
+    }
+    WS_STATE->sd.fixed_a = 1;                        /* a profile whose table was not read */
+    sd_flash_takes_b();
+    g_sd_writes = 0;
+    chk("unread_table_keeps_the_card_on_a", sd_drive() == 'A' && sd_path("A:/DCIM/*", out, sizeof(out)) == 0 &&
+        !strcmp(out, "A:/DCIM/*") && platform_save_sta_cfg(0, sta, sizeof(sta) - 1u) == 0 &&
+        !strcmp(g_sd_seen, "A:/mods/ws_sta.cfg") && g_sd_writes == 1u);
+    shim_sd_absent = 1;
+    chk("unread_table_keeps_a_without_a_table", sd_path("A:/DCIM/*", out, sizeof(out)) == 0 && !strcmp(out, "A:/DCIM/*"));
+    WS_STATE->sd.fixed_a = 0;
+    shim_sd_default();
+    WS_STATE->fsys.ready = 0;
+    WS_STATE->fsys.open = 0; WS_STATE->fsys.stat = 0; WS_STATE->fsys.find_first = 0;
+    WS_STATE->fsys.find_next = 0; WS_STATE->fsys.close = 0; WS_STATE->fsys.write = 0;
+}
+
+/* A body with no camera profile, on the resolver's Fsys entries alone: no
+ * drive table was read (resolve_sd_table() never ran, so the shim has none
+ * either), and the card is A: as before the lookup. wifisync.cfg is read from
+ * A:, so allow_untested=1 still lets ON go on, and a path that is not a card
+ * path reaches no Fsys call. */
+static void t_sd_no_profile(void) {
+    void *h = 0;
+    uint32_t size = 0, stamp = 0, ok = 1u;
+    const char *l;
+    char out[80];
+    shim_sd_clear();
+    shim_sd_absent = 1;
+    uni_own_on("39119_05.2021111501", "allow_untested=1\n");
+    chk("no_profile_keeps_the_card_on_a", shim_log_has("camera_profile_none") && shim_log_has("sd_drive_fixed_a") &&
+        !shim_log_has("sd_drive_none") && WS_STATE->sd.fixed_a == 1u && WS_STATE->sd.table == 0u && sd_drive() == 'A');
+    for (l = g_ff_paths; *l; l = strchr(l, '\n') + 1)
+        if (strncmp(l, "A:/", 3)) ok = 0;            /* every Fsys_Open went to A: */
+    chk("no_profile_reads_wifisync_cfg_from_a", strstr(g_ff_paths, "A:/mods/wifisync.cfg\n") == g_ff_paths && ok &&
+        shim_log_has("config_sd") && shim_log_has("mod_active") && !strcmp(WS_STATE->srv.ident.mode, "watcher"));
+    g_ff_opens = g_ff_stats = 0;
+    chk("no_profile_other_paths_reach_no_fsys",
+        wfs_open(0, "/tmp_bt/mods/wifisync.cfg", &h) == -2 && wfs_open(0, "B:/mods/wifisync.cfg", &h) == -2 &&
+        wfs_stat(0, "C:/DCIM/100MSDCF/DSC00001.JPG", &size, &stamp) == -1 &&
+        sd_path("/tmp_bt/x", out, sizeof(out)) == -1 && g_ff_opens == 0u && g_ff_stats == 0u);
+    watcher_off();
+    shim_sd_default();
+}
+
 static void t_isp_writes(void) {
     static const char tone[] = "{\"contrast\":20,\"shadows\":-10}";
     static const char matrix[] = "{\"a0\":[1024,0,0,0,1024,0,0,0,1024]}";
@@ -3176,6 +3378,8 @@ int shim_run_all(void) {
     t_pin_read();
     t_hardening();
     t_isp_writes();
+    t_sd_drive();
+    t_sd_no_profile();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }

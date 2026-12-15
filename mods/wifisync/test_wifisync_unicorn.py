@@ -375,9 +375,11 @@ def verify_mod() -> None:
     # (tools/native_camera/mlv2/core.c, parse_mod; checked above), and the
     # phone's installer applies the same bound. The 64 KiB of MLV2_CORE_MAX
     # (mlv2.h) caps the loader's own core image, not a mod. This cap only keeps
-    # code growth visible: 128 KiB of file next to this line's bss (about
-    # 315 KiB) still leaves more than 550 KiB of the loader's 1 MiB.
-    check("mod_size_under_128k", len(blob) < 128 * 1024 and len(blob) + info.bss_size <= 1024 * 1024,
+    # code growth visible. The file outgrew the former 128 KiB cap (a Linux
+    # build of this tree is about 147 KiB, the committed package about
+    # 195 KiB), so the cap is 256 KiB: with this line's bss (576 KiB
+    # page-aligned) that still leaves 192 KiB of the loader's 1 MiB.
+    check("mod_size_under_256k", len(blob) < 256 * 1024 and len(blob) + info.bss_size <= 1024 * 1024,
           f"{len(blob)} (+ bss {info.bss_size})")
 
     # SMNU trailer follows header + code + RLC1 (no hook record).
