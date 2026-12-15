@@ -283,6 +283,7 @@ static uint32_t now_ms(void *ctx) { (void)ctx; return g_fs.now; }
 #define CAP_LINES 8u
 static struct { char msg[WS_LOG_MSG]; uint32_t value; } g_cap[CAP_LINES];
 static uint32_t g_cap_n;
+static int logged(const char *msg, uint32_t value);
 
 static void plog(void *ctx, const char *msg, uint32_t value) {
     (void)ctx;
@@ -1253,8 +1254,30 @@ static void run_preview_io_checks(void) {
     chk("preview_read_fail_skip_503", preview_get(1) == 0 && contains(g_conn.resp, "read_failed"));
     g_read_chunk = 512;
     g_read_fail_at = 6000;                   /* after the 200 head: only the close can tell */
+    g_cap_n = 0;                             /* the 503 cases above logged preview_read_fail too */
     chk("preview_read_fail_stream_aborts", preview_get(1) < 0 && contains(g_conn.resp, "HTTP/1.1 200 OK") &&
                                            g_srv.errors == errors_before + 1u);
+    chk("preview_read_fail_stream_logged", logged("preview_read_fail", 1));
+    g_read_chunk = 0;
+    g_read_fail_at = 6000;                   /* /file body read fails mid-stream */
+    {
+        ws_conn k;
+        conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\n\r\n");
+        k = conn_ops(&g_conn);
+        errors_before = g_srv.errors;
+        chk("serve_read_fail_logged", ws_http_serve(&g_srv, &k) < 0 &&
+                                      g_srv.errors == errors_before + 1u && logged("serve_read_fail", 1));
+    }
+    g_read_chunk = 512;                      /* small reads, so the skip crosses the fault */
+    g_read_fail_at = 4500;                   /* /file range skip fails before the body */
+    {
+        ws_conn k;
+        conn_init(&g_conn, &g_srv, "GET /file/1 HTTP/1.1\r\nRange: bytes=8000-\r\n\r\n");
+        k = conn_ops(&g_conn);
+        errors_before = g_srv.errors;
+        chk("serve_skip_fail_logged", ws_http_serve(&g_srv, &k) < 0 &&
+                                      g_srv.errors == errors_before + 1u && logged("serve_skip_fail", 1));
+    }
     g_read_chunk = 0;
     g_read_fail_at = 0;
     g_read_eof_at = 3000;                    /* file shorter than Fsys_Stat said */
@@ -2463,6 +2486,19 @@ static void run_catalog_file_checks(void) {
         conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG HTTP/1.1\r\n\r\n");
         k = conn_ops(&c);
         chk("cinfo_crc1_changed_not_kept", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "\"crc32\":null}"));
+        /* ... and a ?crc=1 read that fails: 503 read_failed, counted and logged. */
+        {
+            uint32_t errors0 = g_srv.errors;
+            g_read_chunk = 512;
+            g_read_fail_at = 1000;
+            g_cap_n = 0;
+            conn_init(&c, &g_srv, "GET /cinfo/100MSDCF/DSC00009.JPG?crc=1 HTTP/1.1\r\n\r\n");
+            k = conn_ops(&c);
+            chk("cinfo_crc1_read_fail_logged", ws_http_serve(&g_srv, &k) == 0 && contains(c.resp, "503") &&
+                                               g_srv.errors == errors0 + 1u && logged("cinfo_crc_fail", 0));
+            g_read_chunk = 0;
+            g_read_fail_at = 0;
+        }
     }
 
     /* Names: case folded, everything else refused before Fsys sees it. */
