@@ -2,6 +2,6 @@ format: 1
 name: AlphaPrism Mods
 summary: Official and community camera mods for Sony BIONZ X cameras, with release index
 category: plugin
-cameras: ILCE-6400
+cameras: ILCE-6400, ILCE-6400A, ILCE-6100, ILCE-6000, ILCE-5000, ZV-E10, ILCE-7C, ILCE-7M3, ILCE-7RM4A, DSC-RX100M7
 platforms: camera
 author: AlphaPrism contributors
