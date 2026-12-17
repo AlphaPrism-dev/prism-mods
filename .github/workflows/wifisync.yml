@@ -50,8 +50,9 @@ jobs:
 
       - name: Copy prism-research tools/ and the adapter shim test into this tree
         run: |
-          cp -r prism-research/tools tools
-          mkdir -p tests
+          # "tools/." merges into this repo's own tools/; plain "tools" would nest it.
+          mkdir -p tools tests
+          cp -r prism-research/tools/. tools/
           cp prism-research/tests/test_wifisync_adapter_shim.py tests/
 
       - name: Set up Python
