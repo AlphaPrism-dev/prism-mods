@@ -232,18 +232,28 @@ static int  g_ff_file;                 /* 1: Fsys_Open works and Fsys_Read gives
 static void (*g_ff_on_read)(void);     /* called once, inside the first Fsys_Read */
 static uint32_t g_ff_opens;            /* Fsys_Open calls */
 static char g_ff_paths[512];           /* the paths Fsys_Open was given, one per line */
+static const char *g_ff_ap_text;       /* when set, what Fsys_Read gives for A:/mods/wifisync_ap.sh */
 static int ff_open(const char *path, uint32_t *handle, int flags) {
     size_t n = strlen(g_ff_paths);
     (void)flags;
     g_ff_opens++;
     snprintf(g_ff_paths + n, sizeof(g_ff_paths) - n, "%s\n", path);
+    if (g_ff_ap_text && strstr(path, "wifisync_ap.sh")) {
+        *handle = 78u;
+        return 0;
+    }
     if (!g_ff_file) return -1;
     *handle = 77u;
     return 0;
 }
 static const char *g_ff_text;          /* when set, what Fsys_Read gives (A:/mods/wifisync.cfg) */
 static int ff_read(int h, void *buf, int32_t len) {
-    (void)h;
+    if (h == 78 && g_ff_ap_text) {
+        int32_t n = (int32_t)strlen(g_ff_ap_text);
+        if (n > len) n = len;
+        memcpy(buf, g_ff_ap_text, (size_t)n);
+        return n;
+    }
     if (!g_ff_file) return -1;
     if (g_ff_text) {
         int32_t n = (int32_t)strlen(g_ff_text);
@@ -454,6 +464,7 @@ static void fresh(void) {
     shim_reset();
     g_ff_file = 0;
     g_ff_text = 0;
+    g_ff_ap_text = 0;
     g_ff_on_read = 0;
     g_ff_opens = 0;
     g_ff_paths[0] = 0;
@@ -3338,6 +3349,43 @@ static void t_isp_writes(void) {
     (void)both;
 }
 
+static void t_ap_script_sd(void) {
+    static char big_script[20001];
+    shim_file *f;
+    const char *tail = "\nexit 0\n";
+    uint32_t tlen = (uint32_t)strlen(tail);
+
+    /* An SD override larger than the former 16,383-byte cap (20,000 bytes)
+     * must be copied whole into /tmp_bt/wifisync/ap.sh without truncation. */
+    memset(big_script, '#', 20000);
+    memcpy(big_script, "#!/bin/sh\n", 10);
+    memcpy(big_script + 20000 - tlen, tail, tlen);
+    big_script[20000] = 0;
+
+    fresh();
+    g_ff_ap_text = big_script;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    f = shim_file_get("/tmp_bt/wifisync/ap.sh");
+    chk("ap_script_sd_over_16k_written_whole",
+        shim_log_has("ap_script_sd") && !shim_log_has("ap_script_sd_too_large") &&
+        f && f->len == 20000u && !memcmp(f->data + 20000u - tlen, tail, tlen));
+
+    /* A file that fills the entire 256 KiB read buffer (would be truncated)
+     * must be refused fail-closed, falling back to the embedded ws_ap_script. */
+    fresh();
+    g_ff_file = 1;                       /* ff_read fills full requested cap */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    f = shim_file_get("/tmp_bt/wifisync/ap.sh");
+    chk("ap_script_sd_too_large_falls_back_to_embedded",
+        shim_log_has("ap_script_sd_too_large") && !shim_log_has("ap_script_sd") &&
+        f && f->len == (uint32_t)(sizeof(ws_ap_script) - 1u) &&
+        !memcmp(f->data, ws_ap_script, f->len));
+}
+
 int shim_run_all(void) {
     t_run_ap();
     t_sock_send();
@@ -3393,6 +3441,7 @@ int shim_run_all(void) {
     t_isp_writes();
     t_sd_drive();
     t_sd_no_profile();
+    t_ap_script_sd();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }

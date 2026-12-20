@@ -59,24 +59,25 @@ static void run_table_checks(void) {
     uint32_t i, code = 0, ok_shape = 1, ok_names = 1, ok_unique = 1, ok_fallback = 1;
     const char *build = 0, *sysver = 0;
 
-    chk("table_seven_rows", ws_trust_rows() == 7u);
+    chk("table_eight_rows", ws_trust_rows() == 8u);
     chk("table_6400_8257_camera", ws_trust_lookup(38111u, "8.2.5.7") == WS_TRUST_CAMERA);
+    chk("table_7rm4_8260_camera", ws_trust_lookup(39110u, "8.2.6.0") == WS_TRUST_CAMERA);
     chk("table_6400_8260_offline", ws_trust_lookup(38111u, "8.2.6.0") == WS_TRUST_OFFLINE);
     chk("table_6100_8260_offline", ws_trust_lookup(38115u, "8.2.6.0") == WS_TRUST_OFFLINE);
     chk("table_6400a_8276_offline", ws_trust_lookup(38117u, "8.2.7.6") == WS_TRUST_OFFLINE);
     chk("table_7rm3a_8260_offline", ws_trust_lookup(37161u, "8.2.6.0") == WS_TRUST_OFFLINE);
     chk("table_6600_8260_offline", ws_trust_lookup(38114u, "8.2.6.0") == WS_TRUST_OFFLINE);
     chk("table_7m3_8276_offline", ws_trust_lookup(37114u, "8.2.7.6") == WS_TRUST_OFFLINE);
-    chk("table_only_one_camera_pair",
-        ws_trust_row(0, 0, 0, 0) == WS_TRUST_CAMERA && ws_trust_row(1, 0, 0, 0) == WS_TRUST_OFFLINE &&
+    chk("table_two_camera_pairs",
+        ws_trust_row(0, 0, 0, 0) == WS_TRUST_CAMERA && ws_trust_row(1, 0, 0, 0) == WS_TRUST_CAMERA &&
         ws_trust_row(2, 0, 0, 0) == WS_TRUST_OFFLINE && ws_trust_row(3, 0, 0, 0) == WS_TRUST_OFFLINE &&
         ws_trust_row(4, 0, 0, 0) == WS_TRUST_OFFLINE && ws_trust_row(5, 0, 0, 0) == WS_TRUST_OFFLINE &&
-        ws_trust_row(6, 0, 0, 0) == WS_TRUST_OFFLINE);
-    chk("table_row_past_end", ws_trust_row(7, &code, &build, &sysver) == 0u);
+        ws_trust_row(6, 0, 0, 0) == WS_TRUST_OFFLINE && ws_trust_row(7, 0, 0, 0) == WS_TRUST_OFFLINE);
+    chk("table_row_past_end", ws_trust_row(8, &code, &build, &sysver) == 0u);
 
     /* Unlisted pairs: other bodies, other builds, crossed pairs, near misses. */
     chk("table_7c_unknown", ws_trust_lookup(39119u, "8.2.6.0") == WS_TRUST_UNKNOWN);
-    chk("table_7rm4_unknown", ws_trust_lookup(39110u, "8.2.6.0") == WS_TRUST_UNKNOWN);
+    chk("table_7rm4_other_build_unknown", ws_trust_lookup(39110u, "8.2.7.6") == WS_TRUST_UNKNOWN);
     chk("table_zve10_unknown", ws_trust_lookup(30110u, "8.2.7.6") == WS_TRUST_UNKNOWN);
     chk("table_6700_unknown", ws_trust_lookup(32001u, "14.0.1.0") == WS_TRUST_UNKNOWN);
     chk("table_6400_new_build_unknown", ws_trust_lookup(38111u, "8.2.7.6") == WS_TRUST_UNKNOWN);
@@ -370,6 +371,11 @@ static void run_decision_checks(void) {
     parse("38111_03.2019052701", BANNER_8257);
     ws_trust_decide(&d, &g_id, 0, ALL);
     chk("decide_id_6400_8257", d.trust == WS_TRUST_CAMERA && d.mode == WS_MODE_HOOKS);
+    parse("39110_04.2020071501", BANNER_8260);
+    ws_trust_decide(&d, &g_id, 0, ALL);
+    chk("decide_id_7rm4_8260", d.trust == WS_TRUST_CAMERA && d.mode == WS_MODE_HOOKS &&
+                               d.capture_hook == 1u && d.suspend_hook == 1u &&
+                               ws_streq(g_id.name, "ILCE-7RM4"));
     parse("38115_03.2021040601", BANNER_8260);
     ws_trust_decide(&d, &g_id, 0, ALL);
     chk("decide_id_6100_is_6100", d.trust == WS_TRUST_OFFLINE && ws_streq(g_id.name, "ILCE-6100"));

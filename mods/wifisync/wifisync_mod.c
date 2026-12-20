@@ -5412,7 +5412,9 @@ __attribute__((used)) void ws_on(int on) {
         cfg.camera_id = camera_profile()->camera_id_lo | camera_profile()->camera_id_hi << 16;
     write_effective_cfg(&cfg);
 
-    /* Optional SD override of the AP script (read-only), else the embedded one. */
+    /* Optional SD override of the AP script (read-only), else the embedded one.
+     * Read into WS_STATE->io (256 KiB); fail closed (keep the embedded script)
+     * if the file fills the buffer and would be truncated. */
     {
         char *script = (char *)WS_STATE->io;
         const char *src = ws_ap_script;
@@ -5421,9 +5423,12 @@ __attribute__((used)) void ws_on(int on) {
         char path[WS_PATH_MAX];
         const char *pre = "A:/mods/wifisync_ap.sh";
         if (sd_path(pre, path, sizeof(path)) == 0 && WS_STATE->fsys.open(path, (uint32_t *)&h, 1) == 0) {
-            int r = WS_STATE->fsys.read((int)(uint32_t)h, script, 16383);
+            uint32_t cap = (uint32_t)(sizeof(WS_STATE->io) - 1u);
+            int r = WS_STATE->fsys.read((int)(uint32_t)h, script, (int)cap);
             WS_STATE->fsys.close((int)(uint32_t)h);
-            if (r > 16) {
+            if (r >= (int)cap) {
+                platform_log("ap_script_sd_too_large", (uint32_t)r);
+            } else if (r > 16) {
                 script[r] = 0;
                 src = script;
                 len = (uint32_t)r;

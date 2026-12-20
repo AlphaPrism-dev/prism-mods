@@ -19,8 +19,9 @@ typedef struct ws_trust_row_t {
 } ws_trust_row_t;
 
 static const ws_trust_row_t ws_trust_table[] = {
-    /* ILCE-6400 2.00 from Sony's public updater: supervised camera sessions. */
-    { 38111u, WS_TRUST_CAMERA,  "8.2.5.7", "38111_03.2019052701" },
+    /* Supervised camera sessions (real body verification of hooks, pin and AP). */
+    { 38111u, WS_TRUST_CAMERA,  "8.2.5.7", "38111_03.2019052701" },   /* ILCE-6400 2.00 */
+    { 39110u, WS_TRUST_CAMERA,  "8.2.6.0", "39110_04.2020071501" },   /* ILCE-7RM4 1.20 */
     /* Profiles verified offline against each firmware's own files. */
     { 38111u, WS_TRUST_OFFLINE, "8.2.6.0", "38111_06.2021081003" },   /* ILCE-6400 2.00 */
     { 38115u, WS_TRUST_OFFLINE, "8.2.6.0", "38115_03.2021040601" },   /* ILCE-6100 */
@@ -28,9 +29,9 @@ static const ws_trust_row_t ws_trust_table[] = {
     { 37161u, WS_TRUST_OFFLINE, "8.2.6.0", "37161_01.2021032401" },   /* ILCE-7RM3A */
     { 38114u, WS_TRUST_OFFLINE, "8.2.6.0", "38114_02.2020071501" },   /* ILCE-6600 1.10 */
     { 37114u, WS_TRUST_OFFLINE, "8.2.7.6", "37114_13.2026020901" },   /* ILCE-7M3 4.04 */
-    /* Not listed, so unknown: the ILCE-7C, ILCE-7RM4 and ZV-E10 (Fsys family B,
-     * proven offline only; the 7C and 7RM4 WL_REG_ON from factory presets, the
-     * ZV-E10's not known). */
+    /* Not listed, so unknown: the ILCE-7C and ZV-E10 (Fsys family B, proven
+     * offline only; the 7C WL_REG_ON from factory presets, the ZV-E10's not
+     * known). */
 };
 #define WS_TRUST_ROWS (sizeof(ws_trust_table) / sizeof(ws_trust_table[0]))
 
