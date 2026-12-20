@@ -76,6 +76,7 @@ static void run_table_checks(void) {
 
     /* Unlisted pairs: other bodies, other builds, crossed pairs, near misses. */
     chk("table_7c_unknown", ws_trust_lookup(39119u, "8.2.6.0") == WS_TRUST_UNKNOWN);
+    chk("table_7rm4_unknown", ws_trust_lookup(39110u, "8.2.6.0") == WS_TRUST_UNKNOWN);
     chk("table_zve10_unknown", ws_trust_lookup(30110u, "8.2.7.6") == WS_TRUST_UNKNOWN);
     chk("table_6700_unknown", ws_trust_lookup(32001u, "14.0.1.0") == WS_TRUST_UNKNOWN);
     chk("table_6400_new_build_unknown", ws_trust_lookup(38111u, "8.2.7.6") == WS_TRUST_UNKNOWN);
@@ -112,6 +113,7 @@ static void run_table_checks(void) {
                              ws_streq(ws_body_name(38114u), "ILCE-6600") &&
                              ws_streq(ws_body_name(37114u), "ILCE-7M3") &&
                              ws_streq(ws_body_name(39119u), "ILCE-7C") &&
+                             ws_streq(ws_body_name(39110u), "ILCE-7RM4") &&
                              ws_streq(ws_body_name(30110u), "ZV-E10") &&
                              ws_streq(ws_body_name(32001u), "ILCE-6700"));
     chk("names_unknown_code_empty", ws_body_name(0u)[0] == 0 && ws_body_name(12345u)[0] == 0);

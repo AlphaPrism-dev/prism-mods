@@ -1998,12 +1998,13 @@ static void t_camera_profiles(void) {
     /* Fsys family B, offline proof only (docs/WIFISYNC_PORTING.md). */
     const ws_camera_profile *p7c = profile_by_id("ilce7c-fw200-8260");
     const ws_camera_profile *p7c203 = profile_by_id("ilce7c-fw203-8276");
+    const ws_camera_profile *p7rm4 = profile_by_id("ilce7rm4-fw120-8260");
     const ws_camera_profile *pzve10 = profile_by_id("zve10-fw202-8276");
     int ok;
-    /* The generated table: nine bodies and builds, every capture site the
+    /* The generated table: eleven bodies and builds, every capture site the
      * 12 bytes the trampolines replay, ids unique, and no two profiles with
      * the same fingerprints on the same body. */
-    ok = WS_CAMERA_PROFILE_COUNT == 10u;
+    ok = WS_CAMERA_PROFILE_COUNT == 11u;
     for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
         const ws_camera_profile *c = &ws_camera_profiles[i];
         uint32_t h = fnv_bytes(ws_con_put_orig, sizeof(ws_con_put_orig));
@@ -2015,12 +2016,13 @@ static void t_camera_profiles(void) {
                   c->mpr.fnv_lo != ws_camera_profiles[k].mpr.fnv_lo || c->fsys.fnv_lo != ws_camera_profiles[k].fsys.fnv_lo ||
                   c->body_code != ws_camera_profiles[k].body_code);
     }
-    chk("profile_table_nine_builds_one_trampoline_shape", ok && g_profile_8257_found);
-    chk("profile_ids_of_the_ten_builds",
-        p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && p7c203 && pzve10 &&
+    chk("profile_table_eleven_builds_one_trampoline_shape", ok && g_profile_8257_found);
+    chk("profile_ids_of_the_eleven_builds",
+        p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && p7c203 && p7rm4 && pzve10 &&
         p8257->has_suspend == 1u && p8260->has_suspend == 1u && p6400a->has_suspend == 1u &&
         p6100->has_suspend == 1u && p6600->has_suspend == 1u && p7rm3a->has_suspend == 1u &&
-        p7m3->has_suspend == 1u && p7c->has_suspend == 1u && p7c203->has_suspend == 1u && pzve10->has_suspend == 1u);
+        p7m3->has_suspend == 1u && p7c->has_suspend == 1u && p7c203->has_suspend == 1u &&
+        p7rm4->has_suspend == 1u && pzve10->has_suspend == 1u);
     /* The ILCE-7C and ZV-E10 have their own im.elf, so their own suspend sections. */
     chk("profile_7c_and_zve10_suspend_sections_are_their_own",
         p7c && pzve10 && p8260 &&
@@ -2029,13 +2031,20 @@ static void t_camera_profiles(void) {
         memcmp(&pzve10->suspend, &p7c->suspend, sizeof(p7c->suspend)) &&
         memcmp(&pzve10->suspend, &p8260->suspend, sizeof(p8260->suspend)));
     /* The ILCE-6400 8.2.6.0 im.elf (8.2.5.7's section, its own id) is also the
-     * ILCE-6100, ILCE-6600 1.10 and ILCE-7RM3A one. */
+     * ILCE-6100, ILCE-6600 1.10 and ILCE-7RM3A one; ILCE-7RM4 1.20 shares the
+     * same ranges and GOT words with its own im.elf id. */
     chk("profile_8260_suspend_section_is_8257s_with_its_own_id",
         p8257 && p8260 &&
         !memcmp(p8257->suspend.range, p8260->suspend.range, sizeof(p8257->suspend.range)) &&
         p8257->suspend.open_got == p8260->suspend.open_got &&
         p8257->suspend.close_got == p8260->suspend.close_got &&
         (p8260->suspend.id_lo | p8260->suspend.id_hi << 16) == 0xAB7EED01u);
+    chk("profile_7rm4_suspend_section_matches_8260_with_its_own_id",
+        p8260 && p7rm4 &&
+        !memcmp(p7rm4->suspend.range, p8260->suspend.range, sizeof(p8260->suspend.range)) &&
+        p7rm4->suspend.open_got == p8260->suspend.open_got &&
+        p7rm4->suspend.close_got == p8260->suspend.close_got &&
+        (p7rm4->suspend.id_lo | p7rm4->suspend.id_hi << 16) == 0x47FDF475u);
     chk("profile_6100_6600_and_7rm3a_suspend_section_is_8260s",
         p8260 && p6100 && p6600 && p7rm3a &&
         !memcmp(&p6100->suspend, &p8260->suspend, sizeof(p8260->suspend)) &&
@@ -2055,42 +2064,46 @@ static void t_camera_profiles(void) {
         camera_id_of(p6400a) == 0xA67AF9EFu && camera_id_of(p6100) == 0xA6442AD5u &&
         camera_id_of(p6600) == 0xA6442D46u && camera_id_of(p7rm3a) == 0xA6E7A869u &&
         camera_id_of(p7m3) == 0xA6E50571u && camera_id_of(p7c) == 0xA6C9765Cu &&
-        camera_id_of(p7c203) == 0xA6F88B94u && camera_id_of(pzve10) == 0xA6EAD6CEu);
+        camera_id_of(p7c203) == 0xA6F88B94u && camera_id_of(p7rm4) == 0xA6C0DE1Cu &&
+        camera_id_of(pzve10) == 0xA6EAD6CEu);
     /* One camera_id per profile: the phone maps it to a body. */
     {
         uint32_t distinct = 1, radio = 1;
         for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
             for (k = 0; k < i; k++)
                 if (camera_id_of(&ws_camera_profiles[i]) == camera_id_of(&ws_camera_profiles[k])) distinct = 0;
-            /* The ILCE-6400's radio file, but on the ILCE-7C and ZV-E10, which have
-             * no high/ folder: their 2.4+5 GHz high-power file at the same index. */
+            /* The ILCE-6400's radio file, but on the ILCE-7C, ILCE-7RM4 and ZV-E10,
+             * which have no high/ folder: their 2.4+5 GHz high-power file at index 14. */
             if (strcmp(ws_camera_profiles[i].nvram,
-                       (ws_camera_profiles[i].body_code == 39119u || ws_camera_profiles[i].body_code == 30110u)
+                       (ws_camera_profiles[i].body_code == 39119u || ws_camera_profiles[i].body_code == 39110u ||
+                        ws_camera_profiles[i].body_code == 30110u)
                            ? "2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt" : "high/bcm4339_H_14.txt"))
                 radio = 0;
         }
         chk("profile_camera_ids_distinct", distinct);
         chk("profile_radio_files", radio);
     }
-    chk("profile_body_codes", p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && p7c203 && pzve10 &&
+    chk("profile_body_codes", p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && p7c203 && p7rm4 && pzve10 &&
                               p8257->body_code == 38111u && p8260->body_code == 38111u &&
                               p6400a->body_code == 38117u && p6100->body_code == 38115u &&
                               p6600->body_code == 38114u && p7rm3a->body_code == 37161u &&
                               p7m3->body_code == 37114u && p7c->body_code == 39119u &&
-                              p7c203->body_code == 39119u && pzve10->body_code == 30110u);
+                              p7c203->body_code == 39119u && p7rm4->body_code == 39110u &&
+                              pzve10->body_code == 30110u);
     /* WL_REG_ON: the ILCE-6400's group 9, bit 18 on every body but the ILCE-7C
-     * (group 7, bit 5, its updater's factory presets) and the ZV-E10 (not known:
-     * ON refused there). */
+     * and ILCE-7RM4 (group 7, bit 5, their updaters' production factory presets)
+     * and the ZV-E10 (not known: ON refused there). */
     {
         uint32_t pins = 1;
         for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
             const ws_camera_profile *c = &ws_camera_profiles[i];
-            if (c == p7c || c == p7c203 || c == pzve10) continue;
+            if (c == p7c || c == p7c203 || c == p7rm4 || c == pzve10) continue;
             if (c->wl_reg_group != 9u || c->wl_reg_bit != 18u) pins = 0;
         }
-        chk("profile_wl_reg_on_pins", pins && p7c && p7c203 && pzve10 &&
+        chk("profile_wl_reg_on_pins", pins && p7c && p7c203 && p7rm4 && pzve10 &&
                                       p7c->wl_reg_group == 7u && p7c->wl_reg_bit == 5u &&
                                       p7c203->wl_reg_group == 7u && p7c203->wl_reg_bit == 5u &&
+                                      p7rm4->wl_reg_group == 7u && p7rm4->wl_reg_bit == 5u &&
                                       pzve10->wl_reg_group == WS_WL_REG_UNKNOWN &&
                                       pzve10->wl_reg_bit == WS_WL_REG_UNKNOWN);
     }

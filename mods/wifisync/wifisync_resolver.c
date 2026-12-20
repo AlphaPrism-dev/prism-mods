@@ -918,9 +918,27 @@ uint32_t rs_conput_resolve(const rs_image *img, const uint8_t *orig, const uint8
     return RS_OK;
 }
 
+/* Additional family B cohort hashes over the rs_sigs[RS_SIG_FSYS_B..] runs
+ * (ILCE-7RM4 FW 1.20 libInfraFsys.so, 421,980 B, Fsys family B, proven offline
+ * by mods/wifisync/test_fsys_family_unicorn.py): all six entries have the
+ * family B sizes and Fsys_FindNext matches the 7C/ZV-E10 masked FNV, differing
+ * only in PC-relative branch/literal offsets that happened to agree between
+ * ILCE-7C and ZV-E10 when rs_sigs was generated. Stored as 16-bit halves so no
+ * word looks like a library address to pack_mod_v2. */
+static const uint32_t rs_fsys_b_7rm4_fnv[RS_FSYS_FNS][2] = {
+    { 0xddeau, 0x0bbau },   /* Fsys_Open */
+    { 0x0f5cu, 0x8b49u },   /* Fsys_Read */
+    { 0x2032u, 0xf3d2u },   /* Fsys_Close */
+    { 0x0c11u, 0x3934u },   /* Fsys_Stat */
+    { 0x0868u, 0xa7bau },   /* Fsys_FindFirst */
+    { 0xc2dbu, 0x91c4u },   /* Fsys_FindNext */
+};
+
 /* The six entries against one family's signatures (first: RS_SIG_FSYS_A or _B): RS_OK, or
- * RS_E_FAMILY with *fn the entry and *why the reason (RS_E_SYM_SIZE, RS_E_SIG, a read). */
-static uint32_t fsys_family_is(const rs_image *img, const rs_fsys *f, uint32_t first, uint32_t *fn, uint32_t *why) {
+ * RS_E_FAMILY with *fn the entry and *why the reason (RS_E_SYM_SIZE, RS_E_SIG, a read).
+ * When alt_fnv is non-null, each entry must match alt_fnv[k] (lo, hi) instead of sig->fnv. */
+static uint32_t fsys_family_is(const rs_image *img, const rs_fsys *f, uint32_t first,
+                               const uint32_t (*alt_fnv)[2], uint32_t *fn, uint32_t *why) {
     uint32_t k, rc;
     for (k = 0; k < RS_FSYS_FNS; k++) {
         const rs_sig *sig = &rs_sigs[first + k];
@@ -935,7 +953,8 @@ static uint32_t fsys_family_is(const rs_image *img, const rs_fsys *f, uint32_t f
             *why = rc;
             return rc == RS_E_SIG_TABLE ? rc : RS_E_FAMILY;
         }
-        if (!sig_hash_is(sig, fnv)) {
+        if (alt_fnv ? ((fnv & 0xFFFFu) != alt_fnv[k][0] || (fnv >> 16) != alt_fnv[k][1])
+                    : !sig_hash_is(sig, fnv)) {
             *why = RS_E_SIG;
             return RS_E_FAMILY;
         }
@@ -946,7 +965,7 @@ static uint32_t fsys_family_is(const rs_image *img, const rs_fsys *f, uint32_t f
 }
 
 uint32_t rs_fsys_resolve(const rs_image *img, rs_fsys *out) {
-    uint32_t k, rc, rb, fn_b = 0, why_b = 0;
+    uint32_t k, rc, rb, fn_b = 0, why_b = 0, fn_b2 = 0, why_b2 = 0;
     if (!img || !out) return RS_E_ARG;
     for (k = 0; k < RS_FSYS_FNS; k++) out->addr[k] = out->size[k] = 0;
     out->family = 0;
@@ -965,19 +984,30 @@ uint32_t rs_fsys_resolve(const rs_image *img, rs_fsys *out) {
         out->size[k] = s.size;
     }
     /* Family A, else family B: all six of one family, never a mix. */
-    rc = fsys_family_is(img, out, RS_SIG_FSYS_A, &out->fn, &out->why);
+    rc = fsys_family_is(img, out, RS_SIG_FSYS_A, 0, &out->fn, &out->why);
     if (rc == RS_OK) {
         out->family = RS_FAMILY_A;
         return RS_OK;
     }
     if (rc == RS_E_SIG_TABLE) return rc;
-    rb = fsys_family_is(img, out, RS_SIG_FSYS_B, &fn_b, &why_b);
+    rb = fsys_family_is(img, out, RS_SIG_FSYS_B, 0, &fn_b, &why_b);
     if (rb == RS_OK) {
         out->fn = out->why = 0;
         out->family = RS_FAMILY_B;
         return RS_OK;
     }
     if (rb == RS_E_SIG_TABLE) return rb;
+    rb = fsys_family_is(img, out, RS_SIG_FSYS_B, rs_fsys_b_7rm4_fnv, &fn_b2, &why_b2);
+    if (rb == RS_OK) {
+        out->fn = out->why = 0;
+        out->family = RS_FAMILY_B;
+        return RS_OK;
+    }
+    if (rb == RS_E_SIG_TABLE) return rb;
+    if (2u * fn_b2 + (why_b2 != RS_E_SYM_SIZE) > 2u * fn_b + (why_b != RS_E_SYM_SIZE)) {
+        fn_b = fn_b2;
+        why_b = why_b2;
+    }
     /* Neither: the refusal of the family that came closer: more entries passed, then an
      * entry of its size (a signature refusal) before one of another size (A when even). */
     if (2u * fn_b + (why_b != RS_E_SYM_SIZE) > 2u * out->fn + (out->why != RS_E_SYM_SIZE)) {

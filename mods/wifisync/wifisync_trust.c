@@ -28,13 +28,13 @@ static const ws_trust_row_t ws_trust_table[] = {
     { 37161u, WS_TRUST_OFFLINE, "8.2.6.0", "37161_01.2021032401" },   /* ILCE-7RM3A */
     { 38114u, WS_TRUST_OFFLINE, "8.2.6.0", "38114_02.2020071501" },   /* ILCE-6600 1.10 */
     { 37114u, WS_TRUST_OFFLINE, "8.2.7.6", "37114_13.2026020901" },   /* ILCE-7M3 4.04 */
-    /* Not listed, so unknown: the ILCE-7C and the ZV-E10 (Fsys family B,
-     * proven offline only; the 7C's WL_REG_ON from factory presets, the
+    /* Not listed, so unknown: the ILCE-7C, ILCE-7RM4 and ZV-E10 (Fsys family B,
+     * proven offline only; the 7C and 7RM4 WL_REG_ON from factory presets, the
      * ZV-E10's not known). */
 };
 #define WS_TRUST_ROWS (sizeof(ws_trust_table) / sizeof(ws_trust_table[0]))
 
-/* Display names. 38111, 38114 and 37114 are tied to a model by a Sony
+/* Display names. 38111, 38114, 37114 and 39110 are tied to a model by a Sony
  * updater; the others by the name each dump was given. Shown, never used to
  * decide anything. */
 typedef struct ws_body_name_t {
@@ -50,6 +50,7 @@ static const ws_body_name_t ws_body_names[] = {
     { 38114u, "ILCE-6600" },
     { 37114u, "ILCE-7M3" },
     { 39119u, "ILCE-7C" },
+    { 39110u, "ILCE-7RM4" },
     { 30110u, "ZV-E10" },
     { 32001u, "ILCE-6700" },
 };

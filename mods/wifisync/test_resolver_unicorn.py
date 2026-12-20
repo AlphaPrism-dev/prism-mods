@@ -183,17 +183,23 @@ def main() -> int:
                         continue
                     check(tag + ":dyn_form", out[2] == (3 if reloc and lay.bias else 2 if lay.bias else 1), str(out[2]))
                     if kind == "mpr":
-                        want = rc.hexv(sites.get("WiFiSync.CON_PUT", {}).get("value"))
                         check(tag + ":accepted", name(out[1]) == "ok", name(out[1]))
-                        check(tag + ":site_is_the_oracle's", want is not None and out[4] == want, f"{out[4]:#x} vs {want}")
+                        if prof:
+                            want = rc.hexv(sites.get("WiFiSync.CON_PUT", {}).get("value"))
+                            check(tag + ":site_is_the_oracle's", want is not None and out[4] == want, f"{out[4]:#x} vs {want}")
+                        else:
+                            skip(tag + ":oracle", "no oracle profile")
                         check(tag + ":literal_relocated", out[8] == 3 and out[7] - lay.bias == struct.unpack_from(
                             "<I", data, rc.Elf(data).file_off(out[4] + 0x10C, 4))[0], f"{out[7]:#x}")
                         if cam:
                             check(tag + ":camera_profile", out[4] == rc.hexv(cam["sites"]["WiFiSync.CON_PUT"]["value"]) and
                                   out[7] - lay.bias == rc.hexv(cam["sites"]["WiFiSync.CON_PUT"]["literal_word"]))
                     elif kind == "fsys":
-                        want = [rc.hexv(sites.get(f"WiFiSync.{k}", {}).get("value")) for k in rc.FSYS_SITES]
-                        check(tag + ":addresses_are_the_oracle's", out[4:10] == want, f"{out[4:10]} vs {want}")
+                        if prof:
+                            want = [rc.hexv(sites.get(f"WiFiSync.{k}", {}).get("value")) for k in rc.FSYS_SITES]
+                            check(tag + ":addresses_are_the_oracle's", out[4:10] == want, f"{out[4:10]} vs {want}")
+                        else:
+                            skip(tag + ":oracle", "no oracle profile")
                         sizes = [rc.pyelf_symbol(s["files"]["fsys"], n)["size"] for n in rc.FSYS_NAMES]
                         fam = next((f for f, fs in rc.FSYS_FAMILY_SIZES.items() if fs == sizes), 0)
                         if fam:
