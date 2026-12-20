@@ -114,6 +114,7 @@ static const uint8_t ws_jump_head[8] = { 0xdf, 0xf8, 0x04, 0xf0, 0x00, 0xbf, 0x0
 #define SYS_setpriority 97
 #define SYS_lseek       19
 #define SYS_ioctl       54
+#define SYS_readlink    85
 #define SYS_chmod       15
 #define SYS_mkdir       39
 #define SYS_wait4       114
@@ -531,6 +532,12 @@ struct ws_mod_state {
                                      * /sys/power/state), 0 none */
     volatile uint32_t susp_gen;     /* pre-suspend teardowns begun, counted on im.elf's thread */
     volatile uint32_t susp_fd;      /* fd + 1 of im.elf's open /sys/power/state, 0 none */
+    uint32_t   uipc_fd_plus1;       /* fd + 1 of im.elf's /dev/uipc, 0 none (never closed by mod) */
+    uint32_t   last_apo_reload_ms;  /* platform ms of the last MSS_CMD_RELOAD ioctl */
+    uint8_t    apo_reload_sent;     /* 1 once any reload ran since ON / wake */
+    uint8_t    apo_ok_logged;       /* 1 once first successful reload was logged */
+    uint8_t    apo_err_logged;      /* 1 once first reload error was logged */
+    uint8_t    apo_pad;
     uint32_t   got_open_orig;       /* im.elf GOT words before our interposition */
     uint32_t   got_close_orig;
     uint32_t   hook_profile;        /* 1 + index of the camera profile whose suspend-hook
@@ -1579,6 +1586,86 @@ static void delay_ms(uint32_t ms) {
     (void)sc3(SYS_nanosleep, (int)&ts, 0, 0);
 }
 
+/* Auto Power Off (APO) keep-alive via upm.ko MSS_CMD_RELOAD on /dev/uipc.
+ * Uses osal_uipc.ko's __k_4u_snd_sync_direct (ioctl 0x80000006) on im.elf's
+ * already-open /dev/uipc fd: single raw syscall, zero libc/TLS, zero kernel
+ * stopper allocations, and a no-op once upm enters STOPPED on manual OFF. */
+#define WS_UIPC_IOCTL_SND_SYNC_DIRECT 0x80000006u
+#define WS_UPM_QID_MSS                0x00924220u
+#define WS_UPM_MSS_CMD_RELOAD         0x00920204u
+#define WS_APO_RELOAD_EVERY_MS        5000u
+#define WS_UIPC_FD_SCAN_MAX           256u
+
+static uint32_t put_dec(char *out, uint32_t v);
+
+static uint32_t uipc_fd_find(void) {
+    uint32_t fd;
+    for (fd = 0; fd < WS_UIPC_FD_SCAN_MAX; fd++) {
+        char path[28], link[16];
+        const char *p = "/proc/self/fd/";
+        uint32_t i = 0;
+        int r;
+        while (*p) path[i++] = *p++;
+        i += put_dec(path + i, fd);
+        path[i] = 0;
+        r = sc3(SYS_readlink, (int)path, (int)link, (int)(sizeof(link) - 1u));
+        if (r == 9 && ws_memcmp(link, "/dev/uipc", 9u) == 0) return fd + 1u;
+    }
+    return 0u;
+}
+
+static void apo_keepalive_tick(uint32_t now) {
+    uint32_t fdp1 = WS_STATE->uipc_fd_plus1;
+    uint32_t keep_ms;
+    if (!fdp1 || WS_STATE->stop_flag || WS_STATE->srv.suspending) return;
+    if (!WS_STATE->srv.cfg.apo_keepalive_s || !WS_STATE->srv.http_seen) return;
+    keep_ms = (uint32_t)WS_STATE->srv.cfg.apo_keepalive_s * 1000u;
+    if ((uint32_t)(now - WS_STATE->srv.last_http_ms) >= keep_ms) return;
+    if (WS_STATE->apo_reload_sent &&
+        (uint32_t)(now - WS_STATE->last_apo_reload_ms) < WS_APO_RELOAD_EVERY_MS)
+        return;
+    {
+        struct {
+            uint32_t total_len;
+            uint32_t pad1;
+            uint32_t pad2;
+            uint32_t sender_id;
+            uint32_t payload[4];
+        } direct;
+        struct {
+            uint32_t qid;
+            uint32_t arg;
+        } req;
+        int fd = (int)(fdp1 - 1u);
+        int rc;
+        direct.total_len = 32u;
+        direct.pad1 = 0u;
+        direct.pad2 = 0u;
+        direct.sender_id = 0u;
+        direct.payload[0] = WS_UPM_MSS_CMD_RELOAD;
+        direct.payload[1] = 0u;
+        direct.payload[2] = 0u;
+        direct.payload[3] = 0u;
+        req.qid = WS_UPM_QID_MSS;
+        req.arg = (uint32_t)&direct;
+        WS_STATE->last_apo_reload_ms = now;
+        WS_STATE->apo_reload_sent = 1u;
+        rc = sc3(SYS_ioctl, fd, (int)WS_UIPC_IOCTL_SND_SYNC_DIRECT, (int)&req);
+        if (rc == 0 && direct.payload[1] != 0u) rc = (int)direct.payload[1];
+        WS_STATE->srv.apo_reload_last_rc = (uint32_t)rc;
+        if (rc == 0) {
+            WS_STATE->srv.apo_reloads++;
+            if (!WS_STATE->apo_ok_logged) {
+                WS_STATE->apo_ok_logged = 1u;
+                platform_log("apo_reload_ok", (uint32_t)fd);
+            }
+        } else if (!WS_STATE->apo_err_logged) {
+            WS_STATE->apo_err_logged = 1u;
+            platform_log("apo_reload_err", (uint32_t)rc);
+        }
+    }
+}
+
 /* ws_platform.yield: a real sleep (2 ms asked, up to one tick at HZ=100)
  * between chunks of the worker's file and card work, so its Fsys calls come
  * in bursts of at most WS_YIELD_MS. */
@@ -1590,6 +1677,7 @@ static void platform_yield(void *ctx) {
      * the worker (see off_sleep_why): OFF in the middle of a long send is
      * not a stalled worker. */
     if (WS_STATE->hook_unavail && !clocks_jumped()) alive_stamp();
+    apo_keepalive_tick(platform_now());
 #ifdef WS_ADAPTER_SHIM
     delay_ms(2);
 #else
@@ -3590,6 +3678,7 @@ static void maintenance(void) {
      * sleep keeps the old stamp, so OFF still sees it. */
     if (WS_STATE->hook_unavail && !clocks_jumped()) alive_stamp();
     uint32_t now = platform_now();
+    apo_keepalive_tick(now);
     if (WS_STATE->relist_left && (int32_t)(now - WS_STATE->relist_at) >= 0) relist_folder();
     if (WS_STATE->srv.capture_count != WS_STATE->last_cap_seen) {
         WS_STATE->last_cap_seen = WS_STATE->srv.capture_count;
@@ -4394,6 +4483,7 @@ static void ws_worker(void) {
             uint32_t plan;
             if (WS_STATE->resumed == wake_gen) WS_STATE->resumed = 0;
             plan = ws_on_wake(&WS_STATE->srv, ap_owns_modules());
+            WS_STATE->apo_reload_sent = 0u;
             WS_DMB();
             if (wake_gen && WS_STATE->susp_gen != wake_gen) {
                 /* im.elf began the next suspend before this wake was handled:
@@ -4548,6 +4638,7 @@ static void cfg_defaults(ws_config *c) {
     c->min_jpg = 1024;
     c->min_arw = 100000;
     c->idle_sec = 45;
+    c->apo_keepalive_s = 60;
     c->channel = 36;
     c->width = 80;
     c->camera_id = 0xA6400000u;
@@ -4760,6 +4851,8 @@ static void on_abort(void) {
     /* The discovery port too: no worker will ever close it. */
     if (WS_STATE->udp_fd >= 0) ml_close(WS_STATE->udp_fd);
     WS_STATE->udp_fd = -1;
+    /* im.elf owns /dev/uipc: forget the fd, never close it. */
+    WS_STATE->uipc_fd_plus1 = 0u;
 }
 
 /* ---- the universal mod at ON: resolve, compare, decide ------------------
@@ -5279,6 +5372,7 @@ __attribute__((used)) void ws_on(int on) {
         ws_clock_ops clk;
         ble_prov_stop();
         suspend_hook_remove();                 /* im.elf's open/close back to libc */
+        WS_STATE->uipc_fd_plus1 = 0u;          /* im.elf owns /dev/uipc: never close */
         WS_STATE->stop_flag = 1;
         clk.ctx = 0;
         clk.now_ms = platform_now_cb;
@@ -5520,6 +5614,12 @@ __attribute__((used)) void ws_on(int on) {
     }
     WS_STATE->stop_flag = 0;
     WS_STATE->ready = 1;
+    WS_STATE->uipc_fd_plus1 = uipc_fd_find();
+    WS_STATE->last_apo_reload_ms = 0u;
+    WS_STATE->apo_reload_sent = 0u;
+    WS_STATE->apo_ok_logged = 0u;
+    WS_STATE->apo_err_logged = 0u;
+    if (!WS_STATE->uipc_fd_plus1) platform_log("apo_keepalive_no_fd", 0u);
     (void)write_file("/proc/sys/net/core/wmem_max", "1048576\n", 8u, 0);
     (void)write_file("/proc/sys/net/core/rmem_max", "1048576\n", 8u, 0);
     (void)write_file("/proc/sys/net/ipv4/tcp_wmem", "4096 131072 1048576\n", 20u, 0);

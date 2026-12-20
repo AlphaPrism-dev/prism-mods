@@ -602,7 +602,8 @@ static void run_protocol_checks(void) {
                                                    "\"last_presuspend_rc\":0,"));
         /* reset_all() gives no catalog: the app keeps the queue alone. */
         chk("http_status_catalog_none", contains(c.resp, "\"catalog\":0,\"catalog_pages\":0,\"catalog_cut\":0,"
-                                                         "\"cfiles_served\":0,\"cpreviews_served\":0}"));
+                                                         "\"cfiles_served\":0,\"cpreviews_served\":0,"
+                                                         "\"apo_reloads\":0,\"apo_reload_last_rc\":0}"));
     }
 
     /* Manifest lists the queued ARW only. */
@@ -2684,6 +2685,7 @@ static void run_status_widest_checks(void) {
     g_srv.listing_abandoned = 0xFFFFFFFFu;
     g_srv.cat.list = cat_list;
     g_srv.catalog_pages = g_srv.catalog_cut = g_srv.cfiles_served = g_srv.cpreviews_served = 0xFFFFFFFFu;
+    g_srv.apo_reloads = g_srv.apo_reload_last_rc = 0xFFFFFFFFu;
     g_srv.watcher = 1;                                   /* the longest capture_reason */
     g_srv.watcher_why = WS_WATCH_NO_SITE;
     g_srv.folder_switches = 0xFFFFFFFFu;
@@ -2693,7 +2695,7 @@ static void run_status_widest_checks(void) {
     body = (ws_http_serve(&g_srv, &k) == 0) ? resp_content_length(g_conn.resp) : 0xFFFFFFFFu;
     chk("status_widest_served", body != 0xFFFFFFFFu && contains(g_conn.resp, "\"bytes_pending\":4398046510080,") &&
                                 contains(g_conn.resp, "\"last_presuspend_rc\":4294967295,\"catalog\":1,") &&
-                                contains(g_conn.resp, "\"cpreviews_served\":4294967295}"));
+                                contains(g_conn.resp, "\"cpreviews_served\":4294967295,\"apo_reloads\":4294967295,\"apo_reload_last_rc\":4294967295}"));
     chk("status_widest_has_margin", body != 0xFFFFFFFFu && body + WS_STATUS_MARGIN <= WS_STATUS_MAX);
     chk("status_widest_has_identity", contains(g_conn.resp, "\"target\":\"TTTTTTTTTTTTTTT\",") &&
                                       contains(g_conn.resp, "\"firmware\":\"VVVVVVV\",") &&

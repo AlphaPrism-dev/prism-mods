@@ -1722,6 +1722,10 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->cfiles_served);
     buf_puts(w, ",\"cpreviews_served\":");
     buf_putu(w, s->cpreviews_served);
+    buf_puts(w, ",\"apo_reloads\":");
+    buf_putu(w, s->apo_reloads);
+    buf_puts(w, ",\"apo_reload_last_rc\":");
+    buf_putu(w, s->apo_reload_last_rc);
     buf_puts(w, "}");
     if (w->over) return -1;
     if (send_str(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ") != 0)
@@ -1861,6 +1865,7 @@ static int skip_bytes(ws_server *s, ws_conn *c, void *h, uint32_t count, uint32_
         if (n <= 0) return -1;
         if (crc) *crc = ws_crc32_update(s, *crc, io, (uint32_t)n);
         count -= (uint32_t)n;
+        s->last_http_ms = cb_now(s);
         pace(s, (uint32_t)n);
     }
     return 0;
@@ -2014,6 +2019,7 @@ static int stream_file(ws_server *s, ws_conn *c, ws_sfile *f, uint32_t *served,
                 s->bytes_sent += (uint32_t)n;
                 s->xfer_bytes += (uint32_t)n;
                 left -= (uint32_t)n;
+                s->last_http_ms = cb_now(s);
                 pace(s, (uint32_t)n);
             }
         }
@@ -2353,6 +2359,7 @@ static int preview_stream(ws_server *s, ws_conn *c, const ws_sfile *f, uint32_t 
             return -1;
         }
         left -= (uint32_t)n;
+        s->last_http_ms = cb_now(s);
     }
     fs_close_(s, h);
     s->bytes_sent += loc.length;
@@ -3150,6 +3157,7 @@ static int wait_event(ws_server *s, ws_conn *c, uint32_t since) {
         if (r < 0) return -1;
         if (cb_stop(s))
             return send_error(c, 503, "Service Unavailable", "{\"error\":\"stopping\"}");
+        s->last_http_ms = cb_now(s);
         if (c->idle) c->idle(c->ctx);
         waited += WS_EVENT_SLICE_MS;
         if (s->q.head != start_head || s->events != start_events) { woke = 1; break; }
@@ -3225,7 +3233,9 @@ static int http_serve_one(ws_server *s, ws_conn *c);
 int ws_http_serve(ws_server *s, ws_conn *c) {
     uint32_t t0 = cb_now(s);
     int rc = http_serve_one(s, c);
-    log_req_end(s, rc, cb_now(s) - t0);
+    uint32_t t1 = cb_now(s);
+    if (s->http_seen) s->last_http_ms = t1;
+    log_req_end(s, rc, t1 - t0);
     return rc;
 }
 
@@ -3451,6 +3461,8 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
     if ((uint32_t)(sp2 - (sp1 + 1)) >= sizeof(target)) WS_FAIL(3);
     for (i = 0; sp1 + 1 + i < sp2; i++) target[i] = sp1[1 + i];
     target[i] = 0;
+    s->http_seen = 1u;
+    s->last_http_ms = cb_now(s);
 
     range = header_value(req, "Range", 5);
     parse_range(range, &have_range, &range_start, &have_end, &range_end);
@@ -3804,6 +3816,10 @@ int ws_parse_cfg(ws_config *c, const char *text) {
             else if (ws_streq(key, "ble_prov")) {
                 if (vn == 1 && (v[0] == '0' || v[0] == '1')) c->ble_prov = (uint8_t)(v[0] - '0');
             }
+            else if (ws_streq(key, "apo_keepalive_s")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0 && x <= 600u) c->apo_keepalive_s = (uint16_t)x;
+            }
             else if (ws_streq(key, "camera_id")) {
                 uint32_t x = 0, i;
                 int ok = vn > 0;
@@ -4034,6 +4050,8 @@ uint32_t ws_ap_gate(ws_server *s, const char *action, const ws_wlan_ops *ops) {
 uint32_t ws_on_wake(ws_server *s, int ours_loaded) {
     s->wakes++;
     s->suspending = 0;
+    s->http_seen = 0;
+    s->last_http_ms = 0;
     if (s->presuspend_done || !ours_loaded) {
         s->presuspend_done = 0;
         return WS_WAKE_COLD;

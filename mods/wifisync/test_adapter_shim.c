@@ -3386,6 +3386,117 @@ static void t_ap_script_sd(void) {
         !memcmp(f->data, ws_ap_script, f->len));
 }
 
+/* Auto Power Off (APO) keep-alive via UPM MSS_CMD_RELOAD on /dev/uipc:
+ * (a) 0 reloads before any HTTP client talks; (b) exact 0x80000006 ioctl
+ * payload throttled every 5 s during active HTTP & streaming; (c) stops
+ * after apo_keepalive_s idle window (and when =0); (d) suppressed during
+ * suspending / stop_flag and reset on wake; (e) fail-closed without
+ * /dev/uipc fd, never closes im.elf's fd at OFF, reports MSS error rc. */
+static void t_apo_keepalive(void) {
+    ws_conn k;
+
+    /* (e1) Fail-closed when /dev/uipc is absent from /proc/self/fd. */
+    fresh();
+    g_sh.uipc_fd = -1;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("apo_fail_closed_no_uipc_fd",
+        WS_STATE->uipc_fd_plus1 == 0u && shim_log_has("apo_keepalive_no_fd"));
+    WS_STATE->srv.http_seen = 1u;
+    WS_STATE->srv.last_http_ms = g_sh.now_ms;
+    maintenance();
+    chk("apo_no_ioctl_without_uipc_fd", g_sh.uipc_reloads == 0u && WS_STATE->srv.apo_reloads == 0u);
+
+    /* (a) With /dev/uipc on fd 7, zero reloads before any HTTP client talks. */
+    fresh();
+    g_sh.uipc_fd = 7;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("apo_found_uipc_fd",
+        WS_STATE->uipc_fd_plus1 == 8u && !shim_log_has("apo_keepalive_no_fd") &&
+        WS_STATE->srv.cfg.apo_keepalive_s == 60u);
+    g_sh.now_ms += 20000u;
+    maintenance();
+    chk("apo_no_reload_without_http", g_sh.uipc_reloads == 0u && WS_STATE->srv.apo_reloads == 0u);
+
+    /* (b) HTTP request activates keep-alive; exact payload, 5 s throttle, mid-stream yield. */
+    snprintf(g_sh.recv_data, sizeof(g_sh.recv_data), "GET /status HTTP/1.1\r\n\r\n");
+    g_sh.recv_len = (uint32_t)strlen(g_sh.recv_data);
+    g_sh.recv_pos = 0;
+    memset(&k, 0, sizeof(k));
+    k.ctx = (void *)1u;
+    k.recv = sock_recv;
+    k.send = sock_send;
+    chk("apo_http_status_served", ws_http_serve(&WS_STATE->srv, &k) == 0 && WS_STATE->srv.http_seen == 1u);
+    maintenance();
+    chk("apo_reload_payload_exact",
+        g_sh.uipc_reloads == 1u && WS_STATE->srv.apo_reloads == 1u &&
+        WS_STATE->srv.apo_reload_last_rc == 0u && shim_log_has("apo_reload_ok") &&
+        g_sh.uipc_last_fd == 7 && g_sh.uipc_last_qid == 0x00924220u &&
+        g_sh.uipc_last_total_len == 32u && g_sh.uipc_last_sender == 0u &&
+        g_sh.uipc_last_payload[0] == 0x00920204u && g_sh.uipc_last_payload[1] == 0u &&
+        g_sh.uipc_last_payload[2] == 0u && g_sh.uipc_last_payload[3] == 0u);
+    g_sh.now_ms += 4999u;
+    maintenance();
+    chk("apo_reload_throttled_under_5s", g_sh.uipc_reloads == 1u);
+    g_sh.now_ms += 1u;
+    maintenance();
+    chk("apo_reload_fires_at_5s", g_sh.uipc_reloads == 2u && WS_STATE->srv.apo_reloads == 2u);
+    /* Mid-stream yield tick during long ARW transfer keeps firing every 5 s. */
+    g_sh.now_ms += 5000u;
+    WS_STATE->srv.last_http_ms = g_sh.now_ms;
+    platform_yield(0);
+    chk("apo_reload_fires_on_stream_yield", g_sh.uipc_reloads == 3u && WS_STATE->srv.apo_reloads == 3u);
+
+    /* (c) Stops reloading once apo_keepalive_s (60 s) elapses without HTTP activity. */
+    g_sh.now_ms = WS_STATE->srv.last_http_ms + 60000u;
+    maintenance();
+    chk("apo_reload_stops_after_idle_window", g_sh.uipc_reloads == 3u);
+
+    /* Config apo_keepalive_s=0 disables reloads even with fresh HTTP activity. */
+    WS_STATE->srv.last_http_ms = g_sh.now_ms;
+    WS_STATE->srv.cfg.apo_keepalive_s = 0u;
+    maintenance();
+    chk("apo_reload_disabled_when_cfg_zero", g_sh.uipc_reloads == 3u);
+    WS_STATE->srv.cfg.apo_keepalive_s = 60u;
+
+    /* (d) Suppressed during suspending and stop_flag, and reset on wake. */
+    g_sh.now_ms += 5000u;
+    WS_STATE->srv.last_http_ms = g_sh.now_ms;
+    WS_STATE->srv.suspending = 1u;
+    apo_keepalive_tick(g_sh.now_ms);
+    chk("apo_reload_suppressed_during_suspending", g_sh.uipc_reloads == 3u);
+    WS_STATE->srv.suspending = 0u;
+    WS_STATE->stop_flag = 1u;
+    apo_keepalive_tick(g_sh.now_ms);
+    chk("apo_reload_suppressed_during_stop", g_sh.uipc_reloads == 3u);
+    WS_STATE->stop_flag = 0u;
+    (void)ws_on_wake(&WS_STATE->srv, 0);
+    WS_STATE->apo_reload_sent = 0u;
+    maintenance();
+    chk("apo_reload_reset_on_wake", WS_STATE->srv.http_seen == 0u && g_sh.uipc_reloads == 3u);
+
+    /* (e2) Non-zero MSS reply code logged once and does not increment apo_reloads. */
+    WS_STATE->srv.http_seen = 1u;
+    WS_STATE->srv.last_http_ms = g_sh.now_ms;
+    g_sh.uipc_reply_rc = (uint32_t)-1024;
+    maintenance();
+    chk("apo_reload_mss_err_recorded",
+        g_sh.uipc_reloads == 4u && WS_STATE->srv.apo_reloads == 3u &&
+        WS_STATE->srv.apo_reload_last_rc == (uint32_t)-1024 && shim_log_has("apo_reload_err"));
+
+    /* (e3) OFF forgets uipc_fd without ever closing im.elf's fd 7. */
+    g_sh.ncalls = 0;
+    WS_STATE->worker_running = 0;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(0);
+    chk("apo_off_never_closes_uipc_fd",
+        WS_STATE->uipc_fd_plus1 == 0u && !shim_called_with(6, 7));
+}
+
 int shim_run_all(void) {
     t_run_ap();
     t_sock_send();
@@ -3442,6 +3553,7 @@ int shim_run_all(void) {
     t_sd_drive();
     t_sd_no_profile();
     t_ap_script_sd();
+    t_apo_keepalive();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }
