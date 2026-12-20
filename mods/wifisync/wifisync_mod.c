@@ -4638,7 +4638,7 @@ static void cfg_defaults(ws_config *c) {
     c->min_jpg = 1024;
     c->min_arw = 100000;
     c->idle_sec = 45;
-    c->apo_keepalive_s = 60;
+    c->apo_keepalive_s = 45;
     c->channel = 36;
     c->width = 80;
     c->camera_id = 0xA6400000u;

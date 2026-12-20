@@ -2713,6 +2713,92 @@ static void run_status_widest_checks(void) {
     WS_DBG("status_widest_body=%u\n", (unsigned)body);
 }
 
+static void apo_route_idle(void *ctx) {
+    (void)ctx;
+    g_fs.now += 250u;
+    g_srv.events++;
+}
+
+/* APO keep-alive route gating: idle background routes (/status, /events, /log,
+ * 404) never touch http_seen/last_http_ms; active browse/transfer routes and
+ * explicit /status?keepalive=1 do. */
+static void run_apo_route_checks(void) {
+    ws_conn k;
+    uint32_t t_active;
+    reset_all();
+    g_fs.now = 10000u;
+
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("apo_route_plain_status_no_touch",
+        ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "HTTP/1.1 200 OK") &&
+        g_srv.http_seen == 0u && g_srv.last_http_ms == 0u);
+
+    conn_init(&g_conn, &g_srv, "GET /status?keepalive=0 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("apo_route_status_ka0_no_touch",
+        ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "HTTP/1.1 200 OK") &&
+        g_srv.http_seen == 0u && g_srv.last_http_ms == 0u);
+
+    conn_init(&g_conn, &g_srv, "GET /events?since=0 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    k.idle = apo_route_idle;
+    chk("apo_route_events_no_touch",
+        ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "\"woke\":true") &&
+        g_srv.http_seen == 0u && g_srv.last_http_ms == 0u);
+
+    conn_init(&g_conn, &g_srv, "GET /log HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("apo_route_log_no_touch",
+        ws_http_serve(&g_srv, &k) == 0 && g_srv.http_seen == 0u && g_srv.last_http_ms == 0u);
+
+    conn_init(&g_conn, &g_srv, "GET /nope HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("apo_route_404_no_touch",
+        ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "404 Not Found") &&
+        g_srv.http_seen == 0u && g_srv.last_http_ms == 0u);
+
+    g_fs.now = 20000u;
+    conn_init(&g_conn, &g_srv, "GET /status?keepalive=1 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("apo_route_status_ka1_touches",
+        ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "HTTP/1.1 200 OK") &&
+        g_srv.http_seen == 1u && g_srv.last_http_ms == 20000u);
+
+    g_fs.now = 25000u;
+    conn_init(&g_conn, &g_srv, "GET /status?x=0&keepalive=1 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("apo_route_status_ka1_second_param_touches",
+        ws_http_serve(&g_srv, &k) == 0 && contains(g_conn.resp, "HTTP/1.1 200 OK") &&
+        g_srv.http_seen == 1u && g_srv.last_http_ms == 25000u);
+
+    g_fs.now = 30000u;
+    conn_init(&g_conn, &g_srv, "GET /manifest HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("apo_route_manifest_touches",
+        ws_http_serve(&g_srv, &k) == 0 && g_srv.last_http_ms == 30000u);
+
+    g_fs.now = 35000u;
+    conn_init(&g_conn, &g_srv, "GET /catalog HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("apo_route_catalog_touches",
+        ws_http_serve(&g_srv, &k) == 0 && g_srv.last_http_ms == 35000u);
+    t_active = g_srv.last_http_ms;
+
+    /* Once http_seen is 1, subsequent plain /status and /events must NOT move last_http_ms. */
+    g_fs.now = 55000u;
+    conn_init(&g_conn, &g_srv, "GET /status HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    chk("apo_route_plain_status_does_not_extend",
+        ws_http_serve(&g_srv, &k) == 0 && g_srv.last_http_ms == t_active);
+
+    conn_init(&g_conn, &g_srv, "GET /events?since=0 HTTP/1.1\r\n\r\n");
+    k = conn_ops(&g_conn);
+    k.idle = apo_route_idle;
+    chk("apo_route_events_does_not_extend",
+        ws_http_serve(&g_srv, &k) == 0 && g_srv.last_http_ms == t_active);
+}
+
 /* RAM log ring and GET /log. */
 static void run_log_checks(void) {
     ws_conn k;
@@ -4548,6 +4634,7 @@ int ws_run_checks(void) {
     run_dead_chip_checks();
     run_log_checks();
     run_status_widest_checks();
+    run_apo_route_checks();
     run_catalog_name_checks();
     run_catalog_page_checks();
     run_catalog_file_checks();

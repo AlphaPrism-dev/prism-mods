@@ -564,7 +564,7 @@ static void defaults(void) {
     g_cfg.min_jpg = 1024;
     g_cfg.min_arw = 100000;
     g_cfg.idle_sec = 0;              /* disabled in the host harness */
-    g_cfg.apo_keepalive_s = 60;
+    g_cfg.apo_keepalive_s = 45;
     g_cfg.channel = 36;
     g_cfg.width = 80;
     g_cfg.camera_id = 0xA6400001u;
