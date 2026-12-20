@@ -21,6 +21,17 @@
  *
  * BULB, Long Exposure NR, and Flickerless remain untouched (stock behavior).
  *
+ * TARGET_ILCE7M3_404 (ILCE-7M3 FW 4.04, E0871): ExcMgr bypass and strobe gate only. The 7M3
+ * DefInh::sm_refTbl has another geometry (193 words per feature, 3270 features, 6159 factors) and
+ * another FeatureId / FactorId numbering, which has not been mapped, so this variant writes no
+ * DefInh bits. PARAMID_EXC_SILENT_SHUTTER_MODE is 0x9f8b on 4.04 (0xa013 is
+ * PARAMID_EXT_FLASH_WL_MODE_SETTING there); the two ExcMgr ids above 0xc000 (0xc00d, 0xc0f1) have
+ * no name table on 4.04 and are left out.
+ *
+ * TARGET_ILCE7RM4A_113 (ILCE-7RM4A 1.13): like the ILCE-7M3 build (ExcMgr bypass and strobe gate,
+ * no DefInh, no 0xc00d / 0xc0f1). Evaluator libObj.so +0xc690c0 (pivot 0xc041, the only
+ * push/mov/movw/add prologue of that shape), strobe gate +0xb55352 (the a6400 20-byte context, once).
+ *
  * Log: /tmp_bt/mods/silent_shutter_unlock.log
  */
 #include <stdint.h>
@@ -33,7 +44,20 @@
 #define FEAT_SILENT_SHUTTER            0x0832u
 
 #define PARAM_SILENT_SHUTTER_MODE      0x9983u
+#ifdef TARGET_ILCE7M3_404
+#define PARAM_EXC_SILENT_SHUTTER_MODE  0x9f8bu
+#define SILENT_NO_DEFINH               1
+#define SILENT_NO_EXC_C0               1
+#elif defined(TARGET_ILCE7RM4_120) || defined(TARGET_ILCE7RM4A_113)
+/* ILCE-7RM4 1.20 (file 0x1331354) and ILCE-7RM4A 1.13 (file 0x1342d58): every a6400 id has its
+ * a6400 PARAMID_* name in the libObj.so table; 0xc00d / 0xc0f1 have no name there and are left
+ * out, and DefInh is not mapped on these bodies (as on the ILCE-7M3). */
 #define PARAM_EXC_SILENT_SHUTTER_MODE  0xa013u
+#define SILENT_NO_DEFINH               1
+#define SILENT_NO_EXC_C0               1
+#else
+#define PARAM_EXC_SILENT_SHUTTER_MODE  0xa013u
+#endif
 
 #define PARAM_EXPOSURE_MODE            0x95c8u
 #define PARAM_MANUAL_EXPOSURE_MODE     0x95bdu
@@ -77,6 +101,7 @@ _Static_assert(sizeof(struct silent_unlock_state) == 88u, "state size must match
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 #define S_STATE ((volatile struct silent_unlock_state *)__smod_bss)
 
+#ifndef SILENT_NO_DEFINH
 extern volatile uint32_t *silent_get_inh_ref_tbl(void);
 
 struct feat_range {
@@ -217,6 +242,18 @@ static void restore_inh_table(volatile struct silent_unlock_state *st) {
     st->inh_cleared_count = 0u;
     st->inh_patched = 0u;
 }
+#else
+/* No DefInh::sm_refTbl writes on this target (see header). */
+static void patch_inh_table(volatile struct silent_unlock_state *st) {
+    st->inh_cleared_count = 0u;
+    st->inh_patched = 0u;
+}
+
+static void restore_inh_table(volatile struct silent_unlock_state *st) {
+    st->inh_cleared_count = 0u;
+    st->inh_patched = 0u;
+}
+#endif
 
 extern uint32_t silent_orig_check(
     void *self,
@@ -248,8 +285,11 @@ static inline int is_unlocked_target(uint32_t p) {
     }
     if (p == PARAM_EXPOSURE_MODE || p == PARAM_MANUAL_EXPOSURE_MODE ||
         p == PARAM_PSEUDO_REC_MODE || p == PARAM_SCENE_SELECT ||
-        p == PARAM_CAMERA_RECORDING_MODE || p == PARAM_EXC_SHOOT_MODE ||
-        p == PARAM_EXC_MODE_DIAL) {
+        p == PARAM_CAMERA_RECORDING_MODE
+#ifndef SILENT_NO_EXC_C0
+        || p == PARAM_EXC_SHOOT_MODE || p == PARAM_EXC_MODE_DIAL
+#endif
+        ) {
         return 1;
     }
     if ((p >= 0x956eu && p <= 0x9571u) ||

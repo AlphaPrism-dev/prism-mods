@@ -78,12 +78,13 @@ struct nr_target_desc {
     uint32_t bk_live_pal_off;
 };
 
-static const struct nr_target_desc nr_targets[5] = {
+static const struct nr_target_desc nr_targets[6] = {
     {0x644D3380u, 0x000CEE64u, 0x045A6B04u, 0x64338B70u, 24u, 0x04542568u, 0x04541FFCu, 0x045422ACu, 0x0448FBB4u, 0x00036448u, 0x0004ADD4u}, /* ilce_6400_8257 */
     {0x64560700u, 0x000D7A20u, 0x0463CB48u, 0x643C4540u, 24u, 0x045D1338u, 0x045D0DC4u, 0x045D1078u, 0x043BD430u, 0x0003CB88u, 0x00051554u}, /* zv_e10 */
     {0x64588400u, 0x000CA5C4u, 0x046574ECu, 0x643EC99Cu, 24u, 0x045FB0F0u, 0x045FAB7Cu, 0x045FAE30u, 0x04544D29u, 0x00038348u, 0x0004CD14u}, /* ilce_7c_203 */
     {0x64696C80u, 0x000BCC34u, 0x047581CCu, 0x64341BF8u, 24u, 0x047080CCu, 0x04707B68u, 0x04707E1Cu, 0x04685DC4u, 0x000353A4u, 0x00049D30u}, /* ilce_7m3_404 */
     {0x645B1A00u, 0x000C8B1Cu, 0x0467EFF4u, 0x6441ED1Cu, 20u, 0x04623888u, 0x04623314u, 0x046235C8u, 0x0456D7CBu, 0x0003C5A8u, 0x00050F34u}, /* ilce_7rm4a_113 */
+    {0x6458D180u, 0x000C7228u, 0x04658E40u, 0x643FA924u, 20u, 0x045FDC04u, 0x045FD690u, 0x045FD944u, 0x04549BD9u, 0x000374E8u, 0x0004BE74u}, /* ilce_7rm4_120 */
 };
 static const uint16_t s2_thr_off[6] = {0x1B00u, 0x1B10u, 0x1B20u, 0x1B30u, 0x1B40u, 0x2FA0u};
 static inline const struct nr_target_desc *nr_tgt(void);
@@ -188,6 +189,34 @@ static const uint16_t s2_thr_off[6] = {0x1B00u, 0x1B10u, 0x1B20u, 0x1B30u, 0x1B4
 #define BK_RAM_PA           0x02E80000u /* Backup RAM image (Backup.bin layout) */
 #define BK_LIVE_NTSC_OFF    0x000353A4u /* live data of 0x3002E */
 #define BK_LIVE_PAL_OFF     0x00049D30u /* live data of 0x300D7 */
+#elif defined(TARGET_ILCE7RM4_120)
+/* ILCE-7RM4 1.20 av-cam.bin 3bef9488... (E2600001; static analysis, no camera dump). */
+#define ORIL_DATA_VA_EXP    0x6458D180u
+#define ORIL_DATA_SZ_EXP    0x000C7228u
+
+#ifndef NR_GOT_SLOT_PA
+#define NR_GOT_SLOT_PA      0x04658E40u
+#endif
+#define NR_WORK_VA          0x643FA924u
+#define NR_WORK_LEN         0x3100u
+#define VA2PA               0x60000000u
+
+#define S2_SW_OFF           0x0A60u
+#define S2_THR_WORDS        20u
+static const uint16_t s2_thr_off[5] = {0x1B00u, 0x1B10u, 0x1B20u, 0x1B30u, 0x1B40u};
+#define S2_THR_LT_TABLES    2u
+
+#ifndef CS_PTR_NR_PA
+#define CS_PTR_NR_PA        0x045FDC04u
+#endif
+#define CS_ID_NTSC_PA       0x045FD690u
+#define CS_ID_PAL_PA        0x045FD944u
+#define CS_ID_NTSC          0x0003002Eu
+#define CS_ID_PAL           0x000300D7u
+#define CS_IS_PAL_PA        0x04549BD9u
+#define BK_RAM_PA           0x02E80000u
+#define BK_LIVE_NTSC_OFF    0x000374E8u
+#define BK_LIVE_PAL_OFF     0x0004BE74u
 #elif defined(TARGET_ILCE7RM4A_113)
 /* ILCE-7RM4A 1.13 av-cam.bin 44e0c17b... (static analysis, no camera dump):
  * GOT base 0x6467A51C (= ORIL data end); the NR slot is GOT +0x4AD8, loaded by ~30 functions of the
@@ -283,7 +312,7 @@ _Static_assert(__builtin_offsetof(struct nr_bss_state, opt) == 140, "--submenu-b
 _Static_assert(__builtin_offsetof(struct nr_bss_state, target_idx) == 144, "NR target_idx");
 static inline const struct nr_target_desc *nr_tgt(void) {
     uint32_t idx = NR_BSS->target_idx;
-    return &nr_targets[idx < 5u ? idx : 0u];
+    return &nr_targets[idx < 6u ? idx : 0u];
 }
 #else
 _Static_assert(S2_THR_WORDS <= 24u, "s2_thr storage");

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build ModsTabLook (E0522 Mods tab artwork) as a relocatable or TGT1 universal SMOD v2 mod.
-# Usage: build_mtl_v2_wsl.sh NEW_OUTPUT_DIR [--target universal|ilce_6400|ilce_6400_8257|ilce_6400a|ilce_7m3|ilce_7c_203|ilce_7rm4a|ilce_6100]
+# Usage: build_mtl_v2_wsl.sh NEW_OUTPUT_DIR [--target universal|ilce_6400|ilce_6400_8257|ilce_6400a|ilce_7m3|ilce_7c_203|ilce_7rm4|ilce_7rm4a|ilce_6100]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 OUT=$1
@@ -40,6 +40,10 @@ elif [[ "$TARGET" == "ilce_7c_203" || "$TARGET" == "a7c_203" ]]; then
   target_defs=(-DTARGET_A7C_203=1)
   HOOK_ADDR=0x0656b21e
   LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7c_203.txt
+elif [[ "$TARGET" == "ilce_7rm4" ]]; then
+  target_defs=(-DTARGET_ILCE7RM4=1)
+  HOOK_ADDR=0x06940d86
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7rm4.txt
 elif [[ "$TARGET" == "ilce_7rm4a" ]]; then
   target_defs=(-DTARGET_ILCE7RM4A=1)
   HOOK_ADDR=0x069adbde
@@ -85,6 +89,7 @@ SPECS = [
     ("reference_layout_ilce7c_203.txt", 0x64588400, 0x000CA5C4, 0x0656b21e, 0x0656b1ef, 0x0656b22b),
     ("reference_layout_ilce7m3.txt",    0x64696C80, 0x000BCC34, 0x06ad59fe, 0x06ad59cf, 0x06ad5a0b),
     ("reference_layout_ilce7rm4a.txt",  0x645B1A00, 0x000C8B1C, 0x069adbde, 0x069adbaf, 0x069adbeb),
+    ("reference_layout_ilce7rm4.txt",   0x6458D180, 0x000C7228, 0x06940d86, 0x06940d57, 0x06940d93),
 ]
 
 targets = []

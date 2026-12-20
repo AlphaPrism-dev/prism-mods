@@ -53,6 +53,14 @@
 #define GAMMA_PA      0x03ebf190u
 #define GAMMA_ELEM_SZ 4
 #define ARRI_NO_SABIN 1
+#elif defined(TARGET_ILCE7RM4_120)
+#define GAMMA_PA      0x03e986fcu
+#define GAMMA_ELEM_SZ 4
+#define ARRI_NO_SABIN 1
+#elif defined(TARGET_ILCE7RM4A_113)
+#define GAMMA_PA      0x03eb41fcu
+#define GAMMA_ELEM_SZ 4
+#define ARRI_NO_SABIN 1
 #elif defined(TARGET_A6100)
 #define GAMMA_PA      0x03e536bcu
 #define GAMMA_ELEM_SZ 4

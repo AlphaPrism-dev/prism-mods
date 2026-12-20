@@ -5,6 +5,12 @@
 #if defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203)
 /* libbackup.so at 0x040b4000 in reference layout */
 #define BACKUP_READ_RESUME_VA   0x040b5213
+#elif defined(TARGET_ILCE7RM4)
+/* ILCE-7RM4 1.20 (reference_layout_ilce7rm4.txt: libbackup.so 0x04030000, viewUnified2.so 0x1403a000), E2600001. */
+#define BACKUP_READ_RESUME_VA   0x04031213
+#define GET_MOUNT_ADAPTER_VA    0x14377149
+#define GET_PANEL_OUT_DEV_VA    0x14391ce5
+#define SET_EE_FPS_NO_ADP_VA    0x14478635
 #elif defined(TARGET_ILCE7RM4A)
 /* ILCE-7RM4A 1.13 (reference_layout_ilce7rm4a.txt: libbackup.so 0x04030000, viewUnified2.so 0x1403a000), E0829:
  * Backup_read is libbackup.so + 0x1204 as on the ILCE-6400; getMountAdapterType = viewUnified2.so + 0x344bf0

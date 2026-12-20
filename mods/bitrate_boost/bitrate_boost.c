@@ -53,13 +53,14 @@ struct bb_target_desc {
     uint32_t oril_bc;
     uint32_t row_base_pa;
 };
-static const struct bb_target_desc bb_targets[6] = {
+static const struct bb_target_desc bb_targets[7] = {
     {0x644D3380u, 0x000CEE64u, 0x03E24648u}, /* ilce_6400_8257 */
     {0x64560700u, 0x000D7A20u, 0x03E8A620u}, /* zv_e10 */
     {0x64588400u, 0x000CA5C4u, 0x03EA59A8u}, /* ilce_7c_203 */
     {0x64696C80u, 0x000BCC34u, 0x03E34054u}, /* ilce_7m3_404 */
     {0x645B1A00u, 0x000C8B1Cu, 0x03E96244u}, /* ilce_7rm4a_113 */
     {0x644F1000u, 0x000D0798u, 0x03E36C50u}, /* ilce_6100 */
+    {0x6458D180u, 0x000C7228u, 0x03E7E4CCu}, /* ilce_7rm4_120 */
 };
 static inline const struct bb_target_desc *bb_tgt(void);
 #define ORIL_DATA_VA_EXP (bb_tgt()->oril_b8)
@@ -85,6 +86,13 @@ static inline const struct bb_target_desc *bb_tgt(void);
 
 #ifndef BB_ROW_BASE_PA
 #define BB_ROW_BASE_PA      0x03E34054u /* config_start_param_avc row 0 */
+#endif
+#elif defined(TARGET_ILCE7RM4_120)
+#define ORIL_DATA_VA_EXP    0x6458D180u /* ILCE-7RM4 1.20 av-cam.bin 3bef9488... */
+#define ORIL_DATA_SZ_EXP    0x000C7228u
+
+#ifndef BB_ROW_BASE_PA
+#define BB_ROW_BASE_PA      0x03E7E4CCu /* config_start_param_avc row 0 */
 #endif
 #elif defined(TARGET_A6100)
 #define ORIL_DATA_VA_EXP    0x644F1000u /* ILCE-6100 1.00 av-cam.bin 58b2118d... */
@@ -191,7 +199,7 @@ extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 _Static_assert(__builtin_offsetof(struct bb_bss_state, target_idx) == 52u, "BB target_idx");
 static inline const struct bb_target_desc *bb_tgt(void) {
     uint32_t idx = BB_BSS->target_idx;
-    return &bb_targets[idx < 6u ? idx : 0u];
+    return &bb_targets[idx < 7u ? idx : 0u];
 }
 #endif
 
