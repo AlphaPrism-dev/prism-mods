@@ -9,9 +9,17 @@ import sys
 
 CAVE_VA = 0x635C6600
 CAVE_PA = 0x035C6600
-CAVE_SIZE = 0x100
-ES_MAGIC = 0x31535345  # "ESS1"
+CAVE_SIZE = 0x280
+CAVE_WORDS = CAVE_SIZE // 4
+ES_MAGIC = 0x32535345  # "ESS2"
+CAVE_VERSION = 0x00000004
 DEFAULT_TV = 0x00001D00
+
+IDX_VAR_US_Q8 = 155  # 0x26C
+IDX_VAR_TV_Q8 = 156  # 0x270
+IDX_VERSION = 157    # 0x274
+IDX_MAGIC = 158      # 0x278
+IDX_TV_MAX = 159     # 0x27C
 
 # (name, kind, va, stock_word, prev_word, next_word, target_sym)
 HOOK_SITES = [
@@ -20,6 +28,17 @@ HOOK_SITES = [
     ("SITE3_BK4_30079", "b.w", 0x63BDFFF0, 0xBC93F21F, 0x4070E8BD, 0xBF00BD70, "stub_30079_tail"),
     ("SITE4_BK4_3012B_BAE", "bl", 0x63BAE258, 0x12E6F8A4, 0xB92A2470, 0x46424648, "stub_3012b_bae"),
     ("SITE5_BK4_3012B_EA0", "bl", 0x63BB1EA0, 0x012CF8AD, 0xB2804630, 0x02E6F8A5, "stub_3012b_ea0"),
+    ("SITE6_VAR_TV_PRI", "bl", 0x63BA0448, 0xFCD2F291, 0x0047F894, 0x8F209911, "stub_var_tv_primary"),
+    ("SITE7_VAR_US64", "bl", 0x63B9F948, 0xFB74F009, 0x460CB538, 0x23004622, "stub_var_tv_to_us64"),
+    ("SITE8_VAR_US32", "bl", 0x63B9F9C0, 0xFB10F009, 0x60334A0B, 0x46296833, "stub_var_tv_to_us32"),
+    ("SITE9_VAR_TV_SEC", "bl", 0x63B9FAB8, 0x0044F8AD, 0x920D0A38, 0xFF42F7FF, "stub_var_tv_secondary"),
+    ("SITE10_VAR_DELTA1", "bl", 0x63E26BC8, 0xFFF1F7FF, 0x0246F8B0, 0xF8B4B190, "stub_var_fast_delta"),
+    ("SITE11_VAR_DELTA2", "b.w", 0x63E26C68, 0x4604B5F8, 0x477002B4, 0x4616460D, "stub_var_fast_delta2"),
+    ("SITE12_EE_SOLVE", "b.w", 0x63BD5B14, 0x47F0E92D, 0x000006C0, 0x4F384698, "stub_var_ee_svr_shr"),
+    ("SITE13_EE_DELTA", "b.w", 0x63E2C824, 0x43F8E92D, 0xBD08E9C6, 0xF8934605, "stub_var_ee_delta"),
+    ("SITE14_EE_TV32_6FA4", "bl", 0x63BD6FA4, 0xF81EF7D2, 0x6EAA10DC, 0x0344F8C7, "stub_var_ee_tv32"),
+    ("SITE15_EE_TV32_78D4", "bl", 0x63BD78D4, 0xFB86F7D1, 0x0B02F836, 0x02E8F107, "stub_var_ee_tv32"),
+    ("SITE16_EE_TV32_4828", "bl", 0x63BE4828, 0xFBDCF7C4, 0x007AF8B5, 0x6E6B686A, "stub_var_ee_tv32"),
 ]
 
 
@@ -78,7 +97,7 @@ def load_elf32_symbols(elf_path: pathlib.Path) -> dict[str, int]:
     e_shentsize, e_shnum = struct.unpack_from("<HH", raw, 0x2E)
     shdrs = [struct.unpack_from("<10I", raw, e_shoff + i * e_shentsize) for i in range(e_shnum)]
     syms: dict[str, int] = {}
-    for sh_name, sh_type, _f, _a, sh_off, sh_size, sh_link, _i, _al, sh_entsize in shdrs:
+    for _sh_name, sh_type, _f, _a, sh_off, sh_size, sh_link, _i, _al, sh_entsize in shdrs:
         if sh_type == 2:  # SHT_SYMTAB
             str_off = shdrs[sh_link][4]
             str_sz = shdrs[sh_link][5]
@@ -105,11 +124,17 @@ def main() -> int:
     if len(cave) != CAVE_SIZE:
         raise SystemExit(f"Expected {CAVE_SIZE} B cave binary, got {len(cave)} B")
 
-    words = list(struct.unpack("<64I", cave))
-    if words[62] != ES_MAGIC:
-        raise SystemExit(f"Cave magic mismatch at word[62]: 0x{words[62]:08x} != 0x{ES_MAGIC:08x}")
-    if words[63] != DEFAULT_TV:
-        raise SystemExit(f"Cave default Tv mismatch at word[63]: 0x{words[63]:08x} != 0x{DEFAULT_TV:08x}")
+    words = list(struct.unpack(f"<{CAVE_WORDS}I", cave))
+    if words[IDX_VAR_US_Q8] != 0:
+        raise SystemExit(f"Cave var_us_q8 mismatch at word[{IDX_VAR_US_Q8}]: 0x{words[IDX_VAR_US_Q8]:08x}")
+    if words[IDX_VAR_TV_Q8] != 0:
+        raise SystemExit(f"Cave var_tv_q8 mismatch at word[{IDX_VAR_TV_Q8}]: 0x{words[IDX_VAR_TV_Q8]:08x}")
+    if words[IDX_VERSION] != CAVE_VERSION:
+        raise SystemExit(f"Cave version mismatch at word[{IDX_VERSION}]: 0x{words[IDX_VERSION]:08x}")
+    if words[IDX_MAGIC] != ES_MAGIC:
+        raise SystemExit(f"Cave magic mismatch at word[{IDX_MAGIC}]: 0x{words[IDX_MAGIC]:08x} != 0x{ES_MAGIC:08x}")
+    if words[IDX_TV_MAX] != DEFAULT_TV:
+        raise SystemExit(f"Cave default Tv mismatch at word[{IDX_TV_MAX}]: 0x{words[IDX_TV_MAX]:08x} != 0x{DEFAULT_TV:08x}")
 
     syms = load_elf32_symbols(args.elf)
     try:
@@ -139,12 +164,20 @@ def main() -> int:
         "#define CAVE_A7C_203_BYTES_H",
         "#include <stdint.h>",
         "",
-        f"#define ES_CAVE_PA          0x{CAVE_PA:08X}u",
-        "#define ES_CAVE_WORDS_COUNT 64u",
-        f"#define ES_CAVE_MAGIC       0x{ES_MAGIC:08X}u",
-        "#define ES_TV_1_8000        0x00001D00u",
-        "#define ES_TV_1_16000       0x00001E00u",
-        "#define ES_TV_1_25000       0x00001EAAu",
+        f"#define ES_CAVE_PA           0x{CAVE_PA:08X}u",
+        f"#define ES_CAVE_WORDS_COUNT  {CAVE_WORDS}u",
+        f"#define ES_CAVE_CODE_WORDS   {IDX_VAR_US_Q8}u",
+        f"#define ES_CAVE_IDX_VAR_US_Q8 {IDX_VAR_US_Q8}u",
+        f"#define ES_CAVE_IDX_VAR_TV_Q8 {IDX_VAR_TV_Q8}u",
+        f"#define ES_CAVE_IDX_VERSION  {IDX_VERSION}u",
+        f"#define ES_CAVE_IDX_MAGIC    {IDX_MAGIC}u",
+        f"#define ES_CAVE_IDX_TV_MAX   {IDX_TV_MAX}u",
+        f"#define ES_CAVE_VERSION      0x{CAVE_VERSION:08X}u",
+        f"#define ES_CAVE_MAGIC        0x{ES_MAGIC:08X}u",
+        "#define ES_TV_1_4000         0x00001C00u",
+        "#define ES_TV_1_8000         0x00001D00u",
+        "#define ES_TV_1_16000        0x00001E00u",
+        "#define ES_TV_1_25000        0x00001EAAu",
         "",
         "typedef struct {",
         "    uint32_t pa;",
@@ -154,9 +187,9 @@ def main() -> int:
         "    uint32_t next_word;",
         "} es_hook_site_t;",
         "",
-        "static const uint32_t ES_CAVE_WORDS[64] = {",
+        f"static const uint32_t ES_CAVE_WORDS[{CAVE_WORDS}] = {{",
     ]
-    for i in range(0, 64, 4):
+    for i in range(0, CAVE_WORDS, 4):
         chunk = ", ".join(f"0x{words[i + j]:08X}u" for j in range(4))
         lines.append(f"    {chunk},")
     lines.append("};")
@@ -173,7 +206,7 @@ def main() -> int:
     lines.append("")
 
     args.out.write_text("\n".join(lines), encoding="utf-8", newline="\n")
-    print(f"Generated {args.out} ({len(site_rows)} sites verified)")
+    print(f"Generated {args.out} ({len(site_rows)} sites verified, {CAVE_SIZE} B cave)")
     return 0
 
 
