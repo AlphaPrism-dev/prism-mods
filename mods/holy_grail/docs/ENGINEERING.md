@@ -14,6 +14,10 @@ AlphaPrism issue #1251 concerns exposures longer than 30 seconds in Sony's built
 
 ## Controls and scheduling
 
+The offline preview packages the [α7 III simulator](https://time-lapse-overdrive-a7iii.jebagu.chatgpt.site/#revised) in one HTML file. The camera and each LCD use separate documents so the original controls and per-version take histories remain independent. All three instantiate the same WebAssembly built from `src/grail.c`. The simulator supplies synthetic camera operations and advances a virtual clock. The first deadline comes from `hg_start_delay` and `DUE`. The host applies a simulated 80 ms settings check before the first trigger.
+
+When embedded by AlphaPrism Simulator, the existing menu controls transfer the eight initial SMOD values to the Revised screen. Changes in the preview stay local. The separate exposure chart uses its own test sequence.
+
 The SMOD **Time Lapse Overdrive** submenu has eight setting rows. It defaults to fixed cadence, a 5 s base and 15 s night interval, 900 frames, ISO 6400 ceiling, −1.5 EV night target, highlight guard on, and a 30 s shutter ceiling. The SMOD reserves 1 s for processing and recording. The browser and tethered host expose the reserve separately. The maximum planned shutter is the lesser of the selected ceiling and the frame's own interval minus reserve.
 
 The [SMNU trailer](https://github.com/AlphaPrism-dev/prism-loader/blob/f94f1ae80071ed44ddba8186c97ad03eb6429185/docs/framework/4_dotmod_format.md) allows eight rows of up to six choices. Two rows gain choices at the end, so existing indices and defaults keep their meaning.

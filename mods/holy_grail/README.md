@@ -1,5 +1,11 @@
 # Time Lapse Overdrive
 
+[**Try the app on the Sony α7 III simulator**](https://time-lapse-overdrive-a7iii.jebagu.chatgpt.site/#revised) · [Mobile view](docs/simulator-mobile.webp) · [Build this revision offline](#build-and-test)
+
+[![Revised interface on the α7 III with shutter, aperture and ISO ramping selected](docs/simulator-desktop.webp)](https://time-lapse-overdrive-a7iii.jebagu.chatgpt.site/#revised)
+
+Use the controls on the camera or click the LCD. In **Camera → Ramp Params**, select **Shutter + Aperture + ISO**. Choose **Time** to set the frame count and start delay. Select **Start**, confirm the take, then choose **Simulation → Run to result** to skip the wait. Open **Review Frames** and scrub to see the settings for each shot.
+
 Time Lapse Overdrive is a Holy Grail time-lapse controller for Sony cameras. A Holy Grail time-lapse adjusts exposure between frames so a sequence can stay well exposed through a sunrise or sunset, when a fixed exposure would leave part of it too bright or too dark.
 
 [![Watch on YouTube](https://i.ytimg.com/vi/6umcTzLKNuA/hqdefault.jpg)](https://youtu.be/6umcTzLKNuA)
@@ -16,13 +22,9 @@ The A7 III's built-in interval shooting offers auto-exposure tracking. The missi
 
 By default, aperture stays fixed. At dusk the controller lengthens the shutter duration before raising ISO. At dawn it lowers ISO first. Select **S+Av+ISO** to let the controller adjust aperture between those steps. Either mode has a balanced (`bal`) option that alternates controls when possible.
 
-The eight-row mod menu keeps the previous frame presets and adds 2 s and 10 s self-timers to both interval modes. The aperture presets cover f/2.8 to f/11. The controller API and [offline simulator built from this branch](#build-and-test) also accept an exact frame count, a custom delay and adjustable aperture limits. The [previous download](https://github.com/jebagu/prism-mods/releases/download/time-lapse-overdrive-v1.0.0-preview.3/Time-Lapse-Overdrive.html) is preview.3.
+The eight-row mod menu keeps the previous frame presets and adds 2 s and 10 s self-timers to both interval modes. The aperture presets cover f/2.8 to f/11. The controller API and Revised screen also accept an exact frame count, a custom delay and adjustable aperture limits.
 
-To try the sequence below, choose **Adaptive**, set **Start delay** to `01:01:02`, then choose **Frames → Custom** and enter `501`. Under **Exposure ramp**, choose **On (S+Av+ISO)**. Set the opening and smallest apertures to f/9 and leave the widest at f/2.8. Scrub the sequence or export a CSV to see when the aperture changes. **Source & license** downloads the corresponding source.
-
-![Time Lapse Overdrive on desktop with a sunset exposure plot](docs/simulator-desktop.webp)
-
-[390 px mobile screenshot](docs/simulator-mobile.webp)
+The hosted demo shows the published camera interface. The offline build uses this checkout's controller. Both start on **Revised** and include **Original** and **Current** for comparison. Each interface keeps its own settings and simulated takes until the page reloads.
 
 ## Compatibility
 
@@ -48,7 +50,9 @@ python -m pip install -r requirements.txt
 make test
 ```
 
-Open `build/Time-Lapse-Overdrive.html` to run the local build. The default capture tool generates JPEGs and a diagnostic CSV in a fresh directory.
+Open `build/Time-Lapse-Overdrive.html` directly. The camera, LCD screens, scene images, WebAssembly and source are in that file. **Controls → Source & license** downloads the code. **Simulation → Open separate exposure chart and CSV** runs a separate diagnostic sequence.
+
+The default capture tool generates JPEGs and a diagnostic CSV in a fresh directory.
 
 ```sh
 python tools/capture.py --out ./build/example-take --mode adaptive --frames 120 --max-shutter 4
