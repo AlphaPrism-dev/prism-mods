@@ -332,6 +332,51 @@
                 "value": 6447105
               }
             ]
+          },
+          {
+            "oril_b8": 1683542400,
+            "oril_bc": 815656,
+            "hooks": [
+              {
+                "lib": "libObj.so",
+                "offset": 6443240,
+                "orig_hex": "2de9f04788b04ff014080122",
+                "handler_sym": "mt_full_release"
+              },
+              {
+                "lib": "libObj.so",
+                "offset": 6443508,
+                "orig_hex": "2de9f04788b04ff014090122",
+                "handler_sym": "mt_full_press"
+              }
+            ],
+            "word_patches": [
+              {
+                "symbol": "mt_base_libobj",
+                "lib": "libObj.so",
+                "value": 0
+              },
+              {
+                "symbol": "mt_base_viewu2",
+                "lib": "viewUnified2.so",
+                "value": 0
+              },
+              {
+                "symbol": "mt_base_caution",
+                "lib": "CautionConfig.so",
+                "value": 0
+              },
+              {
+                "symbol": "mt_resume_rel_word",
+                "lib": "libObj.so",
+                "value": 6443253
+              },
+              {
+                "symbol": "mt_resume_prs_word",
+                "lib": "libObj.so",
+                "value": 6443521
+              }
+            ]
           }
         ]
       }
@@ -390,6 +435,17 @@
         "0x06481544:2de9f04190b004af06460d46:mt_tp_set_hook"
       ],
       "reloc_layout": "tools/native_camera/mlv2/reference_layout_ilce7c_203.txt"
+    },
+    "ilce_7rm4": {
+      "defines": [
+        "-DTARGET_ILCE7RM4=1"
+      ],
+      "bss": 636,
+      "hooks": [
+        "0x067730e8:2de9f04788b04ff014080122:mt_full_release",
+        "0x067731f4:2de9f04788b04ff014090122:mt_full_press"
+      ],
+      "reloc_layout": "tools/native_camera/mlv2/reference_layout_ilce7rm4.txt"
     },
     "ilce_7rm4a": {
       "defines": [

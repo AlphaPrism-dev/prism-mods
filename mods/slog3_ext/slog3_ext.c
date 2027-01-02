@@ -43,13 +43,14 @@ struct sl_target_desc {
     uint32_t rec_fnv_exp;
     uint32_t is_u16;
 };
-static const struct sl_target_desc sl_targets[6] = {
+static const struct sl_target_desc sl_targets[7] = {
     {0x644D3380u, 0x000CEE64u, 0x63E3C9D8u, 0x04564FC4u, 0x0F64E280u, 0u}, /* ilce_6400_8257 */
     {0x64560700u, 0x000D7A20u, 0x63EA7A18u, 0x045F5D24u, 0x0F64E280u, 0u}, /* zv_e10 */
     {0x64588400u, 0x000CA5C4u, 0x63EBF190u, 0x04620B0Cu, 0x0F64E280u, 0u}, /* ilce_7c_203 */
     {0x64696C80u, 0x000BCC34u, 0x63E7D90Cu, 0x0472949Cu, 0xC2EE2F98u, 1u}, /* ilce_7m3_404 */
     {0x645B1A00u, 0x000C8B1Cu, 0x63EB41FCu, 0x04648EC0u, 0x0F64E280u, 0u}, /* ilce_7rm4a_113 */
     {0x644F1000u, 0x000D0798u, 0x63E536BCu, 0x04584538u, 0x0F64E280u, 0u}, /* ilce_6100 */
+    {0x6458D180u, 0x000C7228u, 0x63E986FCu, 0x04622DACu, 0x0F64E280u, 0u}, /* ilce_7rm4_120 */
 };
 static inline const struct sl_target_desc *sl_tgt(void);
 #define ORIL_DATA_VA_EXP (sl_tgt()->oril_b8)
@@ -101,6 +102,20 @@ static inline const struct sl_target_desc *sl_tgt(void);
 #define SLOT63_PA           0x0472949Cu /* curve table 0x647293A0 + 63*4 */
 #define REC_IS_U16          1u          /* u16[96] knots (192 B) + u16[9] exponents (18 B) */
 #define REC_FNV_EXP         0xC2EE2F98u /* FNV-1a of u16[0..87] and exp u16[96..104] (retail) */
+#elif defined(TARGET_ILCE7RM4_120)
+#define AVCAM_PHYS_BASE     0x035C6000u
+#define ORIL_MAGIC_0        0xEA00000Au
+#define ORIL_MAGIC_1        0x4C49524Fu /* "ORIL" */
+#define ORIL_VERSION        0x00000004u
+#define ORIL_DATA_VA_EXP    0x6458D180u /* ILCE-7RM4 1.20 av-cam.bin 3bef9488... */
+#define ORIL_DATA_SZ_EXP    0x000C7228u
+#define VA2PA               0x60000000u
+
+#ifndef REC31_VA
+#define REC31_VA            0x63E986FCu
+#endif
+#define SLOT63_PA           0x04622DACu /* curve table 0x64622CB0 + 63*4 */
+#define REC_FNV_EXP         0x0F64E280u /* FNV-1a of words 0..87 and 96..104 (retail) */
 #elif defined(TARGET_A6100)
 #define AVCAM_PHYS_BASE     0x035C6000u
 #define ORIL_MAGIC_0        0xEA00000Au
@@ -146,7 +161,7 @@ extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 _Static_assert(__builtin_offsetof(struct st, target_idx) == 16u, "SL target_idx");
 static inline const struct sl_target_desc *sl_tgt(void) {
     uint32_t idx = ST->target_idx;
-    return &sl_targets[idx < 6u ? idx : 0u];
+    return &sl_targets[idx < 7u ? idx : 0u];
 }
 #endif
 

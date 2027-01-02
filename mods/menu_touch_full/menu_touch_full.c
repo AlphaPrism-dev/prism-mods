@@ -36,7 +36,7 @@
 
 /* Reference-layout addresses (relocated at load time via RLC1 /proc/self/maps). */
 #ifdef MT_UNIVERSAL
-#define MT_TARGET_COUNT 6u
+#define MT_TARGET_COUNT 7u
 #define MT_FLAG_POPUP_BY_KEYS (1u << 0)
 #define MT_FLAG_NAV_BY_KEYS   (1u << 1)
 #define MT_FLAG_HAS_TP_SET    (1u << 2)
@@ -277,6 +277,38 @@ static const struct mt_target_desc mt_targets[MT_TARGET_COUNT] = {
         .off_node_sel_index = 0xa324f9u,
         .off_node_idx_child = 0xa324a9u,
         .off_node_set_sel_idx = 0xa329bdu,
+    },
+    {
+        /* ilce_7rm4 */
+        .flags = MT_FLAG_EVMGR_DIRECT,
+        .key_enter_lo = 0x0052u, .key_menu_lo = 0x0102u, .key_up_lo = 0x0000u, .key_down_lo = 0x0000u, .key_right_lo = 0x0000u, .key_left_lo = 0x0000u,
+        .off_sys_get_inst = 0x6240cdu,
+        .off_get_pos = 0x6243b5u,
+        .off_wgt_lookup = 0x5fe363u,
+        .off_wgt_is_hit = 0x62041du,
+        .off_wgt_inh_mode = 0x639bb5u,
+        .off_view_mgr_slot = 0x145ee54u,
+        .off_evmgr_slot = 0x145ed18u,
+        .off_op_new = 0x108d58u,
+        .off_ev_ctor = 0x89b145u,
+        .off_evmgr_push = 0x89c6f1u,
+        .off_vt_menu_tab = 0xa4b730u,
+        .off_vt_view_setting = 0x9f35d8u,
+        .off_menu_binding = 0x6d7801u,
+        .off_menu_refresh = 0x6d8589u,
+        .off_menu_main_state = 0x6d68c9u,
+        .off_menu_enter_sel = 0x6d84bdu,
+        .off_popup_open = 0x6dd711u,
+        .off_popup_cancel = 0x6d7cb5u,
+        .off_popup_up = 0x6d771bu,
+        .off_popup_down = 0x6d7745u,
+        .off_popup_set_row = 0x6deac1u,
+        .off_popup_confirm = 0x6ddf3bu,
+        .off_popup_apply = 0x27a1e9u,
+        .off_vt_setting_node = 0xde8a70u,
+        .off_node_sel_index = 0xa32025u,
+        .off_node_idx_child = 0xa31fd5u,
+        .off_node_set_sel_idx = 0xa324e9u,
     }
 };
 
@@ -396,6 +428,36 @@ static inline uint32_t mt_caution(uint32_t off) { return mt_base_caution + off; 
 #define MT_NODE_SEL_INDEX    0x16925c17u
 #define MT_NODE_IDX_CHILD    0x16925bc7u
 #define MT_NODE_SET_SEL_IDX  0x169260dbu
+#elif defined(TARGET_ILCE7RM4)
+/* ILCE-7RM4 1.20 in reference_layout_ilce7rm4.txt (libObj.so 0x0614e000, viewUnified2.so 0x1403a000,
+ * CautionConfig.so 0x16000000), E2600001. */
+#define MT_SYS_GET_INST      0x067720cdu
+#define MT_GET_POS           0x067723b5u
+#define MT_WGT_LOOKUP        0x0674c363u
+#define MT_WGT_IS_HIT        0x0676e41du
+#define MT_WGT_INH_MODE      0x06787bb5u
+#define MT_VIEW_MGR_SLOT     0x075ace54u
+#define MT_EVMGR_SLOT        0x075acd18u
+#define MT_OP_NEW            0x06256d58u
+#define MT_EV_CTOR           0x069e9145u
+#define MT_EVMGR_PUSH        0x069ea6f1u
+#define MT_VT_MENU_TAB       0x14a85730u
+#define MT_VT_VIEW_SETTING   0x14a2d5d8u
+#define MT_MENU_BINDING      0x14711801u
+#define MT_MENU_REFRESH      0x14712589u
+#define MT_MENU_MAIN_STATE   0x147108c9u
+#define MT_MENU_ENTER_SEL    0x147124bdu
+#define MT_POPUP_OPEN        0x14717711u
+#define MT_POPUP_CANCEL      0x14711cb5u
+#define MT_POPUP_UP          0x1471171bu
+#define MT_POPUP_DOWN        0x14711745u
+#define MT_POPUP_SET_ROW     0x14718ac1u
+#define MT_POPUP_CONFIRM     0x14717f3bu
+#define MT_POPUP_APPLY       0x142b41e9u
+#define MT_VT_SETTING_NODE   0x16de8a70u
+#define MT_NODE_SEL_INDEX    0x16a32025u
+#define MT_NODE_IDX_CHILD    0x16a31fd5u
+#define MT_NODE_SET_SEL_IDX  0x16a324e9u
 #elif defined(TARGET_ILCE7RM4A)
 /* ILCE-7RM4A 1.13 in reference_layout_ilce7rm4a.txt (libObj.so 0x0614e000, viewUnified2.so 0x1403a000,
  * CautionConfig.so 0x14c71000), E0829. libObj: .dynsym names of the 8.2.5.7 functions (getInhibitMode by a
@@ -784,7 +846,7 @@ static inline uint32_t event_id_1501(uint16_t lo) {
 static void push_async_event(uint32_t event_id, uint8_t ev_type) {
 #if defined(MT_UNIVERSAL)
     uint32_t mgr = MT_HAS_FLAG(MT_FLAG_EVMGR_DIRECT) ? rd32(MT_EVMGR_SLOT, 0u) : rd32(rd32(MT_EVMGR_SLOT, 0u), 0u);
-#elif defined(TARGET_ILCE6400_8257) || defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203) || defined(TARGET_ILCE7RM4A) || defined(TARGET_A6100)
+#elif defined(TARGET_ILCE6400_8257) || defined(TARGET_ILCE7M3) || defined(TARGET_A7C_203) || defined(TARGET_ILCE7RM4) || defined(TARGET_ILCE7RM4A) || defined(TARGET_A6100)
     uint32_t mgr = rd32(MT_EVMGR_SLOT, 0u);
 #else
     uint32_t mgr = rd32(rd32(MT_EVMGR_SLOT, 0u), 0u);

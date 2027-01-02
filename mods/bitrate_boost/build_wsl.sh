@@ -46,6 +46,7 @@ orils = [
     (0x64696C80, 0x000BCC34),
     (0x645B1A00, 0x000C8B1C),
     (0x644F1000, 0x000D0798),
+    (0x6458D180, 0x000C7228),
 ]
 targets = [{"oril_b8": b8, "oril_bc": bc, "hooks": [], "word_patches": []} for b8, bc in orils]
 Path(sys.argv[1]).write_text(json.dumps({"bss_idx_off": 52, "targets": targets}, indent=2) + "\n")

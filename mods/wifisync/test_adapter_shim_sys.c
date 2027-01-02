@@ -37,6 +37,7 @@ void shim_reset(void) {
     g_sh.tid = 1000;
     g_sh.next_fd = 100;
     g_sh.next_pid = 4000;
+    g_sh.uipc_fd = -1;
 }
 
 shim_file *shim_file_get(const char *path) {
@@ -244,11 +245,38 @@ int ws_shim_svc(int n, int a, int b, int c, int d, int e, int f) {
         shim_file_del((const char *)P(a));
         return 0;
     }
-    case 54:    /* ioctl (WL_REG_ON GPIO): group at +4, bit at +8, mode at +12 */
+    case 54:    /* ioctl */
+        if ((uint32_t)b == 0x80000006u) {   /* osal_uipc __k_4u_snd_sync_direct */
+            const uint32_t *req = (const uint32_t *)P(c);
+            uint32_t *direct = (uint32_t *)P((int)req[1]);
+            g_sh.uipc_reloads++;
+            g_sh.uipc_last_fd = a;
+            g_sh.uipc_last_qid = req[0];
+            g_sh.uipc_last_total_len = direct[0];
+            g_sh.uipc_last_sender = direct[3];
+            memcpy(g_sh.uipc_last_payload, direct + 4, 16);
+            if (g_sh.uipc_ioctl_rc == 0) direct[5] = g_sh.uipc_reply_rc;
+            return g_sh.uipc_ioctl_rc;
+        }
+        /* WL_REG_ON GPIO: group at +4, bit at +8, mode at +12 */
         g_sh.gpio_group = *((const uint8_t *)P(c) + 4);
         g_sh.gpio_bit = *((const uint8_t *)P(c) + 8);
         g_sh.gpio_mode = *(const uint32_t *)((const uint8_t *)P(c) + 12);
         return 0;
+    case 85: {  /* readlink */
+        const char *path = (const char *)P(a);
+        char want[32];
+        if (g_sh.uipc_fd >= 0) {
+            snprintf(want, sizeof(want), "/proc/self/fd/%d", g_sh.uipc_fd);
+            if (!strcmp(path, want)) {
+                size_t n = 9;
+                if ((size_t)c < n) n = (size_t)c;
+                memcpy(P(b), "/dev/uipc", n);
+                return (int)n;
+            }
+        }
+        return -2;   /* ENOENT */
+    }
     case 57: case 97: case 156: case 172: return 0;   /* setpgid, setpriority, sched_setscheduler, prctl */
     case 155: *(int *)P(b) = 0; return 0;            /* sched_getparam */
     case 157: return 0;                               /* sched_getscheduler */

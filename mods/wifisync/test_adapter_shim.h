@@ -18,7 +18,7 @@ enum { SHIM_POLL_READY = 0, SHIM_POLL_TIMEOUT = 1, SHIM_POLL_ERR = 2 };
 typedef struct shim_file {
     int      used;
     char     path[64];
-    char     data[16384];
+    char     data[32768];
     uint32_t len;
 } shim_file;
 
@@ -60,6 +60,15 @@ typedef struct shim_state {
     char       exec_path[64], exec_cmd[256];
     char       kmsg[1024];
     uint32_t   gpio_mode, gpio_group, gpio_bit;   /* the last WL_REG_ON request */
+    int        uipc_fd;                           /* -1 none; readlink("/proc/self/fd/<fd>") == "/dev/uipc" */
+    int        uipc_ioctl_rc;                     /* return value of ioctl(0x80000006) */
+    uint32_t   uipc_reply_rc;                     /* written to direct.payload[1] when ioctl returns 0 */
+    uint32_t   uipc_reloads;                      /* count of ioctl(0x80000006) calls */
+    int        uipc_last_fd;
+    uint32_t   uipc_last_qid;
+    uint32_t   uipc_last_total_len;
+    uint32_t   uipc_last_sender;
+    uint32_t   uipc_last_payload[4];
     int        poll_script[64];
     uint32_t   poll_script_n, poll_i, polls;
     int        poll_default;

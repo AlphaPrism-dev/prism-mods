@@ -1722,6 +1722,10 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->cfiles_served);
     buf_puts(w, ",\"cpreviews_served\":");
     buf_putu(w, s->cpreviews_served);
+    buf_puts(w, ",\"apo_reloads\":");
+    buf_putu(w, s->apo_reloads);
+    buf_puts(w, ",\"apo_reload_last_rc\":");
+    buf_putu(w, s->apo_reload_last_rc);
     buf_puts(w, "}");
     if (w->over) return -1;
     if (send_str(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ") != 0)
@@ -1861,6 +1865,7 @@ static int skip_bytes(ws_server *s, ws_conn *c, void *h, uint32_t count, uint32_
         if (n <= 0) return -1;
         if (crc) *crc = ws_crc32_update(s, *crc, io, (uint32_t)n);
         count -= (uint32_t)n;
+        s->last_http_ms = cb_now(s);
         pace(s, (uint32_t)n);
     }
     return 0;
@@ -2014,6 +2019,7 @@ static int stream_file(ws_server *s, ws_conn *c, ws_sfile *f, uint32_t *served,
                 s->bytes_sent += (uint32_t)n;
                 s->xfer_bytes += (uint32_t)n;
                 left -= (uint32_t)n;
+                s->last_http_ms = cb_now(s);
                 pace(s, (uint32_t)n);
             }
         }
@@ -2353,6 +2359,7 @@ static int preview_stream(ws_server *s, ws_conn *c, const ws_sfile *f, uint32_t 
             return -1;
         }
         left -= (uint32_t)n;
+        s->last_http_ms = cb_now(s);
     }
     fs_close_(s, h);
     s->bytes_sent += loc.length;
@@ -3220,12 +3227,21 @@ static void log_req_end(ws_server *s, int rc, uint32_t ms) {
     log_http(s, m, ms);
 }
 
-static int http_serve_one(ws_server *s, ws_conn *c);
+static void touch_http(ws_server *s, int *active) {
+    s->http_seen = 1u;
+    s->last_http_ms = cb_now(s);
+    if (active) *active = 1;
+}
+
+static int http_serve_one(ws_server *s, ws_conn *c, int *active);
 
 int ws_http_serve(ws_server *s, ws_conn *c) {
     uint32_t t0 = cb_now(s);
-    int rc = http_serve_one(s, c);
-    log_req_end(s, rc, cb_now(s) - t0);
+    int active = 0;
+    int rc = http_serve_one(s, c, &active);
+    uint32_t t1 = cb_now(s);
+    if (active) s->last_http_ms = t1;
+    log_req_end(s, rc, t1 - t0);
     return rc;
 }
 
@@ -3394,7 +3410,7 @@ static int handle_config(ws_server *s, ws_conn *c, const char *body, uint32_t bl
     return send_error(c, 200, "OK", resp);
 }
 
-static int http_serve_one(ws_server *s, ws_conn *c) {
+static int http_serve_one(ws_server *s, ws_conn *c, int *active) {
     char req[WS_REQ_MAX];
     uint32_t len = 0, head_len = 0;
     int n, found = 0;
@@ -3456,7 +3472,13 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
     parse_range(range, &have_range, &range_start, &have_end, &range_end);
     log_req(s, target, have_range ? range_start : 0u);
 
-    if (ws_streq(method, "GET") && ws_streq(target, "/status")) {
+    if (ws_streq(method, "GET") && ws_strneq(target, "/status", 7) &&
+        (target[7] == 0 || target[7] == '?')) {
+        if (target[7] == '?') {
+            char ka[8];
+            if (query_value(target + 8, "keepalive", ka, sizeof(ka)) == 1 && ka[0] == '1')
+                touch_http(s, active);
+        }
         return send_status(s, c);
     }
     if (ws_streq(method, "GET") && ws_streq(target, "/log")) {
@@ -3483,6 +3505,7 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
             const char *pv = find_key(q, q + ws_strlen(q), "since", 5);
             if (pv) ws_parse_u32(pv, &since);
         }
+        touch_http(s, active);
         return send_manifest(s, c, since);
     }
     if (ws_strneq(target, "/file/", 6)) {
@@ -3490,6 +3513,7 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
             return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
         if (ws_parse_u32(target + 6, &seq) != 0)
             return send_error(c, 400, "Bad Request", "{\"error\":\"seq\"}");
+        touch_http(s, active);
         return serve_file(s, c, seq, have_range, range_start, range_end, have_end);
     }
     if (ws_strneq(target, "/preview/", 9)) {
@@ -3497,6 +3521,7 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
             return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
         if (ws_parse_u32(target + 9, &seq) != 0)
             return send_error(c, 400, "Bad Request", "{\"error\":\"seq\"}");
+        touch_http(s, active);
         return serve_preview(s, c, seq);
     }
     if (ws_streq(target, "/isp/status")) {
@@ -3505,6 +3530,7 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
         json[0] = 0;
         if (!ws_streq(method, "GET"))
             return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
+        touch_http(s, active);
         if (!s->plat.isp_status)
             return send_json(c, "{\"supported\":false}", 19);
         rc = s->plat.isp_status(s->plat.ctx, json, sizeof(json));
@@ -3522,6 +3548,7 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
             return send_error(c, 403, "Forbidden", "{\"error\":\"isp_write_off\"}");
         if (!s->plat.isp_apply)
             return send_error(c, 501, "Not Implemented", "{\"error\":\"isp_unsupported\"}");
+        touch_http(s, active);
         content_length = header_value(req, "Content-Length", 14);
         if (content_length) {
             uint32_t want = 0;
@@ -3554,6 +3581,7 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
             return send_error(c, 403, "Forbidden", "{\"error\":\"isp_write_off\"}");
         if (!s->plat.isp_reset)
             return send_error(c, 501, "Not Implemented", "{\"error\":\"isp_unsupported\"}");
+        touch_http(s, active);
         rc = s->plat.isp_reset(s->plat.ctx);
         if (rc != 0)
             return send_error(c, 500, "Internal Server Error", "{\"error\":\"isp_reset\"}");
@@ -3564,6 +3592,7 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
         uint32_t blen = 0;
         if (!ws_streq(method, "POST"))
             return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
+        touch_http(s, active);
         content_length = header_value(req, "Content-Length", 14);
         if (content_length) {
             uint32_t want = 0;
@@ -3590,6 +3619,7 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
             return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
         if (ws_parse_u32(target + 5, &seq) != 0)
             return send_error(c, 400, "Bad Request", "{\"error\":\"seq\"}");
+        touch_http(s, active);
         content_length = header_value(req, "Content-Length", 14);
         if (content_length) {
             uint32_t want = 0;
@@ -3613,12 +3643,14 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
     if (ws_strneq(target, "/catalog", 8) && (target[8] == 0 || target[8] == '?')) {
         if (!ws_streq(method, "GET"))
             return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
+        touch_http(s, active);
         return serve_catalog(s, c, target[8] ? target + 9 : "");
     }
     if (ws_strneq(target, "/cfile/", 7) || ws_strneq(target, "/cpreview/", 10) ||
         ws_strneq(target, "/cinfo/", 7)) {
         if (!ws_streq(method, "GET"))
             return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
+        touch_http(s, active);
         if (target[2] == 'f') return serve_cfile(s, c, target + 7, have_range, range_start, range_end, have_end);
         if (target[2] == 'p') return serve_cpreview(s, c, target + 10);
         return serve_cinfo(s, c, target + 7);
@@ -3803,6 +3835,10 @@ int ws_parse_cfg(ws_config *c, const char *text) {
             }
             else if (ws_streq(key, "ble_prov")) {
                 if (vn == 1 && (v[0] == '0' || v[0] == '1')) c->ble_prov = (uint8_t)(v[0] - '0');
+            }
+            else if (ws_streq(key, "apo_keepalive_s")) {
+                uint32_t x;
+                if (ws_parse_u32(v, &x) == 0 && x <= 600u) c->apo_keepalive_s = (uint16_t)x;
             }
             else if (ws_streq(key, "camera_id")) {
                 uint32_t x = 0, i;
@@ -4034,6 +4070,8 @@ uint32_t ws_ap_gate(ws_server *s, const char *action, const ws_wlan_ops *ops) {
 uint32_t ws_on_wake(ws_server *s, int ours_loaded) {
     s->wakes++;
     s->suspending = 0;
+    s->http_seen = 0;
+    s->last_http_ms = 0;
     if (s->presuspend_done || !ours_loaded) {
         s->presuspend_done = 0;
         return WS_WAKE_COLD;

@@ -232,18 +232,28 @@ static int  g_ff_file;                 /* 1: Fsys_Open works and Fsys_Read gives
 static void (*g_ff_on_read)(void);     /* called once, inside the first Fsys_Read */
 static uint32_t g_ff_opens;            /* Fsys_Open calls */
 static char g_ff_paths[512];           /* the paths Fsys_Open was given, one per line */
+static const char *g_ff_ap_text;       /* when set, what Fsys_Read gives for A:/mods/wifisync_ap.sh */
 static int ff_open(const char *path, uint32_t *handle, int flags) {
     size_t n = strlen(g_ff_paths);
     (void)flags;
     g_ff_opens++;
     snprintf(g_ff_paths + n, sizeof(g_ff_paths) - n, "%s\n", path);
+    if (g_ff_ap_text && strstr(path, "wifisync_ap.sh")) {
+        *handle = 78u;
+        return 0;
+    }
     if (!g_ff_file) return -1;
     *handle = 77u;
     return 0;
 }
 static const char *g_ff_text;          /* when set, what Fsys_Read gives (A:/mods/wifisync.cfg) */
 static int ff_read(int h, void *buf, int32_t len) {
-    (void)h;
+    if (h == 78 && g_ff_ap_text) {
+        int32_t n = (int32_t)strlen(g_ff_ap_text);
+        if (n > len) n = len;
+        memcpy(buf, g_ff_ap_text, (size_t)n);
+        return n;
+    }
     if (!g_ff_file) return -1;
     if (g_ff_text) {
         int32_t n = (int32_t)strlen(g_ff_text);
@@ -454,6 +464,7 @@ static void fresh(void) {
     shim_reset();
     g_ff_file = 0;
     g_ff_text = 0;
+    g_ff_ap_text = 0;
     g_ff_on_read = 0;
     g_ff_opens = 0;
     g_ff_paths[0] = 0;
@@ -1998,12 +2009,13 @@ static void t_camera_profiles(void) {
     /* Fsys family B, offline proof only (docs/WIFISYNC_PORTING.md). */
     const ws_camera_profile *p7c = profile_by_id("ilce7c-fw200-8260");
     const ws_camera_profile *p7c203 = profile_by_id("ilce7c-fw203-8276");
+    const ws_camera_profile *p7rm4 = profile_by_id("ilce7rm4-fw120-8260");
     const ws_camera_profile *pzve10 = profile_by_id("zve10-fw202-8276");
     int ok;
-    /* The generated table: nine bodies and builds, every capture site the
+    /* The generated table: eleven bodies and builds, every capture site the
      * 12 bytes the trampolines replay, ids unique, and no two profiles with
      * the same fingerprints on the same body. */
-    ok = WS_CAMERA_PROFILE_COUNT == 10u;
+    ok = WS_CAMERA_PROFILE_COUNT == 11u;
     for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
         const ws_camera_profile *c = &ws_camera_profiles[i];
         uint32_t h = fnv_bytes(ws_con_put_orig, sizeof(ws_con_put_orig));
@@ -2015,12 +2027,13 @@ static void t_camera_profiles(void) {
                   c->mpr.fnv_lo != ws_camera_profiles[k].mpr.fnv_lo || c->fsys.fnv_lo != ws_camera_profiles[k].fsys.fnv_lo ||
                   c->body_code != ws_camera_profiles[k].body_code);
     }
-    chk("profile_table_nine_builds_one_trampoline_shape", ok && g_profile_8257_found);
-    chk("profile_ids_of_the_ten_builds",
-        p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && p7c203 && pzve10 &&
+    chk("profile_table_eleven_builds_one_trampoline_shape", ok && g_profile_8257_found);
+    chk("profile_ids_of_the_eleven_builds",
+        p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && p7c203 && p7rm4 && pzve10 &&
         p8257->has_suspend == 1u && p8260->has_suspend == 1u && p6400a->has_suspend == 1u &&
         p6100->has_suspend == 1u && p6600->has_suspend == 1u && p7rm3a->has_suspend == 1u &&
-        p7m3->has_suspend == 1u && p7c->has_suspend == 1u && p7c203->has_suspend == 1u && pzve10->has_suspend == 1u);
+        p7m3->has_suspend == 1u && p7c->has_suspend == 1u && p7c203->has_suspend == 1u &&
+        p7rm4->has_suspend == 1u && pzve10->has_suspend == 1u);
     /* The ILCE-7C and ZV-E10 have their own im.elf, so their own suspend sections. */
     chk("profile_7c_and_zve10_suspend_sections_are_their_own",
         p7c && pzve10 && p8260 &&
@@ -2029,13 +2042,20 @@ static void t_camera_profiles(void) {
         memcmp(&pzve10->suspend, &p7c->suspend, sizeof(p7c->suspend)) &&
         memcmp(&pzve10->suspend, &p8260->suspend, sizeof(p8260->suspend)));
     /* The ILCE-6400 8.2.6.0 im.elf (8.2.5.7's section, its own id) is also the
-     * ILCE-6100, ILCE-6600 1.10 and ILCE-7RM3A one. */
+     * ILCE-6100, ILCE-6600 1.10 and ILCE-7RM3A one; ILCE-7RM4 1.20 shares the
+     * same ranges and GOT words with its own im.elf id. */
     chk("profile_8260_suspend_section_is_8257s_with_its_own_id",
         p8257 && p8260 &&
         !memcmp(p8257->suspend.range, p8260->suspend.range, sizeof(p8257->suspend.range)) &&
         p8257->suspend.open_got == p8260->suspend.open_got &&
         p8257->suspend.close_got == p8260->suspend.close_got &&
         (p8260->suspend.id_lo | p8260->suspend.id_hi << 16) == 0xAB7EED01u);
+    chk("profile_7rm4_suspend_section_matches_8260_with_its_own_id",
+        p8260 && p7rm4 &&
+        !memcmp(p7rm4->suspend.range, p8260->suspend.range, sizeof(p8260->suspend.range)) &&
+        p7rm4->suspend.open_got == p8260->suspend.open_got &&
+        p7rm4->suspend.close_got == p8260->suspend.close_got &&
+        (p7rm4->suspend.id_lo | p7rm4->suspend.id_hi << 16) == 0x47FDF475u);
     chk("profile_6100_6600_and_7rm3a_suspend_section_is_8260s",
         p8260 && p6100 && p6600 && p7rm3a &&
         !memcmp(&p6100->suspend, &p8260->suspend, sizeof(p8260->suspend)) &&
@@ -2055,42 +2075,46 @@ static void t_camera_profiles(void) {
         camera_id_of(p6400a) == 0xA67AF9EFu && camera_id_of(p6100) == 0xA6442AD5u &&
         camera_id_of(p6600) == 0xA6442D46u && camera_id_of(p7rm3a) == 0xA6E7A869u &&
         camera_id_of(p7m3) == 0xA6E50571u && camera_id_of(p7c) == 0xA6C9765Cu &&
-        camera_id_of(p7c203) == 0xA6F88B94u && camera_id_of(pzve10) == 0xA6EAD6CEu);
+        camera_id_of(p7c203) == 0xA6F88B94u && camera_id_of(p7rm4) == 0xA6C0DE1Cu &&
+        camera_id_of(pzve10) == 0xA6EAD6CEu);
     /* One camera_id per profile: the phone maps it to a body. */
     {
         uint32_t distinct = 1, radio = 1;
         for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
             for (k = 0; k < i; k++)
                 if (camera_id_of(&ws_camera_profiles[i]) == camera_id_of(&ws_camera_profiles[k])) distinct = 0;
-            /* The ILCE-6400's radio file, but on the ILCE-7C and ZV-E10, which have
-             * no high/ folder: their 2.4+5 GHz high-power file at the same index. */
+            /* The ILCE-6400's radio file, but on the ILCE-7C, ILCE-7RM4 and ZV-E10,
+             * which have no high/ folder: their 2.4+5 GHz high-power file at index 14. */
             if (strcmp(ws_camera_profiles[i].nvram,
-                       (ws_camera_profiles[i].body_code == 39119u || ws_camera_profiles[i].body_code == 30110u)
+                       (ws_camera_profiles[i].body_code == 39119u || ws_camera_profiles[i].body_code == 39110u ||
+                        ws_camera_profiles[i].body_code == 30110u)
                            ? "2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt" : "high/bcm4339_H_14.txt"))
                 radio = 0;
         }
         chk("profile_camera_ids_distinct", distinct);
         chk("profile_radio_files", radio);
     }
-    chk("profile_body_codes", p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && p7c203 && pzve10 &&
+    chk("profile_body_codes", p8257 && p8260 && p6400a && p6100 && p6600 && p7rm3a && p7m3 && p7c && p7c203 && p7rm4 && pzve10 &&
                               p8257->body_code == 38111u && p8260->body_code == 38111u &&
                               p6400a->body_code == 38117u && p6100->body_code == 38115u &&
                               p6600->body_code == 38114u && p7rm3a->body_code == 37161u &&
                               p7m3->body_code == 37114u && p7c->body_code == 39119u &&
-                              p7c203->body_code == 39119u && pzve10->body_code == 30110u);
+                              p7c203->body_code == 39119u && p7rm4->body_code == 39110u &&
+                              pzve10->body_code == 30110u);
     /* WL_REG_ON: the ILCE-6400's group 9, bit 18 on every body but the ILCE-7C
-     * (group 7, bit 5, its updater's factory presets) and the ZV-E10 (not known:
-     * ON refused there). */
+     * and ILCE-7RM4 (group 7, bit 5, their updaters' production factory presets)
+     * and the ZV-E10 (not known: ON refused there). */
     {
         uint32_t pins = 1;
         for (i = 0; i < WS_CAMERA_PROFILE_COUNT; i++) {
             const ws_camera_profile *c = &ws_camera_profiles[i];
-            if (c == p7c || c == p7c203 || c == pzve10) continue;
+            if (c == p7c || c == p7c203 || c == p7rm4 || c == pzve10) continue;
             if (c->wl_reg_group != 9u || c->wl_reg_bit != 18u) pins = 0;
         }
-        chk("profile_wl_reg_on_pins", pins && p7c && p7c203 && pzve10 &&
+        chk("profile_wl_reg_on_pins", pins && p7c && p7c203 && p7rm4 && pzve10 &&
                                       p7c->wl_reg_group == 7u && p7c->wl_reg_bit == 5u &&
                                       p7c203->wl_reg_group == 7u && p7c203->wl_reg_bit == 5u &&
+                                      p7rm4->wl_reg_group == 7u && p7rm4->wl_reg_bit == 5u &&
                                       pzve10->wl_reg_group == WS_WL_REG_UNKNOWN &&
                                       pzve10->wl_reg_bit == WS_WL_REG_UNKNOWN);
     }
@@ -3325,6 +3349,231 @@ static void t_isp_writes(void) {
     (void)both;
 }
 
+static void t_ap_script_sd(void) {
+    static char big_script[20001];
+    shim_file *f;
+    const char *tail = "\nexit 0\n";
+    uint32_t tlen = (uint32_t)strlen(tail);
+
+    /* An SD override larger than the former 16,383-byte cap (20,000 bytes)
+     * must be copied whole into /tmp_bt/wifisync/ap.sh without truncation. */
+    memset(big_script, '#', 20000);
+    memcpy(big_script, "#!/bin/sh\n", 10);
+    memcpy(big_script + 20000 - tlen, tail, tlen);
+    big_script[20000] = 0;
+
+    fresh();
+    g_ff_ap_text = big_script;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    f = shim_file_get("/tmp_bt/wifisync/ap.sh");
+    chk("ap_script_sd_over_16k_written_whole",
+        shim_log_has("ap_script_sd") && !shim_log_has("ap_script_sd_too_large") &&
+        f && f->len == 20000u && !memcmp(f->data + 20000u - tlen, tail, tlen));
+
+    /* A file that fills the entire 256 KiB read buffer (would be truncated)
+     * must be refused fail-closed, falling back to the embedded ws_ap_script. */
+    fresh();
+    g_ff_file = 1;                       /* ff_read fills full requested cap */
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    f = shim_file_get("/tmp_bt/wifisync/ap.sh");
+    chk("ap_script_sd_too_large_falls_back_to_embedded",
+        shim_log_has("ap_script_sd_too_large") && !shim_log_has("ap_script_sd") &&
+        f && f->len == (uint32_t)(sizeof(ws_ap_script) - 1u) &&
+        !memcmp(f->data, ws_ap_script, f->len));
+}
+
+static void apo_events_idle(void *ctx) {
+    (void)ctx;
+    g_sh.now_ms += 250u;
+    WS_STATE->srv.events++;
+}
+
+static int apo_serve_req(const char *req, int with_events_idle) {
+    ws_conn k;
+    snprintf(g_sh.recv_data, sizeof(g_sh.recv_data), "%s", req);
+    g_sh.recv_len = (uint32_t)strlen(g_sh.recv_data);
+    g_sh.recv_pos = 0;
+    memset(&k, 0, sizeof(k));
+    k.ctx = (void *)1u;
+    k.recv = sock_recv;
+    k.send = sock_send;
+    if (with_events_idle) k.idle = apo_events_idle;
+    return ws_http_serve(&WS_STATE->srv, &k);
+}
+
+/* Auto Power Off (APO) keep-alive via UPM MSS_CMD_RELOAD on /dev/uipc:
+ * (a) 0 reloads before active HTTP, and 0 reloads on idle background polling
+ *     (plain GET /status, GET /status?keepalive=0, GET /events, GET /log, 404);
+ * (b) exact 0x80000006 ioctl payload throttled every 5 s on GET /status?keepalive=1
+ *     and active browsing/transfer routes (/catalog, /cpreview, /cfile, /file) + yield;
+ * (c) stops after apo_keepalive_s (default 45 s) even while idle /status & /events
+ *     keep arriving (and when apo_keepalive_s=0);
+ * (d) suppressed during suspending / stop_flag and reset on wake;
+ * (e) fail-closed without /dev/uipc fd, never closes im.elf's fd at OFF, reports MSS error. */
+static void t_apo_keepalive(void) {
+    uint32_t last_active;
+
+    /* (e1) Fail-closed when /dev/uipc is absent from /proc/self/fd. */
+    fresh();
+    g_sh.uipc_fd = -1;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("apo_fail_closed_no_uipc_fd",
+        WS_STATE->uipc_fd_plus1 == 0u && shim_log_has("apo_keepalive_no_fd"));
+    WS_STATE->srv.http_seen = 1u;
+    WS_STATE->srv.last_http_ms = g_sh.now_ms;
+    maintenance();
+    chk("apo_no_ioctl_without_uipc_fd", g_sh.uipc_reloads == 0u && WS_STATE->srv.apo_reloads == 0u);
+
+    /* (a) With /dev/uipc on fd 7: default 45 s; zero reloads before active HTTP
+     * and zero reloads during idle background GET /status, /events, /log, 404. */
+    fresh();
+    g_sh.uipc_fd = 7;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "up");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(1);
+    chk("apo_found_uipc_fd",
+        WS_STATE->uipc_fd_plus1 == 8u && !shim_log_has("apo_keepalive_no_fd") &&
+        WS_STATE->srv.cfg.apo_keepalive_s == 45u);
+    g_sh.now_ms += 20000u;
+    maintenance();
+    chk("apo_no_reload_without_http", g_sh.uipc_reloads == 0u && WS_STATE->srv.apo_reloads == 0u);
+
+    chk("apo_plain_status_no_reload",
+        apo_serve_req("GET /status HTTP/1.1\r\n\r\n", 0) == 0 &&
+        WS_STATE->srv.http_seen == 0u);
+    maintenance();
+    chk("apo_plain_status_zero_ioctls", g_sh.uipc_reloads == 0u && WS_STATE->srv.apo_reloads == 0u);
+
+    chk("apo_status_ka0_no_reload",
+        apo_serve_req("GET /status?keepalive=0 HTTP/1.1\r\n\r\n", 0) == 0 &&
+        WS_STATE->srv.http_seen == 0u);
+    chk("apo_events_no_reload",
+        apo_serve_req("GET /events?since=0 HTTP/1.1\r\n\r\n", 1) == 0 &&
+        WS_STATE->srv.http_seen == 0u);
+    chk("apo_log_and_404_no_reload",
+        apo_serve_req("GET /log HTTP/1.1\r\n\r\n", 0) == 0 &&
+        apo_serve_req("GET /nope HTTP/1.1\r\n\r\n", 0) == 0 &&
+        WS_STATE->srv.http_seen == 0u);
+    maintenance();
+    chk("apo_idle_routes_zero_ioctls", g_sh.uipc_reloads == 0u && WS_STATE->srv.apo_reloads == 0u);
+
+    /* (b) Explicit GET /status?keepalive=1 activates keep-alive; exact payload & 5 s throttle. */
+    chk("apo_status_keepalive_served",
+        apo_serve_req("GET /status?keepalive=1 HTTP/1.1\r\n\r\n", 0) == 0 &&
+        WS_STATE->srv.http_seen == 1u);
+    maintenance();
+    chk("apo_reload_payload_exact",
+        g_sh.uipc_reloads == 1u && WS_STATE->srv.apo_reloads == 1u &&
+        WS_STATE->srv.apo_reload_last_rc == 0u && shim_log_has("apo_reload_ok") &&
+        g_sh.uipc_last_fd == 7 && g_sh.uipc_last_qid == 0x00924220u &&
+        g_sh.uipc_last_total_len == 32u && g_sh.uipc_last_sender == 0u &&
+        g_sh.uipc_last_payload[0] == 0x00920204u && g_sh.uipc_last_payload[1] == 0u &&
+        g_sh.uipc_last_payload[2] == 0u && g_sh.uipc_last_payload[3] == 0u);
+    g_sh.now_ms += 4999u;
+    maintenance();
+    chk("apo_reload_throttled_under_5s", g_sh.uipc_reloads == 1u);
+    g_sh.now_ms += 1u;
+    maintenance();
+    chk("apo_reload_fires_at_5s", g_sh.uipc_reloads == 2u && WS_STATE->srv.apo_reloads == 2u);
+
+    /* Active browsing and transfer routes (/catalog, /cpreview/, /cfile/, /file/) refresh & reload. */
+    g_sh.now_ms += 5000u;
+    chk("apo_catalog_refreshes",
+        apo_serve_req("GET /catalog HTTP/1.1\r\n\r\n", 0) == 0 &&
+        WS_STATE->srv.last_http_ms == g_sh.now_ms);
+    maintenance();
+    chk("apo_catalog_triggers_reload", g_sh.uipc_reloads == 3u && WS_STATE->srv.apo_reloads == 3u);
+
+    g_sh.now_ms += 5000u;
+    chk("apo_cpreview_refreshes",
+        apo_serve_req("GET /cpreview/100MSDCF/DSC00001.ARW HTTP/1.1\r\n\r\n", 0) == 0 &&
+        WS_STATE->srv.last_http_ms == g_sh.now_ms);
+    maintenance();
+    chk("apo_cpreview_triggers_reload", g_sh.uipc_reloads == 4u && WS_STATE->srv.apo_reloads == 4u);
+
+    g_sh.now_ms += 5000u;
+    chk("apo_cfile_refreshes",
+        apo_serve_req("GET /cfile/100MSDCF/DSC00001.JPG HTTP/1.1\r\n\r\n", 0) == 0 &&
+        WS_STATE->srv.last_http_ms == g_sh.now_ms);
+    maintenance();
+    chk("apo_cfile_triggers_reload", g_sh.uipc_reloads == 5u && WS_STATE->srv.apo_reloads == 5u);
+
+    g_sh.now_ms += 5000u;
+    chk("apo_file_refreshes",
+        apo_serve_req("GET /file/1 HTTP/1.1\r\n\r\n", 0) == 0 &&
+        WS_STATE->srv.last_http_ms == g_sh.now_ms);
+    maintenance();
+    chk("apo_file_triggers_reload", g_sh.uipc_reloads == 6u && WS_STATE->srv.apo_reloads == 6u);
+
+    /* Mid-stream yield tick during long ARW transfer keeps firing every 5 s. */
+    g_sh.now_ms += 5000u;
+    WS_STATE->srv.last_http_ms = g_sh.now_ms;
+    platform_yield(0);
+    chk("apo_reload_fires_on_stream_yield", g_sh.uipc_reloads == 7u && WS_STATE->srv.apo_reloads == 7u);
+    last_active = WS_STATE->srv.last_http_ms;
+
+    /* (c) Idle GET /events & plain GET /status do NOT extend last_http_ms; once 45 s
+     * elapses after last active route, reloads stop cleanly so camera auto-sleeps. */
+    g_sh.now_ms = last_active + 20000u;
+    chk("apo_idle_poll_does_not_extend",
+        apo_serve_req("GET /status HTTP/1.1\r\n\r\n", 0) == 0 &&
+        apo_serve_req("GET /events?since=0 HTTP/1.1\r\n\r\n", 1) == 0 &&
+        WS_STATE->srv.last_http_ms == last_active);
+    g_sh.now_ms = last_active + 45000u;
+    (void)apo_serve_req("GET /status HTTP/1.1\r\n\r\n", 0);
+    (void)apo_serve_req("GET /events?since=0 HTTP/1.1\r\n\r\n", 1);
+    maintenance();
+    chk("apo_reload_stops_after_idle_window",
+        WS_STATE->srv.last_http_ms == last_active && g_sh.uipc_reloads == 7u);
+
+    /* Config apo_keepalive_s=0 disables reloads even with fresh active HTTP. */
+    WS_STATE->srv.last_http_ms = g_sh.now_ms;
+    WS_STATE->srv.cfg.apo_keepalive_s = 0u;
+    maintenance();
+    chk("apo_reload_disabled_when_cfg_zero", g_sh.uipc_reloads == 7u);
+    WS_STATE->srv.cfg.apo_keepalive_s = 45u;
+
+    /* (d) Suppressed during suspending and stop_flag, and reset on wake. */
+    g_sh.now_ms += 5000u;
+    WS_STATE->srv.last_http_ms = g_sh.now_ms;
+    WS_STATE->srv.suspending = 1u;
+    apo_keepalive_tick(g_sh.now_ms);
+    chk("apo_reload_suppressed_during_suspending", g_sh.uipc_reloads == 7u);
+    WS_STATE->srv.suspending = 0u;
+    WS_STATE->stop_flag = 1u;
+    apo_keepalive_tick(g_sh.now_ms);
+    chk("apo_reload_suppressed_during_stop", g_sh.uipc_reloads == 7u);
+    WS_STATE->stop_flag = 0u;
+    (void)ws_on_wake(&WS_STATE->srv, 0);
+    WS_STATE->apo_reload_sent = 0u;
+    maintenance();
+    chk("apo_reload_reset_on_wake", WS_STATE->srv.http_seen == 0u && g_sh.uipc_reloads == 7u);
+
+    /* (e2) Non-zero MSS reply code logged once and does not increment apo_reloads. */
+    WS_STATE->srv.http_seen = 1u;
+    WS_STATE->srv.last_http_ms = g_sh.now_ms;
+    g_sh.uipc_reply_rc = (uint32_t)-1024;
+    maintenance();
+    chk("apo_reload_mss_err_recorded",
+        g_sh.uipc_reloads == 8u && WS_STATE->srv.apo_reloads == 7u &&
+        WS_STATE->srv.apo_reload_last_rc == (uint32_t)-1024 && shim_log_has("apo_reload_err"));
+
+    /* (e3) OFF forgets uipc_fd without ever closing im.elf's fd 7. */
+    g_sh.ncalls = 0;
+    WS_STATE->worker_running = 0;
+    snprintf(g_sh.last_action, sizeof(g_sh.last_action), "down");
+    g_sh.next_child.polls_to_exit = 1;
+    ws_on(0);
+    chk("apo_off_never_closes_uipc_fd",
+        WS_STATE->uipc_fd_plus1 == 0u && !shim_called_with(6, 7));
+}
+
 int shim_run_all(void) {
     t_run_ap();
     t_sock_send();
@@ -3380,6 +3629,8 @@ int shim_run_all(void) {
     t_isp_writes();
     t_sd_drive();
     t_sd_no_profile();
+    t_ap_script_sd();
+    t_apo_keepalive();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }

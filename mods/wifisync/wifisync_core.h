@@ -231,6 +231,9 @@ struct ws_config {
      * tables in RAM (through /dev/mem); 0 (default): both answer 403 and
      * write nothing. GET /isp/status only reads. Only "1" or "0" changes it. */
     uint8_t  isp_write;
+    /* Auto Power Off (APO) keep-alive window in seconds after the last active
+     * browsing/transfer or keepalive=1 HTTP request (0 = disabled, default 45, max 600). */
+    uint16_t apo_keepalive_s;
 };
 
 /* ---- card catalog: GET /catalog, /cpreview, /cfile, /cinfo ----------------
@@ -506,6 +509,11 @@ typedef struct ws_server {
     ws_trust_status ident;           /* set by the adapter: body identity, trust, run mode */
     ws_resolver_status rsv;          /* set by the adapter: what the resolver found and how it was used */
     char        active_ip[20];
+    /* Auto Power Off (APO) keep-alive state while an active HTTP client talks. */
+    uint32_t    last_http_ms;        /* clock of the last active transfer/browse/keepalive tick */
+    uint32_t    http_seen;           /* 1 once an active route or status?keepalive=1 arrived since ON / wake */
+    uint32_t    apo_reloads;         /* successful UPM MSS_CMD_RELOAD ioctls since ON */
+    uint32_t    apo_reload_last_rc;  /* last UPM MSS_CMD_RELOAD ioctl / MSS return code */
 } ws_server;
 
 /* ---- initialisation ---------------------------------------------------- */

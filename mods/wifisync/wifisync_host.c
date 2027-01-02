@@ -545,11 +545,12 @@ static int load_cfg_file(const char *path) {
 static void print_cfg(void) {
     printf("folder=%d dcim_dir=%s ssid=%s psk=%s channel=%u width=%u idle_sec=%u standby=%u "
            "first_index=%u min_jpg=%u min_arw=%u camera_id=%08x capture_hook=%s allow_untested=%u "
-           "resolver=%s pin_read=%s ble_prov=%u\n",
+           "resolver=%s pin_read=%s ble_prov=%u apo_keepalive_s=%u\n",
            g_cfg_folder, g_cfg.dcim_dir, g_cfg.ssid, g_cfg.psk, g_cfg.channel, g_cfg.width,
            g_cfg.idle_sec, g_cfg.standby_mode, g_cfg.first_index, g_cfg.min_jpg, g_cfg.min_arw,
            g_cfg.camera_id, g_cfg.capture_hook_off ? "off" : "on", g_cfg.allow_untested,
-           g_cfg.resolver_decide ? "decide" : "shadow", g_cfg.pin_read_off ? "off" : "on", g_cfg.ble_prov);
+           g_cfg.resolver_decide ? "decide" : "shadow", g_cfg.pin_read_off ? "off" : "on",
+           g_cfg.ble_prov, g_cfg.apo_keepalive_s);
 }
 
 static void defaults(void) {
@@ -563,6 +564,7 @@ static void defaults(void) {
     g_cfg.min_jpg = 1024;
     g_cfg.min_arw = 100000;
     g_cfg.idle_sec = 0;              /* disabled in the host harness */
+    g_cfg.apo_keepalive_s = 45;
     g_cfg.channel = 36;
     g_cfg.width = 80;
     g_cfg.camera_id = 0xA6400001u;

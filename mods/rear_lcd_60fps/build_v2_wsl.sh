@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build RearLcd60fps as a relocatable or TGT1 universal SMOD v2 mod for Mod Loader v2.
-# Usage: build_v2_wsl.sh OUTPUT_DIR [--target universal|ilce_6400|ilce_6400a|ilce_7c_203|ilce_7m3|ilce_7rm4a|ilce_6100]
+# Usage: build_v2_wsl.sh OUTPUT_DIR [--target universal|ilce_6400|ilce_6400a|ilce_7c_203|ilce_7m3|ilce_7rm4|ilce_7rm4a|ilce_6100]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 if ! command -v arm-linux-gnueabi-gcc >/dev/null 2>&1 && [[ -d "$HOME/a6400-rea-tools/arm-gcc-15.2.0-prepush/bin" ]]; then
@@ -47,6 +47,10 @@ elif [[ "$TARGET" == "ilce_7c_203" || "$TARGET" == "a7c_203" ]]; then
   target_defs=(-DTARGET_A7C_203=1)
   HOOK_TARGET=0x040b5204
   LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7c_203.txt
+elif [[ "$TARGET" == "ilce_7rm4" ]]; then
+  target_defs=(-DTARGET_ILCE7RM4=1)
+  HOOK_TARGET=0x04031204
+  LAYOUT=tools/native_camera/mlv2/reference_layout_ilce7rm4.txt
 elif [[ "$TARGET" == "ilce_7rm4a" ]]; then
   target_defs=(-DTARGET_ILCE7RM4A=1)
   HOOK_TARGET=0x04031204
@@ -104,6 +108,7 @@ SPECS = [
     ("reference_layout_ilce7c_203.txt", 0x64588400, 0x000CA5C4, 0, 0, 0),
     ("reference_layout_ilce7m3.txt",    0x64696C80, 0x000BCC34, 0, 0, 0),
     ("reference_layout_ilce7rm4a.txt",  0x645B1A00, 0x000C8B1C, 0x1437ebf1, 0x14399d75, 0x14480ab9),
+    ("reference_layout_ilce7rm4.txt",   0x6458D180, 0x000C7228, 0x14377149, 0x14391ce5, 0x14478635),
 ]
 
 targets = []

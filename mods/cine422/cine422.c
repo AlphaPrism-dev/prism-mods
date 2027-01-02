@@ -69,7 +69,7 @@ struct cine_target_desc {
     uint32_t flags;
 };
 
-static const struct cine_target_desc cine_targets[5] = {
+static const struct cine_target_desc cine_targets[6] = {
     /* 0: ilce_6400 8.2.6.0 */
     {0x644F1000u, 0x000D0798u, 0x03E36BD0u, 0x03E3B570u, 0x03E3B700u,
      0x045C60F4u, 0x64355318u, 0x04561648u, 0x045610DCu, 0x0456138Cu, 0x044AC8B6u, 0x00036448u, 0x0004ADD4u,
@@ -89,6 +89,10 @@ static const struct cine_target_desc cine_targets[5] = {
     /* 4: ilce_7rm4a_113 */
     {0x645B1A00u, 0x000C8B1Cu, 0x03E96244u, 0x03E9ABE4u, 0x03E9AD74u,
      0x0467EFF4u, 0x6441ED1Cu, 0x04623888u, 0x04623314u, 0x046235C8u, 0x0456D7CBu, 0x0003C5A8u, 0x00050F34u,
+     0xc895f1e0u, 0xf7a5de6eu, 0x3075f916u, 0x6d9baa01u, 0x3c2f6e07u, 0x4ed6a75fu, CINE_FLAG_NO_HD1080},
+    /* 5: ilce_7rm4_120 */
+    {0x6458D180u, 0x000C7228u, 0x03E7E4CCu, 0x03E82E6Cu, 0x03E82FFCu,
+     0x04658E40u, 0x643FA924u, 0x045FDC04u, 0x045FD690u, 0x045FD944u, 0x04549BD9u, 0x000374E8u, 0x0004BE74u,
      0xc895f1e0u, 0xf7a5de6eu, 0x3075f916u, 0x6d9baa01u, 0x3c2f6e07u, 0x4ed6a75fu, CINE_FLAG_NO_HD1080},
 };
 static inline const struct cine_target_desc *cine_tgt(void);
@@ -142,6 +146,17 @@ static inline const struct cine_target_desc *cine_tgt(void);
 #define CINE_ROW_STRIDE     0x64u
 #define CINE_CH_4K_BASE_PA  0x03E389F4u /* 4K create_ch rows 0..5, stride 0x28 */
 #define CINE_CH_HD_BASE_PA  0x03E38B84u /* HD create_ch rows 10..14, stride 0x28 */
+#define CINE_CH_STRIDE      0x28u
+#elif defined(TARGET_ILCE7RM4_120)
+#define ORIL_DATA_VA_EXP    0x6458D180u /* ILCE-7RM4 1.20 av-cam.bin 3bef9488... */
+#define ORIL_DATA_SZ_EXP    0x000C7228u
+#define CINE_NO_HD1080      1           /* no runtime YC-mode / APL0 sites located: no 1080p bypass mode */
+#ifndef CINE_ROW_BASE_PA
+#define CINE_ROW_BASE_PA    0x03E7E4CCu /* config_start_param_avc row 0 */
+#endif
+#define CINE_ROW_STRIDE     0x64u
+#define CINE_CH_4K_BASE_PA  0x03E82E6Cu /* 4K create_ch rows 0..5, stride 0x28 (row base + 0x49A0) */
+#define CINE_CH_HD_BASE_PA  0x03E82FFCu /* HD create_ch rows 10..14, stride 0x28 */
 #define CINE_CH_STRIDE      0x28u
 #elif defined(TARGET_ILCE7RM4A_113)
 #define ORIL_DATA_VA_EXP    0x645B1A00u /* ILCE-7RM4A 1.13 av-cam.bin 44e0c17b... */
@@ -214,6 +229,26 @@ static inline const struct cine_target_desc *cine_tgt(void);
 #define BK_RAM_PA           0x02E80000u
 #define BK_LIVE_NTSC_OFF    (cine_tgt()->bk_live_ntsc_off)
 #define BK_LIVE_PAL_OFF     (cine_tgt()->bk_live_pal_off)
+#elif defined(TARGET_ILCE7RM4_120)
+/* Movie NR (CAMNRMOV block 1 + CamShadow Backup-redirect guard, 3bef9488...; see mods/movie_nr) */
+#ifndef NR_GOT_SLOT_PA
+#define NR_GOT_SLOT_PA      0x04658E40u
+#endif
+#define NR_WORK_VA          0x643FA924u
+#define NR_WORK_LEN         0x3100u
+#define VA2PA               0x60000000u
+
+#ifndef CS_PTR_NR_PA
+#define CS_PTR_NR_PA        0x045FDC04u
+#endif
+#define CS_ID_NTSC_PA       0x045FD690u
+#define CS_ID_PAL_PA        0x045FD944u
+#define CS_ID_NTSC          0x0003002Eu
+#define CS_ID_PAL           0x000300D7u
+#define CS_IS_PAL_PA        0x04549BD9u
+#define BK_RAM_PA           0x02E80000u
+#define BK_LIVE_NTSC_OFF    0x000374E8u
+#define BK_LIVE_PAL_OFF     0x0004BE74u
 #elif defined(TARGET_ILCE7RM4A_113)
 /* Movie NR (CAMNRMOV block 1 + CamShadow Backup-redirect guard, 44e0c17b...; see mods/movie_nr) */
 #ifndef NR_GOT_SLOT_PA
@@ -363,7 +398,7 @@ extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 _Static_assert(__builtin_offsetof(struct cine_bss_state, target_idx) == 40u, "CINE target_idx");
 static inline const struct cine_target_desc *cine_tgt(void) {
     uint32_t idx = ST->target_idx;
-    return &cine_targets[idx < 5u ? idx : 0u];
+    return &cine_targets[idx < 6u ? idx : 0u];
 }
 #endif
 
@@ -417,13 +452,17 @@ static void lb_flush(lbuf_t *l) {
     }
 }
 
-static void *map_page(long fd, uint32_t pa, int rw) {
-    long ret = sc6(192 /* SYS_mmap2 */, 0, 4096, rw ? 3 : 1, 1 /* MAP_SHARED */, fd, (long)(pa >> 12));
+static void *map_pages(long fd, uint32_t pa, uint32_t mlen, int rw) {
+    long ret = sc6(192 /* SYS_mmap2 */, 0, (long)mlen, rw ? 3 : 1, 1 /* MAP_SHARED */, fd, (long)(pa >> 12));
     if ((unsigned long)ret >= 0xfffff000UL) return (void *)0;
     return (void *)ret;
 }
 
-static void unmap_page(const volatile void *p) { sc3(91 /* SYS_munmap */, (long)p, 4096, 0); }
+static void unmap_pages(const volatile void *p, uint32_t mlen) { sc3(91 /* SYS_munmap */, (long)p, (long)mlen, 0); }
+
+static void *map_page(long fd, uint32_t pa, int rw) { return map_pages(fd, pa, 4096u, rw); }
+
+static void unmap_page(const volatile void *p) { unmap_pages(p, 4096u); }
 
 static int bytes_eq(const volatile uint8_t *a, const uint8_t *b, uint8_t len) {
     for (uint8_t i = 0; i < len; i++) if (a[i] != b[i]) return 0;
@@ -452,15 +491,15 @@ static int write_u32_pa(long fd, uint32_t pa, uint32_t val) {
 
 static int write_bytes_pa(long fd, uint32_t pa, const uint8_t *want, uint8_t len) {
     uint32_t off = pa & 0xfffu;
-    if (off + len > 4096u) return -1;
-    volatile uint8_t *m = (volatile uint8_t *)map_page(fd, pa & ~0xfffu, 1);
+    uint32_t mlen = (off + len > 4096u) ? 8192u : 4096u;
+    volatile uint8_t *m = (volatile uint8_t *)map_pages(fd, pa & ~0xfffu, mlen, 1);
     if (!m) return -1;
     volatile uint8_t *p = m + off;
-    if (bytes_eq(p, want, len)) { unmap_page(m); return 0; }
+    if (bytes_eq(p, want, len)) { unmap_pages(m, mlen); return 0; }
     for (uint8_t i = 0; i < len; i++) p[i] = want[i];
     __sync_synchronize();
     int ok = bytes_eq(p, want, len);
-    unmap_page(m);
+    unmap_pages(m, mlen);
     return ok ? 1 : -1;
 }
 
@@ -698,11 +737,11 @@ static uint32_t gop_idr(uint32_t idr_stock, uint32_t n_short, uint8_t gop) {
 
 static int preflight_bytes(long fd, uint32_t pa, const uint8_t *a, const uint8_t *b, uint8_t len) {
     uint32_t off = pa & 0xfffu;
-    if (off + len > 4096u) return 0;
-    const volatile uint8_t *m = (const volatile uint8_t *)map_page(fd, pa & ~0xfffu, 0);
+    uint32_t mlen = (off + len > 4096u) ? 8192u : 4096u;
+    const volatile uint8_t *m = (const volatile uint8_t *)map_pages(fd, pa & ~0xfffu, mlen, 0);
     if (!m) return 0;
     int ok = bytes_eq(m + off, a, len) || bytes_eq(m + off, b, len);
-    unmap_page(m);
+    unmap_pages(m, mlen);
     return ok;
 }
 

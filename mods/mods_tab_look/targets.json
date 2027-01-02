@@ -186,6 +186,30 @@
                 "value": 8780779
               }
             ]
+          },
+          {
+            "oril_b8": 1683542400,
+            "oril_bc": 815656,
+            "hooks": [
+              {
+                "lib": "libObj.so",
+                "offset": 8334726,
+                "orig_hex": "f8b500af0d460446fff7e2ff",
+                "handler_sym": "mtl_hook"
+              }
+            ],
+            "word_patches": [
+              {
+                "symbol": "mtl_orig_call_word",
+                "lib": "libObj.so",
+                "value": 8334679
+              },
+              {
+                "symbol": "mtl_resume_word",
+                "lib": "libObj.so",
+                "value": 8334739
+              }
+            ]
           }
         ]
       }
@@ -237,6 +261,16 @@
         "0x0656b21e:f8b500af0d460446fff7e2ff:mtl_hook"
       ],
       "reloc_layout": "tools/native_camera/mlv2/reference_layout_ilce7c_203.txt"
+    },
+    "ilce_7rm4": {
+      "defines": [
+        "-DTARGET_ILCE7RM4=1"
+      ],
+      "bss": 0,
+      "hooks": [
+        "0x06940d86:f8b500af0d460446fff7e2ff:mtl_hook"
+      ],
+      "reloc_layout": "tools/native_camera/mlv2/reference_layout_ilce7rm4.txt"
     },
     "ilce_7rm4a": {
       "defines": [

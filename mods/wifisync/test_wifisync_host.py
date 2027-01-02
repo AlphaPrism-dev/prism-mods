@@ -818,6 +818,10 @@ CFG_CASES = {
     "allow_untested_garbage": (b"allow_untested=yes\nallow_untested= 1\nallow_untested=1 # on\n"
                                b"allow_untested=2\nALLOW_UNTESTED=1\nallow_untested =1\n", 0,
                                ["allow_untested=0"]),
+    "apo_keepalive_default": (b"", 0, ["apo_keepalive_s=45"]),
+    "apo_keepalive_custom": (b"apo_keepalive_s=120\n", 0, ["apo_keepalive_s=120"]),
+    "apo_keepalive_zero": (b"apo_keepalive_s=0\n", 0, ["apo_keepalive_s=0"]),
+    "apo_keepalive_over_cap": (b"apo_keepalive_s=601\n", 0, ["apo_keepalive_s=45"]),
 }
 
 
@@ -850,7 +854,7 @@ def run_cfg_values(server_exe: Path) -> None:
     for piece in ("folder=1 ", "dcim_dir=A:/DCIM/100MSDCF ", "ssid=A6400-5G-SYNC ", "psk=change-this-passphrase ",
                   "channel=36 ", "width=80 ", "idle_sec=45 ", "standby=0 ", "min_jpg=1024 ", "min_arw=100000 ",
                   "capture_hook=on ", "allow_untested=0 ", "resolver=shadow ",
-                  "pin_read=on ", "ble_prov=0 "):
+                  "pin_read=on ", "ble_prov=0 ", "apo_keepalive_s=45 "):
         check(f"cfg_shipped_{piece.strip().split('=')[0]}", piece in out + " ", repr(out))
 
 

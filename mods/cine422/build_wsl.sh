@@ -35,6 +35,20 @@ elif [[ "$TARGET" == "ilce_7m3" ]]; then
          --submenu-item "Debayer:0:Soft 50%|Stock")
 elif [[ "$TARGET" == "ilce_7c_203" ]]; then
   EXTRA=(-DTARGET_ILCE7C_203=1 ${EXTRA[@]+"${EXTRA[@]}"})
+elif [[ "$TARGET" == "ilce_7rm4" || "$TARGET" == "ilce_7rm4_120" ]]; then
+  EXTRA=(-DTARGET_ILCE7RM4_120=1 ${EXTRA[@]+"${EXTRA[@]}"})
+  items=(--submenu-item "Video Mode:0:4K 10b 420|4K 10b 422 I|4K 8b 422|Stock 420"
+         --submenu-item "4K Bitrate:2:Stock 100M|150 Mbps|200 Mbps|240 Mbps"
+         --submenu-item "GOP:0:Short no-B|Short|Stock"
+         --submenu-item "Debayer:0:Soft 50%|Stock"
+         --submenu-item "Movie NR:0:Off|Stock")
+elif [[ "$TARGET" == "ilce_7rm4a" || "$TARGET" == "ilce_7rm4a_113" ]]; then
+  EXTRA=(-DTARGET_ILCE7RM4A_113=1 ${EXTRA[@]+"${EXTRA[@]}"})
+  items=(--submenu-item "Video Mode:0:4K 10b 420|4K 10b 422 I|4K 8b 422|Stock 420"
+         --submenu-item "4K Bitrate:2:Stock 100M|150 Mbps|200 Mbps|240 Mbps"
+         --submenu-item "GOP:0:Short no-B|Short|Stock"
+         --submenu-item "Debayer:0:Soft 50%|Stock"
+         --submenu-item "Movie NR:0:Off|Stock")
 elif [[ "$TARGET" == "ilce_6100" || "$TARGET" == "a6100" ]]; then
   EXTRA=(-DTARGET_A6100=1 ${EXTRA[@]+"${EXTRA[@]}"})
   items=(--submenu-item "Video Mode:0:4K 10b 420|4K 10b 422 I|4K 8b 422|Stock 420"
@@ -76,6 +90,7 @@ orils = [
     (0x64588400, 0x000CA5C4),
     (0x64696C80, 0x000BCC34),
     (0x645B1A00, 0x000C8B1C),
+    (0x6458D180, 0x000C7228),
 ]
 targets = [{"oril_b8": b8, "oril_bc": bc, "hooks": [], "word_patches": []} for b8, bc in orils]
 Path(sys.argv[1]).write_text(json.dumps({"bss_idx_off": 40, "targets": targets}, indent=2) + "\n")
