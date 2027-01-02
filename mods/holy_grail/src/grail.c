@@ -12,6 +12,7 @@ typedef struct {
     uint8_t choice[8];
     int phase, error, mode, base_ms, night_ms, goal, max_i, pad, guard, shutter_cap;
     int count, si, ii, av, interval, limited, n, ns, nh;
+    int params, min_av, max_av, last_adjusted;
     int missed_meters, consecutive_misses;
     uint32_t due, stamp, prev, now, ticket, hist[256], time[CAP];
     double scene[CAP], err[CAP], rates[CAP], hi[5];
@@ -44,8 +45,8 @@ int hg_iso(int index){ return (index<0 || index>24)?0:iso_value[index]; }
 int hg_us(int index){ return (index<0 || index>SLAST)?0:usec[index]; }
 static double clamp(double x,double low,double high){ return x<low?low:x>high?high:x; }
 static double absd(double x){ return x<0?-x:x; }
-static double ev(int s,int i){ return (39+S.av-s-i)/3.0; }
-static double actual(void){ return ev(S.si,S.ii); }
+static double ev(int s,int i,int av){ return (39+av-s-i)/3.0; }
+static double actual(void){ return ev(S.si,S.ii,S.av); }
 static int fault(int code){ S.error=code; S.phase=FAULT; return -code; }
 int hg_fail(void){
     if(S.phase==OFF||S.phase==DONE||S.phase==FAULT) return 0;
@@ -56,6 +57,7 @@ void hg_on(int on){
     (void)on;
     static const int base[]={2,3,4,5,8,10}, night[]={8,10,15,20,30,45};
     static const int goal[]={60,120,300,600,900,1800};
+    static const int delay_ms[]={0,2000,10000};
     enum {
 #ifdef PRISM
         last_choices=6
@@ -63,7 +65,7 @@ void hg_on(int on){
         last_choices=4
 #endif
     };
-    static const uint8_t sizes[]={2,6,6,6,6,5,2,last_choices};
+    static const uint8_t sizes[]={6,6,6,6,6,5,5,last_choices};
     uint32_t ticket=S.ticket;
     unsigned char *p=(unsigned char*)&S;
     for(unsigned j=0;j<sizeof(Run);j++) p[j]=0;
@@ -72,10 +74,14 @@ void hg_on(int on){
         if(MENU[j]>=sizes[j]){fault(BAD_MENU);return;}
         S.choice[j]=MENU[j];
     }
-    S.mode=MENU[0]; S.base_ms=1000*base[MENU[1]];
+    /* Preserve the original indices in both expanded SMNU rows. */
+    S.mode=MENU[0]%2; S.due=delay_ms[MENU[0]/2];
+    S.base_ms=1000*base[MENU[1]];
     S.night_ms=1000*night[MENU[2]]; S.goal=goal[MENU[3]];
     S.max_i=9+3*MENU[4]; S.night=-.5*MENU[5];
-    S.guard=MENU[6];
+    S.guard=MENU[6]!=0;
+    S.params=S.guard?MENU[6]-1:SI;
+    S.min_av=9; S.max_av=21; /* f/2.8 to f/11 for aperture presets */
 #ifdef PRISM
     S.pad=1000;
     S.shutter_cap=shutter_caps[MENU[7]];
@@ -102,11 +108,35 @@ int hg_setup(int mode,int day,int night,int frames,int iso,int shade,int clip,in
     hg_on(1);
     return S.phase==ARMED?1:-S.error;
 }
+int hg_start_delay(int seconds){
+    if(S.phase==READY||S.phase==PENDING) return fault(CHANGED_SETUP);
+    if(S.phase!=ARMED) return 0;
+    if(seconds<0||seconds>=360000) return fault(BAD_MENU);
+    S.due=(uint32_t)seconds*1000;
+    return 1;
+}
+int hg_frame_count(int count){
+    if(S.phase==READY||S.phase==PENDING) return fault(CHANGED_SETUP);
+    if(S.phase!=ARMED) return 0;
+    if(count<1||count>9999) return fault(BAD_MENU);
+    S.goal=count;
+    return 1;
+}
 int hg_shutter_limit(int option){
     if(S.phase==READY||S.phase==PENDING) return fault(CHANGED_SETUP);
     if(S.phase!=ARMED) return 0;
     if(option<0||option>=(int)(sizeof(shutter_caps)/sizeof(shutter_caps[0]))) return fault(BAD_MENU);
     S.shutter_cap=shutter_caps[option];
+    return 1;
+}
+int hg_ramp_params(int mode,int min_av,int max_av){
+    if(S.phase==READY||S.phase==PENDING) return fault(CHANGED_SETUP);
+    if(S.phase!=ARMED) return 0;
+    if(mode<SI||mode>SAI_BALANCED||min_av<0||max_av>30||min_av>max_av)
+        return fault(BAD_MENU);
+    S.params=mode;
+    S.min_av=min_av;
+    S.max_av=max_av;
     return 1;
 }
 static int interval_for(double ramp){
@@ -133,9 +163,11 @@ int hg_check_time(uint32_t t){
 int hg_begin(int si,int ii,int av){
     if(S.phase!=ARMED) return 0;
     if(!hg_us(si)||ii<0||ii>S.max_i||av<0||av>30) return fault(BAD_CAMERA);
+    if(S.params<SAI) S.min_av=S.max_av=av;
+    if(av<S.min_av||av>S.max_av) return fault(BAD_CAMERA);
     S.si=si; S.ii=ii; S.av=av;
     S.ramp=S.target=actual(); S.interval=interval_for(S.ramp);
-    S.low=ev(slowest(S.interval),S.max_i); S.high=ev(0,0);
+    S.low=ev(slowest(S.interval),S.max_i,S.min_av); S.high=ev(0,0,S.max_av);
     if(si>slowest(S.interval)) return fault(UNSAFE_FIRST);
     S.phase=READY;
     return 1;
@@ -238,17 +270,35 @@ static void control(double lum,double b254,double b255){
     if(S.guard) protect(b254,b255,up,first);
     S.prev=S.stamp;
 }
+/* Adapted from Timelapse+ VIEW v1.8.48 camera.setEv. Move one third of
+ * a stop per step. Balanced modes skip the last control when possible,
+ * including across frames. If only one is available, clear and retry. */
+enum Adjustment { NONE, SH, AP, IS };
+static int adjust(int darker,int lim){
+    int last=S.last_adjusted, moved=NONE;
+    if(darker){
+        if(S.si<lim && last!=SH){ S.si++; moved=SH; }
+        else if(S.av>S.min_av && last!=AP){ S.av--; moved=AP; }
+        else if(S.ii<S.max_i && last!=IS){ S.ii++; moved=IS; }
+    }else{
+        if(S.ii>0 && last!=IS){ S.ii--; moved=IS; }
+        else if(S.av<S.max_av && last!=AP){ S.av++; moved=AP; }
+        else if(S.si>0 && last!=SH){ S.si--; moved=SH; }
+    }
+    if(S.params==SI_BALANCED||S.params==SAI_BALANCED) S.last_adjusted=moved;
+    /* If the last control was skipped, retry once with that skip cleared. */
+    return moved!=NONE || last!=NONE;
+}
 static void plan_next(void){
     int lim=slowest(S.interval);
-    S.low=ev(lim,S.max_i);
+    S.low=ev(lim,S.max_i,S.min_av);
     S.limited=S.ramp<S.low || S.ramp>S.high;
-    if(S.si>lim){int d=S.si-lim; S.si=lim; S.ii+=d; if(S.ii>S.max_i) S.ii=S.max_i;}
-    while(S.ramp<actual()-.25){
-        if(S.si<lim) S.si++; else if(S.ii<S.max_i) S.ii++; else break;
+    if(S.si>lim){
+        if(S.params==SI) S.ii=(int)clamp(S.ii+S.si-lim,0,S.max_i);
+        S.si=lim;
     }
-    while(S.ramp>actual()+.25){
-        if(S.ii>0) S.ii--; else if(S.si>0) S.si--; else break;
-    }
+    while(S.ramp<actual()-.25 && adjust(1,lim)) {}
+    while(S.ramp>actual()+.25 && adjust(0,lim)) {}
 }
 static int advance_frame(void){
     S.count++;

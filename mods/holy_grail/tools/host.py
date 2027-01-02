@@ -21,7 +21,8 @@ class Phase(IntEnum):
 class Host:
     def __init__(self):
         self.lib=c.CDLL(str(ROOT/'build/libgrail.so'))
-        for name, count in dict(setup=8,shutter_limit=1,begin=3,claim=5,check_time=1,meter=1,
+        for name, count in dict(setup=8,shutter_limit=1,frame_count=1,start_delay=1,ramp_params=3,
+                                begin=3,claim=5,check_time=1,meter=1,
                                 hold_meter=1,capture_failed=1,iso=1,us=1,get=1,off=1,fail=0,
                                 bins=0,cfg_changed=1,state_bytes=0).items():
             fn=getattr(self.lib,'hg_'+name)

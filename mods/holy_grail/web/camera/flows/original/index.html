@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Time Lapse Overdrive · Original</title>
+  <link rel="stylesheet" href="original.css">
+  <script defer src="../view2/controller.js"></script>
+  <script defer src="../assets/engine.js"></script>
+  <script defer src="original.js"></script>
+</head>
+<body id="camera-body" class="camera-body" data-workflow="view">
+  <main id="lcd" class="lcd" tabindex="0" aria-label="Time Lapse Overdrive screen">
+    <div class="lcd-header"><span id="lcd-title"></span><span id="lcd-state"></span></div>
+    <div class="lcd-content" id="lcd-content"></div>
+    <div class="lcd-footer" id="lcd-footer"></div>
+  </main>
+  <div id="announce" class="visually-hidden" role="status"></div>
+  <div hidden>
+    <select id="scene"></select>
+    <select id="speed"><option value="1">Real time</option><option value="5" selected>5×</option><option value="25">25×</option><option value="100">100×</option></select>
+    <button id="clock">Freeze time</button><button id="step">Next event</button><button id="finish">Run to result</button>
+  </div>
+</body>
+</html>

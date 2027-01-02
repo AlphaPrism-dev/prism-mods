@@ -92,19 +92,41 @@ def dense_meter_budget(board):
 def main():
     board=Board()
     native=Host()
-    for mode,rising in [(0,False),(1,True),(1,False),(0,True)]:
+    # The original presets and every added menu choice go through SMNU.
+    # Compare the menu presets against explicit native controller settings.
+    for mode,rising,profile in [(0,False,1),(1,True,1),(1,False,1),(0,True,1),
+                                (2,False,2),(3,True,3),(4,False,3),(5,True,4)]:
         opts=DEFAULT.copy(); opts[0]=mode
         arm_options=opts[:7]+[SMOD_MENU[7][1]]
+        arm_options[6]=profile
         board.menu(arm_options); board.call("on",1); assert board.get("phase")==1
-        opening=(45,15,12) if rising else (18,0,12)
+        delay=[0,2,10][mode//2]
+        assert board.get('due')==delay*1000
+        frames=900 if mode<2 else 501
+        opening=(45,15,12) if rising else (18,0,19 if profile==3 else 12)
+        opts[0]=mode%2
+        assert native.setup(*opts)==1
+        assert native.ramp_params(profile-1,9,19 if mode==4 else 21)==1
+        if mode>=2:
+            assert board.call("frame_count",frames)==native.frame_count(frames)==1
+        if mode==4:
+            delay=3662
+            assert board.call("start_delay",delay)==1
+            # Cap at the opening f/9 even when the bright spike trips the guard.
+            assert board.call("ramp_params",2,9,19)==1
+        assert native.start_delay(delay)==1
         assert board.call("begin",*opening)==1
-        native.start(opts,*opening)
-        for j in range(900):
+        assert native.begin(*opening)==1
+        assert board.get("goal")==frames and board.get("due")==delay*1000
+        if delay: assert board.call("claim",delay*1000-1,*opening,1)==0
+        apertures=set()
+        for j in range(frames):
             ss=native.snapshot()
+            apertures.add(ss['av'])
             args=[int(ss[k]) for k in ("due","si","ii","av")]+[1]
             ticket=board.call('claim',*args)
             assert ticket==native.claim(*args)>0
-            t=j/899
+            t=j/(frames-1)
             scene=(-3+14*t if rising else 11-14*t) + .1*math.sin(31*t)
             peak=min(248,max(5,round(103*2**((scene-ss["ev"])*.5))))
             h=[0]*256
@@ -113,12 +135,15 @@ def main():
             native.submit(ticket,h)
             board.cpu.mem_write(board.call("bins"),struct.pack("<256I",*h))
             assert board.call("meter",ticket)==1
-            for field in ("ramp","target","rate","guard","si","ii","interval","phase","count","trend"):
+            for field in ("ramp","target","rate","guard","si","ii","av","due","interval","phase","count","trend"):
                 a,b=board.get(field),native.val(field)
                 assert abs(a-b)<1e-8,(mode,rising,j,field,a,b)
             board.check()
-        assert board.get("phase")==4
-        print("PASS ARM SMOD",("adaptive" if mode else "fixed"),("sunrise" if rising else "sunset"),"900 frames, host parity")
+        assert board.get("phase")==4 and board.get("count")==frames
+        assert (len(apertures)>1)==(profile>=3)
+        if mode==4: assert (min(apertures),max(apertures))==(9,19)
+        print("PASS ARM SMOD",("adaptive" if mode%2 else "fixed"),("sunrise" if rising else "sunset"),
+              f"{frames} frames, ramp {profile-1}, {delay}s delay, host parity")
         board.call('off',0)
     arm_options=DEFAULT[:7]+[0]
     board.menu(arm_options);board.call('on',1)

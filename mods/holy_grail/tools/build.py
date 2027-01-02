@@ -1,4 +1,4 @@
-"""Build the host library, single-file lab, and AlphaPrism test module."""
+"""Build the host library, offline camera simulator, and AlphaPrism test module."""
 import argparse, json, os, pathlib, subprocess, sys, importlib.util
 P=pathlib.Path
 ROOT=P(__file__).resolve().parents[1]
@@ -42,15 +42,52 @@ def arm():
         "--elf",elf.resolve(),"--out",(B/"GRAIL.mod").resolve(),
         "--name","Time Lapse Overdrive","--on","hg_on","--off","hg_off","--bss","12288",
         "--submenu-bss-off","0","--submenu-cfg","hg_cfg_changed",*options,cwd=loader)
+
+def camera_bundle():
+    """Keep the original camera and LCD documents isolated in offline srcdoc frames."""
+    import base64, re
+    camera=P("web/camera")
+    flows=camera/"flows"
+
+    def inline(page):
+        scripts=[]
+        def script(match):
+            src=page.parent/match[1]
+            if src.name=="controller.js":
+                # Use the WASM and settings built from this checkout in every edition.
+                js="const {binary: CONTROLLER_BYTES, menu: CONTROLLER_MENU} = parent.parent.cameraController;"
+            else:
+                js=src.read_text()
+            scripts.append("<script>"+js+"</script>")
+            return ""
+        html=re.sub(r'<script (?:defer )?src="([^"]+)"></script>',script,page.read_text())
+        html=re.sub(r'<link rel="stylesheet" href="([^"]+)">',
+                    lambda m:"<style>"+(page.parent/m[1]).read_text()+"</style>",html)
+        return html.replace("</body>","\n".join(scripts)+"</body>")
+
+    names=("a7iii.png","blue-hour.jpg","clear-daylight.jpg")
+    data={
+        "body":inline(camera/"index.html"),
+        "screens":{d:inline(flows/d/"index.html") for d in ("original","view2","revised")},
+        "images":{n:base64.b64encode((flows/"assets"/n).read_bytes()).decode() for n in names},
+        "map":(flows/"control-map.html").read_text(),
+        "credits":(flows/"credits.html").read_text(),
+        "license":P("LICENSE").read_text(),
+        "notices":P("NOTICE.md").read_text(),
+    }
+    return json.dumps(data).replace("<",r"\u003c")
+
 def web():
     import base64, io, zipfile
     wasm()
     html=P("web/index.html").read_text().replace("@@MENU@@",json.dumps(MENU)).replace("@@APP@@",P("web/app.js").read_text())
+    html=html.replace("@@CAMERA@@",P("web/camera.js").read_text().replace("@@BUNDLE@@",camera_bundle()))
     stream=io.BytesIO()
     sources=[P(name) for name in ("menu.json","Makefile","LICENSE","NOTICE.md","README.md",
              "requirements.txt","requirements-ui.txt","requirements-camera.txt",".gitignore",".gitattributes")]
     patterns=("src/*.c","src/*.h","tests/*.py","tests/*.js","tools/*.py","docs/*.md",
-              "docs/simulator-*.webp","web/*.html","web/*.js","reference/intervalometer/*.js")
+              "docs/simulator-*.webp","web/**/*.html","web/**/*.js","web/**/*.css",
+              "web/camera/flows/assets/*.png","web/camera/flows/assets/*.jpg","reference/intervalometer/*.js")
     for pattern in patterns:
         sources.extend(P(".").glob(pattern))
     with zipfile.ZipFile(stream,"w") as z:

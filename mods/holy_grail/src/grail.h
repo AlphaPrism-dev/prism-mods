@@ -19,7 +19,15 @@ void hg_off(int on);
 void hg_cfg_changed(int reason);
 /* The last option is the write reserve on host builds and shutter cap in SMOD. */
 int hg_setup(int mode,int day,int night,int frames,int iso,int shade,int clip,int last_option);
+/* Optional overrides after arming and before hg_begin. Delay is in whole
+ * seconds (0..99:59:59), frame count is 1..9999. DUE includes the delay. */
+int hg_start_delay(int seconds);
+int hg_frame_count(int count);
 int hg_shutter_limit(int option);
+/* Modes follow the VIEW Ramp Params menu order.
+ * Aperture limits are Av * 3, smaller numbers give wider openings. */
+enum RampParams { SI, SI_BALANCED, SAI, SAI_BALANCED };
+int hg_ramp_params(int mode, int min_av, int max_av);
 int hg_begin(int shutter_index,int iso_index,int aperture_thirds);
 /* Check the run-relative monotonic clock in READY and PENDING, including
  * immediately before delivering a completion. No call sleeps or performs I/O. */

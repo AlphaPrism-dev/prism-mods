@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#1d1e20">
+<meta name="description" content="Practice automatic exposure ramping on a virtual Sony α7 III. Set intervals, run a time-lapse and review individual frames.">
+<title>Time Lapse Overdrive · Sony α7 III</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='6' width='30' height='22' rx='4' fill='%231d1e20'/%3E%3Ccircle cx='16' cy='17' r='7' stroke='%23ff9410' stroke-width='3' fill='none'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="flows/panel.css">
+</head>
+<body>
+<div id="viewport">
+<main id="stage" aria-label="Sony α7 III">
+  <iframe id="display" title="Time Lapse Overdrive LCD"></iframe>
+  <div id="cam">
+    <img id="body" src="flows/assets/a7iii.png" alt="Rear of the Sony α7 III" draggable="false">
+    <div id="monitor" aria-hidden="true"><span></span><svg viewBox="0 0 680 248"><path d="M12 124H668" stroke="#888" stroke-width="2"/><polyline fill="none" stroke="#ff9536" stroke-width="8"/><circle r="12" fill="white"/></svg><b></b></div>
+    <div id="glass"></div>
+    <div id="wheel" role="group" aria-label="Control wheel" title="Drag around the rim to turn, or click a direction">
+      <div id="rim"></div>
+      <svg id="orbit" class="trail" viewBox="-113 -113 226 226" aria-hidden="true">
+        <defs>
+          <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+            <stop stop-color="#ffbb00" stop-opacity="0"/>
+            <stop offset=".65" stop-color="#ffdb14" stop-opacity=".9"/>
+            <stop offset="1" stop-color="#fff891"/>
+          </linearGradient>
+        </defs>
+        <g>
+          <path d="M-44-94 A104 104 0 0 1 104 0 Q98 10 92 0 A94 94 0 0 0-44-94" fill="url(#gold)"/>
+          <circle cx="98" r="7" fill="#ffffcc"/>
+        </g>
+      </svg>
+      <button id="up" aria-label="Up"></button>
+      <button id="right" aria-label="Right"></button>
+      <button id="down" aria-label="Down"></button>
+      <button id="left" aria-label="Left"></button>
+      <button id="ok" aria-label="Center · Select"></button>
+    </div>
+  </div>
+</main>
+</div>
+<div id="toast" role="status"></div>
+<nav aria-label="Simulator tools">
+<button id="versions" aria-haspopup="dialog" aria-controls="choices" title="Switch version"><svg viewBox="0 0 24 24"><path d="M3 8 12 3 21 8 12 13Z M3 12 12 17 21 12 M3 16 12 21 21 16"/></svg><span id="version-name">Revised</span><svg class="chevron" viewBox="0 0 16 16"><path d="m3 6 5 5 5-5"/></svg></button>
+<div id="views" role="group" aria-label="View">
+  <button id="view-lcd" data-view="lcd" title="LCD only" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 10V9h2m8 6h2v-1"/></svg>LCD</button>
+  <button id="view-camera" data-view="camera" title="Camera with the LCD built in" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M4 7h3l1-3h6l1 3h5a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z"/><rect x="5" y="10" width="9" height="7" rx="1"/><circle cx="18" cy="14" r="1.25"/></svg>Camera</button>
+  <button id="view-stacked" data-view="stacked" title="LCD above the camera" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="1.5"/><path d="M5 15h4l1-2h4l1 2h4v6H5zM8 18h4m4 0h.1"/></svg>Stacked</button>
+</div>
+<button id="help"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4 2.8Q12 12.2 12 14M12 17v.1"/></svg>Controls</button>
+<button id="magnify" hidden aria-pressed="false"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 3v3m0 12v3M3 12h3m12 0h3"/></svg><span>Zoom keys</span></button>
+<button id="settings"><svg viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg>Simulation</button>
+</nav>
+<dialog id="choices" aria-labelledby="versions-title">
+<button aria-label="Close" class="close"><svg viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></svg></button>
+<h2 id="versions-title">Choose a version</h2>
+<a href="#original"><strong>Original</strong><span>One scrolling menu, exact frame counts and a final review.</span></a>
+<a href="#current"><strong>Current</strong><span>The first tabbed layout with preset frame counts.</span></a>
+<a href="#revised"><strong>Revised</strong><span>Camera, Time, Preview and Start with exact frame counts.</span></a>
+<aside>Switch freely. Each version keeps its settings and takes until you reload. Inactive cameras pause.</aside>
+</dialog>
+<dialog id="guide" aria-labelledby="keys-title">
+<button aria-label="Close" class="close"><svg viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></svg></button>
+<h2 id="keys-title">Camera controls</h2>
+<dl>
+<div><dt>Wheel · [ ]</dt><dd id="wheel-help"></dd></div>
+<div><dt>Rear dial</dt><dd>Drag or scroll. Tap its left or right end to step once.</dd></div>
+<div><dt>Joystick</dt><dd>Drag in a direction or press the center to select</dd></div>
+<div><dt>Up / Down</dt><dd>Move between rows</dd></div>
+<div><dt>Left / Right</dt><dd>Change a value</dd></div>
+<div><dt>Center · Enter</dt><dd>Open or confirm a setting</dd></div>
+<div><dt>MENU · Esc</dt><dd id="menu-help">Back, cancel or switch tabs</dd></div>
+<div><dt>C4 · R</dt><dd>Back or cancel. During a take, request Stop.</dd></div>
+<div id="frames-help"><dt>Frames</dt><dd>Left and right change 100 at a time. Open Frames and turn the wheel to change one at a time.</dd></div>
+<div id="start-help"><dt>Start</dt><dd>Select Start time-lapse at the bottom of the menu. Press center again to start.</dd></div>
+<div id="record-help"><dt>Record · Space</dt><dd>Review settings, then press again to start. Press during a take to stop.</dd></div>
+<div><dt>Playback · P</dt><dd id="play-help">Pause or resume time, or review the last take</dd></div>
+<div><dt>C3 · C</dt><dd>Cycle scenes</dd></div>
+<div><dt>AF-ON</dt><dd>Step one event while shooting</dd></div>
+<div><dt>AEL · A</dt><dd>Freeze or resume the clock while shooting</dd></div>
+<div id="review-help"><dt>Review frames</dt><dd>Press center to play, drag the slider or turn the wheel. Fn cycles through takes until you reload.</dd></div>
+</dl>
+<aside>Time Lapse Overdrive · α7 III simulator<br><a id="map-link" href="flows/control-map.html" target="_blank" rel="noopener">Control map</a> · <a href="flows/credits.html" target="_blank" rel="noopener">Credits</a> · <a id="source" href="source.zip" download="Time-Lapse-Overdrive-source.zip">Source &amp; license</a></aside>
+</dialog>
+<dialog id="lab" aria-labelledby="sim-title">
+<button aria-label="Close" class="close"><svg viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></svg></button>
+<h2 id="sim-title">Simulation</h2>
+<label class="setting">Scene<select id="sim-scene"></select></label>
+<label class="setting">Speed<select id="sim-speed"></select></label>
+<aside id="condition">Scene changes keep your exposure and timing settings.</aside>
+<div class="actions"><button id="sim-clock">Freeze time</button><button id="sim-step">Next event</button><button id="sim-finish">Run to result</button></div>
+<aside><button id="diagnostics">Open separate exposure chart and CSV</button></aside>
+</dialog>
+<script src="flows/panel.js"></script>
+<script src="flows/body.js"></script>
+<script src="flows/versions.js"></script></body></html>

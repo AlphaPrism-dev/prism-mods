@@ -14,11 +14,24 @@ AlphaPrism issue #1251 concerns exposures longer than 30 seconds in Sony's built
 
 ## Controls and scheduling
 
+The offline preview packages the [α7 III simulator](https://time-lapse-overdrive-a7iii.jebagu.chatgpt.site/#revised) in one HTML file. The camera and each LCD use separate documents so the original controls and per-version take histories remain independent. All three instantiate the same WebAssembly built from `src/grail.c`. The simulator supplies synthetic camera operations and advances a virtual clock. The first deadline comes from `hg_start_delay` and `DUE`. The host applies a simulated 80 ms settings check before the first trigger.
+
+When embedded by AlphaPrism Simulator, the existing menu controls transfer the eight initial SMOD values to the Revised screen. Changes in the preview stay local. The separate exposure chart uses its own test sequence.
+
 The SMOD **Time Lapse Overdrive** submenu has eight setting rows. It defaults to fixed cadence, a 5 s base and 15 s night interval, 900 frames, ISO 6400 ceiling, −1.5 EV night target, highlight guard on, and a 30 s shutter ceiling. The SMOD reserves 1 s for processing and recording. The browser and tethered host expose the reserve separately. The maximum planned shutter is the lesser of the selected ceiling and the frame's own interval minus reserve.
+
+The [SMNU trailer](https://github.com/AlphaPrism-dev/prism-loader/blob/f94f1ae80071ed44ddba8186c97ad03eb6429185/docs/framework/4_dotmod_format.md) allows eight rows of up to six choices. Two rows gain choices at the end, so existing indices and defaults keep their meaning.
+
+| Row (zero-based) | Choices in order |
+| --- | --- |
+| 0 · Interval / start delay | Fixed and adaptive pairs for immediate, 2 s and 10 s starts |
+| 6 · Highlight guard / ramp | Guard off or on with shutter and ISO, then guard on with balanced shutter and ISO, shutter/aperture/ISO, or balanced shutter/aperture/ISO |
+
+In the two aperture presets the allowed range is f/2.8 to f/11. Dusk adjustments use shutter, then aperture if enabled, then ISO. Dawn reverses the order. Balanced allocation skips the previous control when possible, including across frames. If no other control can move, it retries with that restriction cleared. Aperture changes affect depth of field and can introduce flicker.
 
 Intervals describe trigger-to-trigger time. Adaptive mode interpolates from the base interval at 8 EV to the night interval at −2 EV. The next deadline is based on the accepted trigger. More than 500 ms of lateness stops the take before another exposure starts. Two consecutive captures with unavailable metering can hold exposure and skip history updates. The third stops the take. A malformed measurement, unexpected future ticket, exposure readback mismatch or camera I/O failure stops the take immediately.
 
-The first valid observation anchors VIEW's calibration. The controller uses nominal one-third-stop shutter and ISO tables, a fixed aperture, a 0.25 EV setting tolerance and the VIEW 300 s and 480 s trend windows, 0.4 EV/h deadband, 30 EV/h rate limit and chronological slope trimming. Highlight protection retains VIEW's 0.333 EV increments and its fourth step from 0.999 to 1.332 EV. A positive trend flag means brightening. A negative flag means darkening.
+The first valid observation anchors VIEW's calibration. The controller uses nominal one-third-stop shutter, aperture and ISO steps, a 0.25 EV setting tolerance and the VIEW 300 s and 480 s trend windows, 0.4 EV/h deadband, 30 EV/h rate limit and chronological slope trimming. Highlight protection retains VIEW's 0.333 EV increments and its fourth step from 0.999 to 1.332 EV. A positive trend flag means brightening. A negative flag means darkening.
 
 Parity compares five continuous outputs with identical input observations. JPEG metering adapts the jpeg-lum upper-half calculation to host-supplied histograms and adds a small-preview guard. VIEW's original JPEG sampling and crop pipeline, lens tables, dynamic write-time estimation, motion control and HDR are outside this port.
 
@@ -26,16 +39,16 @@ Parity compares five continuous outputs with identical input observations. JPEG 
 
 The embedded code uses one serialized run. The host drives OFF → ARMED → READY → PENDING → READY or DONE. Errors enter FAULT. C entry points return without blocking. See the types and indices in `src/grail.h`.
 
-1. Acquire a manual-exposure session with a RAW stills destination. Save the settings the host will own. Read shutter, ISO and aperture in the controller's index tables. Aperture thirds are `round(6 * log2(f_number))`. The SMOD loader supplies eight menu bytes to `hg_on`. The desktop API uses `hg_setup` and `hg_shutter_limit`. Call `hg_begin` to validate the first frame.
-2. Provide monotonic milliseconds relative to the start of the take. Schedule against `DUE` and use `hg_check_time` before dispatch and at completion. Apply shutter and ISO in advance. Confirm the values, fixed aperture and M mode at trigger time. Only a positive ticket from `hg_claim` authorizes a trigger.
+1. Acquire a manual-exposure session with a RAW stills destination. Save the settings the host will own. Read shutter, ISO and aperture. Aperture thirds are `round(6 * log2(f_number))`. The SMOD loader supplies eight menu bytes to `hg_on`. The desktop API uses `hg_setup` and `hg_shutter_limit`. After the final menu change, the host may call `hg_frame_count(1…9999)`, `hg_start_delay(0…359999)` in seconds and `hg_ramp_params(mode, min_av, max_av)` with ordered limits in 0…30 thirds. Each override requires ARMED. Check for success and call `hg_begin` to validate the opening exposure.
+2. Provide monotonic milliseconds relative to the start of the take. The first `DUE` already includes the delay. Schedule against `DUE` and use `hg_check_time` before dispatch and at completion. Apply the planned settings in advance. Confirm shutter, ISO, aperture and M mode at trigger time. Only a positive ticket from `hg_claim` authorizes a trigger.
 3. Deliver a terminal capture event with that ticket. Fill all 256 bins from `hg_bins` with max(R,G,B) counts from a stable 8-bit preview and call `hg_meter(ticket)`. A calibrated provider can use `hg_observe` with luminance in EV and bins 254 and 255 normalized to a histogram sum of 256. Use `hg_hold_meter` for an explicitly unavailable preview or `hg_capture_failed` for failed capture.
 4. On success, cancellation, timeout or loss of the session, stop dispatching triggers. Cancel or drain outstanding work before restoring settings. Call `hg_off` and report capture and restoration errors separately. The C run rejects stale tickets after restart. The transport must also quiesce an old capture before allowing a new take.
 
-The Python host implements this lifecycle synchronously for simulation and libgphoto2. It detects late work as calls return. An in-flight libgphoto2 call can block, and a disconnected body may require manual restoration.
+The Python capture tool implements this lifecycle synchronously for simulation and libgphoto2. It keeps the original fixed-aperture, immediate-start presets and detects late work as calls return. An in-flight libgphoto2 call can block, and a disconnected body may require manual restoration.
 
 ### AlphaPrism service requested
 
-The camera adapter needs a serialized monotonic timer callback, nonblocking shutter and ISO get/set and readback, manual mode and aperture validation, a single RAW-to-card trigger, a ticketed capture-complete event with a preview histogram or calibrated preview, and cancel/drain completion before snapshot restoration. The service must define thread ownership, buffer lifetime, card error handling, menu-off and shutdown. The current evaluation module uses zero firmware hooks and declares zero hardware targets.
+The camera adapter needs a serialized monotonic timer callback, nonblocking shutter and ISO get/set and readback, manual mode and aperture validation, a single RAW-to-card trigger, a ticketed capture-complete event with a preview histogram or calibrated preview, and cancel/drain completion before snapshot restoration. Enable aperture ramps only with verified lens limits, aperture control, readback and restoration. The service must define thread ownership, buffer lifetime, card error handling, menu-off and shutdown. The current evaluation module uses zero firmware hooks and declares zero hardware targets.
 
 ## Dependencies and evidence
 
@@ -50,6 +63,6 @@ The camera adapter needs a serialized monotonic timer callback, nonblocking shut
 | Playwright 1.55.0, Chromium | Offline browser tests |
 | Optional gphoto2 2.6.4 and system libgphoto2 | Experimental PC Remote transport |
 
-At the 2 s base interval, the 480 s history contains at most 240 retained samples. The Cortex-A5-targeted build uses 8,072 bytes of state within the 12,288-byte reserved region. A dense 256-bin measurement at full history executed 40,064 emulated instructions and touched 168 stack bytes. The module's code section is 5,928 bytes. Physical capture latency, camera CPU load and power draw require bench measurement.
+At the 2 s base interval, the 480 s history contains at most 240 retained samples. The Cortex-A5-targeted build uses 8,088 bytes of state within the 12,288-byte reserved region. A dense 256-bin measurement at full history executed 40,077 emulated instructions and touched 176 stack bytes. The module's code section is 6,488 bytes. Physical capture latency, camera CPU load and power draw require bench measurement.
 
 The VIEW comparison pins all three unchanged reference files by SHA-256. Browser tests cover 1,200 px and 390 px, both cadences and directions, cap enforcement, playback, CSV and source export. ExifTool verified 120 handoff JPEGs with manual exposure, fixed f/4 and six shutter speeds. Wizard activation and Sony ARW processing still require desktop validation. [Verification commands](../README.md#build-and-test)
