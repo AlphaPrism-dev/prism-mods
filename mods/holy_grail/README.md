@@ -12,11 +12,13 @@ The A7 III's built-in interval shooting offers auto-exposure tracking. The missi
 
 ## Current preview
 
-**v1.0.0-preview.3** includes the exposure controller, an offline simulator, and an AlphaPrism SMOD v2 menu preview. The Sony A7 III (ILCE-7M3, firmware 4.04) is the first target. In-camera shooting still needs a supported AlphaPrism capture and metering adapter.
+**v1.0.0-preview.4** brings the four exposure ramps from the [revised camera simulator](https://time-lapse-overdrive-a7iii.jebagu.chatgpt.site/#revised) to the AlphaPrism SMOD v2 preview and offline simulator. Turning the mod on arms the controller. In-camera shooting on the Sony A7 III (ILCE-7M3, firmware 4.04) still needs a supported AlphaPrism capture and metering adapter.
 
-The controller keeps aperture fixed, extends shutter duration before raising ISO at dusk, and lowers ISO before shortening shutter duration at dawn. Choose fixed or adaptive cadence, a shutter ceiling, an ISO ceiling, a night exposure target, and highlight protection.
+By default, aperture stays fixed. At dusk the controller lengthens the shutter duration before raising ISO. At dawn it lowers ISO first. Select **S+Av+ISO** to let the controller adjust aperture between those steps. Either mode has a balanced (`bal`) option that alternates controls when possible.
 
-[Download the offline simulator](https://github.com/jebagu/prism-mods/releases/download/time-lapse-overdrive-v1.0.0-preview.3/Time-Lapse-Overdrive.html), then open the file in a recent browser. Switch between sunrise and sunset, add passing clouds, and scrub through the planned exposures. Export the frame diagnostics as CSV or use **Source & license** to obtain the source that built the page.
+The eight-row mod menu keeps the previous frame presets and adds 2 s and 10 s self-timers to both interval modes. The aperture presets cover f/2.8 to f/11. The controller API and [offline simulator built from this branch](#build-and-test) also accept an exact frame count, a custom delay and adjustable aperture limits. The [previous download](https://github.com/jebagu/prism-mods/releases/download/time-lapse-overdrive-v1.0.0-preview.3/Time-Lapse-Overdrive.html) is preview.3.
+
+To try the sequence below, choose **Adaptive**, set **Start delay** to `01:01:02`, then choose **Frames → Custom** and enter `501`. Under **Exposure ramp**, choose **On (S+Av+ISO)**. Set the opening and smallest apertures to f/9 and leave the widest at f/2.8. Scrub the sequence or export a CSV to see when the aperture changes. **Source & license** downloads the corresponding source.
 
 ![Time Lapse Overdrive on desktop with a sunset exposure plot](docs/simulator-desktop.webp)
 
@@ -27,11 +29,11 @@ The controller keeps aperture fixed, extends shutter duration before raising ISO
 | Environment | Verified capability |
 | --- | --- |
 | macOS ARM64 | Native controller, VIEW comparison, and synthetic JPEG sequences |
-| Chromium at 1200 px and 390 px | Offline simulator, both cadence modes, shutter limits, playback, CSV and source export |
+| Chromium at 1200 px and 390 px | Offline simulator, both cadences, all four ramps, delay, custom counts, playback, CSV and source export |
 | Cortex-A5-targeted ARM code in Unicorn | SMOD v2 menu format, lifecycle, and controller execution with simulated camera inputs |
 | Sony A7 III (ILCE-7M3, firmware 4.04) | First hardware target. Requires a supported AlphaPrism capture and metering service |
 | Other Sony models | Future targets pending device and capture validation |
-| A7 III via libgphoto2 PC Remote | Experimental tethered adapter, exercised with a camera double |
+| A7 III via libgphoto2 PC Remote | Experimental fixed-aperture adapter, exercised with a camera double |
 
 Build the SMOD for offline evaluation. [Camera and editor workflow](docs/WORKFLOW.md)
 
@@ -68,9 +70,9 @@ Linux may need browser system libraries via `python -m playwright install --with
 `src/grail.c` provides the continuous VIEW controller, exposure allocation and serialized capture state. The same source compiles into the native host library, WebAssembly simulator and an ARM SMOD v2 evaluation module. External hosts supply time, settings, captures and metering. The embedded controller uses fixed-size state and takes no camera or library dependencies. [Engineering notes and host contract](docs/ENGINEERING.md)
 
 - The clean handoff verified all 160 file checksums. The original ARM module rebuilt with the supplied SHA-256 and passed its baseline tests.
-- 23 native tests cover the capture lifecycle, exposure limits, long runs, clouds, highlights, missing previews, delayed processing and restoration.
+- 28 native tests cover the capture lifecycle, ramp order, aperture limits, custom timing and counts, long runs, clouds, highlights, missing previews, delayed processing and restoration.
 - 28,800 observations across 16 sequences agreed with the unmodified VIEW JavaScript. The maximum absolute difference across five controller values was `7.105427357601002e-14`.
-- Four 900-frame ARM simulations matched the native implementation. A dense histogram at full history also ran inside the state, stack and instruction budgets.
+- Four 900-frame and four 501-frame ARM simulations matched the native implementation. A dense histogram at full history also ran inside the state, stack and instruction budgets.
 - The browser tested both viewport sizes and both shooting modes. ExifTool independently read 120 handoff JPEGs with manual exposure, fixed f/4 and six shutter speeds.
 
 ## Contribute

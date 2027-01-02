@@ -28,6 +28,89 @@ class Controller(unittest.TestCase):
         self.assertGreater(self.h.val('guard'),.5)
         for _ in range(15):self.submit(0,0)
         self.assertEqual(self.h.val('guard'),0)
+    def arm(self):
+        self.h.off(0)
+        self.assertEqual(self.h.setup(*DEFAULT),1)
+    def test_custom_take(self):
+        h=self.h
+        self.arm()
+        self.assertEqual(h.frame_count(1),1)
+        self.assertEqual(h.start_delay(359999),1)
+        self.assertEqual(h.begin(18,0,12),1)
+        self.assertEqual(h.val("due"),359999000)
+        self.assertEqual(h.claim(359998999,18,0,12,1),0)
+        self.submit()
+        self.assertEqual((h.val("phase"),h.val("count")),(4,1))
+        self.arm()
+        self.assertEqual((h.val("due"),h.val("goal")),(0,900))
+        self.assertEqual(h.frame_count(9999),1)
+        self.assertEqual(h.begin(18,0,12),1)
+        for _ in range(9999): self.submit()
+        self.assertEqual((h.val("phase"),h.val("due")),(4,9998*5000))
+    def test_delay_does_not_extend_trigger_tolerance(self):
+        h=self.h
+        self.arm()
+        self.assertEqual(h.start_delay(10),1)
+        self.assertEqual(h.begin(18,0,12),1)
+        self.assertEqual(h.claim(10501,18,0,12,1),-10)
+        self.assertEqual(h.val("count"),0)
+    def test_override_validation(self):
+        h=self.h
+        for fn,args in [(h.frame_count,(0,)),(h.frame_count,(10000,)),(h.start_delay,(-1,)),
+                        (h.start_delay,(360000,)),(h.ramp_params,(-1,9,21)),(h.ramp_params,(4,9,21)),
+                        (h.ramp_params,(2,-1,21)),(h.ramp_params,(2,9,31)),(h.ramp_params,(2,21,9))]:
+            self.arm()
+            self.assertEqual(fn(*args),-1)
+        for fn,args in [(h.frame_count,(1,)),(h.start_delay,(5,)),(h.ramp_params,(2,9,21))]:
+            h.off(0)
+            self.assertEqual(fn(*args),0)
+            for pending in [False,True]:
+                h.start(DEFAULT,18,0,12)
+                if pending:self.claim()
+                self.assertEqual(fn(*args),-8)
+        for av in [8,22]:
+            self.arm()
+            self.assertEqual(h.ramp_params(2,9,21),1)
+            self.assertEqual(h.begin(18,0,av),-2)
+        self.arm()
+        self.assertEqual(h.ramp_params(2,9,21),1)
+        self.assertEqual(h.begin(18,0,12),1)
+        self.assertEqual(h.claim(0,18,0,11,1),-9)
+    def test_ramp_order_and_limits(self):
+        # A 1 s ceiling leaves one shutter step at dusk. At dawn there
+        # is one ISO step. The next change exposes the allocation order.
+        h=self.h
+        for mode in range(4):
+            for rising in (False,True):
+                self.arm()
+                self.assertEqual(h.shutter_limit(0),1)
+                self.assertEqual(h.ramp_params(mode,11,13),1)
+                self.assertEqual(h.begin(38,int(rising),12),1)
+                moves=[]
+                for j in range(120):
+                    before=[h.val(f) for f in ("si","ii","av")]
+                    self.submit((7 if rising else -8) if j else 0)
+                    for field,old in zip(("si","ii","av"),before):
+                        if h.val(field)!=old:moves.append(field)
+                    self.assertTrue(11<=h.val("av")<=13)
+                    self.assertTrue(0<=h.val("ii")<=18)
+                    self.assertLessEqual(h.val("si"),39)
+                expected=["si","av","ii"] if mode>=2 else ["si","ii"]
+                if rising: expected.reverse()
+                self.assertEqual(moves[:len(expected)],expected)
+                self.assertEqual(h.val("av"),(13 if rising else 11) if mode>=2 else 12)
+    def test_balanced_remembers_last_control(self):
+        h=self.h
+        for mode,second in enumerate(["si","ii","si","av"]):
+            self.arm()
+            self.assertEqual(h.ramp_params(mode,9,21),1)
+            self.assertEqual(h.begin(18,0,12),1)
+            moves=[]
+            for j in range(30):
+                before=h.snapshot()
+                self.submit(-8 if j else 0)
+                moves.extend(k for k in ("si","ii","av") if before[k]!=h.val(k))
+            self.assertEqual(moves[:3],["si",second,"si"])
     def test_sunset_sunrise(self):
         for rising in (True,False):
             for adaptive in [0,1]:

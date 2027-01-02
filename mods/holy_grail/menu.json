@@ -1,10 +1,14 @@
 [
   [
-    "Interval mode",
+    "Interval / start delay",
     0,
     [
       "Fixed",
-      "Adaptive"
+      "Adaptive",
+      "Fixed + 2s",
+      "Adaptive + 2s",
+      "Fixed + 10s",
+      "Adaptive + 10s"
     ]
   ],
   [
@@ -67,11 +71,14 @@
     ]
   ],
   [
-    "Highlight guard",
+    "Highlight guard / ramp",
     1,
     [
-      "Off",
-      "On"
+      "Off (S+ISO)",
+      "On (S+ISO)",
+      "On (S+ISO bal)",
+      "On (S+Av+ISO)",
+      "On (S+Av+ISO bal)"
     ]
   ],
   [

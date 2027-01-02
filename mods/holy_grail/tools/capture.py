@@ -254,6 +254,8 @@ def main():
     names=['mode','base','night','frames','iso','target','guard','reserve']
     for j,name in enumerate(names):
         choices=[v.split()[0].lower() for v in MENU[j][2]]
+        # This adapter exposes the original fixed-aperture, immediate-start choices.
+        if name in ('mode','guard'): choices=choices[:2]
         p.add_argument('--'+name,choices=choices,default=choices[1 if j==3 else DEFAULT[j]])
     caps=[value.split()[0] for value in SHUTTER_OPTIONS[2]]
     p.add_argument('--max-shutter',choices=caps,default=caps[SHUTTER_OPTIONS[1]],

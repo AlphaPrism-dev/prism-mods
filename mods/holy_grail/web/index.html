@@ -20,8 +20,17 @@ button,select{font:inherit;cursor:pointer;color:#e5e6e9;background:#282c32;borde
 .transport{padding:13px 18px;border-top:1px solid var(--edge);gap:10px}.transport button{padding:0;height:34px;width:34px;border:0;background:transparent;display:grid;place-items:center}.transport #play{background:#eceeea;color:#121419;border-radius:50%}.transport #play svg{width:18px}
 .transport button svg{width:15px}input{accent-color:var(--tint);min-width:0;flex:1;cursor:pointer}.transport #frame{font-size:12px;white-space:nowrap}aside{padding:20px}.reset{color:var(--tint);border:0;background:none;padding:4px;font-size:12px}
 .controlset{margin-top:17px;border-top:1px solid var(--edge);padding-top:17px}
+#modes,.lens{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+#modes button{padding:7px 2px}
+.lens{gap:8px 18px;margin:8px 0}
+.lens label.field{display:grid;gap:4px;grid-template-columns:minmax(0,1fr)}
+.lens label.field select{width:100%}
+.timer{display:flex;align-items:center;gap:3px}
+input[type=number]{font:inherit;cursor:text;color:var(--bright);background:#24272b;border:1px solid #3b4046;border-radius:7px;padding:7px;width:112px;flex:none}
+.timer input[type=number]{width:42px;min-height:32px;padding:5px 2px;text-align:center;font-variant-numeric:tabular-nums;appearance:textfield}
+.timer input::-webkit-inner-spin-button{appearance:none}
 .pair{background:#101215;padding:3px;border-radius:8px;display:flex;gap:3px;margin-top:8px}.pair button{border:0;flex:1;background:transparent;padding:8px;color:var(--muted);font-size:13px}.pair button[aria-pressed=true]{color:#fff;background:#373b41;box-shadow:0 1px 3px #0004}.pair button:hover{color:white}.scene button[aria-pressed=true]{color:#ffbd75}
-label.field,.switchrow{display:flex;align-items:center;justify-content:space-between;gap:9px;min-height:44px;font-size:13px}label.field select{background:#24272b;width:112px;padding:7px}.field:has(:disabled){opacity:.45}select:disabled{cursor:default}.switchrow input{flex:none;width:17px;height:17px}
+label.field,.switchrow{display:flex;align-items:center;justify-content:space-between;gap:9px;min-height:44px;font-size:13px}label.field select{background:#24272b;width:112px;padding:7px}.field:has(select:disabled){opacity:.45}select:disabled{cursor:default}.switchrow input{flex:none;width:17px;height:17px}
 p.note{font-size:12px;color:var(--muted);line-height:1.6}.subtext{color:var(--muted);font-size:12px;margin-top:12px}#notice{margin:8px 0;color:#ffba92}
 .chart{margin-top:17px;padding:16px 20px 12px}.legend{display:flex;gap:13px;align-items:center;font-size:11px;color:#c7cbd2}.legend i{display:inline-block;width:13px;height:2px;vertical-align:middle;margin-right:6px}
 #plot{width:100%;height:170px;display:block;cursor:crosshair;touch-action:pan-y}#point{font-size:12px;color:var(--tint)}
@@ -39,25 +48,39 @@ aside{padding:16px}.controlset{margin-top:12px;padding-top:12px}.osd{inset:12px}
 <div class="grid"><div class="left">
 <div class="monitor"><div class="sky"><canvas id="photo" aria-label="Illustrated Bosphorus sky at the selected exposure"></canvas>
 <div class="osd"><div class="smallrow"><span class="status"><i class="lamp"></i><span id="status">Simulated frame</span></span><span id="clock" class="clock"></span></div>
-<div class="smallrow"><div><div class="status">Bosphorus · M · f/4</div><div id="sceneName"></div></div><div id="issue"></div></div></div></div>
+<div class="smallrow"><div><div class="status">Bosphorus · M · <span id="aperture"></span></div><div id="sceneName"></div></div><div id="issue"></div></div></div></div>
 <div class="hud" id="hud"><div class="metric"><label>Shutter</label><strong id="shutter"></strong></div><div class="metric"><label>ISO</label><strong id="iso"></strong></div><div class="metric"><label>Interval</label><strong id="interval"></strong></div><div class="metric"><label>Frame EV</label><strong id="ev"></strong></div></div>
 <div class="transport"><button id="prev" aria-label="Previous frame"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M1 2h2v12H1zM14 2v12L4 8Z"/></svg></button>
 <button id="play" aria-label="Play sequence"></button>
 <button id="next" aria-label="Next frame"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M13 2h2v12h-2zM2 2v12L12 8Z"/></svg></button>
 <input type="range" min="1" max="900" value="451" id="scrub" aria-label="Frame"><span id="frame"></span></div></div>
 <div class="chart"><div class="charthead"><h2>Exposure change</h2><div class="legend"><span><i style="background:#ffb561"></i>VIEW ramp</span><span><i style="background:#8cd2e6"></i>Camera steps</span></div></div>
-<canvas id="plot" aria-label="Changes in camera exposure and continuous ramp by time"></canvas>
+<canvas id="plot" aria-label="Camera exposure and continuous ramp by time since the first shot"></canvas>
 <div class="smallrow"><span id="point"></span><span id="duration"></span></div></div>
+<section class="chart"><h2>Exposure ramp</h2>
+<div class="lens"><div id="profile"></div>
+<label class="field">Opening aperture<select id="av"></select></label>
+<label class="field" hidden>Widest aperture<select id="minAv"></select></label>
+<label class="field" hidden>Smallest aperture<select id="maxAv"></select></label>
+</div><p id="rampNote" class="note"></p></section>
 </div>
 <aside><div class="smallrow"><h2>Sequence</h2><button class="reset" id="reset">Reset</button></div>
 <div class="pair scene" id="scene"><button>Sunset</button><button>Sunrise</button></div>
 <label class="switchrow">Simulate passing clouds<input type="checkbox" id="cloud"></label>
-<div class="controlset"><div class="eyebrow">Interval mode</div><div class="pair" id="modes"><button>Fixed</button><button>Adaptive</button></div><div id="times"></div><div id="timing" class="note subtext"></div></div>
+<div class="controlset"><div class="eyebrow">Interval presets</div><div class="pair" id="modes"></div>
+<div class="switchrow">Start delay <div class="timer" role="group" aria-label="Start delay">
+<input id="hours" type="number" inputmode="numeric" aria-label="Delay hours" min="0" max="99" value="00">:
+<input id="minutes" type="number" inputmode="numeric" aria-label="Delay minutes" min="0" max="59" value="00">:
+<input id="seconds" type="number" inputmode="numeric" aria-label="Delay seconds" min="0" max="59" value="00">
+</div></div>
+<div id="times"></div>
+<label class="field" hidden>Frame count<input type="number" id="count" inputmode="numeric" min="1" max="9999" value="900"></label>
+<div id="timing" class="note subtext"></div></div>
 <div class="controlset"><div class="eyebrow">Exposure limits</div><div id="safety"></div><div id="notice" role="alert"></div>
 <p class="note" id="start"></p></div>
 <details><summary>LRTimelapse workflow</summary><p class="note">Shoot a RAW sequence in manual mode. Hold the aperture, focus and white balance steady. Import the originals in LRTimelapse, set keyframes, run the Holy Grail Wizard when exposure changes are present, then review Visual Previews and Visual Deflicker. The CSV is a diagnostic record only.</p></details>
 </aside></div>
-<footer><span>Illustrated test scene · Elapsed shooting time · No camera connection<br>VIEW v1.8.48 controller port · AGPL v3 · v1.0.0-preview.3</span><a id="src" download="Time-Lapse-Overdrive-source.zip">Source &amp; license</a></footer>
+<footer><span>Illustrated test scene · Elapsed shooting time · No camera connection<br>VIEW v1.8.48 controller port · AGPL v3 · v1.0.0-preview.4</span><a id="src" download="Time-Lapse-Overdrive-source.zip">Source &amp; license</a></footer>
 </main>
 <script>
 const menu=@@MENU@@;
