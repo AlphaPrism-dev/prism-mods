@@ -53,6 +53,12 @@ fp_resume_write_still:
 #elif defined(TARGET_ILCE7M3_404)
     /* ILCE-7M3 4.04 libmpr.so ref base 0x075EF000 + offset 0x0085ED3A + 12 + 1 */
     .word 0x07E4DD47
+#elif defined(TARGET_ILCE7RM4_120)
+    /* ILCE-7RM4 1.20 libmpr.so ref base 0x078B9000 + offset 0x008C89A2 + 12 + 1 */
+    .word 0x081819AF
+#elif defined(TARGET_ILCE7RM4A_113)
+    /* ILCE-7RM4A 1.13 libmpr.so ref base 0x078B9000 + offset 0x0089D796 + 12 + 1 */
+    .word 0x081567A3
 #else
     /* libmpr.so ref base 0x07144000 + offset 0x0088CA1A + 12 + 1 */
     .word 0x079D0A27
@@ -98,6 +104,12 @@ fp_resume_encode_still:
 #elif defined(TARGET_ILCE7M3_404)
     /* ILCE-7M3 4.04 libmpr.so ref base 0x075EF000 + offset 0x0085ECBC + 12 + 1 */
     .word 0x07E4DCC9
+#elif defined(TARGET_ILCE7RM4_120)
+    /* ILCE-7RM4 1.20 libmpr.so ref base 0x078B9000 + offset 0x008C8924 + 12 + 1 */
+    .word 0x08181931
+#elif defined(TARGET_ILCE7RM4A_113)
+    /* ILCE-7RM4A 1.13 libmpr.so ref base 0x078B9000 + offset 0x0089D718 + 12 + 1 */
+    .word 0x08156725
 #else
     /* libmpr.so ref base 0x07144000 + offset 0x0088C99C + 12 + 1 */
     .word 0x079D09A9

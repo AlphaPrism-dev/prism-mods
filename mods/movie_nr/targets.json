@@ -78,9 +78,21 @@
             "oril_bc": 822044,
             "hooks": [],
             "word_patches": []
+          },
+          {
+            "oril_b8": 1683542400,
+            "oril_bc": 815656,
+            "hooks": [],
+            "word_patches": []
           }
         ]
       }
+    },
+    "ilce_7rm4": {
+      "defines": [
+        "-DTARGET_ILCE7RM4_120=1"
+      ],
+      "bss": 144
     },
     "ilce_6400": {
       "defines": [],

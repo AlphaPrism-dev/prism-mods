@@ -106,6 +106,24 @@ case "$TARGET" in
         TARGET_CFLAGS="-DTARGET_ILCE7M3_404=1"
         FINAL_COPY="$SCRIPT_DIR/FilmPost_ilce7m3_404.mod"
         ;;
+    ilce_7rm4|ilce_7rm4_120)
+        # ILCE-7RM4 Ver.1.20 libmpr.so (ref base 0x078B9000 in reference_layout_ilce7rm4.txt):
+        # WriteStill +0x8C89A2, EncodeStill +0x8C8924 (both unique; same prologues as the 6400).
+        HOOK_SPEC="0x081819a2:b0b582b000af044608463a60:fp_hook_write_still"
+        HOOK_ENC_SPEC="0x08181924:b0b50c46054600af03c9a269:fp_hook_encode_still"
+        RELOC_LAYOUT="$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce7rm4.txt"
+        TARGET_CFLAGS="-DTARGET_ILCE7RM4_120=1"
+        FINAL_COPY=""
+        ;;
+    ilce_7rm4a|ilce_7rm4a_113)
+        # ILCE-7RM4A Ver.1.13 libmpr.so (ref base 0x078B9000 in reference_layout_ilce7rm4a.txt):
+        # WriteStill +0x89D796, EncodeStill +0x89D718 (both unique; same prologues as the 6400).
+        HOOK_SPEC="0x08156796:b0b582b000af044608463a60:fp_hook_write_still"
+        HOOK_ENC_SPEC="0x08156718:b0b50c46054600af03c9a269:fp_hook_encode_still"
+        RELOC_LAYOUT="$REPO_ROOT/tools/native_camera/mlv2/reference_layout_ilce7rm4a.txt"
+        TARGET_CFLAGS="-DTARGET_ILCE7RM4A_113=1"
+        FINAL_COPY=""
+        ;;
     *)
         echo "Unsupported target '$TARGET' (expected ilce_6400, ilce_6400a, ilce_6400_8257, ilce_6400_8257_qemu, ilce_7c_203 or ilce_7m3_404)" >&2
         exit 2
@@ -123,7 +141,9 @@ else
 fi
 
 mkdir -p "$OUT_DIR"
-mkdir -p "$(dirname "$FINAL_COPY")"
+if [[ -n "$FINAL_COPY" ]]; then
+    mkdir -p "$(dirname "$FINAL_COPY")"
+fi
 
 for tool in arm-linux-gnueabi-gcc arm-linux-gnueabi-ld arm-linux-gnueabi-objdump arm-linux-gnueabi-readelf python3; do
     command -v "$tool" >/dev/null 2>&1 || {
@@ -229,5 +249,9 @@ python3 -m tools.research.pack_mod_v2 \
     --submenu-item "JPEG Quality:0:High (92)|Very High (96)|Medium (85)|Diag: Probe Only|Diag: No Write" \
     --out "$OUT_DIR/FilmPost.mod"
 
-cp "$OUT_DIR/FilmPost.mod" "$FINAL_COPY"
-echo "Done ($TARGET): $OUT_DIR/FilmPost.mod ($(wc -c < "$OUT_DIR/FilmPost.mod") bytes) -> $FINAL_COPY"
+if [[ -n "$FINAL_COPY" ]]; then
+    cp "$OUT_DIR/FilmPost.mod" "$FINAL_COPY"
+    echo "Done ($TARGET): $OUT_DIR/FilmPost.mod ($(wc -c < "$OUT_DIR/FilmPost.mod") bytes) -> $FINAL_COPY"
+else
+    echo "Done ($TARGET): $OUT_DIR/FilmPost.mod ($(wc -c < "$OUT_DIR/FilmPost.mod") bytes)"
+fi

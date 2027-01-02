@@ -26,7 +26,8 @@
     WS_CAPTURE_TRAMPOLINE 6, 0x079e1774, 0x079e1675 ; \
     WS_CAPTURE_TRAMPOLINE 7, 0x0799b180, 0x0799b081 ; \
     WS_CAPTURE_TRAMPOLINE 8, 0x0798eb10, 0x0798ea11 ; \
-    WS_CAPTURE_TRAMPOLINE 9, 0x079e184c, 0x079e174d
+    WS_CAPTURE_TRAMPOLINE 9, 0x079e8c38, 0x079e8b39 ; \
+    WS_CAPTURE_TRAMPOLINE 10, 0x079e184c, 0x079e174d
 /* Offsets of the trampolines from ws_capture_hooks, in table order. */
 #define WS_CAPTURE_OFFSETS \
     .word ws_capture_hook_0 - ws_capture_hooks ; \
@@ -38,11 +39,12 @@
     .word ws_capture_hook_6 - ws_capture_hooks ; \
     .word ws_capture_hook_7 - ws_capture_hooks ; \
     .word ws_capture_hook_8 - ws_capture_hooks ; \
-    .word ws_capture_hook_9 - ws_capture_hooks
+    .word ws_capture_hook_9 - ws_capture_hooks ; \
+    .word ws_capture_hook_10 - ws_capture_hooks
 #else
 #include <stdint.h>
 
-#define WS_CAMERA_PROFILE_COUNT 10u
+#define WS_CAMERA_PROFILE_COUNT 11u
 
 /* The byte ranges of a suspend-hook section, in this order. */
 #define WS_HOOK_FN        0u   /* the function that writes /sys/power/state */
@@ -297,7 +299,28 @@ static const ws_camera_profile ws_camera_profiles[WS_CAMERA_PROFILE_COUNT] = {
         { 0x00008e6cu,   12u, 0x950du, 0x379au },   /* open_plt */
         { 0x00009024u,   12u, 0x2f4eu, 0xfcd3u },   /* close_plt */
       }, 0x00014c20u, 0x00014cacu } },
-    /* 9. zve10-fw202-8276: ZV-E10 FW 2.02, Sony CE Linux 8.2.7.6 (camera dump) */
+    /* 9. ilce7rm4-fw120-8260: ILCE-7RM4 FW 1.20, Sony CE Linux 8.2.6.0 (Sony public updater) */
+    { "ilce7rm4-fw120-8260", "ilce_7rm4", "8.2.6.0", "ILCE-7RM4", "1.20",
+      "2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt",
+      0xde1cu, 0xa6c0u, 39110u, 7u, 5u,   /* WL_REG_ON group 7, bit 5 */
+      { 13044028u, 0xf46eu, 0x0877u },   /* libmpr.so */
+      { 421980u, 0x9105u, 0x5ba9u },   /* libInfraFsys.so */
+      { 0x008a4b2cu, 12u, 0xb16fu, 0x955cu },   /* ConPutWriteStill */
+      {
+        { 0x0001da8cu,  6u, 0x23ddu, 0xff26u },   /* Fsys_Open */
+        { 0x00018decu,  6u, 0x8b36u, 0x99beu },   /* Fsys_Read */
+        { 0x00018d24u,  8u, 0x0e8cu, 0xa0fdu },   /* Fsys_Close */
+        { 0x0001ad68u,  6u, 0x3b2cu, 0x536eu },   /* Fsys_Stat */
+        { 0x00019becu,  6u, 0x8eccu, 0xebefu },   /* Fsys_FindFirst */
+        { 0x00019dd8u,  6u, 0x7f31u, 0x44f9u },   /* Fsys_FindNext */
+      },
+      1u, { 0xf475u, 0x47fdu, {   /* im.elf 21820 bytes, SHA-256 47fdf4754f65c8c0... */
+        { 0x000093d8u,   92u, 0x56dfu, 0x30bcu },   /* suspend_fn */
+        { 0x0000bf5eu,   17u, 0x4459u, 0xed5eu },   /* path */
+        { 0x00008e6cu,   12u, 0x950du, 0x379au },   /* open_plt */
+        { 0x00009024u,   12u, 0x2f4eu, 0xfcd3u },   /* close_plt */
+      }, 0x00014c20u, 0x00014cacu } },
+    /* 10. zve10-fw202-8276: ZV-E10 FW 2.02, Sony CE Linux 8.2.7.6 (camera dump) */
     { "zve10-fw202-8276", "zv_e10", "8.2.7.6", "ZV-E10", "2.02",
       "2_4GHz_high_5GHz_high/bcm4339_H_H_14.txt",
       0xd6ceu, 0xa6eau, 30110u, 255u, 255u,   /* WL_REG_ON not known: ON refused */

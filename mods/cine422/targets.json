@@ -81,6 +81,12 @@
             "oril_bc": 822044,
             "hooks": [],
             "word_patches": []
+          },
+          {
+            "oril_b8": 1683542400,
+            "oril_bc": 815656,
+            "hooks": [],
+            "word_patches": []
           }
         ]
       }
@@ -117,6 +123,19 @@
         "4K Bitrate:2:Stock 100M|150 Mbps|200 Mbps|240 Mbps",
         "GOP:0:Short no-B|Short|Stock",
         "Debayer:0:Soft 50%|Stock"
+      ]
+    },
+    "ilce_7rm4": {
+      "defines": [
+        "-DTARGET_ILCE7RM4_120=1"
+      ],
+      "bss": 128,
+      "submenu_items": [
+        "Video Mode:0:4K 10b 420|4K 10b 422 I|4K 8b 422|Stock 420",
+        "4K Bitrate:2:Stock 100M|150 Mbps|200 Mbps|240 Mbps",
+        "GOP:0:Short no-B|Short|Stock",
+        "Debayer:0:Soft 50%|Stock",
+        "Movie NR:0:Off|Stock"
       ]
     },
     "ilce_7rm4a": {

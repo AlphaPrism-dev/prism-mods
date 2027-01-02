@@ -40,6 +40,8 @@ mt_resume_rel_word:
     .word 0x0659aea5
 #elif defined(TARGET_ILCE6400_8257)
     .word 0x06309dcd
+#elif defined(TARGET_ILCE7RM4)
+    .word 0x067730f5   /* libObj.so + 0x6250f4 (ILCE-7RM4 1.20) */
 #elif defined(TARGET_ILCE7RM4A)
     .word 0x06773ef5   /* libObj.so + 0x625ef4 (ILCE-7RM4A 1.13) */
 #elif defined(TARGET_ILCE7M3)
@@ -71,6 +73,8 @@ mt_resume_prs_word:
     .word 0x0659afb1
 #elif defined(TARGET_ILCE6400_8257)
     .word 0x06309ed9
+#elif defined(TARGET_ILCE7RM4)
+    .word 0x06773201   /* libObj.so + 0x625200 (ILCE-7RM4 1.20) */
 #elif defined(TARGET_ILCE7RM4A)
     .word 0x06774001   /* libObj.so + 0x626000 (ILCE-7RM4A 1.13) */
 #elif defined(TARGET_ILCE7M3)

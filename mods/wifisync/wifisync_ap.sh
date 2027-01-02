@@ -388,10 +388,21 @@ up() {
     echo '}'
   } > "$DIR/wpa.conf"
   chmod 600 "$DIR/wpa.conf"
+  say "wl_country $(wl -i "$IFACE" country 2>/dev/null)"
   wpa_supplicant -B -Dnl80211 -i "$IFACE" -c "$DIR/wpa.conf" -P "$DIR/wpa.pid" -f "$DIR/wpa.log"
   # wpa_cli looked up once; without it, never a false ap_not_completed.
   if type wpa_cli >/dev/null 2>&1; then
-    retry_ms 5000 200 ap_completed || say ap_not_completed
+    if ! retry_ms 5000 200 ap_completed; then
+      if grep -q "Failed to start AP" "$DIR/wpa.log" 2>/dev/null; then
+        say ap_retry
+        stop_user
+        ifconfig "$IFACE" "$IP" netmask 255.255.255.0 up
+        wpa_supplicant -B -Dnl80211 -i "$IFACE" -c "$DIR/wpa.conf" -P "$DIR/wpa.pid" -f "$DIR/wpa.log"
+        retry_ms 3000 200 ap_completed || say ap_not_completed
+      else
+        say ap_not_completed
+      fi
+    fi
   elif retry_ms 5000 200 ap_seen; then
     say "no_wpa_cli: ap_completed ($seen)"
   else

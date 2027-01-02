@@ -244,6 +244,40 @@
                 "value": 4483769
               }
             ]
+          },
+          {
+            "oril_b8": 1683542400,
+            "oril_bc": 815656,
+            "hooks": [
+              {
+                "lib": "libbackup.so",
+                "offset": 4612,
+                "orig_hex": "80b584b002af07f108034ff0ff32",
+                "handler_sym": "rlcd_hook_backup_read"
+              }
+            ],
+            "word_patches": [
+              {
+                "symbol": "rlcd_resume_word",
+                "lib": "libbackup.so",
+                "value": 4627
+              },
+              {
+                "symbol": "rlcd_get_mount_word",
+                "lib": "viewUnified2.so",
+                "value": 3395913
+              },
+              {
+                "symbol": "rlcd_get_panel_word",
+                "lib": "viewUnified2.so",
+                "value": 3505381
+              },
+              {
+                "symbol": "rlcd_set_fps_word",
+                "lib": "viewUnified2.so",
+                "value": 4449845
+              }
+            ]
           }
         ]
       }
@@ -303,6 +337,16 @@
         "0x040b5204:80b584b002af07f108034ff0ff32:rlcd_hook_backup_read"
       ],
       "reloc_layout": "tools/native_camera/mlv2/reference_layout_ilce7c_203.txt"
+    },
+    "ilce_7rm4": {
+      "defines": [
+        "-DTARGET_ILCE7RM4=1"
+      ],
+      "bss": 32,
+      "hooks": [
+        "0x04031204:80b584b002af07f108034ff0ff32:rlcd_hook_backup_read"
+      ],
+      "reloc_layout": "tools/native_camera/mlv2/reference_layout_ilce7rm4.txt"
     },
     "ilce_7rm4a": {
       "defines": [

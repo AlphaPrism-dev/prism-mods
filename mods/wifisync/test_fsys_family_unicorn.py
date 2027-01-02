@@ -768,14 +768,16 @@ def main() -> int:
     fams = {f: [v for v in libs.values() if v["family"] == f] for f in FAMILIES}
     for v in libs.values():
         print(f"NOTE library {v['path']} family {v['family']} profiles {','.join(v['profiles'])}")
-    if not fams["A"] or not fams["B"]:
-        skip("fsys_family_contract", "needs a family A and a family B libInfraFsys.so (--firmware-dir, WIFISYNC_FIRMWARE_DIRS)")
+    if not fams["A"] and not fams["B"]:
+        skip("fsys_family_contract", "needs a family A or family B libInfraFsys.so (--firmware-dir, WIFISYNC_FIRMWARE_DIRS)")
     else:
         names = expected_names()
         images = {"83": build_fat32(False), "lfn": build_fat32(True)}
         content_of = {p: content(p, s) for p, s, *_ in TREE if s is not None}
         depth: dict[str, dict] = {}
         ref = {}
+        if not fams["A"] or not fams["B"]:
+            skip("fsys_family_cross_compare", "needs both a family A and a family B libInfraFsys.so to compare across families")
         for fam in ("A", "B"):
             for v in fams[fam]:
                 tag = f"{fam}:{v['profiles'][0]}"
@@ -797,7 +799,8 @@ def main() -> int:
                           [o.get("entries", o.get("rc")) for o in runs[1]["ops"]])
                     if fam == "A":
                         ref.setdefault(img, runs[0])
-                    compare(ref[img], runs[0], names, f"{tag}:{img}:against_{fams['A'][0]['profiles'][0]}")
+                    if img in ref:
+                        compare(ref[img], runs[0], names, f"{tag}:{img}:against_{fams['A'][0]['profiles'][0]}")
                 try:
                     stack = Lib(v["path"], images["83"], 0xA5, track_stack=True)
                     depth[tag] = scenario(stack)["depth"]
